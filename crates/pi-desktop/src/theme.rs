@@ -1,0 +1,105 @@
+use serde::{Deserialize, Serialize};
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemePreference {
+    Auto,
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy)]
+pub struct ThemeColors {
+    pub root_bg: u32,
+    pub sidebar_bg: u32,
+    pub text_primary: u32,
+    pub card_bg: u32,
+    pub card_border: u32,
+    pub card_user_bg: u32,
+    pub dock_bg: u32,
+    pub dock_border: u32,
+    pub dock_border_active: u32,
+    pub accent_green: u32,
+    pub settings_border: u32,
+    /// Reference `--color-hover`, distinct from the stronger selected surface.
+    pub hover: u32,
+    pub selected: u32,
+    /// Reference `--color-menu-hover`, distinct from the alpha `selected` surface.
+    pub menu_hover: u32,
+    pub muted_foreground: u32,
+    pub foreground_subtle: u32,
+    pub foreground_subtlest: u32,
+    pub workflow_bg: u32,
+    /// RGBA surfaces, composited over the card rather than baked into gray.
+    pub workflow_node_bg: u32,
+    pub workflow_node_hover: u32,
+    pub workflow_active: u32,
+    pub workflow_error: u32,
+    pub workflow_connector: u32,
+    pub workflow_avatars: [u32; 9],
+}
+
+impl ThemeColors {
+    pub fn light() -> Self {
+        Self {
+            root_bg: 0xf8f8f8,
+            sidebar_bg: 0xf0f0f0,
+            text_primary: 0x262626,
+            card_bg: 0xffffff,
+            card_border: 0xe6e6e6,
+            card_user_bg: 0x0d0d0d08,
+            dock_bg: 0xffffff,
+            dock_border: 0x0d0d0d1a,
+            dock_border_active: 0x0d0d0d26,
+            accent_green: 0x1e8a3e,
+            settings_border: 0x0d0d0d1a,
+            hover: 0x0d0d0d0d,
+            selected: 0x0d0d0d0d,
+            menu_hover: 0xf0f0f0,
+            muted_foreground: 0x26262699,
+            foreground_subtle: 0x26262699,
+            foreground_subtlest: 0x26262666,
+            workflow_bg: 0xfdfdfd,
+            workflow_node_bg: 0x0d0d0d08,
+            workflow_node_hover: 0x0d0d0d0d,
+            workflow_active: 0xe07b00,
+            workflow_error: 0xe03131,
+            workflow_connector: 0xa7a7a7,
+            workflow_avatars: [
+                0x54b9a6, 0xf19d38, 0x6464ef, 0x885cf5, 0x3c82f6, 0xed712e, 0xeb4699, 0x5bc67a,
+                0xea4045,
+            ],
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            root_bg: 0x161616,
+            sidebar_bg: 0x161616,
+            text_primary: 0xd4d4d4,
+            card_bg: 0x2b2b2b,
+            card_border: 0x303030,
+            card_user_bg: 0xffffff0d,
+            dock_bg: 0x2b2b2b,
+            dock_border: 0xffffff1a,
+            dock_border_active: 0xffffff26,
+            accent_green: 0x46bf72,
+            settings_border: 0xffffff1a,
+            hover: 0xffffff0d,
+            selected: 0xffffff1a,
+            menu_hover: 0x363636,
+            muted_foreground: 0xd4d4d499,
+            foreground_subtle: 0xd4d4d499,
+            foreground_subtlest: 0xd4d4d44d,
+            workflow_bg: 0x252525,
+            workflow_node_bg: 0xffffff0d,
+            workflow_node_hover: 0xffffff1a,
+            workflow_active: 0xff8a30,
+            workflow_error: 0xff5c5c,
+            workflow_connector: 0x5a5a5a,
+            workflow_avatars: [
+                0x54b9a6, 0xf19d38, 0x6464ef, 0x885cf5, 0x3c82f6, 0xed712e, 0xeb4699, 0x5bc67a,
+                0xea4045,
+            ],
+        }
+    }
+}
