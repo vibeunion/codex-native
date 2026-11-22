@@ -1,3 +1,4 @@
+//! Viewport geometry for the workflow timeline.
 //! These coordinates are logical pixels, independent of native display scale.
 
 use gpui_kit::{point, px, ScrollHandle};
@@ -160,9 +161,7 @@ impl Viewport {
             return None;
         }
         self.last_offset.set(Some(offset));
-        if previous.is_none() {
-            return None;
-        }
+        previous?;
         let until = now + SCROLLBAR_SCROLL_HOLD;
         self.scrolling_until.set(Some(until));
         Some(until)
