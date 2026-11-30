@@ -15,7 +15,7 @@ pi-native = []
 aes-gcm = "0.10.3"
 base64 = "0.23.1"
 pbkdf2 = "0.12.2"
-rand = "0.8.5"
+rand = "0.10.3"
 sha2 = "0.10.9"
 tokio = { workspace = true }
 serde = { workspace = true }
