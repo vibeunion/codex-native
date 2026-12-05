@@ -415,6 +415,7 @@ pub(crate) fn capture_screenshot_via_xcap(
     })
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn list_windows_via_xcap() -> Result<Vec<WindowInfo>> {
     use anyhow::Context as _;
 
