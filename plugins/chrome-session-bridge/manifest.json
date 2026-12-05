@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Codex Native Session Bridge",
+  "version": "0.1.0",
+  "description": "Local companion extension for connecting an already logged-in Chrome browser profile to Codex Native via localhost CDP.",
+  "permissions": ["tabs", "activeTab"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Codex Native Browser Bridge"
+  }
+}

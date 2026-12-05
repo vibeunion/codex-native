@@ -98,6 +98,22 @@ impl ResponseStream {
         }
         if let Some(usage) = event.usage {
             self.total_tokens = usage.total_tokens.or(self.total_tokens);
+            let input_tokens = usage.prompt_tokens;
+            let cached_input_tokens = usage
+                .prompt_tokens_details
+                .as_ref()
+                .and_then(|d| d.cached_tokens);
+            let output_tokens = usage.completion_tokens;
+            if input_tokens.is_some() || cached_input_tokens.is_some() || output_tokens.is_some() {
+                self.events.push(AgentEvent::ProviderTelemetry(
+                    crate::types::ProviderRateLimitInfo {
+                        input_tokens,
+                        cached_input_tokens,
+                        output_tokens,
+                        ..Default::default()
+                    },
+                ));
+            }
         }
         let mut choices = event.choices.unwrap_or_default().into_iter();
         let Some(first) = choices.next() else {
@@ -181,8 +197,16 @@ struct ProviderEvent {
 }
 
 #[derive(Deserialize)]
+struct ProviderPromptTokensDetails {
+    cached_tokens: Option<u64>,
+}
+
+#[derive(Deserialize)]
 struct ProviderUsage {
     total_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    prompt_tokens_details: Option<ProviderPromptTokensDetails>,
 }
 
 #[derive(Deserialize)]

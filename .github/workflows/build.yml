@@ -71,6 +71,16 @@ jobs:
       - name: Run Cargo Test
         run: cargo test --locked --workspace --all-targets
 
+      - name: Verify Zero WebView Dependencies
+        run: |
+          if cargo tree --locked -p pi-desktop -e normal | grep -iE 'wry|webkit|webview'; then
+            echo "Unexpected WebView dependency detected in pi-desktop"
+            exit 1
+          fi
+
+      - name: Check Without NSH UI Feature (macOS)
+        run: cargo check --locked -p pi-desktop --no-default-features --features codex-harness,pi-native
+
   build-macos:
     name: Build macOS Binary (arm64)
     needs: test

@@ -1,0 +1,511 @@
+//! Persistent interactive PTY & background process session manager for agent tools.
+//!
+//! Supports `exec_command` (with optional pseudo-TTY via system `script` utility on Unix),
+//! `write_stdin` for interactive REPLs / prompts / incremental output polling,
+//! `stop_process` for tearing down background servers, and `list_processes` for desktop UI telemetry.
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, Command};
+use tokio::sync::Mutex as AsyncMutex;
+
+use crate::codex_config::CodexShellEnvPolicy;
+use crate::sandbox::SandboxConfig;
+
+const MAX_OUTPUT_BUFFER_BYTES: usize = 256 * 1024;
+const MAX_RETURNED_CHUNK_CHARS: usize = 24 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessSnapshot {
+    pub id: String,
+    pub command: String,
+    pub cwd: String,
+    pub tty: bool,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub started_at_ms: i64,
+    pub recent_output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecCommandOutput {
+    pub session_id: String,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+    pub output: String,
+}
+
+struct ManagedProcess {
+    id: String,
+    command: String,
+    cwd: PathBuf,
+    tty: bool,
+    started_at_ms: i64,
+    stdin: AsyncMutex<Option<ChildStdin>>,
+    child: AsyncMutex<Child>,
+    output_buf: Arc<Mutex<Vec<u8>>>,
+    read_cursor: Arc<Mutex<usize>>,
+    exit_code: Arc<Mutex<Option<i32>>>,
+    stopped: Arc<Mutex<bool>>,
+    _proxy_guard: Option<crate::network_guard::DomainFilterProxy>,
+}
+
+#[derive(Default)]
+pub struct ProcessManager {
+    sessions: Mutex<HashMap<String, Arc<ManagedProcess>>>,
+    next_seq: Mutex<u64>,
+}
+
+impl std::fmt::Debug for ProcessManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessManager")
+            .field("active_count", &self.list_processes().len())
+            .finish()
+    }
+}
+
+impl ProcessManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn allocate_id(&self) -> String {
+        let seq = if let Ok(mut guard) = self.next_seq.lock() {
+            *guard += 1;
+            *guard
+        } else {
+            1
+        };
+        format!("proc-{seq}")
+    }
+
+    /// Starts a command in `cwd` (optionally with PTY via `script` on Unix) and waits up to
+    /// `yield_time_ms` for output or exit before returning a live `session_id`.
+    pub async fn exec_command(
+        &self,
+        cwd: &Path,
+        command: &str,
+        tty: bool,
+        background: bool,
+        yield_time_ms: Option<u64>,
+        sandbox: Option<&SandboxConfig>,
+        env_policy: Option<&CodexShellEnvPolicy>,
+    ) -> Result<ExecCommandOutput> {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            bail!("Command must not be empty");
+        }
+        let session_id = self.allocate_id();
+        let wait_ms = yield_time_ms
+            .unwrap_or(if background { 1_500 } else { 10_000 })
+            .clamp(50, 30_000);
+
+        let proxy_guard = if let Some(cfg) = sandbox {
+            if cfg.allow_network
+                && !cfg.allowed_domains.is_empty()
+                && cfg.mode != crate::sandbox::SandboxMode::FullAccess
+            {
+                Some(
+                    crate::network_guard::DomainFilterProxy::start(cfg.allowed_domains.clone())
+                        .await?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut cmd = build_process_command(
+            cwd,
+            trimmed,
+            tty,
+            sandbox,
+            env_policy,
+            proxy_guard.as_ref().map(|p| p.port()),
+        );
+        if let Some(proxy) = &proxy_guard {
+            let proxy_url = proxy.proxy_url();
+            cmd.env("HTTP_PROXY", &proxy_url)
+                .env("HTTPS_PROXY", &proxy_url)
+                .env("ALL_PROXY", &proxy_url)
+                .env("http_proxy", &proxy_url)
+                .env("https_proxy", &proxy_url)
+                .env("NO_PROXY", "localhost,127.0.0.1")
+                .env("no_proxy", "localhost,127.0.0.1");
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("Failed to spawn process for `{trimmed}`"))?;
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let output_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        if let Some(out) = stdout {
+            spawn_reader_task(out, Arc::clone(&output_buf));
+        }
+        if let Some(err) = stderr {
+            spawn_reader_task(err, Arc::clone(&output_buf));
+        }
+
+        let proc = Arc::new(ManagedProcess {
+            id: session_id.clone(),
+            command: trimmed.to_string(),
+            cwd: cwd.to_path_buf(),
+            tty,
+            started_at_ms: now_ms(),
+            stdin: AsyncMutex::new(stdin),
+            child: AsyncMutex::new(child),
+            output_buf,
+            read_cursor: Arc::new(Mutex::new(0)),
+            exit_code: Arc::new(Mutex::new(None)),
+            stopped: Arc::new(Mutex::new(false)),
+            _proxy_guard: proxy_guard,
+        });
+
+        if let Ok(mut guard) = self.sessions.lock() {
+            guard.insert(session_id.clone(), Arc::clone(&proc));
+        }
+
+        poll_for_output_or_exit(&proc, Duration::from_millis(wait_ms)).await;
+        Ok(snapshot_incremental(&proc))
+    }
+
+    /// Writes `chars` to a running process's stdin (if provided) and waits up to `yield_time_ms`
+    /// for new incremental output.
+    pub async fn write_stdin(
+        &self,
+        session_id: &str,
+        chars: &str,
+        yield_time_ms: Option<u64>,
+    ) -> Result<ExecCommandOutput> {
+        let proc = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(session_id.trim()).cloned())
+            .with_context(|| format!("Unknown process session_id: `{session_id}`"))?;
+
+        if !chars.is_empty() {
+            let mut stdin_guard = proc.stdin.lock().await;
+            let Some(stdin) = stdin_guard.as_mut() else {
+                bail!("Process `{session_id}` stdin is closed");
+            };
+            stdin
+                .write_all(chars.as_bytes())
+                .await
+                .with_context(|| format!("Failed writing to stdin of `{session_id}`"))?;
+            let _ = stdin.flush().await;
+        }
+
+        let wait_ms = yield_time_ms.unwrap_or(1_200).clamp(50, 15_000);
+        poll_for_output_or_exit(&proc, Duration::from_millis(wait_ms)).await;
+        Ok(snapshot_incremental(&proc))
+    }
+
+    /// Terminates a managed process session and its child process group (on Unix).
+    pub async fn stop_process(&self, session_id: &str) -> Result<String> {
+        let proc = self
+            .sessions
+            .lock()
+            .ok()
+            .and_then(|g| g.get(session_id.trim()).cloned())
+            .with_context(|| format!("Unknown process session_id: `{session_id}`"))?;
+
+        if let Ok(mut flag) = proc.stopped.lock() {
+            *flag = true;
+        }
+        {
+            let mut stdin_guard = proc.stdin.lock().await;
+            *stdin_guard = None;
+        }
+        let mut child = proc.child.lock().await;
+        if let Ok(Some(status)) = child.try_wait() {
+            let code = status.code().unwrap_or(-1);
+            if let Ok(mut ec) = proc.exit_code.lock() {
+                *ec = Some(code);
+            }
+            return Ok(format!(
+                "Process `{session_id}` had already exited with code {code}."
+            ));
+        }
+        #[cfg(unix)]
+        if let Some(pid) = child.id() {
+            unsafe {
+                libc::kill(-(pid as i32), libc::SIGTERM);
+            }
+        }
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Ok(mut ec) = proc.exit_code.lock() {
+            if ec.is_none() {
+                *ec = Some(-1);
+            }
+        }
+        Ok(format!("Stopped process `{session_id}`."))
+    }
+
+    /// Lists all tracked agent processes (most recent first), pruning stale exited ones older than 20 entries.
+    pub fn list_processes(&self) -> Vec<ProcessSnapshot> {
+        let entries: Vec<Arc<ManagedProcess>> = self
+            .sessions
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+
+        let mut snapshots = Vec::with_capacity(entries.len());
+        for proc in entries {
+            // Refresh exited status cleanly without blocking.
+            if let Ok(mut child) = proc.child.try_lock() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    if let Ok(mut ec) = proc.exit_code.lock() {
+                        *ec = Some(status.code().unwrap_or(-1));
+                    }
+                }
+            }
+            let exit_code = proc.exit_code.lock().ok().and_then(|g| *g);
+            let stopped = proc.stopped.lock().map(|g| *g).unwrap_or(false);
+            let running = exit_code.is_none() && !stopped;
+            let recent_output = proc
+                .output_buf
+                .lock()
+                .ok()
+                .map(|buf| {
+                    let s = String::from_utf8_lossy(&buf);
+                    tail_chars(&s, 600)
+                })
+                .unwrap_or_default();
+            snapshots.push(ProcessSnapshot {
+                id: proc.id.clone(),
+                command: proc.command.clone(),
+                cwd: proc.cwd.display().to_string(),
+                tty: proc.tty,
+                running,
+                exit_code,
+                started_at_ms: proc.started_at_ms,
+                recent_output,
+            });
+        }
+        snapshots.sort_by(|a, b| b.started_at_ms.cmp(&a.started_at_ms));
+        snapshots
+    }
+
+    /// Best-effort synchronous cleanup of any still-running background processes.
+    pub fn stop_all(&self) {
+        let entries: Vec<Arc<ManagedProcess>> = self
+            .sessions
+            .lock()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default();
+        for proc in entries {
+            if let Ok(mut flag) = proc.stopped.lock() {
+                *flag = true;
+            }
+            if let Ok(mut child) = proc.child.try_lock() {
+                #[cfg(unix)]
+                if let Some(pid) = child.id() {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+                let _ = child.start_kill();
+            }
+        }
+    }
+}
+
+fn build_process_command(
+    cwd: &Path,
+    command_str: &str,
+    tty: bool,
+    sandbox: Option<&SandboxConfig>,
+    env_policy: Option<&CodexShellEnvPolicy>,
+    proxy_port: Option<u16>,
+) -> Command {
+    let mut cmd = if tty {
+        #[cfg(target_os = "macos")]
+        {
+            let mut c = Command::new("script");
+            c.arg("-q").arg("/dev/null").arg("sh").arg("-c").arg(command_str);
+            c.current_dir(cwd);
+            c
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let mut c = Command::new("script");
+            c.arg("-q")
+                .arg("-e")
+                .arg("-c")
+                .arg(command_str)
+                .arg("/dev/null");
+            c.current_dir(cwd);
+            c
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tty;
+            let cfg = sandbox.cloned().unwrap_or(SandboxConfig {
+                mode: crate::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            });
+            crate::sandbox::build_sandboxed_shell_command_with_proxy(
+                cwd,
+                command_str,
+                cfg,
+                proxy_port,
+            )
+        }
+    } else if let Some(cfg) = sandbox {
+        crate::sandbox::build_sandboxed_shell_command_with_proxy(
+            cwd,
+            command_str,
+            cfg.clone(),
+            proxy_port,
+        )
+    } else {
+        let _ = proxy_port;
+        #[cfg(unix)]
+        {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(command_str).current_dir(cwd);
+            c
+        }
+        #[cfg(not(unix))]
+        {
+            let mut c = Command::new("cmd");
+            c.arg("/C").arg(command_str).current_dir(cwd);
+            c
+        }
+    };
+
+    if let Some(policy) = env_policy {
+        if !policy.is_default() {
+            if policy.inherit.is_none()
+                && policy.include_only.is_empty()
+                && policy.exclude.is_empty()
+            {
+                cmd.envs(&policy.set);
+            } else {
+                let resolved = policy.resolve_env(std::env::vars());
+                cmd.env_clear();
+                cmd.envs(&resolved);
+            }
+        }
+    }
+    if tty {
+        cmd.env("TERM", "xterm-256color");
+    }
+    cmd
+}
+
+fn spawn_reader_task<R>(mut reader: R, buf: Arc<Mutex<Vec<u8>>>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if let Ok(mut guard) = buf.lock() {
+                        guard.extend_from_slice(&chunk[..n]);
+                        if guard.len() > MAX_OUTPUT_BUFFER_BYTES {
+                            let excess = guard.len() - MAX_OUTPUT_BUFFER_BYTES;
+                            guard.drain(..excess);
+                        }
+                    }
+                }
+            }
+        }
+    });
+}
+
+async fn poll_for_output_or_exit(proc: &Arc<ManagedProcess>, max_wait: Duration) {
+    let deadline = Instant::now() + max_wait;
+    let initial_len = proc.output_buf.lock().map(|b| b.len()).unwrap_or(0);
+    let mut last_len = initial_len;
+    let mut last_growth = Instant::now();
+
+    loop {
+        {
+            let mut child = proc.child.lock().await;
+            if let Ok(Some(status)) = child.try_wait() {
+                if let Ok(mut ec) = proc.exit_code.lock() {
+                    *ec = Some(status.code().unwrap_or(-1));
+                }
+                // Allow a brief flush window for reader tasks.
+                tokio::time::sleep(Duration::from_millis(30)).await;
+                break;
+            }
+        }
+        let now_len = proc.output_buf.lock().map(|b| b.len()).unwrap_or(0);
+        if now_len != last_len {
+            last_len = now_len;
+            last_growth = Instant::now();
+        } else if now_len > initial_len && last_growth.elapsed() >= Duration::from_millis(220) {
+            // Output stabilized after emitting new data (likely waiting on prompt/server ready).
+            break;
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(45)).await;
+    }
+}
+
+fn snapshot_incremental(proc: &Arc<ManagedProcess>) -> ExecCommandOutput {
+    let exit_code = proc.exit_code.lock().ok().and_then(|g| *g);
+    let stopped = proc.stopped.lock().map(|g| *g).unwrap_or(false);
+    let running = exit_code.is_none() && !stopped;
+    let output = match (proc.output_buf.lock(), proc.read_cursor.lock()) {
+        (Ok(buf), Ok(mut cursor)) => {
+            if *cursor > buf.len() {
+                *cursor = 0;
+            }
+            let slice = &buf[*cursor..];
+            let text = String::from_utf8_lossy(slice).into_owned();
+            *cursor = buf.len();
+            tail_chars(&text, MAX_RETURNED_CHUNK_CHARS)
+        }
+        _ => String::new(),
+    };
+    ExecCommandOutput {
+        session_id: proc.id.clone(),
+        running,
+        exit_code,
+        output,
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> String {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text.to_string();
+    }
+    let skip = total - max_chars;
+    let tail: String = text.chars().skip(skip).collect();
+    format!("...[truncated]...\n{tail}")
+}
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}

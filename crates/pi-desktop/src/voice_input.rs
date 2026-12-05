@@ -112,7 +112,7 @@ impl VoiceInputConfig {
 
 /// Thread-safe bridge between the GPUI owner and the audio/model worker.
 pub struct VoiceInputController {
-    config: VoiceInputConfig,
+    config: Mutex<VoiceInputConfig>,
     active: Arc<AtomicBool>,
     stop: Mutex<Option<Arc<AtomicBool>>>,
     events: Arc<Mutex<VecDeque<VoiceEvent>>>,
@@ -121,10 +121,16 @@ pub struct VoiceInputController {
 impl VoiceInputController {
     pub fn new(config: VoiceInputConfig) -> Self {
         Self {
-            config,
+            config: Mutex::new(config),
             active: Arc::new(AtomicBool::new(false)),
             stop: Mutex::new(None),
             events: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn update_config(&self, config: VoiceInputConfig) {
+        if let Ok(mut guard) = self.config.lock() {
+            *guard = config;
         }
     }
 
@@ -133,7 +139,12 @@ impl VoiceInputController {
     }
 
     pub fn start(&self) -> anyhow::Result<()> {
-        self.config.validate_model()?;
+        let config = self
+            .config
+            .lock()
+            .expect("voice config mutex poisoned")
+            .clone();
+        config.validate_model()?;
         if self
             .active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -147,7 +158,6 @@ impl VoiceInputController {
         self.drain_events();
         let active = self.active.clone();
         let events = self.events.clone();
-        let config = self.config.clone();
         let worker = thread::Builder::new()
             .name("codex-native-voice".into())
             .spawn(move || {
@@ -545,6 +555,181 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
     result
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhisperBinaryStatus {
+    pub found: bool,
+    pub resolved_path: Option<PathBuf>,
+    pub install_hint: String,
+    pub brew_available: bool,
+}
+
+fn command_in_path(bin: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
+    let brew_available = command_in_path("brew").is_some();
+    let cfg_str = configured.to_string_lossy().trim().to_string();
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !cfg_str.is_empty() {
+        let p = PathBuf::from(&cfg_str);
+        if p.is_absolute() || cfg_str.contains('/') || cfg_str.contains('\\') {
+            candidates.push(p);
+        } else if let Some(resolved) = command_in_path(&cfg_str) {
+            candidates.push(resolved);
+        }
+    }
+    if let Some(p) = command_in_path("whisper-cli") {
+        candidates.push(p);
+    }
+    for fixed in [
+        "/opt/homebrew/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli",
+    ] {
+        candidates.push(PathBuf::from(fixed));
+    }
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".codex-native/bin/whisper-cli"));
+    }
+    let resolved = candidates.into_iter().find(|p| p.is_file());
+    let install_hint = if brew_available {
+        "brew install whisper-cpp".to_string()
+    } else if cfg!(target_os = "macos") {
+        "Install Homebrew then run: brew install whisper-cpp".to_string()
+    } else {
+        "Build whisper.cpp and place `whisper-cli` in PATH".to_string()
+    };
+    WhisperBinaryStatus {
+        found: resolved.is_some(),
+        resolved_path: resolved,
+        install_hint,
+        brew_available,
+    }
+}
+
+pub fn transcribe_audio_file(
+    config: &VoiceInputConfig,
+    audio_path: &Path,
+) -> anyhow::Result<String> {
+    if !audio_path.is_file() {
+        anyhow::bail!("Audio file not found: {}", audio_path.display());
+    }
+    let ext = audio_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !matches!(
+        ext.as_str(),
+        "wav" | "m4a" | "mp3" | "ogg" | "flac" | "webm"
+    ) {
+        anyhow::bail!(
+            "Unsupported audio format '.{ext}'; expected .wav, .m4a, .mp3, .ogg, .flac, or .webm"
+        );
+    }
+    let Some(model) = config.model_path.clone().or_else(discover_model_path) else {
+        anyhow::bail!("whisper model not configured; download a GGML model in Voice Settings");
+    };
+    let status = detect_whisper_cli(&config.binary_path);
+    let whisper_bin = status
+        .resolved_path
+        .unwrap_or_else(|| config.binary_path.clone());
+
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("codex-native-audio-{stamp}"));
+    fs::create_dir_all(&root)?;
+    let wav_path = root.join("normalized.wav");
+    let output_prefix = root.join("transcript");
+
+    let res = (|| -> anyhow::Result<String> {
+        let converted = if ext == "wav" {
+            if cfg!(target_os = "macos") {
+                Command::new("afconvert")
+                    .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+                    .arg(audio_path)
+                    .arg(&wav_path)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            } else {
+                false
+            }
+        } else if cfg!(target_os = "macos") {
+            Command::new("afconvert")
+                .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
+                .arg(audio_path)
+                .arg(&wav_path)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        let input_for_whisper: PathBuf = if converted && wav_path.is_file() {
+            wav_path.clone()
+        } else if Command::new("ffmpeg")
+            .args(["-y", "-i"])
+            .arg(audio_path)
+            .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+            .arg(&wav_path)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+            && wav_path.is_file()
+        {
+            wav_path.clone()
+        } else if ext == "wav" {
+            audio_path.to_path_buf()
+        } else {
+            anyhow::bail!(
+                "Could not convert '.{ext}' to 16kHz PCM WAV (requires `afconvert` on macOS or `ffmpeg` in PATH)"
+            );
+        };
+
+        let output = Command::new(&whisper_bin)
+            .arg("--model")
+            .arg(&model)
+            .arg("--file")
+            .arg(&input_for_whisper)
+            .arg("--language")
+            .arg(&config.language)
+            .arg("--no-timestamps")
+            .arg("--no-prints")
+            .arg("--output-txt")
+            .arg("--output-file")
+            .arg(&output_prefix)
+            .output()
+            .map_err(|error| {
+                anyhow::anyhow!("could not start {}: {error}", whisper_bin.display())
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("whisper-cli failed: {}", stderr.trim());
+        }
+        let transcript_path = output_prefix.with_extension("txt");
+        let raw = if transcript_path.is_file() {
+            fs::read_to_string(&transcript_path)?
+        } else {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        Ok(parse_transcript(&raw))
+    })();
+
+    let _ = fs::remove_dir_all(&root);
+    res
+}
+
 fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> io::Result<()> {
     let mut file = File::create(path)?;
     let data_len = samples.len() as u32 * 2;
@@ -695,5 +880,11 @@ mod tests {
         };
         assert_eq!(config.binary_path, PathBuf::from("/tmp/whisper-cli"));
         assert_eq!(config.language, "zh");
+    }
+
+    #[test]
+    fn detect_whisper_cli_handles_missing_explicit_binary() {
+        let status = detect_whisper_cli(Path::new("/nonexistent/whisper-cli-xyz"));
+        assert!(!status.install_hint.is_empty());
     }
 }

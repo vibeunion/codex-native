@@ -140,6 +140,11 @@ mod tests {
                 avatar_index: None,
                 status,
                 detail: String::new(),
+                worktree_path: None,
+                branch_name: None,
+                diff_stat: None,
+                patch_preview: None,
+                test_summary: None,
             })
             .collect(),
         };

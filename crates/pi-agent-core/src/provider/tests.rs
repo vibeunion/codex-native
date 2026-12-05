@@ -312,3 +312,146 @@ fn api_message_encodes_multimodal_tool_images_only_when_present() {
     assert_eq!(parts[1]["type"], "image_url");
     assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
 }
+
+#[tokio::test]
+async fn responses_api_streams_text_reasoning_and_tool_calls() {
+    let sse = concat!(
+        "event: response.reasoning_summary_text.delta\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking...\"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n",
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n",
+        "event: response.output_item.added\n",
+        "data: {\"type\":\"response.output_item.added\",\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_abc\",\"name\":\"read_file\"}}\n\n",
+        "event: response.function_call_arguments.delta\n",
+        "data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"path\\\":\\\"a.rs\\\"}\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"total_tokens\":42}}}\n\n",
+    );
+    let (base, task) = http_response("200 OK", sse.to_string()).await;
+    let config = ModelConfig {
+        provider: "openai-responses".into(),
+        model: "gpt-5.3-codex".into(),
+        api_base: Some(base),
+        api_key: Some("sk-resp-test".into()),
+        temperature: 0.2,
+        max_tokens: Some(1024),
+    };
+    let (tx, mut rx) = mpsc::channel(16);
+    let msg = LlmClient::new()
+        .with_extra_headers(vec![("chatgpt-account-id".into(), "acct-test".into())])
+        .stream_chat(&config, &[Message::system("sys"), Message::user("hi")], None, tx)
+        .await
+        .unwrap();
+    assert_eq!(msg.content, "Hello world");
+    assert_eq!(msg.reasoning.as_deref(), Some("thinking..."));
+    let calls = msg.tool_calls.unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].id, "call_abc");
+    assert_eq!(calls[0].name, "read_file");
+    assert_eq!(calls[0].arguments["path"], "a.rs");
+
+    let mut got_completed = false;
+    while let Some(ev) = rx.recv().await {
+        if let AgentEvent::Completed { total_tokens } = ev {
+            assert_eq!(total_tokens, Some(42));
+            got_completed = true;
+        }
+    }
+    assert!(got_completed);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn fetch_models_parses_and_sorts_openai_models_list() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut buf = [0u8; 4096];
+        let n = socket.read(&mut buf).await.unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("GET /v1/models "));
+        let body = r#"{"object":"list","data":[{"id":"gpt-5.4"},{"id":"gpt-4o"},{"id":"gpt-5.4"}]}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    });
+    let models = LlmClient::new()
+        .fetch_models(&base, Some("sk-models"))
+        .await
+        .unwrap();
+    assert_eq!(models, vec!["gpt-4o", "gpt-5.4"]);
+    task.await.unwrap();
+}
+
+#[test]
+fn reasoning_effort_and_user_images_encode_in_chat_and_responses_bodies() {
+    let config = ModelConfig {
+        provider: "openai".into(),
+        model: "gpt-5.4".into(),
+        api_base: None,
+        api_key: None,
+        temperature: 0.2,
+        max_tokens: None,
+    };
+    let user_msg = Message::user_with_attachments(
+        "explain screenshot",
+        Vec::new(),
+        Vec::new(),
+        vec![crate::ImageAttachment {
+            mime_type: "image/jpeg".into(),
+            data_base64: "BBBB".into(),
+            width: Some(800),
+            height: Some(600),
+        }],
+    );
+
+    let chat_default = super::request_body(
+        &config,
+        std::slice::from_ref(&user_msg),
+        None,
+        crate::ReasoningEffort::Default,
+    )
+    .unwrap();
+    assert!(chat_default.get("reasoning_effort").is_none());
+    let chat_parts = chat_default["messages"][0]["content"]
+        .as_array()
+        .expect("chat user multimodal parts");
+    assert_eq!(chat_parts[0]["type"], "text");
+    assert_eq!(chat_parts[1]["type"], "image_url");
+    assert_eq!(
+        chat_parts[1]["image_url"]["url"],
+        "data:image/jpeg;base64,BBBB"
+    );
+
+    let chat_xhigh = super::request_body(
+        &config,
+        std::slice::from_ref(&user_msg),
+        None,
+        crate::ReasoningEffort::XHigh,
+    )
+    .unwrap();
+    assert_eq!(chat_xhigh["reasoning_effort"], "xhigh");
+
+    let resp_high = super::responses::responses_request_body(
+        &config,
+        &[user_msg],
+        None,
+        crate::ReasoningEffort::High,
+        true,
+    )
+    .unwrap();
+    assert_eq!(resp_high["reasoning"]["effort"], "high");
+    assert_eq!(resp_high["tools"][0]["type"], "web_search_preview");
+    let resp_parts = resp_high["input"][0]["content"]
+        .as_array()
+        .expect("responses user multimodal parts");
+    assert_eq!(resp_parts[0]["type"], "input_text");
+    assert_eq!(resp_parts[1]["type"], "input_image");
+    assert_eq!(resp_parts[1]["image_url"], "data:image/jpeg;base64,BBBB");
+}

@@ -335,9 +335,10 @@ fn print_help() {
     println!("{}", app_display_subtitle(&app_name));
     println!();
     println!("Usage:");
-    println!("  codex-native [OPTIONS]");
+    println!("  codex-native [WORKSPACE_DIR] [OPTIONS]");
     println!();
     println!("Options:");
+    println!("  --prompt, -m <TEXT>    Send prompt directly to the running/new window");
     println!(
         "  --install, -i          Perform Windows self-installation (copy exe, shortcuts, PATH)"
     );

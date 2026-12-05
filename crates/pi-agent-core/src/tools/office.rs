@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
-use flate2::read::DeflateDecoder;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -1012,8 +1012,8 @@ impl Tool for OfficeTool {
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["csv_query", "csv_to_md", "md_to_csv", "table_stats", "docx_read", "docx_stats", "slides_gen", "chart_bar", "report_gen"],
-                    "description": "Office action: 'csv_query' (filter/sort/query CSV data), 'csv_to_md' (convert CSV to Markdown table), 'md_to_csv' (convert Markdown table to CSV), 'table_stats' (compute column statistics), 'docx_read' (read text from .docx file), 'docx_stats' (word/char count of docx or text), 'slides_gen' (generate slide deck), 'chart_bar' (generate ASCII bar chart), 'report_gen' (generate complete office report)"
+                    "enum": ["csv_query", "csv_to_md", "md_to_csv", "table_stats", "docx_read", "docx_stats", "read_pdf", "slides_gen", "chart_bar", "report_gen"],
+                    "description": "Office action: 'csv_query' (filter/sort/query CSV data), 'csv_to_md' (convert CSV to Markdown table), 'md_to_csv' (convert Markdown table to CSV), 'table_stats' (compute column statistics), 'docx_read' (read text from .docx file), 'docx_stats' (word/char count of docx or text), 'read_pdf' (extract text and page metadata from .pdf file), 'slides_gen' (generate slide deck), 'chart_bar' (generate ASCII bar chart), 'report_gen' (generate complete office report)"
                 },
                 "file_path": {
                     "type": "string",
@@ -1143,6 +1143,22 @@ impl Tool for OfficeTool {
                     path_str, text
                 ))
             }
+            "read_pdf" => {
+                let path_str = arguments
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing 'file_path' for read_pdf"))?;
+                let path = self.workspace.existing(path_str)?;
+                let preview = extract_pdf_preview(&path, 48_000)?;
+                let pages = preview
+                    .page_count
+                    .map(|p| p.to_string())
+                    .unwrap_or_else(|| "unknown".into());
+                Ok(format!(
+                    "📕 PDF ({}, pages: {}, method: {}, {} bytes):\n\n{}",
+                    path_str, pages, preview.method, preview.file_size_bytes, preview.text
+                ))
+            }
             "docx_stats" => {
                 let text =
                     if let Some(path_str) = arguments.get("file_path").and_then(|v| v.as_str()) {
@@ -1221,5 +1237,255 @@ impl Tool for OfficeTool {
             }
             unknown => bail!("Unknown office action: '{}'", unknown),
         }
+    }
+}
+
+// ============================================================================
+// 7. LOCAL PDF PREVIEW & TEXT EXTRACTION
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PdfPreview {
+    pub page_count: Option<usize>,
+    pub file_size_bytes: u64,
+    pub text: String,
+    pub method: String,
+    pub truncated: bool,
+}
+
+fn estimate_pdf_page_count(bytes: &[u8]) -> Option<usize> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    while let Some(pos) = text[idx..].find("/Type") {
+        let after = &text[idx + pos + 5..];
+        let trimmed = after.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("/Page") {
+            let next_is_pages = rest.starts_with('s');
+            let next_is_boundary = rest
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphanumeric());
+            if !next_is_pages && next_is_boundary {
+                count += 1;
+            }
+        }
+        idx += pos + 5;
+    }
+    (count > 0).then_some(count)
+}
+
+fn decode_pdf_literal(raw: &[u8]) -> String {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\' && i + 1 < raw.len() {
+            match raw[i + 1] {
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                    continue;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                    continue;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                    continue;
+                }
+                b'(' | b')' | b'\\' => {
+                    out.push(raw[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_text_operators(content: &[u8], out: &mut String, max_chars: usize) {
+    let mut i = 0;
+    while i < content.len() && out.chars().count() < max_chars {
+        if content[i] == b'(' {
+            let start = i + 1;
+            let mut j = start;
+            let mut depth = 1usize;
+            while j < content.len() && depth > 0 {
+                if content[j] == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if content[j] == b'(' {
+                    depth += 1;
+                } else if content[j] == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            if depth == 0 && j > start {
+                let decoded = decode_pdf_literal(&content[start..j]);
+                let cleaned = decoded.trim();
+                if !cleaned.is_empty()
+                    && cleaned
+                        .chars()
+                        .all(|c| !c.is_control() || c == '\n' || c == '\t')
+                {
+                    if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push_str(cleaned);
+                }
+            }
+            i = j + 1;
+        } else {
+            if out.ends_with(' ')
+                && i + 1 < content.len()
+                && ((content[i] == b'T' && (content[i + 1] == b'd' || content[i + 1] == b'D'))
+                    || (content[i] == b'T' && content[i + 1] == b'*'))
+                && !out.ends_with('\n')
+            {
+                out.push('\n');
+            }
+            i += 1;
+        }
+    }
+}
+
+fn extract_pdf_text_pure_rust(bytes: &[u8], max_chars: usize) -> String {
+    let mut out = String::new();
+    let mut pos = 0usize;
+    let stream_tag = b"stream";
+    let end_tag = b"endstream";
+
+    while pos < bytes.len() && out.chars().count() < max_chars {
+        let Some(rel) = bytes[pos..]
+            .windows(stream_tag.len())
+            .position(|w| w == stream_tag)
+        else {
+            break;
+        };
+        let mut data_start = pos + rel + stream_tag.len();
+        if bytes.get(data_start) == Some(&b'\r') {
+            data_start += 1;
+        }
+        if bytes.get(data_start) == Some(&b'\n') {
+            data_start += 1;
+        }
+        let Some(end_rel) = bytes[data_start..]
+            .windows(end_tag.len())
+            .position(|w| w == end_tag)
+        else {
+            break;
+        };
+        let stream_slice = &bytes[data_start..data_start + end_rel];
+        let mut decompressed = Vec::new();
+        let mut z = ZlibDecoder::new(Cursor::new(stream_slice));
+        if z.read_to_end(&mut decompressed).is_ok() && !decompressed.is_empty() {
+            extract_text_operators(&decompressed, &mut out, max_chars);
+        } else {
+            extract_text_operators(stream_slice, &mut out, max_chars);
+        }
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        pos = data_start + end_rel + end_tag.len();
+    }
+
+    if out.trim().is_empty() {
+        extract_text_operators(bytes, &mut out, max_chars);
+    }
+    out.trim().to_string()
+}
+
+fn clamp_chars(raw: String, max_chars: usize) -> (String, bool) {
+    let cap = max_chars.max(200);
+    if raw.chars().count() > cap {
+        let clamped: String = raw.chars().take(cap).collect();
+        (clamped, true)
+    } else {
+        (raw, false)
+    }
+}
+
+/// Extracts a safe local preview (page count + text) from a PDF file using `pdftotext` when available
+/// and a pure-Rust content/FlateDecode fallback otherwise.
+pub fn extract_pdf_preview(path: &Path, max_chars: usize) -> Result<PdfPreview> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("PDF file is unavailable: {}", path.display()))?;
+    let file_size_bytes = meta.len();
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Failed to read PDF file: {}", path.display()))?;
+
+    let header_slice = &bytes[..bytes.len().min(1024)];
+    if !header_slice.windows(5).any(|w| w == b"%PDF-") {
+        bail!("File is not a valid PDF document: {}", path.display());
+    }
+
+    let page_count = estimate_pdf_page_count(&bytes);
+
+    if let Ok(output) = std::process::Command::new("pdftotext")
+        .arg(path)
+        .arg("-")
+        .output()
+    {
+        if output.status.success() {
+            let txt = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !txt.is_empty() {
+                let (text, truncated) = clamp_chars(txt, max_chars);
+                return Ok(PdfPreview {
+                    page_count,
+                    file_size_bytes,
+                    text,
+                    method: "pdftotext".into(),
+                    truncated,
+                });
+            }
+        }
+    }
+
+    let fallback = extract_pdf_text_pure_rust(&bytes, max_chars.saturating_add(16));
+    let (text, truncated) = clamp_chars(fallback, max_chars);
+    Ok(PdfPreview {
+        page_count,
+        file_size_bytes,
+        text,
+        method: "rust-fallback".into(),
+        truncated,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_pdf_preview_page_count_and_text_with_pure_rust_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("sample.pdf");
+        let sample_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>\nendobj\n\
+4 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n\
+5 0 obj\n<< /Length 44 >>\nstream\nBT /F1 12 Tf 72 720 Td (Hello PDF Preview) Tj ET\nendstream\nendobj\n%%EOF\n";
+        std::fs::write(&pdf_path, sample_pdf).unwrap();
+
+        let preview = extract_pdf_preview(&pdf_path, 4000).unwrap();
+        assert_eq!(preview.page_count, Some(2));
+        assert!(
+            preview.text.contains("Hello PDF Preview"),
+            "got text: {:?}",
+            preview.text
+        );
     }
 }

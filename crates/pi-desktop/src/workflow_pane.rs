@@ -1096,6 +1096,11 @@ mod tests {
                 avatar_index: None,
                 status,
                 detail: String::new(),
+                worktree_path: None,
+                branch_name: None,
+                diff_stat: None,
+                patch_preview: None,
+                test_summary: None,
             });
         }
         let roster = stage_roster(&stage.nodes).unwrap();
@@ -1137,6 +1142,11 @@ mod tests {
                 avatar_index: None,
                 status,
                 detail: String::new(),
+                worktree_path: None,
+                branch_name: None,
+                diff_stat: None,
+                patch_preview: None,
+                test_summary: None,
             });
         }
         assert_eq!(

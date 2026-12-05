@@ -2,18 +2,27 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 
+use super::file_guard::{format_post_edit_diagnostics, FileReadTracker};
 use super::{Tool, WorkspacePath};
 
 pub struct ReadFileTool {
     workspace: WorkspacePath,
+    read_tracker: Option<Arc<FileReadTracker>>,
 }
 
 impl ReadFileTool {
     pub fn new(workspace_dir: PathBuf) -> Self {
         Self {
             workspace: WorkspacePath::new(workspace_dir),
+            read_tracker: None,
         }
+    }
+
+    pub fn with_read_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
+        self.read_tracker = Some(tracker);
+        self
     }
 }
 
@@ -57,6 +66,9 @@ impl Tool for ReadFileTool {
         let content = tokio::fs::read_to_string(&full_path)
             .await
             .with_context(|| format!("Failed to read file: {:?}", full_path))?;
+        if let Some(tracker) = &self.read_tracker {
+            tracker.record_read(&full_path, &content);
+        }
 
         let lines: Vec<&str> = content.lines().collect();
         let total_lines = lines.len();
@@ -97,13 +109,27 @@ fn line_parameter(arguments: &Value, name: &str) -> Result<Option<usize>> {
 
 pub struct WriteFileTool {
     workspace: WorkspacePath,
+    read_tracker: Option<Arc<FileReadTracker>>,
+    lsp: Option<Arc<crate::lsp::LspManager>>,
 }
 
 impl WriteFileTool {
     pub fn new(workspace_dir: PathBuf) -> Self {
         Self {
             workspace: WorkspacePath::new(workspace_dir),
+            read_tracker: None,
+            lsp: None,
         }
+    }
+
+    pub fn with_read_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
+        self.read_tracker = Some(tracker);
+        self
+    }
+
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LspManager>) -> Self {
+        self.lsp = Some(lsp);
+        self
     }
 }
 
@@ -128,6 +154,10 @@ impl Tool for WriteFileTool {
                 "content": {
                     "type": "string",
                     "description": "Content to write into the file"
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Optional flag to bypass read-before-write check when intentionally overwriting an unread file."
                 }
             },
             "required": ["path", "content"]
@@ -142,14 +172,26 @@ impl Tool for WriteFileTool {
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Missing 'content'"))?;
 
+        let force = arguments
+            .get("force")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let full_path = self.workspace.for_write(path_str)?;
+        if let Some(tracker) = &self.read_tracker {
+            tracker.check_before_modify(&full_path, !force)?;
+        }
         if let Some(parent) = full_path.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
 
         tokio::fs::write(&full_path, content).await?;
+        if let Some(tracker) = &self.read_tracker {
+            tracker.record_write(&full_path, content);
+        }
+        let diag_suffix =
+            format_post_edit_diagnostics(&self.lsp, std::slice::from_ref(&full_path)).await;
         Ok(format!(
-            "Successfully wrote {} bytes to {:?}",
+            "Successfully wrote {} bytes to {:?}{diag_suffix}",
             content.len(),
             full_path
         ))
@@ -158,13 +200,27 @@ impl Tool for WriteFileTool {
 
 pub struct EditFileTool {
     workspace: WorkspacePath,
+    read_tracker: Option<Arc<FileReadTracker>>,
+    lsp: Option<Arc<crate::lsp::LspManager>>,
 }
 
 impl EditFileTool {
     pub fn new(workspace_dir: PathBuf) -> Self {
         Self {
             workspace: WorkspacePath::new(workspace_dir),
+            read_tracker: None,
+            lsp: None,
         }
+    }
+
+    pub fn with_read_tracker(mut self, tracker: Arc<FileReadTracker>) -> Self {
+        self.read_tracker = Some(tracker);
+        self
+    }
+
+    pub fn with_lsp(mut self, lsp: Arc<crate::lsp::LspManager>) -> Self {
+        self.lsp = Some(lsp);
+        self
     }
 }
 
@@ -211,6 +267,9 @@ impl Tool for EditFileTool {
             .ok_or_else(|| anyhow::anyhow!("Missing 'replacement_content'"))?;
 
         let full_path = self.workspace.existing(path_str)?;
+        if let Some(tracker) = &self.read_tracker {
+            tracker.check_before_modify(&full_path, true)?;
+        }
         let content = tokio::fs::read_to_string(&full_path).await?;
 
         let count = content.matches(target).count();
@@ -226,9 +285,14 @@ impl Tool for EditFileTool {
         }
 
         let new_content = content.replacen(target, replacement, 1);
-        tokio::fs::write(&full_path, new_content).await?;
+        tokio::fs::write(&full_path, &new_content).await?;
+        if let Some(tracker) = &self.read_tracker {
+            tracker.record_write(&full_path, &new_content);
+        }
+        let diag_suffix =
+            format_post_edit_diagnostics(&self.lsp, std::slice::from_ref(&full_path)).await;
         Ok(format!(
-            "Successfully replaced 1 occurrence in {:?}",
+            "Successfully replaced 1 occurrence in {:?}{diag_suffix}",
             full_path
         ))
     }

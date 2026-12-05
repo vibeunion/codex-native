@@ -1,9 +1,9 @@
 use anyhow::{bail, Result};
 use async_trait::async_trait;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
-use tokio::process::Command;
 use tokio::time::timeout;
 
 use super::Tool;
@@ -28,11 +28,56 @@ impl Drop for ProcessGroup {
 
 pub struct BashTool {
     workspace_dir: PathBuf,
+    sandbox: crate::sandbox::SandboxConfig,
+    env_policy: crate::codex_config::CodexShellEnvPolicy,
 }
 
 impl BashTool {
     pub fn new(workspace_dir: PathBuf) -> Self {
-        Self { workspace_dir }
+        Self {
+            workspace_dir,
+            sandbox: crate::sandbox::SandboxConfig {
+                mode: crate::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            },
+            env_policy: crate::codex_config::CodexShellEnvPolicy::default(),
+        }
+    }
+
+    pub fn with_sandbox(workspace_dir: PathBuf, sandbox: crate::sandbox::SandboxConfig) -> Self {
+        Self::with_sandbox_and_policy(
+            workspace_dir,
+            sandbox,
+            crate::codex_config::CodexShellEnvPolicy::default(),
+        )
+    }
+
+    pub fn with_sandbox_and_env(
+        workspace_dir: PathBuf,
+        sandbox: crate::sandbox::SandboxConfig,
+        extra_env: HashMap<String, String>,
+    ) -> Self {
+        Self::with_sandbox_and_policy(
+            workspace_dir,
+            sandbox,
+            crate::codex_config::CodexShellEnvPolicy {
+                set: extra_env,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_sandbox_and_policy(
+        workspace_dir: PathBuf,
+        sandbox: crate::sandbox::SandboxConfig,
+        env_policy: crate::codex_config::CodexShellEnvPolicy,
+    ) -> Self {
+        Self {
+            workspace_dir,
+            sandbox,
+            env_policy,
+        }
     }
 }
 
@@ -75,17 +120,56 @@ impl Tool for BashTool {
             .and_then(|v| v.as_u64())
             .unwrap_or(60);
 
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c")
-            .arg(command_str)
-            .current_dir(&self.workspace_dir)
-            .kill_on_drop(true)
+        let proxy_guard = if self.sandbox.allow_network
+            && !self.sandbox.allowed_domains.is_empty()
+            && self.sandbox.mode != crate::sandbox::SandboxMode::FullAccess
+        {
+            Some(
+                crate::network_guard::DomainFilterProxy::start(
+                    self.sandbox.allowed_domains.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let mut cmd = crate::sandbox::build_sandboxed_shell_command_with_proxy(
+            &self.workspace_dir,
+            command_str,
+            self.sandbox.clone(),
+            proxy_guard.as_ref().map(|p| p.port()),
+        );
+        if !self.env_policy.is_default() {
+            if self.env_policy.inherit.is_none()
+                && self.env_policy.include_only.is_empty()
+                && self.env_policy.exclude.is_empty()
+            {
+                cmd.envs(&self.env_policy.set);
+            } else {
+                let resolved = self.env_policy.resolve_env(std::env::vars());
+                cmd.env_clear();
+                cmd.envs(&resolved);
+            }
+        }
+        if let Some(proxy) = &proxy_guard {
+            let proxy_url = proxy.proxy_url();
+            cmd.env("HTTP_PROXY", &proxy_url)
+                .env("HTTPS_PROXY", &proxy_url)
+                .env("ALL_PROXY", &proxy_url)
+                .env("http_proxy", &proxy_url)
+                .env("https_proxy", &proxy_url)
+                .env("NO_PROXY", "localhost,127.0.0.1")
+                .env("no_proxy", "localhost,127.0.0.1");
+        }
+        cmd.kill_on_drop(true)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
         cmd.process_group(0);
 
         let child = cmd.spawn()?;
+        let _proxy_keepalive = proxy_guard;
         #[cfg(unix)]
         let mut group = ProcessGroup {
             id: child.id().expect("just spawned child"),
@@ -145,6 +229,73 @@ mod tests {
             .unwrap_err();
         assert!(error.to_string().contains("failure"));
         assert!(error.to_string().contains("code 7"));
+    }
+
+    #[tokio::test]
+    async fn extra_env_is_injected_into_bash_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut extra = HashMap::new();
+        extra.insert("CODEX_TEST_ENV_VAR".into(), "hello_env_policy".into());
+        let tool = BashTool::with_sandbox_and_env(
+            directory.path().into(),
+            crate::sandbox::SandboxConfig {
+                mode: crate::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            },
+            extra,
+        );
+        let out = tool
+            .execute(serde_json::json!({"command": "printf '%s' \"$CODEX_TEST_ENV_VAR\""}))
+            .await
+            .unwrap();
+        assert_eq!(out, "hello_env_policy");
+    }
+
+    #[tokio::test]
+    async fn env_policy_inherit_none_and_exclude_strip_parent_env() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = BashTool::with_sandbox_and_policy(
+            directory.path().into(),
+            crate::sandbox::SandboxConfig {
+                mode: crate::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            },
+            crate::codex_config::CodexShellEnvPolicy {
+                inherit: Some("none".into()),
+                set: HashMap::from([("CODEX_ONLY_SET".into(), "kept".into())]),
+                include_only: Vec::new(),
+                exclude: Vec::new(),
+            },
+        );
+        let out = tool
+            .execute(serde_json::json!({
+                "command": "printf '%s|%s' \"${HOME:-}\" \"$CODEX_ONLY_SET\""
+            }))
+            .await
+            .unwrap();
+        assert_eq!(out, "|kept");
+
+        let exclude_tool = BashTool::with_sandbox_and_policy(
+            directory.path().into(),
+            crate::sandbox::SandboxConfig {
+                mode: crate::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            },
+            crate::codex_config::CodexShellEnvPolicy {
+                inherit: Some("all".into()),
+                set: HashMap::new(),
+                include_only: Vec::new(),
+                exclude: vec!["HOME".into()],
+            },
+        );
+        let out_excl = exclude_tool
+            .execute(serde_json::json!({"command": "printf '%s' \"${HOME:-unset}\""}))
+            .await
+            .unwrap();
+        assert_eq!(out_excl, "unset");
     }
 
     #[tokio::test]

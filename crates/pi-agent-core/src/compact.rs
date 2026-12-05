@@ -1,5 +1,6 @@
 use crate::types::{Message, Role};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::{OnceLock, RwLock};
 
 pub const CLEARED_TOOL_RESULT_MARKER: &str = "[Old tool result content cleared]";
 pub const FOLDED_IMAGE_MARKER: &str = "[Historical screenshot omitted to save vision tokens]";
@@ -87,6 +88,8 @@ pub struct ManualCompactReport {
     pub post_tokens: usize,
     pub compacted_turns: usize,
     pub cleared_tool_results: usize,
+    pub summary_text: Option<String>,
+    pub preserved_pinned: usize,
 }
 
 /// Non-destructively clones `messages` and drops multimodal images from older
@@ -158,7 +161,125 @@ fn estimate_single_message_tokens(message: &Message) -> usize {
             chars += image.data_base64.len().max(4096);
         }
     }
+    if let Some(images) = &message.images {
+        for image in images {
+            chars += image.data_base64.len().max(4096);
+        }
+    }
     chars.div_ceil(4) + 4
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelPricing {
+    pub context_window: usize,
+    pub input_per_1m: f64,
+    pub output_per_1m: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ContextUsage {
+    pub estimated_tokens: usize,
+    pub context_window: usize,
+    pub usage_pct: u8,
+    pub estimated_cost_usd: f64,
+}
+
+static MODEL_CONTEXT_OVERRIDES: OnceLock<RwLock<HashMap<String, usize>>> = OnceLock::new();
+
+fn context_overrides_map() -> &'static RwLock<HashMap<String, usize>> {
+    MODEL_CONTEXT_OVERRIDES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+pub fn register_model_context_windows(entries: &[(String, usize)]) {
+    if let Ok(mut guard) = context_overrides_map().write() {
+        for (slug, window) in entries {
+            let key = slug.trim().to_ascii_lowercase();
+            if !key.is_empty() && *window > 0 {
+                guard.insert(key, *window);
+            }
+        }
+    }
+}
+
+pub fn model_pricing(model_id: &str) -> ModelPricing {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let mut pricing = if lower.contains("gpt-5") || lower.contains("codex") {
+        ModelPricing {
+            context_window: 400_000,
+            input_per_1m: 1.50,
+            output_per_1m: 6.00,
+        }
+    } else if lower.contains("o3") || lower.contains("o4") {
+        ModelPricing {
+            context_window: 200_000,
+            input_per_1m: 2.00,
+            output_per_1m: 8.00,
+        }
+    } else if lower.contains("claude") {
+        ModelPricing {
+            context_window: 200_000,
+            input_per_1m: 3.00,
+            output_per_1m: 15.00,
+        }
+    } else if lower.contains("gemini") {
+        ModelPricing {
+            context_window: 1_000_000,
+            input_per_1m: 1.25,
+            output_per_1m: 5.00,
+        }
+    } else if lower.contains("deepseek") {
+        ModelPricing {
+            context_window: 128_000,
+            input_per_1m: 0.27,
+            output_per_1m: 1.10,
+        }
+    } else {
+        ModelPricing {
+            context_window: 128_000,
+            input_per_1m: 2.50,
+            output_per_1m: 10.00,
+        }
+    };
+    if let Ok(guard) = context_overrides_map().read() {
+        if let Some(&override_win) = guard.get(&lower) {
+            pricing.context_window = override_win;
+        }
+    }
+    pricing
+}
+
+pub fn estimate_context_usage(messages: &[Message], model_id: &str) -> ContextUsage {
+    let pricing = model_pricing(model_id);
+    let mut input_tokens = 0usize;
+    let mut output_tokens = 0usize;
+    for msg in messages {
+        let tok = estimate_single_message_tokens(msg);
+        if msg.role == Role::Assistant {
+            output_tokens += tok;
+        } else {
+            input_tokens += tok;
+        }
+    }
+    let estimated_tokens = input_tokens + output_tokens;
+    let pct = ((estimated_tokens as f64 / pricing.context_window.max(1) as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    let estimated_cost_usd = (input_tokens as f64 / 1_000_000.0) * pricing.input_per_1m
+        + (output_tokens as f64 / 1_000_000.0) * pricing.output_per_1m;
+    ContextUsage {
+        estimated_tokens,
+        context_window: pricing.context_window,
+        usage_pct: pct,
+        estimated_cost_usd,
+    }
+}
+
+pub fn should_auto_compact(messages: &[Message], model_id: &str, threshold_pct: u8) -> bool {
+    if messages.len() < 4 || threshold_pct == 0 {
+        return false;
+    }
+    let usage = estimate_context_usage(messages, model_id);
+    usage.usage_pct >= threshold_pct
 }
 
 pub fn microcompact_messages(
@@ -194,7 +315,7 @@ pub fn microcompact_messages(
         .iter()
         .enumerate()
         .filter_map(|(index, message)| {
-            if message.role != Role::Tool {
+            if message.role != Role::Tool || message.pinned {
                 return None;
             }
             let result = message.tool_result.as_ref()?;
@@ -321,6 +442,8 @@ pub fn compact_conversation(
             post_tokens: pre_tokens,
             compacted_turns: 0,
             cleared_tool_results: 0,
+            summary_text: None,
+            preserved_pinned: 0,
         };
     }
 
@@ -352,6 +475,8 @@ pub fn compact_conversation(
         turns.len() > options.keep_recent_turns.max(1) || (has_instructions && turns.len() >= 2);
 
     let mut compacted_turns = 0;
+    let mut summary_text = None;
+    let mut preserved_pinned = 0;
     if should_fold {
         let keep_turns = if turns.len() > options.keep_recent_turns.max(1) {
             options.keep_recent_turns.max(1)
@@ -361,16 +486,27 @@ pub fn compact_conversation(
         let fold_count = turns.len().saturating_sub(keep_turns);
         if fold_count > 0 {
             let fold_end = turns[fold_count].0;
+            let pinned_in_folded: Vec<Message> = messages[leading_system..fold_end]
+                .iter()
+                .filter(|m| m.pinned)
+                .cloned()
+                .collect();
             let summary = build_compacted_summary(
                 &turns[..fold_count],
                 messages,
                 options.instructions.as_deref(),
                 options.max_summary_chars,
             );
-            let mut candidate =
-                Vec::with_capacity(leading_system + 1 + (messages.len().saturating_sub(fold_end)));
+            let mut candidate = Vec::with_capacity(
+                leading_system
+                    + 1
+                    + pinned_in_folded.len()
+                    + (messages.len().saturating_sub(fold_end)),
+            );
             candidate.extend_from_slice(&messages[..leading_system]);
-            candidate.push(Message::assistant(summary));
+            candidate.push(Message::assistant(summary.clone()));
+            let pinned_count = pinned_in_folded.len();
+            candidate.extend(pinned_in_folded);
             candidate.extend_from_slice(&messages[fold_end..]);
 
             let current_tokens = estimate_message_tokens(messages);
@@ -378,6 +514,8 @@ pub fn compact_conversation(
             if candidate_tokens <= current_tokens {
                 *messages = candidate;
                 compacted_turns = fold_count;
+                summary_text = Some(summary);
+                preserved_pinned = pinned_count;
             }
         }
     }
@@ -390,6 +528,8 @@ pub fn compact_conversation(
         post_tokens,
         compacted_turns,
         cleared_tool_results,
+        summary_text,
+        preserved_pinned,
     }
 }
 
@@ -681,5 +821,32 @@ mod tests {
             .contains(FOLDED_IMAGE_MARKER));
         assert_eq!(pruned[2].tool_result.as_ref().unwrap().images.len(), 1);
         assert_eq!(pruned[3].tool_result.as_ref().unwrap().images.len(), 1);
+    }
+
+    #[test]
+    fn context_usage_and_auto_compact_threshold_follow_model_window() {
+        let msgs = vec![
+            Message::user("hello ".repeat(200)),
+            Message::assistant("reply ".repeat(200)),
+        ];
+        let gpt5 = estimate_context_usage(&msgs, "gpt-5.3-codex");
+        assert_eq!(gpt5.context_window, 400_000);
+        assert!(gpt5.estimated_tokens > 0);
+        assert!(gpt5.estimated_cost_usd > 0.0);
+
+        let gemini = estimate_context_usage(&msgs, "gemini-2.5-pro");
+        assert_eq!(gemini.context_window, 1_000_000);
+
+        assert!(!should_auto_compact(&msgs, "gpt-5.3-codex", 80));
+        let huge = vec![
+            Message::user("a".repeat(200_000)),
+            Message::assistant("b".repeat(200_000)),
+            Message::user("c".repeat(120_000)),
+            Message::assistant("d".repeat(120_000)),
+        ];
+        assert!(should_auto_compact(&huge, "gpt-4o", 80));
+
+        register_model_context_windows(&[("test-catalog-model-xyz".to_string(), 272_000)]);
+        assert_eq!(model_pricing("test-catalog-model-xyz").context_window, 272_000);
     }
 }

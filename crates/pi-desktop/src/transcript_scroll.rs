@@ -3,6 +3,7 @@
 /// GPUI wheel deltas are positive toward older content. Detach on even a small
 /// upward gesture: repinning every frame inside the 48px tolerance otherwise
 /// prevents a trackpad user from ever escaping the bottom.
+#[allow(dead_code)]
 pub fn after_wheel(pinned: bool, delta_y: f32, distance: f32, scrollable: bool) -> bool {
     if !scrollable || delta_y == 0.0 {
         return pinned;

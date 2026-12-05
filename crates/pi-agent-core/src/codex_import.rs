@@ -2,11 +2,12 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{hash_map::DefaultHasher, HashMap, HashSet},
     fs,
+    hash::{Hash, Hasher},
     io::{BufRead, BufReader},
     path::{Component, Path, PathBuf},
-    time::Duration,
+    time::{Duration, UNIX_EPOCH},
 };
 
 use crate::{
@@ -18,6 +19,7 @@ use crate::{
 pub struct CodexImportOptions {
     pub include_archived: bool,
     pub include_subagents: bool,
+    pub include_exec: bool,
     pub max_sessions_per_project: Option<usize>,
     pub keep_raw_events: bool,
 }
@@ -45,10 +47,25 @@ pub struct DiscoveredCodexThread {
     pub updated_at_ms: i64,
     pub archived: bool,
     pub is_subagent: bool,
+    pub is_exec: bool,
     pub source: String,
     pub history_mode: String,
     pub rollout_path: Option<PathBuf>,
     pub git_branch: Option<String>,
+    pub model_provider: Option<String>,
+    pub model: Option<String>,
+    pub creator_account_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WorkspaceCodexAutoSummary {
+    pub codex_home: PathBuf,
+    pub candidate_homes: Vec<PathBuf>,
+    pub workspace_unimported_active: usize,
+    pub workspace_total_active: usize,
+    pub total_projects: usize,
+    pub total_active_threads: usize,
+    pub discovery: CodexDiscovery,
 }
 
 #[derive(Debug, Clone)]
@@ -87,6 +104,237 @@ pub fn default_codex_home() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
         .map(|home| home.join(".codex"))
+}
+
+fn looks_like_codex_home(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("config.toml").is_file()
+        || dir.join("auth.json").is_file()
+        || dir.join("sessions").is_dir()
+        || dir.join("archived_sessions").is_dir()
+    {
+        return true;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if (name.starts_with("state_") || name.starts_with("thread_history_"))
+                    && name.ends_with(".sqlite")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn discover_candidate_codex_homes_from(
+    codex_home_env: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+    app_support_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut raw_candidates = Vec::new();
+    if let Some(explicit) = codex_home_env.filter(|p| !p.as_os_str().is_empty()) {
+        raw_candidates.push(explicit);
+    }
+    if let Some(home) = home_dir.filter(|p| !p.as_os_str().is_empty()) {
+        let default_home = home.join(".codex");
+        raw_candidates.push(default_home.clone());
+        let profiles_dir = default_home.join("profiles");
+        if let Ok(entries) = fs::read_dir(&profiles_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    raw_candidates.push(p);
+                }
+            }
+        }
+        if let Ok(entries) = fs::read_dir(&home) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with(".codex-")
+                    && !name_str.contains("session-delete")
+                    && !name_str.contains("trash")
+                    && entry.path().is_dir()
+                {
+                    raw_candidates.push(entry.path());
+                }
+            }
+        }
+    }
+    for dir in app_support_dirs {
+        raw_candidates.push(dir.clone());
+    }
+
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for candidate in raw_candidates {
+        if !looks_like_codex_home(&candidate) {
+            continue;
+        }
+        let key = normalize_project_key(&candidate);
+        if seen.insert(key) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+pub fn discover_candidate_codex_homes() -> Vec<PathBuf> {
+    let codex_home_env = std::env::var_os("CODEX_HOME").map(PathBuf::from);
+    let home_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let mut app_support = Vec::new();
+    if let Some(ref home) = home_dir {
+        #[cfg(target_os = "macos")]
+        {
+            let support = home.join("Library/Application Support");
+            app_support.push(support.join("Codex"));
+            app_support.push(support.join("com.openai.codex"));
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = home;
+            if let Some(appdata) = std::env::var_os("APPDATA").map(PathBuf::from) {
+                app_support.push(appdata.join("Codex"));
+            }
+            if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+                app_support.push(local.join("Codex"));
+            }
+        }
+    }
+    discover_candidate_codex_homes_from(codex_home_env, home_dir, &app_support)
+}
+
+pub fn find_moved_sibling_workspace(codex_root: &Path, workspace_parent: &Path) -> Option<PathBuf> {
+    if codex_root.is_dir() {
+        return None;
+    }
+    let name = codex_root.file_name()?.to_str()?;
+    if name.trim().is_empty() {
+        return None;
+    }
+    let candidate = workspace_parent.join(name);
+    candidate.is_dir().then_some(candidate)
+}
+
+pub fn discover_for_workspace(
+    workspace: &Path,
+    existing_codex_ids: &HashSet<String>,
+) -> Option<WorkspaceCodexAutoSummary> {
+    discover_for_workspace_with_aliases(workspace, &[], existing_codex_ids)
+}
+
+pub fn summarize_discovery_with_aliases(
+    discovery: CodexDiscovery,
+    candidate_homes: Vec<PathBuf>,
+    workspace: &Path,
+    alias_roots: &[PathBuf],
+    existing_codex_ids: &HashSet<String>,
+) -> WorkspaceCodexAutoSummary {
+    let mut workspace_keys = HashSet::new();
+    workspace_keys.insert(normalize_project_key(workspace));
+    for alias in alias_roots {
+        workspace_keys.insert(normalize_project_key(alias));
+    }
+    let mut workspace_total_active = 0usize;
+    let mut workspace_unimported_active = 0usize;
+    let mut total_active_threads = 0usize;
+    for thread in &discovery.threads {
+        if thread.is_subagent || thread.is_exec || thread.archived {
+            continue;
+        }
+        total_active_threads += 1;
+        if workspace_keys.contains(&normalize_project_key(&thread.project_root)) {
+            workspace_total_active += 1;
+            if !existing_codex_ids.contains(&thread.id) {
+                workspace_unimported_active += 1;
+            }
+        }
+    }
+    WorkspaceCodexAutoSummary {
+        codex_home: discovery.codex_home.clone(),
+        candidate_homes,
+        workspace_unimported_active,
+        workspace_total_active,
+        total_projects: discovery.projects.len(),
+        total_active_threads,
+        discovery,
+    }
+}
+
+pub fn discover_for_workspace_with_aliases(
+    workspace: &Path,
+    alias_roots: &[PathBuf],
+    existing_codex_ids: &HashSet<String>,
+) -> Option<WorkspaceCodexAutoSummary> {
+    let candidates = discover_candidate_codex_homes();
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut best_discovery: Option<CodexDiscovery> = None;
+    for candidate in &candidates {
+        if let Ok(discovery) = discover_codex_home(candidate) {
+            if !discovery.threads.is_empty() || best_discovery.is_none() {
+                best_discovery = Some(discovery);
+                if best_discovery
+                    .as_ref()
+                    .is_some_and(|d| !d.threads.is_empty())
+                {
+                    break;
+                }
+            }
+        }
+    }
+    let discovery = best_discovery?;
+    Some(summarize_discovery_with_aliases(
+        discovery,
+        candidates,
+        workspace,
+        alias_roots,
+        existing_codex_ids,
+    ))
+}
+
+fn hash_path_metadata(path: &Path, hasher: &mut DefaultHasher) {
+    if let Ok(meta) = fs::metadata(path) {
+        path.hash(hasher);
+        meta.len().hash(hasher);
+        if let Ok(modified) = meta.modified() {
+            if let Ok(dur) = modified.duration_since(UNIX_EPOCH) {
+                dur.as_nanos().hash(hasher);
+            }
+        }
+    }
+}
+
+fn sqlite_sidecar_path(base: &Path, suffix: &str) -> PathBuf {
+    let mut os = base.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Fast metadata-only fingerprint of `~/.codex` state files (zero SQLite locks).
+pub fn codex_home_fingerprint(codex_home: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for prefix in ["state", "thread_history"] {
+        if let Some(db) = find_latest_versioned_sqlite(codex_home, prefix) {
+            hash_path_metadata(&db, &mut hasher);
+            hash_path_metadata(&sqlite_sidecar_path(&db, "-wal"), &mut hasher);
+            hash_path_metadata(&sqlite_sidecar_path(&db, "-shm"), &mut hasher);
+        }
+    }
+    hash_path_metadata(&codex_home.join("session_index.jsonl"), &mut hasher);
+    hash_path_metadata(&codex_home.join("sessions"), &mut hasher);
+    hash_path_metadata(&codex_home.join("archived_sessions"), &mut hasher);
+    hasher.finish()
 }
 
 pub fn normalize_project_key(path: &Path) -> PathBuf {
@@ -199,18 +447,146 @@ struct ProjectSeed {
     root_path: PathBuf,
 }
 
-fn clean_title(raw: &str) -> Option<String> {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_bracket) = rest.find('[') {
+        out.push_str(&rest[..open_bracket]);
+        let after_bracket = &rest[open_bracket + 1..];
+        if let Some(mid) = after_bracket.find("](") {
+            let label = &after_bracket[..mid];
+            let after_paren = &after_bracket[mid + 2..];
+            if !label.contains('\n') && !label.contains('[') {
+                if let Some(close_paren) = after_paren.find(')') {
+                    let url = &after_paren[..close_paren];
+                    if !url.contains('\n') && !label.trim().is_empty() {
+                        out.push_str(label.trim());
+                        rest = &after_paren[close_paren + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push('[');
+        rest = after_bracket;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn strip_markdown_line_prefix(mut line: &str) -> &str {
+    line = line.trim();
+    loop {
+        let trimmed = line.trim_start_matches('#');
+        if trimmed.len() < line.len()
+            && (trimmed.is_empty() || trimmed.starts_with(char::is_whitespace))
+        {
+            line = trimmed.trim_start();
+            continue;
+        }
+        if let Some(rest) = line
+            .strip_prefix("> ")
+            .or_else(|| line.strip_prefix("- "))
+            .or_else(|| line.strip_prefix("* "))
+        {
+            line = rest.trim_start();
+            continue;
+        }
+        break;
+    }
+    line
+}
+
+fn is_wrapper_open_tag(trimmed: &str) -> Option<&'static str> {
+    if trimmed.starts_with("<environment_context>") {
+        Some("</environment_context>")
+    } else if trimmed.starts_with("<permissions") {
+        Some("</permissions")
+    } else if trimmed.starts_with("<INSTRUCTIONS>") {
+        Some("</INSTRUCTIONS>")
+    } else if trimmed.starts_with("<collaboration_mode>") {
+        Some("</collaboration_mode>")
+    } else if trimmed.starts_with("<user_instructions>") {
+        Some("</user_instructions>")
+    } else {
+        None
+    }
+}
+
+fn format_cleaned_line(line: &str) -> Option<String> {
+    let unlinked = strip_markdown_links(line);
+    let stripped = strip_markdown_line_prefix(&unlinked);
+    let collapsed: String = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.is_empty() {
         return None;
     }
     let mut chars = collapsed.chars();
-    let prefix: String = chars.by_ref().take(80).collect();
+    let prefix: String = chars.by_ref().take(60).collect();
     if chars.next().is_some() {
         Some(format!("{prefix}…"))
     } else {
         Some(prefix)
     }
+}
+
+fn clean_title(raw: &str) -> Option<String> {
+    let mut in_wrapper_end: Option<&'static str> = None;
+    let mut in_fence = false;
+    let mut in_files_preamble = false;
+    let mut first_meaningful: Option<String> = None;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if let Some(end_tag) = in_wrapper_end {
+            if trimmed.contains(end_tag) {
+                in_wrapper_end = None;
+            }
+            continue;
+        }
+        if let Some(end_tag) = is_wrapper_open_tag(trimmed) {
+            if !trimmed.contains(end_tag) {
+                in_wrapper_end = Some(end_tag);
+            }
+            continue;
+        }
+        if trimmed.starts_with("</") && trimmed.ends_with('>') {
+            continue;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if trimmed.eq_ignore_ascii_case("# Files mentioned by the user:") {
+            in_files_preamble = true;
+            continue;
+        }
+        if in_files_preamble {
+            if in_fence || trimmed.starts_with("## ") || trimmed.starts_with("##\t") {
+                if first_meaningful.is_none() && trimmed.starts_with("## ") {
+                    first_meaningful = format_cleaned_line(trimmed);
+                }
+                continue;
+            }
+            if let Some(candidate) = format_cleaned_line(trimmed) {
+                return Some(candidate);
+            }
+            continue;
+        }
+        if in_fence {
+            if first_meaningful.is_none() {
+                first_meaningful = format_cleaned_line(trimmed);
+            }
+            continue;
+        }
+        if let Some(candidate) = format_cleaned_line(trimmed) {
+            return Some(candidate);
+        }
+    }
+
+    first_meaningful
 }
 
 fn project_display_name(path: &Path) -> String {
@@ -235,6 +611,8 @@ pub fn discover_codex_home(codex_home: &Path) -> Result<CodexDiscovery> {
     let mut project_root_by_codex_id: HashMap<String, PathBuf> = HashMap::new();
     let mut threads_by_id: HashMap<String, DiscoveredCodexThread> = HashMap::new();
 
+    let index_titles = load_session_index_titles(codex_home);
+
     if let Some(ref state_path) = state_db_path {
         match open_sqlite_readonly(state_path) {
             Ok(conn) => {
@@ -247,6 +625,7 @@ pub fn discover_codex_home(codex_home: &Path) -> Result<CodexDiscovery> {
                 load_state_threads(
                     &conn,
                     &project_root_by_codex_id,
+                    &index_titles,
                     &mut project_seeds_by_key,
                     &mut threads_by_id,
                     &mut warnings,
@@ -261,6 +640,7 @@ pub fn discover_codex_home(codex_home: &Path) -> Result<CodexDiscovery> {
     load_global_state_projects(codex_home, &mut project_seeds_by_key);
     load_rollout_fallback_threads(
         codex_home,
+        &index_titles,
         &mut project_seeds_by_key,
         &mut threads_by_id,
         &mut warnings,
@@ -277,7 +657,7 @@ pub fn discover_codex_home(codex_home: &Path) -> Result<CodexDiscovery> {
     let mut archived_counts: HashMap<PathBuf, usize> = HashMap::new();
     let mut latest_by_key: HashMap<PathBuf, i64> = HashMap::new();
     for thread in &threads {
-        if thread.is_subagent {
+        if thread.is_subagent || thread.is_exec {
             continue;
         }
         let key = normalize_project_key(&thread.project_root);
@@ -408,6 +788,7 @@ fn load_state_projects(
 fn load_state_threads(
     conn: &Connection,
     project_root_by_codex_id: &HashMap<String, PathBuf>,
+    index_titles: &HashMap<String, String>,
     seeds: &mut HashMap<PathBuf, ProjectSeed>,
     threads_by_id: &mut HashMap<String, DiscoveredCodexThread>,
     warnings: &mut Vec<String>,
@@ -424,7 +805,7 @@ fn load_state_threads(
         }
     };
     let sql = format!(
-        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM threads",
+        "SELECT id, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {} FROM threads",
         col_or_null("rollout_path", "''"),
         col_or_null("created_at", "0"),
         col_or_null("created_at_ms", "NULL"),
@@ -441,6 +822,10 @@ fn load_state_threads(
         col_or_null("project_id", "NULL"),
         col_or_null("git_branch", "NULL"),
         col_or_null("attached_thread_parent_id", "NULL"),
+        col_or_null("model_provider", "NULL"),
+        col_or_null("model", "NULL"),
+        col_or_null("creator_account_id", "NULL"),
+        col_or_null("originator", "NULL"),
     );
     let mut stmt = match conn.prepare(&sql) {
         Ok(stmt) => stmt,
@@ -451,23 +836,31 @@ fn load_state_threads(
     };
     let rows = match stmt.query_map([], |row| {
         Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1).unwrap_or_default(),
-            row.get::<_, i64>(2).unwrap_or(0),
-            row.get::<_, Option<i64>>(3).unwrap_or(None),
-            row.get::<_, i64>(4).unwrap_or(0),
-            row.get::<_, Option<i64>>(5).unwrap_or(None),
-            row.get::<_, String>(6).unwrap_or_default(),
-            row.get::<_, String>(7).unwrap_or_default(),
-            row.get::<_, String>(8).unwrap_or_default(),
-            row.get::<_, Option<String>>(9).unwrap_or(None),
-            row.get::<_, String>(10).unwrap_or_default(),
-            row.get::<_, String>(11).unwrap_or_default(),
-            row.get::<_, i64>(12).unwrap_or(0) != 0,
-            row.get::<_, String>(13).unwrap_or_else(|_| "legacy".into()),
-            row.get::<_, Option<String>>(14).unwrap_or(None),
-            row.get::<_, Option<String>>(15).unwrap_or(None),
-            row.get::<_, Option<String>>(16).unwrap_or(None),
+            (
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1).unwrap_or_default(),
+                row.get::<_, i64>(2).unwrap_or(0),
+                row.get::<_, Option<i64>>(3).unwrap_or(None),
+                row.get::<_, i64>(4).unwrap_or(0),
+                row.get::<_, Option<i64>>(5).unwrap_or(None),
+                row.get::<_, String>(6).unwrap_or_default(),
+                row.get::<_, String>(7).unwrap_or_default(),
+                row.get::<_, String>(8).unwrap_or_default(),
+                row.get::<_, Option<String>>(9).unwrap_or(None),
+                row.get::<_, String>(10).unwrap_or_default(),
+                row.get::<_, String>(11).unwrap_or_default(),
+            ),
+            (
+                row.get::<_, i64>(12).unwrap_or(0) != 0,
+                row.get::<_, String>(13).unwrap_or_else(|_| "legacy".into()),
+                row.get::<_, Option<String>>(14).unwrap_or(None),
+                row.get::<_, Option<String>>(15).unwrap_or(None),
+                row.get::<_, Option<String>>(16).unwrap_or(None),
+                row.get::<_, Option<String>>(17).unwrap_or(None),
+                row.get::<_, Option<String>>(18).unwrap_or(None),
+                row.get::<_, Option<String>>(19).unwrap_or(None),
+                row.get::<_, Option<String>>(20).unwrap_or(None),
+            ),
         ))
     }) {
         Ok(rows) => rows,
@@ -479,23 +872,31 @@ fn load_state_threads(
 
     for row in rows.flatten() {
         let (
-            id,
-            rollout_path_str,
-            created_at_s,
-            created_at_ms,
-            updated_at_s,
-            updated_at_ms,
-            source,
-            cwd_str,
-            title_raw,
-            name_raw,
-            preview_raw,
-            first_user_raw,
-            archived,
-            history_mode,
-            project_id,
-            git_branch,
-            attached_parent_id,
+            (
+                id,
+                rollout_path_str,
+                created_at_s,
+                created_at_ms,
+                updated_at_s,
+                updated_at_ms,
+                source,
+                cwd_str,
+                title_raw,
+                name_raw,
+                preview_raw,
+                first_user_raw,
+            ),
+            (
+                archived,
+                history_mode,
+                project_id,
+                git_branch,
+                attached_parent_id,
+                model_provider,
+                model,
+                creator_account_id,
+                originator,
+            ),
         ) = row;
 
         let resolved_root = project_id
@@ -527,10 +928,15 @@ fn load_state_threads(
             .as_deref()
             .is_some_and(|p| !p.trim().is_empty())
             || source.contains("subagent");
+        let is_exec = source.trim().eq_ignore_ascii_case("exec")
+            || originator
+                .as_deref()
+                .is_some_and(|o| o.trim().eq_ignore_ascii_case("codex_exec"));
 
         let title = name_raw
             .as_deref()
             .and_then(clean_title)
+            .or_else(|| index_titles.get(&id).cloned())
             .or_else(|| clean_title(&title_raw))
             .or_else(|| clean_title(&preview_raw))
             .or_else(|| clean_title(&first_user_raw))
@@ -551,10 +957,14 @@ fn load_state_threads(
                 updated_at_ms: updated_ms,
                 archived,
                 is_subagent,
+                is_exec,
                 source,
                 history_mode,
                 rollout_path,
                 git_branch: git_branch.filter(|b| !b.trim().is_empty()),
+                model_provider: model_provider.filter(|p| !p.trim().is_empty()),
+                model: model.filter(|m| !m.trim().is_empty()),
+                creator_account_id: creator_account_id.filter(|a| !a.trim().is_empty()),
             },
         );
     }
@@ -675,11 +1085,15 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 fn load_rollout_fallback_threads(
     codex_home: &Path,
+    index_titles: &HashMap<String, String>,
     seeds: &mut HashMap<PathBuf, ProjectSeed>,
     threads_by_id: &mut HashMap<String, DiscoveredCodexThread>,
     warnings: &mut Vec<String>,
 ) {
-    let index_titles = load_session_index_titles(codex_home);
+    let known_rollout_paths: HashSet<PathBuf> = threads_by_id
+        .values()
+        .filter_map(|t| t.rollout_path.clone())
+        .collect();
     for (dir_name, archived) in [("sessions", false), ("archived_sessions", true)] {
         let dir = codex_home.join(dir_name);
         if !dir.is_dir() {
@@ -688,6 +1102,24 @@ fn load_rollout_fallback_threads(
         let mut files = Vec::new();
         collect_jsonl_files(&dir, &mut files);
         for path in files {
+            if known_rollout_paths.contains(&path) {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                // Codex rollout files usually end with the thread UUID (e.g. rollout-2026-...-<id>.jsonl).
+                if let Some(matched_id) = threads_by_id
+                    .keys()
+                    .find(|id| stem == id.as_str() || stem.ends_with(&format!("-{id}")))
+                    .cloned()
+                {
+                    if let Some(existing) = threads_by_id.get_mut(&matched_id) {
+                        if existing.rollout_path.is_none() {
+                            existing.rollout_path = Some(path);
+                        }
+                    }
+                    continue;
+                }
+            }
             match inspect_rollout_header(&path) {
                 Ok(Some(meta)) => {
                     if let Some(existing) = threads_by_id.get_mut(&meta.id) {
@@ -703,6 +1135,7 @@ fn load_rollout_fallback_threads(
                         .or(meta.first_user_title)
                         .unwrap_or_else(|| "Imported Codex session".into());
                     let is_subagent = meta.source.contains("subagent");
+                    let is_exec = meta.source.trim().eq_ignore_ascii_case("exec");
                     threads_by_id.insert(
                         meta.id.clone(),
                         DiscoveredCodexThread {
@@ -715,10 +1148,14 @@ fn load_rollout_fallback_threads(
                             updated_at_ms: meta.timestamp_ms,
                             archived,
                             is_subagent,
+                            is_exec,
                             source: meta.source,
                             history_mode: "legacy".into(),
                             rollout_path: Some(path),
                             git_branch: None,
+                            model_provider: None,
+                            model: None,
+                            creator_account_id: None,
                         },
                     );
                 }
@@ -848,6 +1285,31 @@ pub fn load_codex_session(
     load_codex_session_with_conn(history_conn.as_ref(), thread, keep_raw_events)
 }
 
+fn apply_codex_thread_metadata(session: &mut Session, thread: &DiscoveredCodexThread) {
+    let cwd_str = thread.cwd.to_string_lossy();
+    if !cwd_str.trim().is_empty() {
+        session.cwd = Some(cwd_str.into_owned());
+    }
+    if let Some(ref branch) = thread.git_branch {
+        session.git_branch = Some(branch.clone());
+    }
+    if let Some(ref model) = thread.model {
+        session.model = Some(model.clone());
+    }
+    if let Some(ref provider) = thread.model_provider {
+        session.model_provider = Some(provider.clone());
+    }
+    if let Some(ref pid) = thread.project_id {
+        session.codex_project_id = Some(pid.clone());
+    }
+    if thread.created_at_ms > 0 {
+        session.created_at = thread.created_at_ms;
+    }
+    if thread.updated_at_ms > 0 {
+        session.updated_at = thread.updated_at_ms;
+    }
+}
+
 fn load_codex_session_with_conn(
     history_conn: Option<&Connection>,
     thread: &DiscoveredCodexThread,
@@ -899,23 +1361,13 @@ fn load_codex_session_with_conn(
                 if !thread.title.trim().is_empty() && thread.title != "Imported Codex session" {
                     parsed.title = thread.title.clone();
                 }
-                if thread.created_at_ms > 0 {
-                    parsed.created_at = thread.created_at_ms;
-                }
-                if thread.updated_at_ms > 0 {
-                    parsed.updated_at = thread.updated_at_ms;
-                }
+                apply_codex_thread_metadata(&mut parsed, thread);
                 return Ok(parsed);
             }
         }
     }
 
-    if thread.created_at_ms > 0 {
-        session.created_at = thread.created_at_ms;
-    }
-    if thread.updated_at_ms > 0 {
-        session.updated_at = thread.updated_at_ms;
-    }
+    apply_codex_thread_metadata(&mut session, thread);
     Ok(session)
 }
 
@@ -1184,6 +1636,9 @@ pub fn load_codex_batch(
             continue;
         }
         if !options.include_subagents && thread.is_subagent {
+            continue;
+        }
+        if !options.include_exec && thread.is_exec {
             continue;
         }
         let key = normalize_project_key(&thread.project_root);
@@ -1532,11 +1987,189 @@ mod tests {
             &CodexImportOptions {
                 include_archived: true,
                 include_subagents: false,
+                include_exec: false,
                 max_sessions_per_project: Some(1),
                 keep_raw_events: false,
             },
         );
         assert_eq!(limited.sessions.len(), 1);
         assert_eq!(limited.sessions[0].session.id, "thread-paginated");
+    }
+
+    #[test]
+    fn clean_title_strips_markdown_links_wrappers_and_files_preamble() {
+        assert_eq!(
+            clean_title("[核查李增330未清零](codex://threads/01a1a6c1-c71f-78)"),
+            Some("核查李增330未清零".to_string())
+        );
+        assert_eq!(
+            clean_title("###   Build Release Pipeline"),
+            Some("Build Release Pipeline".to_string())
+        );
+        assert_eq!(
+            clean_title(
+                "# Files mentioned by the user:\n\n## crates/foo.rs\n\n整理量化策略与404选股"
+            ),
+            Some("整理量化策略与404选股".to_string())
+        );
+        assert_eq!(
+            clean_title(
+                "<environment_context>\n<cwd>/tmp/demo</cwd>\n</environment_context>\nFix bug in parser"
+            ),
+            Some("Fix bug in parser".to_string())
+        );
+        let long = "a".repeat(85);
+        assert_eq!(clean_title(&long), Some(format!("{}…", "a".repeat(60))));
+    }
+
+    #[test]
+    fn excludes_codex_exec_by_default_and_uses_session_index_fallback() {
+        let temp = tempfile::tempdir().unwrap();
+        let codex_home = temp.path().join(".codex");
+        fs::create_dir_all(&codex_home).unwrap();
+        let proj = temp.path().join("workspace");
+        let old_alias = temp.path().join("old-workspace");
+        fs::create_dir_all(&proj).unwrap();
+
+        let state5 = codex_home.join("state_5.sqlite");
+        create_sqlite_db(
+            &state5,
+            "CREATE TABLE threads (
+                 id TEXT PRIMARY KEY,
+                 rollout_path TEXT NOT NULL DEFAULT '',
+                 created_at INTEGER NOT NULL,
+                 updated_at INTEGER NOT NULL,
+                 source TEXT NOT NULL,
+                 originator TEXT,
+                 cwd TEXT NOT NULL,
+                 title TEXT NOT NULL,
+                 name TEXT,
+                 archived INTEGER NOT NULL DEFAULT 0,
+                 project_id TEXT,
+                 git_branch TEXT,
+                 model_provider TEXT,
+                 model TEXT
+             );",
+        );
+        {
+            let conn = Connection::open(&state5).unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, created_at, updated_at, source, originator, cwd, title, name, archived, project_id, git_branch, model_provider, model)
+                 VALUES ('t-idx', 100, 200, 'vscode', 'Codex Desktop', ?1, '# Files mentioned by the user:\n## a.rs\nraw body', NULL, 0, 'proj-alias', 'feat/nsh', 'openai', 'gpt-5.4')",
+                [old_alias.to_str().unwrap()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO threads (id, created_at, updated_at, source, originator, cwd, title, name, archived)
+                 VALUES ('t-exec', 110, 210, 'exec', 'codex_exec', ?1, 'Reply with ONLY: OK', NULL, 0)",
+                [proj.to_str().unwrap()],
+            )
+            .unwrap();
+        }
+        fs::write(
+            codex_home.join("session_index.jsonl"),
+            "{\"id\":\"t-idx\",\"thread_name\":\"Indexed SQLite Title\"}\n",
+        )
+        .unwrap();
+        let history1 = codex_home.join("thread_history_1.sqlite");
+        create_sqlite_db(
+            &history1,
+            "CREATE TABLE thread_items (
+                 thread_id TEXT NOT NULL,
+                 turn_id TEXT NOT NULL,
+                 item_id TEXT NOT NULL,
+                 rollout_ordinal INTEGER NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 item_type TEXT NOT NULL,
+                 item_json TEXT NOT NULL
+             );",
+        );
+        {
+            let conn = Connection::open(&history1).unwrap();
+            for (tid, text) in [("t-idx", "user question"), ("t-exec", "Reply with ONLY: OK")] {
+                conn.execute(
+                    "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json)
+                     VALUES (?1, 'turn-1', 'item-1', 1, 1000, 'userMessage', ?2)",
+                    rusqlite::params![tid, json!({"type":"userMessage","id":"u1","content":[{"type":"text","text":text}]}).to_string()],
+                )
+                .unwrap();
+            }
+        }
+
+        let fp1 = codex_home_fingerprint(&codex_home);
+        let discovery = discover_codex_home(&codex_home).unwrap();
+        let idx_thread = discovery.threads.iter().find(|t| t.id == "t-idx").unwrap();
+        assert_eq!(idx_thread.title, "Indexed SQLite Title");
+        assert!(!idx_thread.is_exec);
+        let exec_thread = discovery.threads.iter().find(|t| t.id == "t-exec").unwrap();
+        assert!(exec_thread.is_exec);
+
+        let selected: HashSet<PathBuf> = [proj.clone(), old_alias.clone()].into_iter().collect();
+        let default_batch = load_codex_batch(&discovery, &selected, &CodexImportOptions::default());
+        assert_eq!(default_batch.sessions.len(), 1);
+        let imported = &default_batch.sessions[0].session;
+        assert_eq!(imported.id, "t-idx");
+        assert_eq!(imported.cwd.as_deref(), Some(old_alias.to_str().unwrap()));
+        assert_eq!(imported.git_branch.as_deref(), Some("feat/nsh"));
+        assert_eq!(imported.model_provider.as_deref(), Some("openai"));
+        assert_eq!(imported.model.as_deref(), Some("gpt-5.4"));
+        assert_eq!(imported.codex_project_id.as_deref(), Some("proj-alias"));
+
+        let moved_parent = temp.path().join("moved-parent");
+        let moved_target = moved_parent.join("old-workspace");
+        fs::create_dir_all(&moved_target).unwrap();
+        assert_eq!(
+            find_moved_sibling_workspace(&old_alias, &moved_parent),
+            Some(moved_target)
+        );
+        assert_eq!(find_moved_sibling_workspace(&proj, &moved_parent), None);
+
+        let with_exec = load_codex_batch(
+            &discovery,
+            &selected,
+            &CodexImportOptions {
+                include_exec: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(with_exec.sessions.len(), 2);
+
+        let summary = summarize_discovery_with_aliases(
+            discovery,
+            vec![codex_home.clone()],
+            &proj,
+            &[old_alias],
+            &HashSet::new(),
+        );
+        assert_eq!(summary.workspace_total_active, 1);
+        assert_eq!(summary.workspace_unimported_active, 1);
+
+        fs::write(codex_home.join("state_5.sqlite-wal"), "wal-update").unwrap();
+        let fp2 = codex_home_fingerprint(&codex_home);
+        assert_ne!(fp1, fp2);
+    }
+
+    #[test]
+    fn discovers_candidate_codex_homes_and_workspace_unimported_counts() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let default_codex = home.join(".codex");
+        let profile_codex = default_codex.join("profiles/work");
+        let deleted_dir = home.join(".codex-session-delete");
+        let extra_codex = home.join(".codex-extra");
+        fs::create_dir_all(&default_codex).unwrap();
+        fs::create_dir_all(&profile_codex).unwrap();
+        fs::create_dir_all(&deleted_dir).unwrap();
+        fs::create_dir_all(&extra_codex).unwrap();
+
+        fs::write(default_codex.join("config.toml"), "model = \"gpt-5.4\"\n").unwrap();
+        fs::write(profile_codex.join("auth.json"), "{}").unwrap();
+        fs::write(deleted_dir.join("auth.json"), "{}").unwrap();
+        fs::write(extra_codex.join("sessions.txt"), "not a codex home").unwrap();
+
+        let candidates = discover_candidate_codex_homes_from(None, Some(home), &[]);
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.contains(&default_codex));
+        assert!(candidates.contains(&profile_codex));
     }
 }

@@ -1,7 +1,7 @@
 use crate::desktop_state::{SavedDesktop, Store};
 use pi_agent_core::{
     codex_import::{load_codex_batch, normalize_project_key, CodexDiscovery, CodexImportOptions},
-    EngineKind, Session,
+    EngineKind, Session, SessionSource,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -35,7 +35,33 @@ pub struct CodexImportSummary {
 pub struct BackgroundImportOutcome {
     pub summary: CodexImportSummary,
     pub current_workspace_sessions: Vec<Session>,
-    pub registry_entries: Vec<(PathBuf, Option<String>, Option<String>)>,
+    pub registry_entries: Vec<(PathBuf, Option<String>, Option<String>, bool)>,
+    pub current_workspace_aliases: Vec<PathBuf>,
+}
+
+fn backfill_codex_metadata(existing: &mut Session, incoming: &Session) -> bool {
+    let mut changed = false;
+    if existing.cwd.is_none() && incoming.cwd.is_some() {
+        existing.cwd = incoming.cwd.clone();
+        changed = true;
+    }
+    if existing.git_branch.is_none() && incoming.git_branch.is_some() {
+        existing.git_branch = incoming.git_branch.clone();
+        changed = true;
+    }
+    if existing.model.is_none() && incoming.model.is_some() {
+        existing.model = incoming.model.clone();
+        changed = true;
+    }
+    if existing.model_provider.is_none() && incoming.model_provider.is_some() {
+        existing.model_provider = incoming.model_provider.clone();
+        changed = true;
+    }
+    if existing.codex_project_id.is_none() && incoming.codex_project_id.is_some() {
+        existing.codex_project_id = incoming.codex_project_id.clone();
+        changed = true;
+    }
+    changed
 }
 
 pub fn merge_sessions_into_map(
@@ -78,14 +104,48 @@ pub fn merge_sessions_into_map(
                     stats.skipped += 1;
                 }
                 ConflictPolicy::UpdateIfNewer => {
-                    let existing_updated_at = sessions
-                        .get(&existing_key)
-                        .map(|s| s.updated_at)
-                        .unwrap_or(0);
-                    if session.updated_at > existing_updated_at {
+                    let (existing_updated_at, existing_msg_len, existing_title, existing_source) =
+                        sessions
+                            .get(&existing_key)
+                            .map(|s| {
+                                (
+                                    s.updated_at,
+                                    s.messages.len(),
+                                    s.title.clone(),
+                                    s.source,
+                                )
+                            })
+                            .unwrap_or((0, 0, String::new(), SessionSource::Local));
+                    let incoming_newer_content = session.updated_at > existing_updated_at
+                        || session.messages.len() > existing_msg_len;
+                    let incoming_better_title = session.updated_at >= existing_updated_at
+                        && !session.title.trim().is_empty()
+                        && session.title != "Imported Codex session"
+                        && session.title != existing_title;
+
+                    if incoming_newer_content && session.messages.len() >= existing_msg_len {
                         session.id = existing_key.clone();
                         sessions.insert(existing_key, session);
                         stats.updated += 1;
+                    } else if existing_source == SessionSource::CodexDesktop {
+                        if let Some(existing) = sessions.get_mut(&existing_key) {
+                            let mut changed = false;
+                            if incoming_better_title {
+                                existing.title = session.title.clone();
+                                existing.updated_at = existing.updated_at.max(session.updated_at);
+                                changed = true;
+                            }
+                            if backfill_codex_metadata(existing, &session) {
+                                changed = true;
+                            }
+                            if changed {
+                                stats.updated += 1;
+                            } else {
+                                stats.skipped += 1;
+                            }
+                        } else {
+                            stats.skipped += 1;
+                        }
                     } else {
                         stats.skipped += 1;
                     }
@@ -114,19 +174,46 @@ pub fn merge_sessions_into_desktop(
     merge_sessions_into_map(&mut desktop.sessions, incoming, policy)
 }
 
-pub(crate) fn merge_into_store(
+pub(crate) fn merge_into_store_with_aliases(
     store: &Store,
     sessions: Vec<Session>,
+    extra_aliases: &[PathBuf],
     policy: ConflictPolicy,
 ) -> anyhow::Result<MergeStats> {
     let mut saved = store.load()?;
     let stats = merge_sessions_into_desktop(&mut saved, sessions, policy);
-    if stats.imported > 0 || stats.updated > 0 {
+    let mut alias_changed = false;
+    for alias in extra_aliases {
+        let alias_key = normalize_project_key(alias);
+        let present = saved
+            .project_overrides
+            .codex_source_roots
+            .iter()
+            .any(|p| normalize_project_key(std::path::Path::new(p)) == alias_key);
+        if !present {
+            saved
+                .project_overrides
+                .codex_source_roots
+                .push(alias.to_string_lossy().into_owned());
+            alias_changed = true;
+        }
+    }
+    if stats.imported > 0 || stats.updated > 0 || alias_changed {
         store.save(&saved)?;
     }
     Ok(stats)
 }
 
+#[cfg(test)]
+pub(crate) fn merge_into_store(
+    store: &Store,
+    sessions: Vec<Session>,
+    policy: ConflictPolicy,
+) -> anyhow::Result<MergeStats> {
+    merge_into_store_with_aliases(store, sessions, &[], policy)
+}
+
+#[allow(dead_code)]
 pub fn run_codex_import_background(
     discovery: CodexDiscovery,
     selected_roots: HashSet<PathBuf>,
@@ -134,8 +221,54 @@ pub fn run_codex_import_background(
     policy: ConflictPolicy,
     current_workspace: PathBuf,
 ) -> BackgroundImportOutcome {
+    run_codex_import_background_with_aliases(
+        discovery,
+        selected_roots,
+        HashSet::new(),
+        options,
+        policy,
+        current_workspace,
+    )
+}
+
+pub fn run_codex_import_background_with_aliases(
+    discovery: CodexDiscovery,
+    selected_roots: HashSet<PathBuf>,
+    workspace_alias_roots: HashSet<PathBuf>,
+    options: CodexImportOptions,
+    policy: ConflictPolicy,
+    current_workspace: PathBuf,
+) -> BackgroundImportOutcome {
+    run_codex_import_background_with_relocations(
+        discovery,
+        selected_roots,
+        workspace_alias_roots,
+        HashMap::new(),
+        options,
+        policy,
+        current_workspace,
+    )
+}
+
+pub fn run_codex_import_background_with_relocations(
+    discovery: CodexDiscovery,
+    selected_roots: HashSet<PathBuf>,
+    workspace_alias_roots: HashSet<PathBuf>,
+    relocations: HashMap<PathBuf, PathBuf>,
+    options: CodexImportOptions,
+    policy: ConflictPolicy,
+    current_workspace: PathBuf,
+) -> BackgroundImportOutcome {
     let batch = load_codex_batch(&discovery, &selected_roots, &options);
     let current_key = normalize_project_key(&current_workspace);
+    let alias_keys: HashSet<PathBuf> = workspace_alias_roots
+        .iter()
+        .map(|p| normalize_project_key(p))
+        .collect();
+    let relocated_by_key: HashMap<PathBuf, PathBuf> = relocations
+        .into_iter()
+        .map(|(old_root, target_root)| (normalize_project_key(&old_root), target_root))
+        .collect();
 
     let mut summary = CodexImportSummary {
         warnings: batch.warnings,
@@ -145,34 +278,54 @@ pub fn run_codex_import_background(
         summary.errors.push(format!("Thread {thread_id}: {err}"));
     }
 
-    let mut grouped: HashMap<PathBuf, (PathBuf, Vec<Session>)> = HashMap::new();
+    let mut grouped: HashMap<PathBuf, (PathBuf, Vec<Session>, Vec<PathBuf>)> = HashMap::new();
     for item in batch.sessions {
-        let key = normalize_project_key(&item.project_root);
-        grouped
-            .entry(key)
-            .or_insert_with(|| (item.project_root, Vec::new()))
-            .1
-            .push(item.session);
+        let orig_key = normalize_project_key(&item.project_root);
+        let (target_key, target_root, relocated_from) =
+            if let Some(relocated) = relocated_by_key.get(&orig_key) {
+                (
+                    normalize_project_key(relocated),
+                    relocated.clone(),
+                    Some(item.project_root.clone()),
+                )
+            } else if alias_keys.contains(&orig_key) {
+                (
+                    current_key.clone(),
+                    current_workspace.clone(),
+                    Some(item.project_root.clone()),
+                )
+            } else {
+                (orig_key, item.project_root.clone(), None)
+            };
+        let entry = grouped
+            .entry(target_key)
+            .or_insert_with(|| (target_root, Vec::new(), Vec::new()));
+        entry.1.push(item.session);
+        if let Some(old_root) = relocated_from {
+            let old_key = normalize_project_key(&old_root);
+            if !entry
+                .2
+                .iter()
+                .any(|existing| normalize_project_key(existing) == old_key)
+            {
+                entry.2.push(old_root);
+            }
+        }
     }
 
     let mut current_workspace_sessions = Vec::new();
+    let mut current_workspace_aliases = Vec::new();
     let mut imported_roots = Vec::new();
 
-    for (key, (project_root, sessions)) in grouped {
+    for (key, (project_root, sessions, extra_aliases)) in grouped {
         if key == current_key {
             current_workspace_sessions = sessions;
-            imported_roots.push(project_root);
-            continue;
-        }
-        if !project_root.is_dir() {
-            summary.warnings.push(format!(
-                "Skipped sessions for missing project directory: {}",
-                project_root.display()
-            ));
+            current_workspace_aliases = extra_aliases;
+            imported_roots.push(current_workspace.clone());
             continue;
         }
         let store = Store::for_workspace(&project_root);
-        match merge_into_store(&store, sessions, policy) {
+        match merge_into_store_with_aliases(&store, sessions, &extra_aliases, policy) {
             Ok(stats) => {
                 summary.imported_sessions += stats.imported;
                 summary.updated_sessions += stats.updated;
@@ -189,8 +342,13 @@ pub fn run_codex_import_background(
 
     let mut registry_entries = Vec::new();
     for (root, name, codex_project_id) in batch.project_roots {
-        if root.is_dir() {
-            registry_entries.push((root, Some(name), codex_project_id));
+        let orig_key = normalize_project_key(&root);
+        if let Some(relocated) = relocated_by_key.get(&orig_key) {
+            let allow_offline = !relocated.is_dir();
+            registry_entries.push((relocated.clone(), Some(name), codex_project_id, allow_offline));
+        } else {
+            let allow_offline = !root.is_dir();
+            registry_entries.push((root, Some(name), codex_project_id, allow_offline));
         }
     }
     summary.projects_registered = registry_entries.len();
@@ -200,6 +358,7 @@ pub fn run_codex_import_background(
         summary,
         current_workspace_sessions,
         registry_entries,
+        current_workspace_aliases,
     }
 }
 
@@ -321,5 +480,68 @@ mod tests {
         .unwrap();
         assert_eq!(repeat_a.skipped, 1);
         assert_eq!(repeat_a.imported, 0);
+    }
+
+    #[test]
+    fn update_if_newer_refreshes_titles_without_clobbering_local_messages() {
+        let mut sessions = HashMap::new();
+        let mut local_edited = make_codex_session("codex-rename", "Old Raw Title", 1000, "u1");
+        local_edited.messages.push(Message::assistant("local reply"));
+        sessions.insert(local_edited.id.clone(), local_edited);
+
+        // Same timestamp & fewer incoming messages, but cleaner/renamed title
+        let incoming_rename = vec![make_codex_session(
+            "codex-rename",
+            "Renamed Clean Title",
+            1000,
+            "u1",
+        )];
+        let stats = merge_sessions_into_map(
+            &mut sessions,
+            incoming_rename,
+            ConflictPolicy::UpdateIfNewer,
+        );
+        assert_eq!(stats.updated, 1);
+        assert_eq!(sessions["codex-rename"].title, "Renamed Clean Title");
+        assert_eq!(sessions["codex-rename"].messages.len(), 2);
+
+        // Message count grew even at same timestamp -> full update
+        let mut grown = make_codex_session("codex-rename", "Renamed Clean Title", 1000, "u1");
+        grown.messages.push(Message::assistant("codex a1"));
+        grown.messages.push(Message::user("codex u2"));
+        let stats2 =
+            merge_sessions_into_map(&mut sessions, vec![grown], ConflictPolicy::UpdateIfNewer);
+        assert_eq!(stats2.updated, 1);
+        assert_eq!(sessions["codex-rename"].messages.len(), 3);
+    }
+
+    #[test]
+    fn offline_and_relocated_stores_preserve_alias_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let relocated = temp.path().join("relocated-ws");
+        std::fs::create_dir_all(&relocated).unwrap();
+        let store = Store::for_path(temp.path().join("desktop.json"));
+        let old_alias = PathBuf::from("/Volumes/OldDisk/Workspace/demo");
+
+        let mut sess = make_codex_session("codex-reloc", "Relocated Task", 1000, "hi");
+        sess.cwd = Some(old_alias.to_string_lossy().into_owned());
+        sess.git_branch = Some("main".into());
+        sess.model = Some("gpt-5.4".into());
+
+        let stats = merge_into_store_with_aliases(
+            &store,
+            vec![sess],
+            std::slice::from_ref(&old_alias),
+            ConflictPolicy::UpdateIfNewer,
+        )
+        .unwrap();
+        assert_eq!(stats.imported, 1);
+
+        let loaded = store.load().unwrap();
+        assert_eq!(
+            loaded.project_overrides.codex_source_roots,
+            vec![old_alias.to_string_lossy().into_owned()]
+        );
+        assert_eq!(loaded.sessions["codex-reloc"].git_branch.as_deref(), Some("main"));
     }
 }

@@ -1,13 +1,55 @@
 use anyhow::Result;
 use pi_agent_core::{CodexHarnessServer, ModelConfig};
+use std::path::PathBuf;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let workspace = std::env::var_os("CODEX_NATIVE_WORKSPACE")
         .or_else(|| std::env::var_os("APP_WORKSPACE"))
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .unwrap_or(std::env::current_dir()?);
-    CodexHarnessServer::new(workspace, ModelConfig::default())
-        .run_stdio()
-        .await
+
+    let mut listen_spec: Option<String> = None;
+    let mut auth_token: Option<String> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--listen" => {
+                listen_spec = args.next();
+            }
+            "--token" => {
+                auth_token = args.next();
+            }
+            "--help" | "-h" => {
+                eprintln!(
+                    "codex-harness [--listen unix:/path/to.sock | tcp:127.0.0.1:7878] [--token <secret>]"
+                );
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
+    let server = CodexHarnessServer::new(workspace, ModelConfig::default());
+    if let Some(spec) = listen_spec {
+        let token = auth_token.or_else(|| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let generated = format!("cdx-{now:x}");
+            eprintln!("Generated local harness auth token: {generated}");
+            Some(generated)
+        });
+        if let Some(addr) = spec.strip_prefix("tcp:") {
+            return server.run_tcp(addr, token).await;
+        }
+        #[cfg(unix)]
+        if let Some(sock) = spec.strip_prefix("unix:") {
+            return server.run_unix_socket(std::path::Path::new(sock), token).await;
+        }
+        return server.run_tcp(&spec, token).await;
+    }
+
+    server.run_stdio().await
 }

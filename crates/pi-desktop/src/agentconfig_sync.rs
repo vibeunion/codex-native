@@ -87,17 +87,21 @@ impl PiDesktopApp {
         });
         if unchanged && !self.storage_read_failed {
             if let Some(original) = original {
-                let mut saved = self.desktop_snapshot();
-                if let Some(config) = saved
+                let (mut meta, dirty_sessions, removed_sessions) = self.build_save_delta_ops();
+                if let Some(config) = meta
                     .agentconfig_configurations
                     .iter_mut()
                     .find(|config| config.id == original.id)
                 {
                     config.checked_at = Some(desktop_state::now());
                 }
-                match self.store.save(&saved) {
+                match self.save_worker.save_delta_ops_sync(
+                    meta.clone(),
+                    dirty_sessions,
+                    removed_sessions,
+                ) {
                     Ok(()) => {
-                        self.agentconfig_configurations = saved.agentconfig_configurations;
+                        self.agentconfig_configurations = meta.agentconfig_configurations;
                         self.agentconfig_status = self
                             .tr("配置已是最新。", "Configuration is up to date.")
                             .into();
@@ -149,13 +153,15 @@ impl PiDesktopApp {
             cx.notify();
             return;
         }
-        let mut saved = self.desktop_snapshot();
-        saved
-            .agentconfig_configurations
+        let (mut meta, dirty_sessions, removed_sessions) = self.build_save_delta_ops();
+        meta.agentconfig_configurations
             .retain(|config| config.id != id);
-        match self.store.save(&saved) {
+        match self
+            .save_worker
+            .save_delta_ops_sync(meta.clone(), dirty_sessions, removed_sessions)
+        {
             Ok(()) => {
-                self.agentconfig_configurations = saved.agentconfig_configurations;
+                self.agentconfig_configurations = meta.agentconfig_configurations;
                 self.agentconfig_remove_target = None;
                 self.agentconfig_status = self.tr(
                     "已移除配置源；当前运行配置未改变。",
@@ -207,19 +213,20 @@ impl PiDesktopApp {
                 bundle: raw.clone(),
             },
         )?;
-        self.capture_task_state();
-        let mut saved = self.desktop_snapshot();
-        saved.agentconfig_configurations = configurations;
+        let (mut meta, dirty_sessions, removed_sessions) = self.build_save_delta_ops();
+        meta.agentconfig_configurations = configurations;
         if let Some(model) = model {
-            saved.preferences.model = model.model.clone();
-            saved.preferences.api_base = model.api_base.clone();
-            saved.preferences.allow_environment_credentials = false;
+            meta.preferences.model = model.model.clone();
+            meta.preferences.api_base = model.api_base.clone();
+            meta.preferences.allow_environment_credentials = false;
         }
-        self.store.save(&saved).map_err(|_| anyhow::anyhow!(
+        self.save_worker
+            .save_delta_ops_sync(meta.clone(), dirty_sessions, removed_sessions)
+            .map_err(|_| anyhow::anyhow!(
             "未能保存配置，原有配置未改变。请检查磁盘权限；若其他实例已保存，请重新打开后重试 / Could not save configuration. Check disk permissions, or reopen if another instance has saved."
         ))?;
-        self.agentconfig_configurations = saved.agentconfig_configurations;
-        self.preferences = saved.preferences;
+        self.agentconfig_configurations = meta.agentconfig_configurations;
+        self.preferences = meta.preferences;
         self.storage_error.clear();
         Ok(())
     }
