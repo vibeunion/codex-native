@@ -6,7 +6,7 @@
     "build": "21477",
     "asar_sha256": "5b5cf52887cfd4de19cb5862155a8ef6cf58830c0a2fc592b72060cfcc3be869"
   },
-  "source": "installed Codex bundle, explicitly adopted by user on 2026-10-24; validate with probe_reference.py before each capture",
+  "source": "installed Codex bundle, explicitly adopted by user on 2026-10-24; validate with probe-reference.mjs before each capture",
   "default_viewport": [
     1180,
     760

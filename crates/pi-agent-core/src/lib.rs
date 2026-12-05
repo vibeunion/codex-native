@@ -4,11 +4,13 @@ compile_error!("Enable at least one runtime feature: codex-harness or pi-native"
 pub mod agent;
 pub mod agent_config;
 pub mod auth;
+pub mod compact;
 mod delegation;
 #[cfg(feature = "codex-harness")]
 pub mod harness;
 pub mod identity;
 pub mod provider;
+pub mod rewind;
 pub mod runtime;
 pub mod session;
 pub mod skills;
@@ -16,6 +18,7 @@ pub mod tools;
 pub mod types;
 pub mod workflow;
 pub mod workflow_control;
+pub mod workspace_context;
 
 pub use agent::PiAgent;
 #[cfg(feature = "codex-harness")]

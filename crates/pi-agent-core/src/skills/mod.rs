@@ -348,6 +348,17 @@ impl SkillRegistry {
         reg
     }
 
+    pub fn with_workspace_skills(workspace_dir: &std::path::Path) -> Self {
+        let mut reg = Self::with_builtin_skills();
+        let home = crate::workspace_context::user_home_dir();
+        for skill in crate::workspace_context::discover_skills(workspace_dir, home.as_deref()) {
+            if reg.get(&skill.id).is_none() {
+                reg.register(skill);
+            }
+        }
+        reg
+    }
+
     pub fn register(&mut self, skill: Skill) {
         self.skills.push(skill);
     }

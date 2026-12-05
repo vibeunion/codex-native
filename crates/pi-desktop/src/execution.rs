@@ -235,6 +235,46 @@ impl PiDesktopApp {
         self.trigger_send(window, cx);
     }
 
+    pub fn compact_active_session(&mut self, instructions: Option<String>, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        let report = pi_agent_core::compact::compact_conversation(
+            &mut self.session.messages,
+            &pi_agent_core::compact::ManualCompactOptions {
+                instructions,
+                ..Default::default()
+            },
+        );
+        self.tokens_used = report.post_tokens;
+        self.status_message = if report.compacted_turns == 0 && report.cleared_tool_results == 0 {
+            self.tr(
+                "上下文已足够精简，无需压缩。",
+                "Context is already compact; no changes made.",
+            )
+            .into()
+        } else if self.language == Language::Chinese {
+            format!(
+                "已压缩上下文：{} → {} tokens（折叠 {} 轮，清理 {} 条工具输出）",
+                report.pre_tokens,
+                report.post_tokens,
+                report.compacted_turns,
+                report.cleared_tool_results
+            )
+        } else {
+            format!(
+                "Compacted context: {} → {} tokens ({} turns folded, {} tool outputs cleared)",
+                report.pre_tokens,
+                report.post_tokens,
+                report.compacted_turns,
+                report.cleared_tool_results
+            )
+        };
+        self.capture_task_state();
+        self.persist_active_session();
+        cx.notify();
+    }
+
     pub fn trigger_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.input_state.read(cx).value().to_string();
         if prompt.trim().is_empty() {
@@ -247,12 +287,165 @@ impl PiDesktopApp {
         if let Some(cmd) = crate::workbench::parse_slash_command(&prompt) {
             match cmd {
                 crate::workbench::SlashCommand::Compact => {
-                    self.session.messages.push(Message::user("/compact"));
-                    self.session.messages.push(Message::assistant(
-                        self.tr("会话历史已压缩。", "Conversation history compacted."),
-                    ));
+                    self.compact_active_session(None, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::CompactWithInstructions { instructions } => {
+                    self.compact_active_session(Some(instructions), cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::Help { topic } => {
+                    let help_text = crate::workbench::format_slash_help(
+                        topic.as_deref(),
+                        self.language == Language::Chinese,
+                    );
+                    self.session.messages.push(Message::assistant(help_text));
                     self.persist_active_session();
                     cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::NewSession => {
+                    self.new_conversation(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::ForkSession => {
+                    self.fork_active_conversation(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::SwitchMode { mode } => {
+                    match mode.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                        None => {
+                            let label = crate::workbench::policy_mode_label(
+                                self.preferences.policy_profile,
+                                self.language == Language::Chinese,
+                            );
+                            self.status_message = if self.language == Language::Chinese {
+                                format!("当前策略：{label}（可选 strict / balanced / yolo）")
+                            } else {
+                                format!(
+                                    "Current policy: {label} (options: strict / balanced / yolo)"
+                                )
+                            };
+                        }
+                        Some("strict" | "codex" | "confirm") => {
+                            self.set_policy_profile(pi_agent_core::PolicyProfile::CodexStrict, cx);
+                        }
+                        Some("balanced" | "edit" | "auto") => {
+                            self.set_policy_profile(pi_agent_core::PolicyProfile::PiBalanced, cx);
+                        }
+                        Some("yolo" | "unrestricted") => {
+                            self.set_policy_profile(
+                                pi_agent_core::PolicyProfile::PiUnrestricted,
+                                cx,
+                            );
+                        }
+                        Some(other) => {
+                            self.run_error = Some(if self.language == Language::Chinese {
+                                format!("未知策略 `{other}`，可选 strict / balanced / yolo")
+                            } else {
+                                format!("Unknown mode `{other}`; choose strict, balanced, or yolo")
+                            });
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::SwitchModel { model } => {
+                    match model.as_deref().map(str::trim) {
+                        None | Some("") | Some("list") => {
+                            let list = MODELS
+                                .iter()
+                                .map(|(name, id)| format!("- `{id}` ({name})"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let msg = if self.language == Language::Chinese {
+                                format!(
+                                    "当前模型：`{}`\n\n内置模型：\n{list}",
+                                    self.model_identifier
+                                )
+                            } else {
+                                format!(
+                                    "Current model: `{}`\n\nBuilt-in models:\n{list}",
+                                    self.model_identifier
+                                )
+                            };
+                            self.session.messages.push(Message::assistant(msg));
+                            self.persist_active_session();
+                        }
+                        Some(query) => {
+                            let q_lower = query.to_ascii_lowercase();
+                            let matched_id = MODELS
+                                .iter()
+                                .find(|(_, id)| id.eq_ignore_ascii_case(query))
+                                .or_else(|| {
+                                    MODELS.iter().find(|(name, id)| {
+                                        name.to_ascii_lowercase().contains(&q_lower)
+                                            || id.to_ascii_lowercase().contains(&q_lower)
+                                    })
+                                })
+                                .map(|(_, id)| (*id).to_string())
+                                .unwrap_or_else(|| query.to_string());
+                            self.model_identifier = matched_id.clone();
+                            self.preferences.model = matched_id.clone();
+                            self.settings_saved = false;
+                            self.settings_model_input.update(cx, |input, cx| {
+                                input.set_value(matched_id.clone(), window, cx);
+                            });
+                            self.persist_active_session();
+                            self.status_message = if self.language == Language::Chinese {
+                                format!("已切换模型：{matched_id}")
+                            } else {
+                                format!("Switched model: {matched_id}")
+                            };
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::ToggleReview => {
+                    self.toggle_review(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenSettings { section } => {
+                    self.show_settings = true;
+                    if let Some(key) = section {
+                        self.settings_section = settings::section_from_key(Some(&key));
+                    }
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::InitWorkspace { notes } => {
+                    let init_prompt = match notes {
+                        Some(extra) => format!(
+                            "Inspect this workspace repository and create or update the root AGENTS.md file (edit existing AGENTS.md carefully rather than blindly overwriting). Additional guidance: {extra}"
+                        ),
+                        None => "Inspect this workspace repository and create or update the root AGENTS.md file (edit existing AGENTS.md carefully rather than blindly overwriting) documenting key commands, architecture, and verification rules.".into(),
+                    };
+                    self.submit_prompt(init_prompt, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::RewindLatest => {
+                    let turn_id = self.task_states.get(&self.session.id).and_then(|state| {
+                        self.session
+                            .messages
+                            .iter()
+                            .rev()
+                            .filter(|m| m.role == pi_agent_core::Role::User)
+                            .find(|m| state.can_rewind_turn(&m.id))
+                            .map(|m| m.id.clone())
+                    });
+                    if let Some(id) = turn_id {
+                        self.rewind_turn_files(&id, cx);
+                    } else {
+                        self.run_error = Some(
+                            self.tr(
+                                "当前会话没有可撤销的文件变更快照。",
+                                "No rewindable file snapshot found in this conversation.",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    }
                     return;
                 }
                 crate::workbench::SlashCommand::SendGoal { objective } => {
@@ -469,10 +662,7 @@ impl PiDesktopApp {
             temperature: 0.2,
             max_tokens: Some(8192),
         };
-        let profile = match self.session.engine {
-            pi_agent_core::EngineKind::CodexCompatible => pi_agent_core::PolicyProfile::CodexStrict,
-            pi_agent_core::EngineKind::PiNative => self.preferences.policy_profile,
-        };
+        let profile = self.preferences.policy_profile;
         let mut agent = PiAgent::with_profile(self.workspace_dir.clone(), model, profile);
         agent.tool_checkpoints = Some(checkpoint_tx);
         self.workflow_controls = agent.workflow_controls.clone();
@@ -511,6 +701,7 @@ impl PiDesktopApp {
                             if this.run_stopped {
                                 anyhow::bail!("Run was stopped");
                             }
+                            this.capture_tool_baseline(&checkpoint.call);
                             this.persist_active_session();
                             if !this.storage_error.is_empty() {
                                 anyhow::bail!("{}", this.storage_error);
@@ -609,6 +800,8 @@ impl PiDesktopApp {
             } => {
                 if is_error {
                     self.expanded_tools.insert(id.clone());
+                } else {
+                    self.record_tool_diff(&id, &name);
                 }
                 self.session
                     .messages
@@ -722,6 +915,191 @@ impl PiDesktopApp {
             let prompt = self.session.messages[last].content.clone();
             self.submit_prompt(prompt, cx);
         }
+    }
+
+    fn active_user_turn_id(&self) -> Option<String> {
+        self.session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == pi_agent_core::Role::User)
+            .map(|m| m.id.clone())
+    }
+
+    fn capture_tool_baseline(&mut self, call: &pi_agent_core::ToolCall) {
+        if !matches!(call.name.as_str(), "write_file" | "edit_file") {
+            return;
+        }
+        let Some(path) = call
+            .arguments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(turn_id) = self.active_user_turn_id() else {
+            return;
+        };
+        let state = self.task_states.entry(self.session.id.clone()).or_default();
+        let record = state
+            .rewind_records
+            .entry(turn_id.clone())
+            .or_insert_with(|| pi_agent_core::rewind::TurnRewindRecord {
+                turn_id,
+                files: Vec::new(),
+                rewound: false,
+            });
+        if !record.files.iter().any(|existing| existing.path == path) {
+            if let Ok(baseline) =
+                pi_agent_core::rewind::capture_file_baseline(&self.workspace_dir, path)
+            {
+                record.files.push(baseline);
+            }
+        }
+    }
+
+    fn record_tool_diff(&mut self, call_id: &str, name: &str) {
+        if !matches!(name, "write_file" | "edit_file") {
+            return;
+        }
+        let path = self
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find_map(|msg| {
+                msg.tool_calls
+                    .as_ref()?
+                    .iter()
+                    .find(|call| call.id == call_id)
+                    .and_then(|call| call.arguments.get("path"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_string())
+            })
+            .filter(|s| !s.is_empty());
+        let Some(path) = path else {
+            return;
+        };
+        let Some(turn_id) = self.active_user_turn_id() else {
+            return;
+        };
+        let state = self.task_states.entry(self.session.id.clone()).or_default();
+        let counts = state
+            .rewind_records
+            .get_mut(&turn_id)
+            .and_then(|record| record.files.iter_mut().find(|f| f.path == path))
+            .and_then(|baseline| {
+                pi_agent_core::rewind::record_after_state(&self.workspace_dir, baseline)
+                    .ok()
+                    .flatten()
+            });
+        let changes = state.file_changes.entry(turn_id).or_default();
+        let (additions, deletions) = counts
+            .map(|c| (Some(c.additions), Some(c.deletions)))
+            .unwrap_or((None, None));
+        if let Some(existing) = changes.items.iter_mut().find(|item| item.path == path) {
+            existing.additions = additions;
+            existing.deletions = deletions;
+        } else {
+            changes.items.push(crate::task_state::FileChangeItem {
+                path,
+                additions,
+                deletions,
+            });
+        }
+    }
+
+    pub fn rewind_turn_files(&mut self, turn_id: &str, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        let Some(record) = self
+            .task_states
+            .get(&self.session.id)
+            .and_then(|state| state.rewind_records.get(turn_id))
+            .cloned()
+        else {
+            self.run_error = Some(
+                self.tr(
+                    "该轮次没有可撤销的文件快照。",
+                    "No file snapshot is available to rewind for this turn.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        };
+        if record.rewound {
+            return;
+        }
+
+        match pi_agent_core::rewind::rewind_turn(&self.workspace_dir, &record, false) {
+            Ok(pi_agent_core::rewind::RewindOutcome::Restored {
+                restored_files,
+                removed_files,
+            }) => {
+                if let Some(saved_record) = self
+                    .task_states
+                    .get_mut(&self.session.id)
+                    .and_then(|state| state.rewind_records.get_mut(turn_id))
+                {
+                    saved_record.rewound = true;
+                }
+                self.run_error = None;
+                let total = restored_files.len() + removed_files.len();
+                self.status_message = if self.language == Language::Chinese {
+                    format!("已撤销本轮变更（恢复/清理 {total} 个文件）")
+                } else {
+                    format!("Rewound turn changes ({total} file(s) restored/removed)")
+                };
+                self.capture_task_state();
+                self.persist_active_session();
+                if self.review_visible {
+                    self.refresh_review(cx);
+                }
+            }
+            Ok(pi_agent_core::rewind::RewindOutcome::Conflict {
+                modified_externally,
+            }) => {
+                self.run_error = Some(if self.language == Language::Chinese {
+                    format!(
+                        "无法自动撤销，以下文件在轮次后被外部修改：{}",
+                        modified_externally.join(", ")
+                    )
+                } else {
+                    format!(
+                        "Cannot safely rewind because files changed externally: {}",
+                        modified_externally.join(", ")
+                    )
+                });
+            }
+            Ok(pi_agent_core::rewind::RewindOutcome::Unrewoundable { reasons }) => {
+                self.run_error = Some(reasons.join("; "));
+            }
+            Err(error) => {
+                self.run_error = Some(error.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn set_policy_profile(
+        &mut self,
+        profile: pi_agent_core::PolicyProfile,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.policy_profile = profile;
+        self.persist_active_session();
+        let label =
+            crate::workbench::policy_mode_label(profile, self.language == Language::Chinese);
+        self.status_message = if self.language == Language::Chinese {
+            format!("执行策略已切换为：{label}")
+        } else {
+            format!("Execution policy set to: {label}")
+        };
+        cx.notify();
     }
 }
 #[cfg(test)]

@@ -31,12 +31,12 @@ pub(super) fn create_windows_shortcut(
 pub(super) fn add_to_windows_path(dir: &Path) -> Result<()> {
     update_path(
         dir,
-        "if ($paths -notcontains $env:VOLT_INSTALL_DIR) { $paths += $env:VOLT_INSTALL_DIR }",
+        "if ($paths -notcontains $env:CODEX_NATIVE_INSTALL_DIR) { $paths += $env:CODEX_NATIVE_INSTALL_DIR }",
     )
 }
 
 pub(super) fn remove_from_windows_path(dir: &Path) -> Result<()> {
-    update_path(dir, "$paths = @($paths | Where-Object { $_.Trim().TrimEnd('\\') -ine $env:VOLT_INSTALL_DIR.TrimEnd('\\') })")
+    update_path(dir, "$paths = @($paths | Where-Object { $_.Trim().TrimEnd('\\') -ine $env:CODEX_NATIVE_INSTALL_DIR.TrimEnd('\\') })")
 }
 
 fn update_path(dir: &Path, transform: &str) -> Result<()> {
@@ -51,29 +51,30 @@ try {{
     $new = $paths -join ';'
     if ($new -cne $old) {{ $key.SetValue('Path', $new, $kind) }}
 }} finally {{ $key.Dispose() }}
-Add-Type -Namespace Volt -Name EnvironmentBroadcast -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto, SetLastError = true)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, System.UIntPtr w, string l, uint f, uint t, out System.UIntPtr r);'
+Add-Type -Namespace CodexNative -Name EnvironmentBroadcast -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Auto, SetLastError = true)] public static extern System.IntPtr SendMessageTimeout(System.IntPtr h, uint m, System.UIntPtr w, string l, uint f, uint t, out System.UIntPtr r);'
 $result = [UIntPtr]::Zero
-[Volt.EnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result) | Out-Null
+[CodexNative.EnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result) | Out-Null
 "#
     );
     run_powershell(&script, Some(dir)).map(|_| ())
 }
 
 pub(super) fn register_windows_uninstall(info: &InstallInfo) -> Result<()> {
-    let key = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Volt";
+    let key = format!(
+        "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
+        info.app_name
+    );
     let exe_str = info.executable_path.to_string_lossy();
     let dir_str = info.install_dir.to_string_lossy();
     let icon_str = format!("{},0", exe_str);
     let uninstall_str = format!("\"{}\" --uninstall", exe_str);
+    let display_name = format!("{} (Native AI Coding Assistant)", info.app_name);
+    let publisher = format!("{} Team", info.app_name);
 
     let entries = [
-        (
-            "DisplayName",
-            "REG_SZ",
-            "Volt Desktop (Native AI Coding Assistant)",
-        ),
+        ("DisplayName", "REG_SZ", display_name.as_str()),
         ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")),
-        ("Publisher", "REG_SZ", "Volt Native"),
+        ("Publisher", "REG_SZ", publisher.as_str()),
         ("DisplayIcon", "REG_SZ", &icon_str),
         ("InstallLocation", "REG_SZ", &dir_str),
         ("UninstallString", "REG_SZ", &uninstall_str),
@@ -83,7 +84,7 @@ pub(super) fn register_windows_uninstall(info: &InstallInfo) -> Result<()> {
 
     for (name, reg_type, value) in entries {
         let status = std::process::Command::new("reg")
-            .args(["add", key, "/v", name, "/t", reg_type, "/d", value, "/f"])
+            .args(["add", &key, "/v", name, "/t", reg_type, "/d", value, "/f"])
             .status()
             .with_context(|| format!("写入卸载注册表值失败: {}", name))?;
         if !status.success() {
@@ -94,8 +95,26 @@ pub(super) fn register_windows_uninstall(info: &InstallInfo) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn unregister_windows_uninstall() -> Result<()> {
-    run_powershell("$path = 'Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Volt'; if ([Microsoft.Win32.Registry]::CurrentUser.GetSubKeyNames() -contains 'Software') { [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($path, $false) }", None).map(|_| ())
+pub(super) fn unregister_windows_uninstall(app_name: &str) -> Result<()> {
+    let script = r#"
+$path = "Software\Microsoft\Windows\CurrentVersion\Uninstall\$env:CODEX_NATIVE_APP_NAME"
+if ([Microsoft.Win32.Registry]::CurrentUser.GetSubKeyNames() -contains 'Software') {
+    [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($path, $false)
+}
+"#;
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!("$ErrorActionPreference = 'Stop'; {script}"))
+        .env("CODEX_NATIVE_APP_NAME", app_name)
+        .output()?;
+    if !output.status.success() {
+        anyhow::bail!(
+            "Uninstall registry removal failed ({}): {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn register_windows_agentconfig_protocol(executable: &Path) -> Result<()> {
@@ -128,7 +147,7 @@ $path = 'Software\Classes\agentconfig'
 $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("$path\shell\open\command")
 if ($null -ne $key) {
     try { $command = $key.GetValue('') } finally { $key.Dispose() }
-    if ($command -ceq ('"' + $env:VOLT_PROTOCOL_EXE + '" "%1"')) {
+    if ($command -ceq ('"' + $env:CODEX_NATIVE_PROTOCOL_EXE + '" "%1"')) {
         [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($path, $false)
     }
 }
@@ -136,7 +155,7 @@ if ($null -ne $key) {
     let output = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("$ErrorActionPreference = 'Stop'; {script}"))
-        .env("VOLT_PROTOCOL_EXE", executable)
+        .env("CODEX_NATIVE_PROTOCOL_EXE", executable)
         .output()?;
     if !output.status.success() {
         anyhow::bail!("AgentConfig protocol removal failed ({})", output.status);
@@ -144,20 +163,21 @@ if ($null -ne $key) {
     Ok(())
 }
 
-pub(super) fn schedule_self_delete(dir: &Path) -> Result<()> {
+pub(super) fn schedule_self_delete(dir: &Path, executable_name: &str) -> Result<()> {
     // Wait for this process, then remove only our executable. Preserve other files.
     let script = format!(
         r#"$ErrorActionPreference = 'Stop'; try {{
         Wait-Process -Id {} -ErrorAction SilentlyContinue
-        $exe = Join-Path $env:VOLT_INSTALL_DIR 'volt.exe'
+        $exe = Join-Path $env:CODEX_NATIVE_INSTALL_DIR $env:CODEX_NATIVE_EXE_NAME
         if (Test-Path -LiteralPath $exe) {{ Remove-Item -LiteralPath $exe -Force }}
-        if ((Test-Path -LiteralPath $env:VOLT_INSTALL_DIR) -and @(Get-ChildItem -LiteralPath $env:VOLT_INSTALL_DIR -Force).Count -eq 0) {{ Remove-Item -LiteralPath $env:VOLT_INSTALL_DIR }}
+        if ((Test-Path -LiteralPath $env:CODEX_NATIVE_INSTALL_DIR) -and @(Get-ChildItem -LiteralPath $env:CODEX_NATIVE_INSTALL_DIR -Force).Count -eq 0) {{ Remove-Item -LiteralPath $env:CODEX_NATIVE_INSTALL_DIR }}
     }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"#,
         std::process::id()
     );
     std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .env("VOLT_INSTALL_DIR", dir)
+        .env("CODEX_NATIVE_INSTALL_DIR", dir)
+        .env("CODEX_NATIVE_EXE_NAME", executable_name)
         .spawn()
         .context("启动自删除任务失败")?;
     Ok(())
@@ -168,7 +188,7 @@ fn run_powershell(script: &str, dir: Option<&Path>) -> Result<String> {
     let mut command = std::process::Command::new("powershell");
     command.args(["-NoProfile", "-NonInteractive", "-Command", &guarded]);
     if let Some(dir) = dir {
-        command.env("VOLT_INSTALL_DIR", dir);
+        command.env("CODEX_NATIVE_INSTALL_DIR", dir);
     }
     let output = command.output().context("无法启动 Windows 集成命令")?;
     if !output.status.success() {

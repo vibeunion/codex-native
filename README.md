@@ -114,8 +114,41 @@ cargo test --workspace
 ```bash
 cargo run -p pi-desktop
 # 或者直接运行编译出的原生二进制文件：
-./volt
+./codex-native
 ```
+
+### Local Whisper voice input
+
+The Composer microphone button records from the default input device, converts
+audio to 16 kHz mono, segments speech locally, and invokes the installed
+`whisper-cli` with a multilingual Whisper `base` model. Transcription is placed
+in the current draft and is never submitted automatically.
+
+Install `whisper.cpp` and download the quantized base model:
+
+```bash
+brew install whisper-cpp
+mkdir -p "$HOME/Library/Application Support/Codex Native/models"
+curl -fL \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin \
+  -o "$HOME/Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"
+```
+
+The macOS default model path is the directory above. Override it when needed:
+
+```bash
+export WHISPER_CLI_PATH=/opt/homebrew/bin/whisper-cli
+export WHISPER_MODEL_PATH="$HOME/Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"
+export WHISPER_LANGUAGE=auto
+cargo run -p pi-desktop
+```
+
+The first use may require granting microphone access to the app in macOS
+Privacy & Security settings.
+
+Release builds download and SHA-256 verify the same model in CI. The macOS app
+bundle and Windows zip include it under `models/`; the standalone model is also
+published as a separate release asset.
 
 ---
 
@@ -124,19 +157,19 @@ cargo run -p pi-desktop
 Codex Native 提供了现代跨平台桌面工具标准的**免提权用户级自安装系统**（参考 VS Code User Setup、Rustup 与 Ollama 方案）：
 
 ### 1. 单文件自安装（二进制原生支持）
-直接下载或分发单文件 `volt.exe`（技术兼容名称），无需外部安装包即可实现自部署：
+直接下载或分发单文件 `codex-native.exe`，无需外部安装包即可实现自部署：
 ```powershell
 # 一键自安装至用户程序目录，配置桌面/开始菜单快捷方式与全局环境变量 PATH
-.\volt.exe --install
+.\codex-native.exe --install
 
 # 纯便携运行模式（不写注册表与系统路径）
-.\volt.exe --portable
+.\codex-native.exe --portable
 
 # 查看当前安装状态
-.\volt.exe --install-status
+.\codex-native.exe --install-status
 
 # 干净卸载（清理快捷方式、环境变量与文件）
-.\volt.exe --uninstall
+.\codex-native.exe --uninstall
 ```
 
 ### 2. PowerShell 一键远程/本地快速安装

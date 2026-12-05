@@ -2,8 +2,9 @@
 target/
 target_*/
 **/*.rs.bk
+/codex-native
+/codex-native.exe
 /volt
-/volt.exe
 *.exe
 dist/
 

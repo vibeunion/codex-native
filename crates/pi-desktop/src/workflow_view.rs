@@ -473,7 +473,7 @@ impl PiDesktopApp {
                             .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation()
                             })
-                            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                            .on_scroll(|_, _, cx| cx.stop_propagation())
                             .child(gpui_kit::base::SelectableText::new(
                                 content_key,
                                 workflow.delivery.clone(),
@@ -590,8 +590,8 @@ impl PiDesktopApp {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .track_scroll(&scroll)
-                    .on_scroll_wheel(cx.listener(
-                        move |_, event: &gpui::ScrollWheelEvent, window, cx| {
+                    .on_scroll(
+                        cx.listener(move |_, event: &gpui::ScrollEvent, window, cx| {
                             let delta = event.delta.pixel_delta(window.line_height());
                             // A horizontal-only timeline consumes the gesture only when
                             // it currently has horizontal range and the wheel has a
@@ -606,8 +606,8 @@ impl PiDesktopApp {
                                 cx.stop_propagation();
                                 cx.notify();
                             }
-                        },
-                    ))
+                        }),
+                    )
                     .child(
                         div()
                             .flex_none()
@@ -1467,7 +1467,7 @@ impl PiDesktopApp {
                         .max_h(px(160.))
                         .overflow_y_scroll()
                         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
                         .text_size(px(12.))
                         .child(gpui_kit::base::SelectableText::new(
                             format!("{detail_key}-detail"),

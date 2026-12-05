@@ -16,7 +16,7 @@ use base64::{
     Engine as _,
 };
 use pbkdf2::pbkdf2_hmac;
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::collections::HashMap;
@@ -695,12 +695,13 @@ fn encrypt(plaintext: &str, password: &str, iterations: u32) -> Result<Encryptio
     }
     let mut salt = [0u8; 16];
     let mut iv = [0u8; 12];
-    rand::thread_rng().fill_bytes(&mut salt);
-    rand::thread_rng().fill_bytes(&mut iv);
+    rand::rng().fill_bytes(&mut salt);
+    rand::rng().fill_bytes(&mut iv);
     let key = derive_key(password, &salt, iterations);
     let cipher = Aes256Gcm::new_from_slice(&key).context("create AES-256-GCM cipher")?;
+    let nonce = Nonce::from(iv);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&iv), plaintext.as_bytes())
+        .encrypt(&nonce, plaintext.as_bytes())
         .map_err(|error| anyhow::anyhow!("encrypt AgentConfig secret section: {error}"))?;
     Ok(EncryptionResult {
         ciphertext,
@@ -722,8 +723,9 @@ fn decrypt(
     }
     let key = derive_key(password, salt, iterations);
     let cipher = Aes256Gcm::new_from_slice(&key).context("create AES-256-GCM cipher")?;
+    let nonce = Nonce::try_from(iv).context("invalid AgentConfig AES-GCM IV length")?;
     cipher
-        .decrypt(Nonce::from_slice(iv), ciphertext)
+        .decrypt(&nonce, ciphertext)
         .map_err(|error| anyhow::anyhow!("decrypt AgentConfig secret section: {error}"))
 }
 

@@ -18,21 +18,28 @@ gpui_kit::actions!(
         ToggleTerminal
     ]
 );
-pub fn bind_keys(cx: &mut App) {
-    let primary = if cfg!(target_os = "macos") {
-        "cmd"
-    } else {
-        "ctrl"
+#[cfg(target_os = "macos")]
+macro_rules! primary_key {
+    ($suffix:literal) => {
+        concat!("cmd-", $suffix)
     };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! primary_key {
+    ($suffix:literal) => {
+        concat!("ctrl-", $suffix)
+    };
+}
+pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(&format!("{primary}-n"), NewTask, Some("Desktop")),
-        KeyBinding::new(&format!("{primary}-b"), ToggleSidebar, Some("Desktop")),
-        KeyBinding::new(&format!("{primary}-k"), ToggleSearch, Some("Desktop")),
-        KeyBinding::new(&format!("{primary}-,"), Settings, Some("Desktop")),
-        KeyBinding::new(&format!("{primary}-l"), FocusComposer, Some("Desktop")),
+        KeyBinding::new(primary_key!("n"), NewTask, Some("Desktop")),
+        KeyBinding::new(primary_key!("b"), ToggleSidebar, Some("Desktop")),
+        KeyBinding::new(primary_key!("k"), ToggleSearch, Some("Desktop")),
+        KeyBinding::new(primary_key!(","), Settings, Some("Desktop")),
+        KeyBinding::new(primary_key!("l"), FocusComposer, Some("Desktop")),
         KeyBinding::new("escape", Dismiss, Some("Desktop")),
-        KeyBinding::new(&format!("{primary}-shift-d"), ToggleReview, Some("Desktop")),
-        KeyBinding::new(&format!("{primary}-j"), ToggleTerminal, Some("Desktop")),
+        KeyBinding::new(primary_key!("shift-d"), ToggleReview, Some("Desktop")),
+        KeyBinding::new(primary_key!("j"), ToggleTerminal, Some("Desktop")),
     ]);
 }
 impl PiDesktopApp {
@@ -631,6 +638,8 @@ impl PiDesktopApp {
         self.project_navigation_generation = self.project_navigation_generation.wrapping_add(1);
         self.persist_active_session();
         self.remember_scroll();
+        push_nav_history(&mut self.nav_back_stack, &self.session.id);
+        self.nav_forward_stack.clear();
         self.workflow_pane = None;
         self.session = Session::new(desktop_state::new_id(), self.t().new_conversation);
         self.scroll = ScrollHandle::new();
@@ -656,12 +665,10 @@ impl PiDesktopApp {
         self.persist_active_session();
         cx.notify();
     }
-    pub fn activate_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_executing {
-            return;
-        }
+
+    fn switch_to_session(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let Some(session) = self.session_history.get(id).cloned() else {
-            return;
+            return false;
         };
         self.project_navigation_generation = self.project_navigation_generation.wrapping_add(1);
         self.persist_active_session();
@@ -685,6 +692,139 @@ impl PiDesktopApp {
         self.restore_task_state();
         self.persist_active_session();
         cx.notify();
+        true
+    }
+
+    pub fn activate_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_executing || self.session.id == id {
+            return;
+        }
+        if !self.session_history.contains_key(id) {
+            return;
+        }
+        let previous = self.session.id.clone();
+        if self.switch_to_session(id, window, cx) {
+            push_nav_history(&mut self.nav_back_stack, &previous);
+            self.nav_forward_stack.clear();
+        }
+    }
+
+    pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        while let Some(target_id) = self.nav_back_stack.pop() {
+            if target_id == self.session.id || !self.session_history.contains_key(&target_id) {
+                continue;
+            }
+            let current = self.session.id.clone();
+            if self.switch_to_session(&target_id, window, cx) {
+                push_nav_history(&mut self.nav_forward_stack, &current);
+            }
+            break;
+        }
+    }
+
+    pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        while let Some(target_id) = self.nav_forward_stack.pop() {
+            if target_id == self.session.id || !self.session_history.contains_key(&target_id) {
+                continue;
+            }
+            let current = self.session.id.clone();
+            if self.switch_to_session(&target_id, window, cx) {
+                push_nav_history(&mut self.nav_back_stack, &current);
+            }
+            break;
+        }
+    }
+
+    pub fn fork_active_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_id = self.session.id.clone();
+        self.fork_conversation(&active_id, window, cx);
+    }
+
+    pub fn fork_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        self.persist_active_session();
+        let Some(source) = self.session_history.get(id).cloned() else {
+            return;
+        };
+        let new_id = desktop_state::new_id();
+        let mut forked = source.fork(new_id.clone(), self.session.engine);
+        let suffix = self.tr(" (分支)", " (Fork)");
+        if !forked.title.ends_with(suffix) {
+            forked.title = format!("{}{suffix}", forked.title);
+        }
+        if let Some(source_state) = self.task_states.get(id).cloned() {
+            let mut cloned_state = source_state;
+            cloned_state.error = None;
+            cloned_state.queue_paused = false;
+            self.task_states.insert(new_id.clone(), cloned_state);
+        }
+        self.session_history.insert(new_id.clone(), forked.clone());
+        self.conversations.insert(
+            0,
+            ConversationItem {
+                id: new_id.clone(),
+                title: forked.title.clone(),
+                is_active: false,
+            },
+        );
+        let previous = self.session.id.clone();
+        if self.switch_to_session(&new_id, window, cx) {
+            push_nav_history(&mut self.nav_back_stack, &previous);
+            self.nav_forward_stack.clear();
+            self.status_message = if self.language == Language::Chinese {
+                format!("已创建分支会话：{}", forked.title)
+            } else {
+                format!("Forked conversation: {}", forked.title)
+            };
+            cx.notify();
+        }
+    }
+
+    pub fn delete_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        self.session_history.remove(id);
+        self.task_states.remove(id);
+        self.drafts.remove(id);
+        self.scroll_memory.remove(id);
+        self.conversations.retain(|entry| entry.id != id);
+        self.nav_back_stack.retain(|entry| entry != id);
+        self.nav_forward_stack.retain(|entry| entry != id);
+
+        if self.session.id == id {
+            if let Some(next_id) = self.conversations.first().map(|entry| entry.id.clone()) {
+                let _ = self.switch_to_session(&next_id, window, cx);
+            } else {
+                self.workflow_pane = None;
+                self.session = Session::new(desktop_state::new_id(), self.t().new_conversation);
+                self.session.set_engine(self.preferences.engine);
+                self.session_history
+                    .insert(self.session.id.clone(), self.session.clone());
+                self.conversations.push(ConversationItem {
+                    id: self.session.id.clone(),
+                    title: self.session.title.clone(),
+                    is_active: true,
+                });
+                self.scroll = ScrollHandle::new();
+                self.scroll_pinned = true;
+                self.restore_task_state();
+                self.input_state.update(cx, |input, cx| {
+                    input.clean(window, cx);
+                    input.focus(window, cx);
+                });
+            }
+        }
+        self.persist_active_session();
+        cx.notify();
     }
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.show_settings = false;
@@ -695,6 +835,100 @@ impl PiDesktopApp {
         self.input_state
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    pub fn toggle_voice_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.voice_input.is_active() {
+            self.voice_status = voice_input::VoiceStatus::Transcribing;
+            self.voice_input.stop();
+            cx.notify();
+            return;
+        }
+
+        self.voice_prefix = Some(self.input_state.read(cx).value().to_string());
+        match self.voice_input.start() {
+            Ok(()) => {
+                self.voice_status = voice_input::VoiceStatus::Recording;
+                self.status_message = self
+                    .tr(
+                        "正在录音，点击麦克风停止",
+                        "Recording; click the microphone to stop",
+                    )
+                    .into();
+                self.poll_voice_events(window, cx);
+            }
+            Err(error) => {
+                self.voice_prefix = None;
+                self.voice_status = voice_input::VoiceStatus::Error(error.to_string());
+                self.status_message = error.to_string();
+            }
+        }
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn poll_voice_events(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        let controller = self.voice_input.clone();
+        cx.spawn(async move |this, cx| loop {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let events = controller.drain_events();
+            let finished = events
+                .iter()
+                .any(|event| matches!(event, voice_input::VoiceEvent::Finished));
+            if this
+                .update_in(cx, |this, window, cx| {
+                    for event in events {
+                        this.apply_voice_event(event, window, cx);
+                    }
+                    cx.notify();
+                })
+                .is_err()
+            {
+                controller.stop();
+                break;
+            }
+            // Finished is published after the worker has released the active
+            // flag. Waiting for the event itself avoids a small race where the
+            // poller observes `active == false` before the final event is queued.
+            if finished {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    fn apply_voice_event(
+        &mut self,
+        event: voice_input::VoiceEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            voice_input::VoiceEvent::Transcript { text, .. } => {
+                let prefix = self.voice_prefix.as_deref().unwrap_or_default();
+                let composed = voice_input::compose_transcript(prefix, &text);
+                self.input_state.update(cx, |input, cx| {
+                    input.replace_all(composed.clone(), window, cx);
+                    let end = composed.len();
+                    input.set_selected_range(end..end, cx);
+                });
+                self.drafts.insert(self.session.id.clone(), composed);
+                self.persist_active_session();
+                self.voice_status = voice_input::VoiceStatus::Transcribing;
+                self.focus_composer(window, cx);
+            }
+            voice_input::VoiceEvent::Error(error) => {
+                self.voice_status = voice_input::VoiceStatus::Error(error.clone());
+                self.status_message = error;
+            }
+            voice_input::VoiceEvent::Finished => {
+                if !matches!(self.voice_status, voice_input::VoiceStatus::Error(_)) {
+                    self.voice_status = voice_input::VoiceStatus::Idle;
+                    self.status_message.clear();
+                }
+                self.voice_prefix = None;
+            }
+        }
     }
     fn remember_scroll(&mut self) {
         // Renderer-local only: never serialize reading position into chat data.
@@ -826,6 +1060,17 @@ impl PiDesktopApp {
                     "搜索任务..."
                 } else {
                     "Search tasks..."
+                },
+                window,
+                cx,
+            );
+        });
+        self.shortcut_search_input.update(cx, |input, cx| {
+            input.set_placeholder(
+                if language == Language::Chinese {
+                    "搜索快捷键..."
+                } else {
+                    "Search shortcuts..."
                 },
                 window,
                 cx,
@@ -1180,5 +1425,36 @@ impl PiDesktopApp {
                 break;
             }
         }));
+    }
+}
+
+pub(crate) fn push_nav_history(stack: &mut Vec<String>, id: &str) {
+    if stack.last().is_some_and(|last| last == id) {
+        return;
+    }
+    stack.push(id.to_string());
+    if stack.len() > 50 {
+        let excess = stack.len() - 50;
+        stack.drain(..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::push_nav_history;
+
+    #[test]
+    fn nav_history_deduplicates_consecutive_ids_and_caps_at_fifty() {
+        let mut stack = Vec::new();
+        push_nav_history(&mut stack, "s1");
+        push_nav_history(&mut stack, "s1");
+        assert_eq!(stack, vec!["s1"]);
+
+        for i in 2..=60 {
+            push_nav_history(&mut stack, &format!("s{i}"));
+        }
+        assert_eq!(stack.len(), 50);
+        assert_eq!(stack.first().map(String::as_str), Some("s11"));
+        assert_eq!(stack.last().map(String::as_str), Some("s60"));
     }
 }

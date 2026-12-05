@@ -1,6 +1,6 @@
 # Codex Harness and OAuth
 
-Volt now exposes two runtime engines from one desktop client. The desktop
+Codex Native exposes two runtime engines from one desktop client. The desktop
 application starts new and legacy sessions in the Codex Harness-compatible
 runtime by default:
 
@@ -82,27 +82,28 @@ Select a provider in **Settings → Model providers → Authentication** and the
 choose **OAuth login**:
 
 ```bash
-export VOLT_DEEPSEEK_OAUTH_AUTH_URL='https://official.example/authorize'
-export VOLT_DEEPSEEK_OAUTH_TOKEN_URL='https://official.example/token'
-export VOLT_DEEPSEEK_OAUTH_CLIENT_ID='official-public-client-id'
-export VOLT_DEEPSEEK_OAUTH_SCOPES='openid profile'
+export CODEX_NATIVE_DEEPSEEK_OAUTH_AUTH_URL='https://official.example/authorize'
+export CODEX_NATIVE_DEEPSEEK_OAUTH_TOKEN_URL='https://official.example/token'
+export CODEX_NATIVE_DEEPSEEK_OAUTH_CLIENT_ID='official-public-client-id'
+export CODEX_NATIVE_DEEPSEEK_OAUTH_SCOPES='openid profile'
 ```
 
 The same variables exist for `CHATGPT`, `DEEPSEEK`, `PI`, and `CUSTOM`:
 
 ```text
-VOLT_<PROVIDER>_OAUTH_AUTH_URL
-VOLT_<PROVIDER>_OAUTH_TOKEN_URL
-VOLT_<PROVIDER>_OAUTH_CLIENT_ID
-VOLT_<PROVIDER>_OAUTH_SCOPES
+CODEX_NATIVE_<PROVIDER>_OAUTH_AUTH_URL
+CODEX_NATIVE_<PROVIDER>_OAUTH_TOKEN_URL
+CODEX_NATIVE_<PROVIDER>_OAUTH_CLIENT_ID
+CODEX_NATIVE_<PROVIDER>_OAUTH_SCOPES
 ```
 
-native uses the provider's official CLI OAuth device/polling flow. It defaults to
-authorization URL is obtained from the provider and is never guessed.
+Provider OAuth uses the provider's official CLI OAuth device/polling flow. It
+reads its base URL from `CODEX_NATIVE_PROVIDER_OAUTH_BASE_URL`; no built-in endpoint is assumed. The browser authorization URL is obtained from
+the provider and is never guessed.
 
 The desktop login flow does not read browser cookies, private desktop
 databases, API keys from web storage, or undocumented client secrets. After a
-successful login, set `VOLT_AUTH_PROVIDER=chatgpt` (or `deepseek`, `provider`,
+successful login, set `CODEX_NATIVE_AUTH_PROVIDER=chatgpt` (or `deepseek`, `provider`,
 `custom`) when starting the standalone harness so it can reuse the stored
 token.
 

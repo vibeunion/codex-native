@@ -44,7 +44,7 @@ impl PiAgent {
     ) -> Self {
         let ws = workspace_dir.into();
         let tools = ToolRegistry::with_standard_tools(ws.clone());
-        let skills = SkillRegistry::with_builtin_skills();
+        let skills = SkillRegistry::with_workspace_skills(&ws);
         Self {
             workspace_dir: ws,
             model_config,
@@ -62,6 +62,9 @@ impl PiAgent {
     pub fn default_system_prompt(&self) -> String {
         let identity = AppIdentity::from_environment();
         let skills_appendix = self.skills.build_system_prompt_appendix();
+        let workspace_instructions = crate::workspace_context::format_instructions_appendix(
+            &crate::workspace_context::discover_instructions(&self.workspace_dir),
+        );
         let profile_rules = match self.policy_profile {
             PolicyProfile::CodexStrict => {
                 "9. Follow structured turn/tool/approval semantics. Never hide a tool action from the host.\n\
@@ -84,16 +87,18 @@ impl PiAgent {
             3. Run shell commands using bash when necessary to build, test, or verify your changes.\n\
             4. For table queries, CSV/TSV processing, Markdown tables, docx extraction, slide generation, and reports, use the native `office` tool.\n\
             5. For mathematical expressions, statistical analysis, linear regression, matrix operations, loan PMT, CAGR, unit conversions, and dates, use the native `calc` tool.\n\
-            6. Keep responses concise, accurate, and focused on the solution.\n\
-            7. Proceed step-by-step until the task is completely finished.\n\
-            8. For rich interactive interfaces, approval cards, forms, metrics, charts, or HTML artifacts, output structured ```json-ui code blocks (or <agent-embed>). The desktop host renders them with native GPU acceleration.\n\
+            6. Use `todo` to track multi-step plans when executing complex tasks.\n\
+            7. Keep responses concise, accurate, and focused on the solution.\n\
+            8. Proceed step-by-step until the task is completely finished.\n\
+            9. For rich interactive interfaces, approval cards, forms, metrics, charts, or HTML artifacts, output structured ```json-ui code blocks (or <agent-embed>). The desktop host renders them with native GPU acceleration.\n\
             {}\n\
-            {}",
+            {}{}",
             identity.agent_name,
             identity.brand_name,
             self.workspace_dir.display(),
             profile_rules,
-            skills_appendix
+            skills_appendix,
+            workspace_instructions
         )
     }
 
@@ -147,6 +152,10 @@ impl PiAgent {
 
             for iter in 0..self.max_iterations {
                 info!("Agent iteration {}/{}", iter + 1, self.max_iterations);
+                crate::compact::microcompact_messages(
+                    messages,
+                    &crate::compact::MicrocompactConfig::default(),
+                );
 
                 let assistant_msg = self
                     .client
@@ -195,8 +204,13 @@ impl PiAgent {
                         return Err(error);
                     }
 
-                    let output_res = if allow_delegation && tc.name == crate::delegation::TOOL_NAME
-                    {
+                    let output_res = if let Err(policy_error) = crate::runtime::check_tool_policy(
+                        self.policy_profile,
+                        &tc.name,
+                        &tc.arguments,
+                    ) {
+                        Err(anyhow::anyhow!(policy_error))
+                    } else if allow_delegation && tc.name == crate::delegation::TOOL_NAME {
                         crate::delegation::execute(self, &tc, messages, &event_tx).await
                     } else if let Some(tool) = self.tools.get(&tc.name) {
                         tool.execute(tc.arguments.clone()).await

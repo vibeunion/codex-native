@@ -1,0 +1,12 @@
+{
+  "name": "codex-native-visual-parity",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "bun test test_compare.test.mjs"
+  },
+  "dependencies": {
+    "pngjs": "7.0.0",
+    "zx": "8.8.5"
+  }
+}

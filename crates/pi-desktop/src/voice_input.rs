@@ -1,0 +1,699 @@
+//! Local Whisper voice input.
+//!
+//! The desktop UI owns only the controller and receives small, copyable events.
+//! Microphone callbacks never touch GPUI state and never invoke the model. A
+//! dedicated worker performs resampling, VAD segmentation, temporary WAV
+//! encoding, and calls the locally installed `whisper-cli` process.
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{FromSample, Sample, SampleFormat, SizedSample, Stream, StreamConfig};
+use std::collections::VecDeque;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+
+const FRAME_MS: usize = 20;
+const MIN_SPEECH_MS: usize = 250;
+const MIN_SILENCE_MS: usize = 400;
+const MAX_SPEECH_MS: usize = 15_000;
+const SPEECH_RMS_THRESHOLD: f32 = 0.015;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TranscriptKind {
+    Provisional,
+    Final,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceEvent {
+    Transcript { text: String, kind: TranscriptKind },
+    Error(String),
+    Finished,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VoiceStatus {
+    Idle,
+    Recording,
+    Transcribing,
+    Error(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct VoiceInputConfig {
+    pub binary_path: PathBuf,
+    pub model_path: Option<PathBuf>,
+    pub language: String,
+    pub sample_rate: u32,
+    pub speech_threshold: f32,
+    pub min_speech_ms: usize,
+    pub min_silence_ms: usize,
+    pub max_speech_ms: usize,
+}
+
+impl Default for VoiceInputConfig {
+    fn default() -> Self {
+        Self {
+            binary_path: PathBuf::from("whisper-cli"),
+            model_path: discover_model_path(),
+            language: "auto".into(),
+            sample_rate: TARGET_SAMPLE_RATE,
+            speech_threshold: SPEECH_RMS_THRESHOLD,
+            min_speech_ms: MIN_SPEECH_MS,
+            min_silence_ms: MIN_SILENCE_MS,
+            max_speech_ms: MAX_SPEECH_MS,
+        }
+    }
+}
+
+impl VoiceInputConfig {
+    pub fn from_environment() -> Self {
+        let mut config = Self::default();
+        if let Ok(path) = std::env::var("WHISPER_CLI_PATH") {
+            if !path.trim().is_empty() {
+                config.binary_path = PathBuf::from(path);
+            }
+        }
+        if let Ok(path) = std::env::var("WHISPER_MODEL_PATH") {
+            if !path.trim().is_empty() {
+                config.model_path = Some(PathBuf::from(path));
+            }
+        }
+        if let Ok(language) = std::env::var("WHISPER_LANGUAGE") {
+            if !language.trim().is_empty() {
+                config.language = language;
+            }
+        }
+        config
+    }
+
+    pub fn validate_model(&self) -> anyhow::Result<&Path> {
+        let model = self.model_path.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Whisper base model is not configured; set WHISPER_MODEL_PATH to ggml-base-q5_1.bin"
+            )
+        })?;
+        anyhow::ensure!(
+            model.is_file(),
+            "Whisper model does not exist: {}",
+            model.display()
+        );
+        Ok(model)
+    }
+}
+
+/// Thread-safe bridge between the GPUI owner and the audio/model worker.
+pub struct VoiceInputController {
+    config: VoiceInputConfig,
+    active: Arc<AtomicBool>,
+    stop: Mutex<Option<Arc<AtomicBool>>>,
+    events: Arc<Mutex<VecDeque<VoiceEvent>>>,
+}
+
+impl VoiceInputController {
+    pub fn new(config: VoiceInputConfig) -> Self {
+        Self {
+            config,
+            active: Arc::new(AtomicBool::new(false)),
+            stop: Mutex::new(None),
+            events: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
+    pub fn start(&self) -> anyhow::Result<()> {
+        self.config.validate_model()?;
+        if self
+            .active
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            anyhow::bail!("voice input is already active");
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        *self.stop.lock().expect("voice stop mutex poisoned") = Some(stop.clone());
+        self.drain_events();
+        let active = self.active.clone();
+        let events = self.events.clone();
+        let config = self.config.clone();
+        let worker = thread::Builder::new()
+            .name("codex-native-voice".into())
+            .spawn(move || {
+                if let Err(error) = run_session(&config, &stop, &events) {
+                    push_event(&events, VoiceEvent::Error(error.to_string()));
+                }
+                active.store(false, Ordering::Release);
+                push_event(&events, VoiceEvent::Finished);
+            });
+        if let Err(error) = worker {
+            self.active.store(false, Ordering::Release);
+            self.stop.lock().expect("voice stop mutex poisoned").take();
+            anyhow::bail!("could not start voice worker: {error}");
+        }
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        if let Some(stop) = self.stop.lock().expect("voice stop mutex poisoned").take() {
+            stop.store(true, Ordering::Release);
+        }
+    }
+
+    pub fn drain_events(&self) -> Vec<VoiceEvent> {
+        let mut events = self.events.lock().expect("voice event mutex poisoned");
+        events.drain(..).collect()
+    }
+}
+
+impl Drop for VoiceInputController {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn push_event(events: &Arc<Mutex<VecDeque<VoiceEvent>>>, event: VoiceEvent) {
+    if let Ok(mut queue) = events.lock() {
+        queue.push_back(event);
+    }
+}
+
+fn run_session(
+    config: &VoiceInputConfig,
+    stop: &AtomicBool,
+    events: &Arc<Mutex<VecDeque<VoiceEvent>>>,
+) -> anyhow::Result<()> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| anyhow::anyhow!("no microphone input device is available"))?;
+    let supported = device
+        .default_input_config()
+        .map_err(|error| anyhow::anyhow!("could not open microphone input: {error}"))?;
+    let source_rate = supported.sample_rate();
+    let channels = supported.channels() as usize;
+    let stream_config: StreamConfig = supported.into();
+    let (samples_tx, samples_rx) = mpsc::sync_channel::<Vec<f32>>(32);
+
+    let stream = build_stream(
+        &device,
+        &stream_config,
+        supported.sample_format(),
+        channels,
+        samples_tx,
+        events.clone(),
+    )?;
+    stream.play().map_err(|error| {
+        anyhow::anyhow!("microphone permission or stream start failed: {error}")
+    })?;
+
+    let mut resampler = LinearResampler::new(source_rate, config.sample_rate);
+    let mut segmenter = VadSegmenter::with_config(
+        config.sample_rate,
+        config.speech_threshold,
+        config.min_speech_ms,
+        config.min_silence_ms,
+        config.max_speech_ms,
+    );
+
+    while !stop.load(Ordering::Acquire) {
+        match samples_rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(raw) => {
+                let samples = resampler.process(&raw);
+                for segment in segmenter.push(&samples) {
+                    transcribe_segment(config, events, &segment)?;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                anyhow::bail!("microphone stream ended unexpectedly")
+            }
+        }
+    }
+
+    drop(stream);
+    for segment in segmenter.finish() {
+        transcribe_segment(config, events, &segment)?;
+    }
+    Ok(())
+}
+
+fn build_stream(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    format: SampleFormat,
+    channels: usize,
+    samples_tx: SyncSender<Vec<f32>>,
+    events: Arc<Mutex<VecDeque<VoiceEvent>>>,
+) -> anyhow::Result<Stream> {
+    let error_events = events.clone();
+    let stream = match format {
+        SampleFormat::I8 => {
+            build_input_stream::<i8>(device, config, channels, samples_tx, error_events)?
+        }
+        SampleFormat::I16 => {
+            build_input_stream::<i16>(device, config, channels, samples_tx, error_events)?
+        }
+        SampleFormat::I32 => {
+            build_input_stream::<i32>(device, config, channels, samples_tx, error_events)?
+        }
+        SampleFormat::U8 => {
+            build_input_stream::<u8>(device, config, channels, samples_tx, error_events)?
+        }
+        SampleFormat::U16 => {
+            build_input_stream::<u16>(device, config, channels, samples_tx, error_events)?
+        }
+        SampleFormat::U32 => {
+            build_input_stream::<u32>(device, config, channels, samples_tx, error_events)?
+        }
+        SampleFormat::F32 => {
+            build_input_stream::<f32>(device, config, channels, samples_tx, error_events)?
+        }
+        SampleFormat::F64 => {
+            build_input_stream::<f64>(device, config, channels, samples_tx, error_events)?
+        }
+        other => anyhow::bail!("unsupported microphone sample format: {other:?}"),
+    };
+    Ok(stream)
+}
+
+fn build_input_stream<T>(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    channels: usize,
+    samples_tx: SyncSender<Vec<f32>>,
+    events: Arc<Mutex<VecDeque<VoiceEvent>>>,
+) -> anyhow::Result<Stream>
+where
+    T: SizedSample + Sample,
+    f32: FromSample<T>,
+{
+    let error_events = events.clone();
+    Ok(device.build_input_stream(
+        *config,
+        move |data: &[T], _| {
+            let mono = downmix(data, channels);
+            let _ = samples_tx.try_send(mono);
+        },
+        move |error| {
+            push_event(
+                &error_events,
+                VoiceEvent::Error(format!("microphone stream error: {error}")),
+            );
+        },
+        None,
+    )?)
+}
+
+fn downmix<T>(samples: &[T], channels: usize) -> Vec<f32>
+where
+    T: Sample,
+    f32: FromSample<T>,
+{
+    let channels = channels.max(1);
+    samples
+        .chunks(channels)
+        .map(|frame| {
+            frame.iter().copied().map(f32::from_sample).sum::<f32>() / frame.len().max(1) as f32
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug)]
+struct LinearResampler {
+    source_rate: u32,
+    target_rate: u32,
+    carry: Vec<f32>,
+}
+
+impl LinearResampler {
+    fn new(source_rate: u32, target_rate: u32) -> Self {
+        Self {
+            source_rate: source_rate.max(1),
+            target_rate: target_rate.max(1),
+            carry: Vec::new(),
+        }
+    }
+
+    fn process(&mut self, samples: &[f32]) -> Vec<f32> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        if self.source_rate == self.target_rate {
+            return samples.to_vec();
+        }
+
+        self.carry.extend_from_slice(samples);
+        let ratio = self.source_rate as f64 / self.target_rate as f64;
+        let output_len = ((self.carry.len().saturating_sub(1)) as f64 / ratio).floor() as usize;
+        if output_len == 0 {
+            return Vec::new();
+        }
+        let mut output = Vec::with_capacity(output_len);
+        for index in 0..output_len {
+            let position = index as f64 * ratio;
+            let left = position.floor() as usize;
+            let right = (left + 1).min(self.carry.len() - 1);
+            let weight = (position - left as f64) as f32;
+            output.push(self.carry[left] * (1. - weight) + self.carry[right] * weight);
+        }
+        let consumed = (output_len as f64 * ratio).floor() as usize;
+        self.carry.drain(..consumed.min(self.carry.len()));
+        output
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct VadSegmenter {
+    frame_size: usize,
+    speech_threshold: f32,
+    min_speech_samples: usize,
+    min_silence_samples: usize,
+    max_speech_samples: usize,
+    pending: Vec<f32>,
+    current: Vec<f32>,
+    silence_samples: usize,
+}
+
+impl VadSegmenter {
+    pub fn with_config(
+        sample_rate: u32,
+        speech_threshold: f32,
+        min_speech_ms: usize,
+        min_silence_ms: usize,
+        max_speech_ms: usize,
+    ) -> Self {
+        let frame_size = ((sample_rate as usize * FRAME_MS) / 1_000).max(1);
+        Self {
+            frame_size,
+            speech_threshold,
+            min_speech_samples: sample_rate as usize * min_speech_ms / 1_000,
+            min_silence_samples: sample_rate as usize * min_silence_ms / 1_000,
+            max_speech_samples: sample_rate as usize * max_speech_ms / 1_000,
+            pending: Vec::new(),
+            current: Vec::new(),
+            silence_samples: 0,
+        }
+    }
+
+    pub fn push(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        self.pending.extend_from_slice(samples);
+        let mut segments = Vec::new();
+        while self.pending.len() >= self.frame_size {
+            let frame: Vec<f32> = self.pending.drain(..self.frame_size).collect();
+            let speech = rms(&frame) >= self.speech_threshold;
+            if speech {
+                self.current.extend_from_slice(&frame);
+                self.silence_samples = 0;
+            } else if !self.current.is_empty() {
+                self.current.extend_from_slice(&frame);
+                self.silence_samples += frame.len();
+            }
+
+            if self.current.len() >= self.max_speech_samples
+                || self.silence_samples >= self.min_silence_samples
+            {
+                if let Some(segment) = self.take_segment() {
+                    segments.push(segment);
+                }
+            }
+        }
+        segments
+    }
+
+    pub fn finish(&mut self) -> Vec<Vec<f32>> {
+        let mut segments = Vec::new();
+        if !self.pending.is_empty() {
+            let pending = std::mem::take(&mut self.pending);
+            if rms(&pending) >= self.speech_threshold || !self.current.is_empty() {
+                self.current.extend_from_slice(&pending);
+            }
+        }
+        if let Some(segment) = self.take_segment() {
+            segments.push(segment);
+        }
+        segments
+    }
+
+    fn take_segment(&mut self) -> Option<Vec<f32>> {
+        if self.current.is_empty() {
+            self.silence_samples = 0;
+            return None;
+        }
+        if self.silence_samples > 0 {
+            let trim = self.silence_samples.min(self.current.len());
+            self.current.truncate(self.current.len() - trim);
+        }
+        self.silence_samples = 0;
+        if self.current.len() < self.min_speech_samples {
+            self.current.clear();
+            return None;
+        }
+        Some(std::mem::take(&mut self.current))
+    }
+}
+
+fn rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.;
+    }
+    (samples.iter().map(|sample| sample * sample).sum::<f32>() / samples.len() as f32).sqrt()
+}
+
+fn transcribe_segment(
+    config: &VoiceInputConfig,
+    events: &Arc<Mutex<VecDeque<VoiceEvent>>>,
+    samples: &[f32],
+) -> anyhow::Result<()> {
+    let text = transcribe_with_whisper(config, samples)?;
+    if !text.is_empty() {
+        push_event(
+            events,
+            VoiceEvent::Transcript {
+                text: text.clone(),
+                kind: TranscriptKind::Provisional,
+            },
+        );
+        push_event(
+            events,
+            VoiceEvent::Transcript {
+                text,
+                kind: TranscriptKind::Final,
+            },
+        );
+    }
+    Ok(())
+}
+
+fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow::Result<String> {
+    let model = config.validate_model()?;
+    anyhow::ensure!(
+        !samples.is_empty(),
+        "cannot transcribe an empty audio segment"
+    );
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("codex-native-whisper-{stamp}"));
+    fs::create_dir_all(&root)?;
+    let input = root.join("input.wav");
+    let output_prefix = root.join("transcript");
+    write_wav(&input, config.sample_rate, samples)?;
+
+    let result = (|| {
+        let output = Command::new(&config.binary_path)
+            .arg("--model")
+            .arg(model)
+            .arg("--file")
+            .arg(&input)
+            .arg("--language")
+            .arg(&config.language)
+            .arg("--no-timestamps")
+            .arg("--no-prints")
+            .arg("--output-txt")
+            .arg("--output-file")
+            .arg(&output_prefix)
+            .output()
+            .map_err(|error| {
+                anyhow::anyhow!("could not start {}: {error}", config.binary_path.display())
+            })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            anyhow::bail!("whisper-cli failed: {}", stderr.trim());
+        }
+        let transcript_path = output_prefix.with_extension("txt");
+        let text = if transcript_path.is_file() {
+            fs::read_to_string(&transcript_path)?
+        } else {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        Ok(parse_transcript(&text))
+    })();
+    let _ = fs::remove_dir_all(&root);
+    result
+}
+
+fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    let data_len = samples.len() as u32 * 2;
+    let riff_len = 36 + data_len;
+    file.write_all(b"RIFF")?;
+    file.write_all(&riff_len.to_le_bytes())?;
+    file.write_all(b"WAVEfmt ")?;
+    file.write_all(&16u32.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&1u16.to_le_bytes())?;
+    file.write_all(&sample_rate.to_le_bytes())?;
+    file.write_all(&(sample_rate * 2).to_le_bytes())?;
+    file.write_all(&2u16.to_le_bytes())?;
+    file.write_all(&16u16.to_le_bytes())?;
+    file.write_all(b"data")?;
+    file.write_all(&data_len.to_le_bytes())?;
+    for sample in samples {
+        let pcm = (sample.clamp(-1., 1.) * i16::MAX as f32).round() as i16;
+        file.write_all(&pcm.to_le_bytes())?;
+    }
+    Ok(())
+}
+
+pub fn parse_transcript(raw: &str) -> String {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .filter(|line| !line.starts_with('['))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub fn compose_transcript(prefix: &str, transcript: &str) -> String {
+    let prefix = prefix.trim_end();
+    let transcript = transcript.trim();
+    match (prefix.is_empty(), transcript.is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => transcript.into(),
+        (false, true) => prefix.into(),
+        (false, false) => format!("{prefix}\n{transcript}"),
+    }
+}
+
+fn discover_model_path() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut candidates = Vec::new();
+    if let Ok(executable) = std::env::current_exe() {
+        if let Some(directory) = executable.parent() {
+            candidates.push(directory.join("models/ggml-base-q5_1.bin"));
+            candidates.push(directory.join("../Resources/models/ggml-base-q5_1.bin"));
+            candidates.push(directory.join("models/ggml-base.bin"));
+            candidates.push(directory.join("../Resources/models/ggml-base.bin"));
+        }
+    }
+    if let Some(home) = home {
+        candidates
+            .push(home.join("Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"));
+        candidates.push(home.join(".cache/whisper/ggml-base-q5_1.bin"));
+        candidates.push(home.join(".cache/whisper/ggml-base.bin"));
+    }
+    candidates.push(PathBuf::from(
+        "/opt/homebrew/share/whisper.cpp/models/ggml-base-q5_1.bin",
+    ));
+    candidates.push(PathBuf::from(
+        "/opt/homebrew/share/whisper.cpp/models/ggml-base.bin",
+    ));
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_converts_sample_count_without_losing_signal() {
+        let mut resampler = LinearResampler::new(48_000, 16_000);
+        let input = vec![0.25; 480];
+        let output = resampler.process(&input);
+        assert_eq!(output.len(), 159);
+        assert!(output.iter().all(|sample| (*sample - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn vad_requires_speech_and_splits_on_silence() {
+        let mut vad = VadSegmenter::with_config(16_000, 0.01, 100, 100, 2_000);
+        let silence = vec![0.; 1_600];
+        let speech = vec![0.2; 4_800];
+        assert!(vad.push(&silence).is_empty());
+        assert!(vad.push(&speech).is_empty());
+        let segments = vad.push(&vec![0.; 3_200]);
+        assert_eq!(segments.len(), 1);
+        assert_eq!(segments[0].len(), 4_800);
+    }
+
+    #[test]
+    fn short_noise_is_discarded() {
+        let mut vad = VadSegmenter::with_config(16_000, 0.01, 250, 100, 2_000);
+        let _ = vad.push(&vec![0.2; 1_600]);
+        let _ = vad.push(&vec![0.; 3_200]);
+        assert!(vad.finish().is_empty());
+    }
+
+    #[test]
+    fn transcript_parser_discards_timestamp_lines() {
+        assert_eq!(
+            parse_transcript("[00:00.000 --> 00:01.000] hello\nworld\n"),
+            "world"
+        );
+        assert_eq!(parse_transcript("  hello   world  "), "hello world");
+    }
+
+    #[test]
+    fn transcript_composition_never_submits_or_drops_prefix() {
+        assert_eq!(
+            compose_transcript("existing draft", "spoken words"),
+            "existing draft\nspoken words"
+        );
+        assert_eq!(compose_transcript("", "spoken words"), "spoken words");
+        assert_eq!(compose_transcript("existing draft", ""), "existing draft");
+    }
+
+    #[test]
+    fn wav_writer_emits_mono_pcm_header() {
+        let path =
+            std::env::temp_dir().join(format!("codex-native-wav-test-{}.wav", std::process::id()));
+        write_wav(&path, TARGET_SAMPLE_RATE, &[0., 1., -1.]).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WAVE");
+        assert_eq!(&bytes[20..22], &1u16.to_le_bytes());
+        assert_eq!(&bytes[22..24], &1u16.to_le_bytes());
+        assert_eq!(&bytes[24..28], &TARGET_SAMPLE_RATE.to_le_bytes());
+        assert_eq!(&bytes[34..36], &16u16.to_le_bytes());
+        assert_eq!(&bytes[40..44], &6u32.to_le_bytes());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn environment_overrides_are_explicit() {
+        let config = VoiceInputConfig {
+            binary_path: PathBuf::from("/tmp/whisper-cli"),
+            model_path: Some(PathBuf::from("/tmp/ggml-base-q5_1.bin")),
+            language: "zh".into(),
+            ..VoiceInputConfig::default()
+        };
+        assert_eq!(config.binary_path, PathBuf::from("/tmp/whisper-cli"));
+        assert_eq!(config.language, "zh");
+    }
+}

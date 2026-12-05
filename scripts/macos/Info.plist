@@ -9,7 +9,7 @@
     <key>CFBundleDisplayName</key>
     <string>Codex Native</string>
     <key>CFBundleExecutable</key>
-    <string>volt</string>
+    <string>codex-native</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

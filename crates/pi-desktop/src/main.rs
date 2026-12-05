@@ -27,6 +27,7 @@ mod settings;
 mod task_state;
 mod theme;
 mod transcript_scroll;
+mod voice_input;
 mod workbench;
 mod workflow_pane;
 mod workflow_timeline;
@@ -106,6 +107,9 @@ pub struct PiDesktopApp {
     agent: Arc<PiAgent>,
     workflow_controls: pi_agent_core::workflow_control::WorkflowControls,
     input_state: Entity<TextareaState>,
+    voice_input: Arc<voice_input::VoiceInputController>,
+    voice_status: voice_input::VoiceStatus,
+    voice_prefix: Option<String>,
     settings_general_language: Entity<SelectState<settings::SettingsChoices>>,
     settings_engine: Entity<SelectState<settings::SettingsChoices>>,
     settings_auth_provider: Entity<SelectState<settings::SettingsChoices>>,
@@ -122,11 +126,15 @@ pub struct PiDesktopApp {
     agentconfig_model_select: Entity<SelectState<Vec<SharedString>>>,
     search_input: Entity<InputState>,
     skill_search_input: Entity<InputState>,
+    shortcut_search_input: Entity<InputState>,
     selected_nav: &'static str,
     show_settings: bool,
     settings_section: settings::Section,
     sidebar_visible: bool,
     search_open: bool,
+    task_filter: workbench::TaskFilter,
+    nav_back_stack: Vec<String>,
+    nav_forward_stack: Vec<String>,
     show_onboard_banner: bool,
     show_quick_actions: bool,
     language: Language,
@@ -289,6 +297,9 @@ impl PiDesktopApp {
                 .submit_on_enter(true)
                 .placeholder(language.text().input_placeholder_for(&identity))
         });
+        let voice_input = Arc::new(voice_input::VoiceInputController::new(
+            voice_input::VoiceInputConfig::from_environment(),
+        ));
         let terminal_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入命令 / Enter command"));
         let review_search =
@@ -390,6 +401,13 @@ impl PiDesktopApp {
         });
         let skill_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索技能 / Search skills"));
+        let shortcut_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(if language == Language::Chinese {
+                "搜索快捷键..."
+            } else {
+                "Search shortcuts..."
+            })
+        });
         let mut session_history = saved.sessions;
         let mut session = projects::project_session(
             &session_history,
@@ -519,6 +537,13 @@ impl PiDesktopApp {
                 }
             },
         ));
+        subscriptions.push(
+            cx.subscribe(&shortcut_search_input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+        );
         subscriptions.push(cx.subscribe(
             &agentconfig_backup_password_input,
             |_, _, _: &InputEvent, cx| cx.notify(),
@@ -688,6 +713,7 @@ impl PiDesktopApp {
         ));
         subscriptions
             .push(cx.subscribe(&review_search, |_, _, _event: &InputEvent, cx| cx.notify()));
+        let skill_registry = SkillRegistry::with_workspace_skills(&workspace_dir);
         let mut app = Self {
             identity,
             workspace_dir,
@@ -724,6 +750,9 @@ impl PiDesktopApp {
             agent,
             workflow_controls: Default::default(),
             input_state,
+            voice_input,
+            voice_status: voice_input::VoiceStatus::Idle,
+            voice_prefix: None,
             settings_general_language,
             settings_engine,
             settings_auth_provider,
@@ -740,11 +769,15 @@ impl PiDesktopApp {
             agentconfig_model_select,
             search_input,
             skill_search_input,
+            shortcut_search_input,
             selected_nav: "chat",
             show_settings: false,
             settings_section: settings::section_from_key(preferences.settings_section.as_deref()),
             sidebar_visible: true,
             search_open: false,
+            task_filter: workbench::TaskFilter::All,
+            nav_back_stack: Vec::new(),
+            nav_forward_stack: Vec::new(),
             show_onboard_banner: true,
             show_quick_actions: true,
             language,
@@ -778,7 +811,7 @@ impl PiDesktopApp {
             run_generation: 0,
             running: None,
             runtime: tokio::runtime::Runtime::new().expect("desktop runtime"),
-            skill_registry: SkillRegistry::with_builtin_skills(),
+            skill_registry,
             skill_category: None,
             store,
             storage_read_failed: !storage_error.is_empty(),

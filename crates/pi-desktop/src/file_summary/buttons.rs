@@ -18,6 +18,32 @@ fn rewind_content(label: &'static str, font_size: Pixels) -> Div {
         .child(label)
 }
 
+pub(crate) fn rewind_button(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    accessible_label: &'static str,
+    font_size: Pixels,
+    colors: &ThemeColors,
+    disabled: bool,
+) -> Button {
+    let btn = Styled::rounded(Button::new(id).ghost().small(), px(6.))
+        .h(px(24.))
+        .px(px(8.))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .flex_shrink_0()
+        .disabled(disabled)
+        .bg(rgba(0x00000000))
+        .text_color(rgb(colors.text_primary))
+        .accessibility_label(accessible_label)
+        .child(rewind_content(label, font_size));
+    if disabled {
+        btn.opacity(0.5)
+    } else {
+        btn
+    }
+}
+
 pub(crate) fn unavailable_rewind_button(
     id: impl Into<ElementId>,
     label: &'static str,
@@ -69,6 +95,16 @@ pub(crate) fn review_button(
 mod tests {
     use super::*;
     use gpui_kit::{AlignItems, FontWeight, JustifyContent, WhiteSpace};
+
+    #[test]
+    fn enabled_rewind_button_keeps_reference_geometry_without_disabled_opacity() {
+        let colors = ThemeColors::light();
+        let mut enabled = rewind_button("rw-1", "Rewind", "Rewind turn", px(14.), &colors, false);
+        assert_eq!(enabled.style().size.height, Some(px(24.).into()));
+        assert_ne!(enabled.style().opacity, Some(0.5));
+        let mut busy = rewind_button("rw-2", "Rewind", "Rewind turn", px(14.), &colors, true);
+        assert_eq!(busy.style().opacity, Some(0.5));
+    }
 
     #[test]
     fn unavailable_rewind_keeps_small_reference_geometry_and_disabled_paint() {

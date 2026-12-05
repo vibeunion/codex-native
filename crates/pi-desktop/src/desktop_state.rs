@@ -162,17 +162,14 @@ pub fn new_id() -> String {
 }
 impl Store {
     pub fn for_workspace(workspace: &Path) -> Self {
-        let root = std::env::var_os("APP_STATE_DIR")
-            .or_else(|| std::env::var_os("VOLT_STATE_DIR"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(
-                    std::env::var_os("HOME")
-                        .or_else(|| std::env::var_os("USERPROFILE"))
-                        .unwrap_or_default(),
-                )
-                .join(".local/share/volt-desktop")
-            });
+        let root = resolve_state_root(
+            std::env::var_os("APP_STATE_DIR")
+                .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
+                .map(PathBuf::from),
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from),
+        );
         // Fixed FNV-1a isolates workspaces without storing chat history inside Git repositories.
         let hash = workspace
             .to_string_lossy()
@@ -281,6 +278,17 @@ pub fn validate_endpoint(endpoint: &str) -> bool {
             && url.fragment().is_none()
     })
 }
+
+fn resolve_state_root(explicit_root: Option<PathBuf>, home_dir: Option<PathBuf>) -> PathBuf {
+    if let Some(root) = explicit_root.filter(|path| !path.as_os_str().is_empty()) {
+        return root;
+    }
+    home_dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_default()
+        .join(".local/share/codex-native")
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -540,5 +548,21 @@ mod tests {
         assert!(Automation::validate("", "hello", "60").is_err());
         assert!(Automation::validate("Test", "hello", "0").is_err());
         assert_eq!(Automation::validate("Test", "hello", "60").unwrap(), 60);
+    }
+
+    #[test]
+    fn state_root_uses_codex_native_and_explicit_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let explicit = home.join("custom-state");
+
+        assert_eq!(
+            resolve_state_root(None, Some(home.clone())),
+            home.join(".local/share/codex-native")
+        );
+        assert_eq!(
+            resolve_state_root(Some(explicit.clone()), Some(home)),
+            explicit
+        );
     }
 }

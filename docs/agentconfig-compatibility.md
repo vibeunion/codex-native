@@ -25,17 +25,17 @@ agentconfig://import?v=1&bundle=<base64url-envelope>
 ACB explicitly excludes server storage and cross-device conflict resolution.
 Its `src` identifies the producing client, not an update URL.
 
-Volt's application-owned source layer accepts a public HTTPS URL returning a
+Codex Native's application-owned source layer accepts a public HTTPS URL returning a
 raw ACB JSON envelope. Publishers replace that file at the same URL; recipients
 check for updates from the source list. Copied source distribution links use
-this **Volt extension**, not a standard ACB route:
+this **Codex Native extension**, not a standard ACB route:
 
 ```text
 agentconfig://subscribe?v=1&url=<percent-encoded-https-source>
 ```
 
 Other AgentConfig clients are not assumed to support it. The source list
-distinguishes snapshot bundles from updatable sources (Volt extension).
+distinguishes snapshot bundles from updatable sources (Codex Native extension).
 There is no scheduled background application, cloud account, automatic merge,
 OAuth refresh or source-signature verification.
 
@@ -122,7 +122,7 @@ tests, production changes and release/deployment are not claimed.
 
 ## Historical Implementation (Superseded)
 
-Volt supports the VibeUnion AgentConfig Bundle draft as an import/export
+Codex Native supports the VibeUnion AgentConfig Bundle draft as an import/export
 boundary. The implementation follows the wire format from Draft v1.4:
 
 - JSON envelope with `schema: "agentconfig-bundle"` and `v: 1`
@@ -155,7 +155,7 @@ The desktop settings page exposes:
   displaying the endpoint change and whether the API key will be replaced or
   cleared, never the key itself.
 - Copy sharing link: copies a credential-free link for the current model/endpoint.
-- Use for AgentConfig links: explicitly selects Volt as the OS link handler.
+- Use for AgentConfig links: explicitly selects Codex Native as the OS link handler.
   Startup does not silently replace another application's handler.
 - Export shared: writes a credential-free `.acfg` bundle.
 - Personal backup: collapsed by default, with an independent backup password.
@@ -176,13 +176,13 @@ links can be previewed before entering a password. Malformed routes, duplicate
 version/payload parameters, unsupported versions, invalid base64url, and
 oversized carriers are rejected.
 
-macOS release archives include `Volt.app` with `CFBundleURLTypes` declaring the
+macOS release archives include `Codex Native.app` with `CFBundleURLTypes` declaring the
 protocol, as well as the existing standalone binaries. Launch the app bundle
 for browser-to-app links; a standalone `cargo run` process cannot register a
 macOS app handler. Windows uses a per-user registry handler pointing directly
 at the executable with a quoted URL argument, without a command shell. The
-registration action is explicit, and self-uninstall removes only Volt's own
-association. Installation can opt in with `volt --install --register-agentconfig`
+registration action is explicit, and self-uninstall removes only Codex Native's own
+association. Installation can opt in with `codex-native --install --register-agentconfig`
 or `install.ps1 -RegisterAgentConfig`; omitting it preserves existing handlers.
 
 This adapter does not add MCP execution, remote A2A transport, OAuth refresh,

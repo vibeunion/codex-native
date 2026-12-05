@@ -311,20 +311,18 @@ impl PiDesktopApp {
                                     .max_h(px(150.))
                                     .overflow_y_scroll()
                                     .track_scroll(&self.review_files_scroll)
-                                    .on_scroll_wheel(
-                                        move |event: &gpui::ScrollWheelEvent, window, cx| {
-                                            let delta_y =
-                                                event.delta.pixel_delta(window.line_height()).y
-                                                    / px(1.);
-                                            let offset = -files_scroll.offset().y / px(1.);
-                                            let maximum = files_scroll.max_offset().y / px(1.);
-                                            if crate::transcript_scroll::nested_wheel_captures(
-                                                delta_y, offset, maximum,
-                                            ) {
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    )
+                                    .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                                        let delta_y =
+                                            event.delta.pixel_delta(window.line_height()).y
+                                                / px(1.);
+                                        let offset = -files_scroll.offset().y / px(1.);
+                                        let maximum = files_scroll.max_offset().y / px(1.);
+                                        if crate::transcript_scroll::nested_wheel_captures(
+                                            delta_y, offset, maximum,
+                                        ) {
+                                            cx.stop_propagation();
+                                        }
+                                    })
                                     .children(files.into_iter().map(|path| {
                                         let action_path = path.clone();
                                         action(format!("review-file-{path}"), path, Glyph::File)
@@ -432,7 +430,7 @@ impl PiDesktopApp {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.review_diff_scroll)
-            .on_scroll_wheel(move |event: &gpui::ScrollWheelEvent, window, cx| {
+            .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
                 let delta_y = event.delta.pixel_delta(window.line_height()).y / px(1.);
                 let offset = -diff_scroll.offset().y / px(1.);
                 let maximum = diff_scroll.max_offset().y / px(1.);
@@ -491,7 +489,7 @@ impl PiDesktopApp {
                     .gap_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.terminal_output_scroll)
-                    .on_scroll_wheel(move |event: &gpui::ScrollWheelEvent, window, cx| {
+                    .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
                         let delta_y = event.delta.pixel_delta(window.line_height()).y / px(1.);
                         let offset = -output_scroll.offset().y / px(1.);
                         let maximum = output_scroll.max_offset().y / px(1.);
