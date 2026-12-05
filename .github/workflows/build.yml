@@ -160,7 +160,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: codex-native-macos-arm64
-          path: dist/codex-native-macos-arm64.tar.gz
+          path: dist/codex-native-macos-arm64.dmg
           if-no-files-found: error
           retention-days: 14
 
@@ -296,7 +296,7 @@ jobs:
           sha256sum codex-native-windows-x64.exe > codex-native-windows-x64.exe.sha256
           sha256sum ggml-base-q5_1.bin > ggml-base-q5_1.bin.sha256
           sha256sum \
-            codex-native-macos-arm64.tar.gz \
+            codex-native-macos-arm64.dmg \
             codex-native-windows-x64.zip \
             codex-native-windows-x64.exe \
             ggml-base-q5_1.bin > SHA256SUMS
@@ -318,7 +318,7 @@ jobs:
           bun scripts/publish-ctfile.ts \
             --version "$GITHUB_REF_NAME" \
             --output dist/ctfile-links.md \
-            --file dist/codex-native-macos-arm64.tar.gz \
+            --file dist/codex-native-macos-arm64.dmg \
             --file dist/codex-native-windows-x64.zip \
             --file dist/codex-native-windows-x64.exe \
             --file dist/ggml-base-q5_1.bin \
@@ -331,7 +331,7 @@ jobs:
           generate_release_notes: true
           body_path: dist/ctfile-links.md
           files: |
-            dist/codex-native-macos-arm64.tar.gz
+            dist/codex-native-macos-arm64.dmg
             dist/codex-native-windows-x64.zip
             dist/SHA256SUMS
             dist/codex-native-windows-x64.exe
