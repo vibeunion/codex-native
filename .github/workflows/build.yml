@@ -298,8 +298,7 @@ jobs:
           sha256sum \
             codex-native-macos-arm64.dmg \
             codex-native-windows-x64.zip \
-            codex-native-windows-x64.exe \
-            ggml-base-q5_1.bin > SHA256SUMS
+            codex-native-windows-x64.exe > SHA256SUMS
 
       - name: Set up Bun for CTFile publishing
         uses: oven-sh/setup-bun@v2
@@ -321,7 +320,6 @@ jobs:
             --file dist/codex-native-macos-arm64.dmg \
             --file dist/codex-native-windows-x64.zip \
             --file dist/codex-native-windows-x64.exe \
-            --file dist/ggml-base-q5_1.bin \
             --file dist/SHA256SUMS
 
       - name: Publish release
