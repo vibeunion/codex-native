@@ -450,7 +450,7 @@ pub fn prepend_bundled_coreutils_to_process_path() {
 
         let current_path = std::env::var_os("PATH").unwrap_or_default();
         let existing: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-        let bin_str = bin_dir.to_string_lossy();
+        let bin_str = bin_dir.to_string_lossy().into_owned();
         if existing
             .first()
             .is_some_and(|first| first.to_string_lossy().eq_ignore_ascii_case(&bin_str))
