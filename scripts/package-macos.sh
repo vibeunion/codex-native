@@ -15,7 +15,11 @@ require_signing="${MACOS_REQUIRE_SIGNING:-0}"
 require_notarization="${MACOS_REQUIRE_NOTARIZATION:-0}"
 notarization_requested=0
 cleanup_dirs=()
+dmg_mount_dir=""
 cleanup() {
+    if [[ -n "$dmg_mount_dir" ]]; then
+        hdiutil detach "$dmg_mount_dir" -quiet || hdiutil detach -force "$dmg_mount_dir" -quiet || true
+    fi
     if [[ ${#cleanup_dirs[@]} -gt 0 ]]; then
         rm -rf "${cleanup_dirs[@]}"
     fi
@@ -47,6 +51,8 @@ fi
 for binary in codex-native office-cli calc-cli; do
     [[ -x "$binary_dir/$binary" ]] || { printf '%s\n' "Missing executable: $binary" >&2; exit 1; }
 done
+icon_path="$script_dir/macos/AppIcon.icns"
+[[ -f "$icon_path" ]] || { printf '%s\n' "Missing app icon: $icon_path" >&2; exit 1; }
 if [[ -n "$whisper_model_path" ]]; then
     [[ -f "$whisper_model_path" ]] || {
         printf '%s\n' "Missing Whisper model: $whisper_model_path" >&2
@@ -61,9 +67,10 @@ if [[ -n "$signing_identity" ]]; then
     done
 fi
 
-mkdir -p "$app/Contents/MacOS"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_dir/codex-native" "$binary_dir/office-cli" "$binary_dir/calc-cli" "$app/Contents/MacOS/"
 cp "$script_dir/macos/Info.plist" "$app/Contents/Info.plist"
+cp "$icon_path" "$app/Contents/Resources/AppIcon.icns"
 if [[ -n "$whisper_model_path" ]]; then
     mkdir -p "$app/Contents/Resources/models"
     cp "$whisper_model_path" "$app/Contents/Resources/models/ggml-base-q5_1.bin"
@@ -94,17 +101,46 @@ if [[ "$notarization_requested" == "1" ]]; then
 fi
 
 dmg_path="$output_dir/codex-native-macos-arm64.dmg"
-dmg_staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-native-dmg.XXXXXX")"
-cleanup_dirs+=("$dmg_staging_dir")
+dmg_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-native-dmg.XXXXXX")"
+cleanup_dirs+=("$dmg_work_dir")
+dmg_staging_dir="$dmg_work_dir/staging"
+rw_dmg="$dmg_work_dir/rw.dmg"
+mkdir -p "$dmg_staging_dir"
 ditto "$app" "$dmg_staging_dir/$app_dir_name"
 ln -s /Applications "$dmg_staging_dir/Applications"
+cp "$icon_path" "$dmg_staging_dir/.VolumeIcon.icns"
+
 hdiutil create \
     -volname "$app_name" \
     -srcfolder "$dmg_staging_dir" \
     -ov \
+    -format UDRW \
+    "$rw_dmg"
+
+setfile_bin=""
+if command -v SetFile >/dev/null 2>&1; then
+    setfile_bin="$(command -v SetFile)"
+elif setfile_bin="$(xcrun --find SetFile 2>/dev/null)"; then
+    :
+else
+    setfile_bin=""
+fi
+
+if [[ -n "$setfile_bin" ]]; then
+    dmg_mount_dir="$dmg_work_dir/mount"
+    mkdir -p "$dmg_mount_dir"
+    hdiutil attach -nobrowse -readwrite -mountpoint "$dmg_mount_dir" "$rw_dmg"
+    "$setfile_bin" -a C "$dmg_mount_dir"
+    sync
+    hdiutil detach "$dmg_mount_dir" -quiet
+    dmg_mount_dir=""
+fi
+
+hdiutil convert "$rw_dmg" \
     -format UDZO \
     -imagekey zlib-level=9 \
-    "$dmg_path"
+    -ov \
+    -o "$dmg_path"
 hdiutil verify "$dmg_path"
 
 if [[ -n "$signing_identity" ]]; then
