@@ -77,6 +77,34 @@ async fn main() -> Result<()> {
                     name, id, is_error, output
                 );
             }
+            AgentEvent::SteerInjected { content } => {
+                println!("\n[STEER] {}", content);
+            }
+            AgentEvent::AutoCompacted {
+                pre_tokens,
+                post_tokens,
+            } => {
+                println!("\n[AUTO-COMPACT] {} -> {}", pre_tokens, post_tokens);
+            }
+            AgentEvent::HookExecuted { event, name, ok, .. } => {
+                println!("\n[HOOK {event}:{name}] ok={ok}");
+            }
+            AgentEvent::ProviderTelemetry(info) => {
+                if let Some(rem) = info.requests_remaining {
+                    println!("\n[TELEMETRY] requests_remaining={rem}");
+                }
+            }
+            AgentEvent::ProviderRetry {
+                attempt,
+                max_retries,
+                delay_ms,
+                reason,
+            } => {
+                eprintln!("\n[RETRY {attempt}/{max_retries}] {reason} (waiting {delay_ms}ms)");
+            }
+            AgentEvent::DlpRedacted { count, categories } => {
+                eprintln!("\n[DLP] redacted {count} secret(s): {}", categories.join(", "));
+            }
             AgentEvent::Completed { total_tokens } => {
                 model_completed = true;
                 println!("\n[COMPLETED] Total tokens: {:?}", total_tokens);

@@ -55,45 +55,6 @@ pub enum UiNode {
         label: Option<String>,
         options: Vec<ChoiceOption>,
     },
-    Select {
-        id: String,
-        #[serde(default)]
-        label: Option<String>,
-        options: Vec<String>,
-        #[serde(default)]
-        default_value: Option<String>,
-        #[serde(default)]
-        button_label: Option<String>,
-    },
-    InputField {
-        id: String,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default)]
-        placeholder: Option<String>,
-        #[serde(default)]
-        default_value: Option<String>,
-        #[serde(default)]
-        button_label: Option<String>,
-        #[serde(default)]
-        action_prompt: Option<String>,
-    },
-    Toggle {
-        id: String,
-        label: String,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(default)]
-        checked: bool,
-        #[serde(default)]
-        action: Option<UiAction>,
-    },
-    CheckboxGroup {
-        id: String,
-        #[serde(default)]
-        label: Option<String>,
-        items: Vec<CheckboxItem>,
-    },
     KeyValueList {
         items: Vec<KeyValueItem>,
     },
@@ -167,6 +128,10 @@ pub enum UiNode {
         kind: String,
         content: String,
     },
+    Mermaid {
+        id: String,
+        source: String,
+    },
     PieChart {
         #[serde(default)]
         title: Option<String>,
@@ -176,34 +141,11 @@ pub enum UiNode {
         #[serde(default)]
         summary: Option<String>,
     },
-    Form {
-        id: String,
-        #[serde(default)]
-        title: Option<String>,
-        #[serde(default)]
-        description: Option<String>,
-        #[serde(default)]
-        submit_label: Option<String>,
-        fields: Vec<FormField>,
-    },
-    Rating {
-        id: String,
-        #[serde(default)]
-        label: Option<String>,
-        #[serde(default = "default_max_rating")]
-        max: u32,
-        #[serde(default)]
-        value: u32,
-    },
     Divider,
 }
 
 fn default_max() -> f32 {
     100.0
-}
-
-fn default_max_rating() -> u32 {
-    5
 }
 
 fn default_artifact_kind() -> String {
@@ -218,32 +160,6 @@ pub struct PieSlice {
     pub tone: Option<BadgeTone>,
     #[serde(default)]
     pub display_value: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct FormField {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub field_type: FormFieldType,
-    #[serde(default)]
-    pub placeholder: Option<String>,
-    #[serde(default)]
-    pub default_value: Option<String>,
-    #[serde(default)]
-    pub options: Vec<String>,
-    #[serde(default)]
-    pub required: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum FormFieldType {
-    #[default]
-    Text,
-    Select,
-    Switch,
-    Textarea,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -323,14 +239,6 @@ pub struct ChoiceOption {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct CheckboxItem {
-    pub label: String,
-    pub value: String,
-    #[serde(default)]
-    pub checked: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BarItem {
     pub label: String,
     pub value: f32,
@@ -395,7 +303,11 @@ fn parse_message_segments_internal(
                     text[markdown_start..block_start].to_string(),
                 ));
             }
-            if !matches!(marker.kind, MessageBlockKind::Json) {
+            if matches!(marker.kind, MessageBlockKind::Mermaid) {
+                if let UiNode::Mermaid { id, .. } = &mut node {
+                    *id = format!("mermaid_{block_start}");
+                }
+            } else if !matches!(marker.kind, MessageBlockKind::Json) {
                 if let UiNode::Artifact { id, .. } = &mut node {
                     let prefix = if matches!(marker.kind, MessageBlockKind::Embed) {
                         "embed"
@@ -420,6 +332,7 @@ enum MessageBlockKind {
     Json,
     Html,
     Embed,
+    Mermaid,
 }
 
 #[derive(Clone, Copy)]
@@ -434,12 +347,13 @@ struct ParsedMessageBlock {
 }
 
 fn next_message_marker(text: &str) -> Option<(usize, MessageMarker)> {
-    use MessageBlockKind::{Embed, Html, Json};
+    use MessageBlockKind::{Embed, Html, Json, Mermaid};
     [
         ("```json-ui", Json),
         ("```ui", Json),
         ("```generative-ui", Json),
         ("```adaptive-card", Json),
+        ("```mermaid", Mermaid),
         ("```html:artifact", Html),
         ("```artifact:html", Html),
         ("```html:embed", Html),
@@ -462,7 +376,24 @@ fn parse_message_block(
         MessageBlockKind::Json => parse_json_block(block, marker.text.len()),
         MessageBlockKind::Html => parse_html_block(block, marker.text.len()),
         MessageBlockKind::Embed => parse_embed_block(block, workspace_dir),
+        MessageBlockKind::Mermaid => parse_mermaid_block(block, marker.text.len()),
     }
+}
+
+fn parse_mermaid_block(block: &str, marker_length: usize) -> Option<ParsedMessageBlock> {
+    let line_end = marker_length + block[marker_length..].find('\n')?;
+    let content_start = line_end + 1;
+    let content_end = content_start + block[content_start..].find("```")?;
+    let source = block[content_start..content_end].trim();
+    let node =
+        (!source.is_empty() && source.len() <= MAX_ARTIFACT_BYTES).then(|| UiNode::Mermaid {
+            id: String::new(),
+            source: source.to_string(),
+        });
+    Some(ParsedMessageBlock {
+        length: content_end + 3,
+        node,
+    })
 }
 
 fn parse_json_block(block: &str, marker_length: usize) -> Option<ParsedMessageBlock> {
@@ -726,55 +657,6 @@ fn validate_ui_node(node: &UiNode, depth: usize, count: &mut usize) -> bool {
                         && bounded_optional_text(option.prompt.as_ref())
                 })
         }
-        UiNode::Select {
-            id,
-            label,
-            options,
-            default_value,
-            button_label,
-        } => {
-            bounded_text(id)
-                && bounded_optional_text(label.as_ref())
-                && options.len() <= MAX_UI_COLLECTION_ITEMS
-                && options.iter().all(|option| bounded_text(option))
-                && bounded_optional_text(default_value.as_ref())
-                && bounded_optional_text(button_label.as_ref())
-        }
-        UiNode::InputField {
-            id,
-            label,
-            placeholder,
-            default_value,
-            button_label,
-            action_prompt,
-        } => {
-            bounded_text(id)
-                && bounded_optional_text(label.as_ref())
-                && bounded_optional_text(placeholder.as_ref())
-                && bounded_optional_text(default_value.as_ref())
-                && bounded_optional_text(button_label.as_ref())
-                && bounded_optional_text(action_prompt.as_ref())
-        }
-        UiNode::Toggle {
-            id,
-            label,
-            description,
-            action,
-            ..
-        } => {
-            bounded_text(id)
-                && bounded_text(label)
-                && bounded_optional_text(description.as_ref())
-                && bounded_action(action.as_ref())
-        }
-        UiNode::CheckboxGroup { id, label, items } => {
-            bounded_text(id)
-                && bounded_optional_text(label.as_ref())
-                && items.len() <= MAX_UI_COLLECTION_ITEMS
-                && items
-                    .iter()
-                    .all(|item| bounded_text(&item.label) && bounded_text(&item.value))
-        }
         UiNode::KeyValueList { items } => {
             items.len() <= MAX_UI_COLLECTION_ITEMS
                 && items.iter().all(|item| {
@@ -867,6 +749,9 @@ fn validate_ui_node(node: &UiNode, depth: usize, count: &mut usize) -> bool {
                 && bounded_text(kind)
                 && content.len() <= MAX_ARTIFACT_BYTES
         }
+        UiNode::Mermaid { id, source } => {
+            bounded_text(id) && !source.trim().is_empty() && source.len() <= MAX_ARTIFACT_BYTES
+        }
         UiNode::PieChart {
             title,
             slices,
@@ -882,39 +767,6 @@ fn validate_ui_node(node: &UiNode, depth: usize, count: &mut usize) -> bool {
                         && slice.value >= 0.0
                         && bounded_optional_text(slice.display_value.as_ref())
                 })
-        }
-        UiNode::Form {
-            id,
-            title,
-            description,
-            submit_label,
-            fields,
-        } => {
-            bounded_text(id)
-                && bounded_optional_text(title.as_ref())
-                && bounded_optional_text(description.as_ref())
-                && bounded_optional_text(submit_label.as_ref())
-                && fields.len() <= MAX_UI_COLLECTION_ITEMS
-                && fields.iter().all(|field| {
-                    bounded_text(&field.id)
-                        && bounded_text(&field.label)
-                        && bounded_optional_text(field.placeholder.as_ref())
-                        && bounded_optional_text(field.default_value.as_ref())
-                        && field.options.len() <= MAX_UI_COLLECTION_ITEMS
-                        && field.options.iter().all(|option| bounded_text(option))
-                })
-        }
-        UiNode::Rating {
-            id,
-            label,
-            max,
-            value,
-            ..
-        } => {
-            bounded_text(id)
-                && bounded_optional_text(label.as_ref())
-                && (1..=10).contains(max)
-                && value <= max
         }
         UiNode::Divider => true,
     }
@@ -1049,6 +901,9 @@ pub fn render_ui_node<T: 'static>(
                 .when(has_header, |card| card.child(header))
                 .child(render_ui_node(child, c, font_size, is_dark, on_action, cx))
                 .into_any_element()
+        }
+        UiNode::Mermaid { id, source } => {
+            crate::mermaid::render_mermaid_card(id, source, c, font_size, is_dark, on_action, cx)
         }
         UiNode::Container {
             direction,
@@ -1236,288 +1091,6 @@ pub fn render_ui_node<T: 'static>(
                         on_action_cb(&act, this, window, cx);
                     }));
                 row = row.child(opt_btn);
-            }
-            col.child(row).into_any_element()
-        }
-        UiNode::Select {
-            id,
-            label,
-            options,
-            default_value,
-            button_label,
-        } => {
-            let mut col = div().w_full().v_flex().gap(px(6.));
-            if let Some(lbl) = label {
-                col = col.child(
-                    div()
-                        .text_size(px(font_size - 2.))
-                        .font_medium()
-                        .text_color(rgba(c.foreground_subtle))
-                        .child(lbl.clone()),
-                );
-            }
-            let selected_val = default_value
-                .as_deref()
-                .or_else(|| options.first().map(|s| s.as_str()))
-                .unwrap_or("")
-                .to_string();
-            let btn_txt = button_label.as_deref().unwrap_or("确认");
-            let act = UiAction {
-                id: id.clone(),
-                label: format!("选择: {}", selected_val),
-                prompt: Some(format!("已选择【{}】", selected_val)),
-                url: None,
-                copy_text: None,
-                payload: Some(serde_json::json!({ "id": id, "selected": selected_val })),
-            };
-            let on_action_cb = on_action;
-
-            let select_box = div()
-                .w_full()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .p_2()
-                .rounded(px(8.))
-                .bg(rgba(c.card_user_bg))
-                .border_1()
-                .border_color(rgba(c.card_border))
-                .child(
-                    div()
-                        .h_flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(font_size - 1.))
-                                .font_medium()
-                                .text_color(rgb(c.text_primary))
-                                .child(selected_val),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(font_size - 2.))
-                                .text_color(rgba(c.foreground_subtle))
-                                .child("▾"),
-                        ),
-                )
-                .child(
-                    Button::new(format!("gen-ui-sel-btn-{}", id))
-                        .h(px(26.))
-                        .rounded(px(6.))
-                        .px_2()
-                        .secondary()
-                        .child(
-                            div()
-                                .text_size(px(font_size - 2.))
-                                .font_medium()
-                                .child(btn_txt.to_string()),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_action_cb(&act, this, window, cx);
-                        })),
-                );
-            col.child(select_box).into_any_element()
-        }
-        UiNode::InputField {
-            id,
-            label,
-            placeholder,
-            default_value,
-            button_label,
-            action_prompt,
-        } => {
-            let mut col = div().w_full().v_flex().gap(px(6.));
-            if let Some(lbl) = label {
-                col = col.child(
-                    div()
-                        .text_size(px(font_size - 2.))
-                        .font_medium()
-                        .text_color(rgba(c.foreground_subtle))
-                        .child(lbl.clone()),
-                );
-            }
-            let btn_txt = button_label.as_deref().unwrap_or("提交");
-            let prompt_val = action_prompt
-                .clone()
-                .unwrap_or_else(|| default_value.clone().unwrap_or_default());
-            let act = UiAction {
-                id: id.clone(),
-                label: btn_txt.to_string(),
-                prompt: Some(prompt_val),
-                url: None,
-                copy_text: None,
-                payload: Some(serde_json::json!({ "id": id, "value": default_value })),
-            };
-            let display_val = default_value
-                .as_deref()
-                .or(placeholder.as_deref())
-                .unwrap_or("");
-            let on_action_cb = on_action;
-
-            let input_box = div()
-                .w_full()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .p_2()
-                .rounded(px(8.))
-                .bg(rgba(c.card_user_bg))
-                .border_1()
-                .border_color(rgba(c.card_border))
-                .child(
-                    div()
-                        .flex_1()
-                        .text_size(px(font_size - 1.))
-                        .text_color(if default_value.is_some() {
-                            rgb(c.text_primary)
-                        } else {
-                            rgba(c.foreground_subtlest)
-                        })
-                        .child(display_val.to_string()),
-                )
-                .child(
-                    Button::new(format!("gen-ui-input-btn-{}", id))
-                        .h(px(26.))
-                        .rounded(px(6.))
-                        .px_2()
-                        .secondary()
-                        .child(
-                            div()
-                                .text_size(px(font_size - 2.))
-                                .font_medium()
-                                .child(btn_txt.to_string()),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_action_cb(&act, this, window, cx);
-                        })),
-                );
-            col.child(input_box).into_any_element()
-        }
-        UiNode::Toggle {
-            id,
-            label,
-            description,
-            checked,
-            action,
-        } => {
-            let act = action.clone().unwrap_or_else(|| UiAction {
-                id: id.clone(),
-                label: label.clone(),
-                prompt: Some(format!(
-                    "切换【{}】状态为：{}",
-                    label,
-                    if !checked { "开启" } else { "关闭" }
-                )),
-                url: None,
-                copy_text: None,
-                payload: Some(serde_json::json!({ "id": id, "checked": !checked })),
-            });
-            let on_action_cb = on_action;
-            let knob = div().w(px(10.)).h(px(10.)).rounded_full().bg(if *checked {
-                rgb(c.accent_green)
-            } else {
-                rgba(c.foreground_subtle)
-            });
-
-            let toggle_btn = Button::new(format!("toggle-{}", id))
-                .h(px(26.))
-                .rounded(px(6.))
-                .px_2()
-                .ghost()
-                .child(div().h_flex().items_center().gap(px(6.)).child(knob).child(
-                    div().text_size(px(11.)).font_medium().child(if *checked {
-                        "已开启"
-                    } else {
-                        "已关闭"
-                    }),
-                ))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_action_cb(&act, this, window, cx);
-                }));
-
-            div()
-                .w_full()
-                .h_flex()
-                .items_center()
-                .justify_between()
-                .py_1()
-                .child(
-                    div()
-                        .v_flex()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(font_size - 1.))
-                                .font_medium()
-                                .text_color(rgb(c.text_primary))
-                                .child(label.clone()),
-                        )
-                        .when_some(description.as_ref(), |this, desc| {
-                            this.child(
-                                div()
-                                    .text_size(px(font_size - 2.))
-                                    .text_color(rgba(c.foreground_subtle))
-                                    .child(desc.clone()),
-                            )
-                        }),
-                )
-                .child(toggle_btn)
-                .into_any_element()
-        }
-        UiNode::CheckboxGroup { id, label, items } => {
-            let mut col = div().w_full().v_flex().gap(px(6.));
-            if let Some(lbl) = label {
-                col = col.child(
-                    div()
-                        .text_size(px(font_size - 2.))
-                        .font_medium()
-                        .text_color(rgba(c.foreground_subtle))
-                        .child(lbl.clone()),
-                );
-            }
-            let mut row = div().w_full().h_flex().flex_wrap().gap(px(6.));
-            for item in items {
-                let itm_val = item.value.clone();
-                let itm_lbl = item.label.clone();
-                let itm_checked = item.checked;
-                let act = UiAction {
-                    id: format!("{}:{}", id, itm_val),
-                    label: itm_lbl.clone(),
-                    prompt: Some(format!(
-                        "选择复选【{}】（{}）",
-                        itm_lbl,
-                        if !itm_checked {
-                            "勾选"
-                        } else {
-                            "取消勾选"
-                        }
-                    )),
-                    url: None,
-                    copy_text: None,
-                    payload: Some(
-                        serde_json::json!({ "id": id, "value": itm_val, "checked": !itm_checked }),
-                    ),
-                };
-                let on_action_cb = on_action.clone();
-                let check_icon = if itm_checked { "☑ " } else { "☐ " };
-                let chk_btn = Button::new(format!("chk-{}-{}", id, itm_val))
-                    .h(px(26.))
-                    .rounded(px(6.))
-                    .px_2()
-                    .when(itm_checked, |b| b.secondary())
-                    .when(!itm_checked, |b| b.ghost())
-                    .child(
-                        div()
-                            .text_size(px(font_size - 1.))
-                            .child(format!("{}{}", check_icon, itm_lbl)),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        on_action_cb(&act, this, window, cx);
-                    }));
-                row = row.child(chk_btn);
             }
             col.child(row).into_any_element()
         }
@@ -2483,292 +2056,6 @@ pub fn render_ui_node<T: 'static>(
 
             wrap.child(body).into_any_element()
         }
-        UiNode::Form {
-            id,
-            title,
-            description,
-            submit_label,
-            fields,
-        } => {
-            let mut col = div()
-                .w_full()
-                .p_4()
-                .rounded(px(10.))
-                .bg(rgb(c.card_bg))
-                .border_1()
-                .border_color(rgba(c.card_border))
-                .v_flex()
-                .gap(px(10.));
-
-            if title.is_some() || description.is_some() {
-                let mut header = div().v_flex().gap(px(2.));
-                if let Some(t) = title {
-                    header = header.child(
-                        div()
-                            .text_size(px(font_size + 1.))
-                            .font_semibold()
-                            .text_color(rgb(c.text_primary))
-                            .child(t.clone()),
-                    );
-                }
-                if let Some(d) = description {
-                    header = header.child(
-                        div()
-                            .text_size(px(font_size - 1.))
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(d.clone()),
-                    );
-                }
-                col = col.child(header);
-            }
-
-            let mut summary_lines = Vec::new();
-            let mut payload_map = serde_json::Map::new();
-
-            for field in fields {
-                let f_id = field.id.clone();
-                let f_lbl = field.label.clone();
-                let val_str = field.default_value.clone().unwrap_or_default();
-                summary_lines.push(format!(
-                    "{}: {}",
-                    f_lbl,
-                    if val_str.is_empty() {
-                        "未填写"
-                    } else {
-                        &val_str
-                    }
-                ));
-                payload_map.insert(f_id.clone(), serde_json::Value::String(val_str.clone()));
-
-                let mut field_row = div().w_full().v_flex().gap(px(4.));
-                let label_el = div()
-                    .h_flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(font_size - 2.))
-                            .font_medium()
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(f_lbl),
-                    )
-                    .when(field.required, |row| {
-                        row.child(
-                            div()
-                                .text_size(px(font_size - 2.))
-                                .text_color(rgb(c.workflow_error))
-                                .child("*"),
-                        )
-                    });
-                field_row = field_row.child(label_el);
-
-                match field.field_type {
-                    FormFieldType::Text | FormFieldType::Textarea => {
-                        let disp = if !val_str.is_empty() {
-                            val_str
-                        } else {
-                            field
-                                .placeholder
-                                .clone()
-                                .unwrap_or_else(|| "请输入...".to_string())
-                        };
-                        field_row = field_row.child(
-                            div()
-                                .w_full()
-                                .p_2()
-                                .rounded(px(6.))
-                                .bg(rgba(c.card_user_bg))
-                                .border_1()
-                                .border_color(rgba(c.card_border))
-                                .text_size(px(font_size - 1.))
-                                .text_color(if field.default_value.is_some() {
-                                    rgb(c.text_primary)
-                                } else {
-                                    rgba(c.foreground_subtlest)
-                                })
-                                .child(disp),
-                        );
-                    }
-                    FormFieldType::Select => {
-                        let selected = field
-                            .default_value
-                            .clone()
-                            .or_else(|| field.options.first().cloned())
-                            .unwrap_or_default();
-                        field_row = field_row.child(
-                            div()
-                                .w_full()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .p_2()
-                                .rounded(px(6.))
-                                .bg(rgba(c.card_user_bg))
-                                .border_1()
-                                .border_color(rgba(c.card_border))
-                                .child(
-                                    div()
-                                        .text_size(px(font_size - 1.))
-                                        .text_color(rgb(c.text_primary))
-                                        .child(selected),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(font_size - 2.))
-                                        .text_color(rgba(c.foreground_subtle))
-                                        .child("▾"),
-                                ),
-                        );
-                    }
-                    FormFieldType::Switch => {
-                        let is_on = field.default_value.as_deref() == Some("true")
-                            || field.default_value.as_deref() == Some("1");
-                        field_row = field_row.child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .w(px(28.))
-                                        .h(px(16.))
-                                        .p(px(2.))
-                                        .rounded(px(8.))
-                                        .bg(if is_on {
-                                            rgb(c.accent_green)
-                                        } else {
-                                            rgba(c.card_border)
-                                        })
-                                        .h_flex()
-                                        .items_center()
-                                        .when(is_on, |s| s.justify_end())
-                                        .child(
-                                            div()
-                                                .w(px(12.))
-                                                .h(px(12.))
-                                                .rounded_full()
-                                                .bg(rgb(0xffffff)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(font_size - 2.))
-                                        .text_color(rgba(c.foreground_subtle))
-                                        .child(if is_on { "已开启" } else { "已关闭" }),
-                                ),
-                        );
-                    }
-                }
-                col = col.child(field_row);
-            }
-
-            let btn_txt = submit_label
-                .clone()
-                .unwrap_or_else(|| "提交表单".to_string());
-            let act = UiAction {
-                id: format!("form-submit-{}", id),
-                label: btn_txt.clone(),
-                prompt: Some(format!(
-                    "已提交表单【{}】:\n{}",
-                    title.as_deref().unwrap_or("未命名表单"),
-                    summary_lines.join("\n")
-                )),
-                url: None,
-                copy_text: None,
-                payload: Some(serde_json::Value::Object(payload_map)),
-            };
-
-            let on_action_cb = on_action;
-            let brand_btn = if is_dark {
-                ButtonCustomVariant::new(cx)
-                    .color(rgb(0xffffff).into())
-                    .foreground(rgb(0x000000).into())
-                    .hover(rgba(0xffffffcc).into())
-                    .active(rgba(0xffffffe6).into())
-            } else {
-                ButtonCustomVariant::new(cx)
-                    .color(rgb(0x000000).into())
-                    .foreground(rgb(0xffffff).into())
-                    .hover(rgba(0x000000cc).into())
-                    .active(rgba(0x000000e6).into())
-            };
-
-            let submit_btn = Button::new(format!("btn-form-submit-{}", id))
-                .h(px(32.))
-                .rounded(px(8.))
-                .custom(brand_btn)
-                .w_full()
-                .child(
-                    div()
-                        .w_full()
-                        .h_flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(font_size - 1.))
-                        .font_medium()
-                        .child(btn_txt),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    on_action_cb(&act, this, window, cx);
-                }));
-
-            col.child(submit_btn).into_any_element()
-        }
-        UiNode::Rating {
-            id,
-            label,
-            max,
-            value,
-        } => {
-            let max_r = (*max).clamp(1, 10);
-            let cur_r = (*value).clamp(0, max_r);
-            let mut row = div().w_full().v_flex().gap(px(4.));
-            if let Some(lbl) = label {
-                row = row.child(
-                    div()
-                        .text_size(px(font_size - 2.))
-                        .font_medium()
-                        .text_color(rgba(c.foreground_subtle))
-                        .child(lbl.clone()),
-                );
-            }
-            let on_action_cb = on_action;
-            let stars = div()
-                .h_flex()
-                .items_center()
-                .gap(px(4.))
-                .children((1..=max_r).map(|star_idx| {
-                    let is_filled = star_idx <= cur_r;
-                    let star_char = if is_filled { "★" } else { "☆" };
-                    let act = UiAction {
-                        id: format!("{}:{}", id, star_idx),
-                        label: format!("评分 {} 星", star_idx),
-                        prompt: Some(format!("已评分：{} 星（满分 {} 星）", star_idx, max_r)),
-                        url: None,
-                        copy_text: None,
-                        payload: Some(serde_json::json!({ "id": id, "rating": star_idx })),
-                    };
-                    let on_act = on_action_cb.clone();
-                    Button::new(format!("star-{}-{}", id, star_idx))
-                        .h(px(26.))
-                        .px_2()
-                        .ghost()
-                        .child(
-                            div()
-                                .text_size(px(font_size + 2.))
-                                .text_color(if is_filled {
-                                    rgb(c.workflow_active)
-                                } else {
-                                    rgba(c.foreground_subtlest)
-                                })
-                                .child(star_char),
-                        )
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_act(&act, this, window, cx);
-                        }))
-                }));
-            row.child(stars).into_any_element()
-        }
         UiNode::Divider => div()
             .w_full()
             .h(px(1.))
@@ -2919,28 +2206,6 @@ mod tests {
         } else {
             panic!("Expected ChoiceGroup");
         }
-
-        let sel_json = r#"{
-            "type": "select",
-            "id": "db_replica",
-            "label": "数据库副本数量",
-            "options": ["1 副本", "3 副本 (推荐)", "5 副本"],
-            "default_value": "3 副本 (推荐)"
-        }"#;
-        let sel_node: Result<UiNode, _> = serde_json::from_str(sel_json);
-        assert!(sel_node.is_ok());
-
-        let chk_json = r#"{
-            "type": "checkbox_group",
-            "id": "plugins",
-            "label": "选择安装插件",
-            "items": [
-                { "label": "Redis 缓存", "value": "redis", "checked": true },
-                { "label": "Prometheus 监控", "value": "prom", "checked": false }
-            ]
-        }"#;
-        let chk_node: Result<UiNode, _> = serde_json::from_str(chk_json);
-        assert!(chk_node.is_ok());
     }
 
     #[test]
@@ -3038,39 +2303,6 @@ mod tests {
         } else {
             panic!("Expected PieChart");
         }
-    }
-
-    #[test]
-    fn parses_form_and_rating_json() {
-        let form_json = r#"{
-            "type": "form",
-            "id": "cluster_cfg",
-            "title": "集群配置初始化",
-            "submit_label": "保存配置",
-            "fields": [
-                { "id": "name", "label": "集群名称", "field_type": "text", "default_value": "prod-k8s", "required": true },
-                { "id": "tier", "label": "规格等级", "field_type": "select", "options": ["标准型", "高并发型"], "default_value": "标准型" },
-                { "id": "ha", "label": "高可用开关", "field_type": "switch", "default_value": "true" }
-            ]
-        }"#;
-        let form_node: Result<UiNode, _> = serde_json::from_str(form_json);
-        assert!(form_node.is_ok());
-        if let Ok(UiNode::Form { fields, .. }) = form_node {
-            assert_eq!(fields.len(), 3);
-            assert!(fields[0].required);
-        } else {
-            panic!("Expected Form");
-        }
-
-        let rating_json = r#"{
-            "type": "rating",
-            "id": "agent_feedback",
-            "label": "回复质量评分",
-            "max": 5,
-            "value": 4
-        }"#;
-        let rating_node: Result<UiNode, _> = serde_json::from_str(rating_json);
-        assert!(rating_node.is_ok());
     }
 
     #[test]
@@ -3294,5 +2526,16 @@ mod tests {
             [ContentSegment::GenerativeUi(node)]
                 if matches!(node.as_ref(), UiNode::Artifact { content, .. } if !content.contains("secret"))
         ));
+    }
+
+    #[test]
+    fn parses_inline_mermaid_fenced_blocks_into_native_nodes() {
+        let msg = "Architecture:\n\n```mermaid\nflowchart TD\n  A[UI] --> B[Core]\n```\n\nDone.";
+        let segments = parse_message_segments(msg);
+        assert!(segments.iter().any(|s| matches!(
+            s,
+            ContentSegment::GenerativeUi(node)
+                if matches!(node.as_ref(), UiNode::Mermaid { source, .. } if source.contains("A[UI] --> B[Core]"))
+        )));
     }
 }

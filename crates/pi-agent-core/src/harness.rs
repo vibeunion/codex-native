@@ -14,10 +14,10 @@ use crate::{
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::{HashMap, VecDeque}, path::{Path, PathBuf}, sync::Arc};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
-    sync::{mpsc, Mutex},
+    sync::{broadcast, mpsc, Mutex},
     task::AbortHandle,
 };
 
@@ -62,16 +62,25 @@ pub struct CodexHarnessServer {
     model_config: ModelConfig,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     turns: Arc<Mutex<HashMap<String, AbortHandle>>>,
+    steer_queues: Arc<Mutex<HashMap<String, Arc<std::sync::Mutex<VecDeque<String>>>>>>,
+    lsp_managers: Arc<Mutex<HashMap<PathBuf, Arc<crate::lsp::LspManager>>>>,
+    pending_approvals: Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<crate::runtime::ToolApprovalDecision>>>>,
+    event_bus: broadcast::Sender<Value>,
 }
 
 impl CodexHarnessServer {
     pub fn new(workspace_dir: impl Into<PathBuf>, model_config: ModelConfig) -> Self {
         let model_config = hydrate_credentials(model_config);
+        let (event_bus, _) = broadcast::channel(256);
         Self {
             workspace_dir: workspace_dir.into(),
             model_config,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             turns: Arc::new(Mutex::new(HashMap::new())),
+            steer_queues: Arc::new(Mutex::new(HashMap::new())),
+            lsp_managers: Arc::new(Mutex::new(HashMap::new())),
+            pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            event_bus,
         }
     }
 
@@ -86,16 +95,53 @@ impl CodexHarnessServer {
         let id = request.id.clone();
         let result = match request.method.as_str() {
             "initialize" => self.initialize(),
+            "thread/list" => self.thread_list().await,
             "thread/start" => self.thread_start(&request.params).await,
             "thread/read" => self.thread_read(&request.params).await,
+            "thread/resume" => self.thread_resume(&request.params).await,
             "thread/import" => self.thread_import(&request.params).await,
             "thread/export" => self.thread_export(&request.params).await,
             "session/fork" => self.session_fork(&request.params).await,
             "turn/start" => self.turn_start(&request.params, writer).await,
+            "turn/steer" => self.turn_steer(&request.params).await,
             "turn/interrupt" => self.turn_interrupt(&request.params).await,
+            "approval/respond" => self.approval_respond(&request.params).await,
+            "model/list" => self.model_list(),
+            "skills/list" => self.skills_list(),
+            "mcpServer/list" => self.mcp_server_list(),
+            "lsp/diagnostics" => self.lsp_diagnostics(&request.params).await,
+            "review/start" => self.review_start(&request.params).await,
+            "turn/diff" => self.turn_diff().await,
+            "ide/context" => serde_json::from_value::<crate::ide_context::IdeContextSnapshot>(
+                request.params.clone(),
+            )
+            .context("invalid IdeContextSnapshot payload")
+            .and_then(|snap| {
+                crate::ide_context::write_ide_context_snapshot(
+                    &crate::ide_context::default_ide_context_path(),
+                    &snap,
+                )?;
+                Ok(json!({ "ok": true }))
+            }),
+            "ide/context/read" => {
+                let snap = crate::ide_context::read_ide_context_snapshot(
+                    &crate::ide_context::default_ide_context_path(),
+                );
+                serde_json::to_value(snap).map_err(Into::into)
+            }
             "auth/providers" => Ok(json!({
                 "api_key": true,
-                "oauth": ["chatgpt", "deepseek", "zcode", "pi", "custom"],
+                "oauth": [
+                    "chatgpt",
+                    "deepseek",
+                    "anthropic",
+                    "gemini",
+                    "azure_openai",
+                    "aws_bedrock",
+                    "zcode",
+                    "pi",
+                    "custom"
+                ],
             })),
             "shutdown" => Ok(json!({"ok": true})),
             method => Err(anyhow::anyhow!("unknown method: {method}")),
@@ -131,20 +177,161 @@ impl CodexHarnessServer {
         R: tokio::io::AsyncRead + Unpin,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        self.run_client_stream(reader, writer, None, false).await
+    }
+
+    pub async fn run_tcp(&self, addr: &str, auth_token: Option<String>) -> Result<()> {
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("Failed to bind harness TCP listener on {addr}"))?;
+        let local_addr = listener.local_addr()?;
+        eprintln!(
+            "{}",
+            json!({
+                "harness_listen": format!("tcp:{local_addr}"),
+                "token_required": auth_token.is_some(),
+            })
+        );
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let server = self.clone();
+            let tok = auth_token.clone();
+            tokio::spawn(async move {
+                let (r, w) = stream.into_split();
+                let _ = server.run_client_stream(r, w, tok, true).await;
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    pub async fn run_unix_socket(
+        &self,
+        socket_path: &Path,
+        auth_token: Option<String>,
+    ) -> Result<()> {
+        if socket_path.exists() {
+            let _ = std::fs::remove_file(socket_path);
+        }
+        if let Some(parent) = socket_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let listener = tokio::net::UnixListener::bind(socket_path)
+            .with_context(|| format!("Failed to bind harness unix socket {}", socket_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600));
+        }
+        eprintln!(
+            "{}",
+            json!({
+                "harness_listen": format!("unix:{}", socket_path.display()),
+                "token_required": auth_token.is_some(),
+            })
+        );
+        loop {
+            let (stream, _) = listener.accept().await?;
+            let server = self.clone();
+            let tok = auth_token.clone();
+            tokio::spawn(async move {
+                let (r, w) = stream.into_split();
+                let _ = server.run_client_stream(r, w, tok, true).await;
+            });
+        }
+    }
+
+    async fn run_client_stream<R, W>(
+        &self,
+        reader: R,
+        writer: W,
+        expected_token: Option<String>,
+        subscribe_broadcast: bool,
+    ) -> Result<()>
+    where
+        R: tokio::io::AsyncRead + Unpin,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let mut lines = BufReader::new(reader).lines();
         let writer = Arc::new(Mutex::new(BufWriter::new(writer)));
+        let mut authed = expected_token.is_none();
+
+        let broadcast_task = if subscribe_broadcast {
+            let mut rx = self.event_bus.subscribe();
+            let w_clone = writer.clone();
+            Some(tokio::spawn(async move {
+                loop {
+                    match rx.recv().await {
+                        Ok(msg) => {
+                            if write_json(&w_clone, &msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         while let Some(line) = lines.next_line().await? {
             if line.trim().is_empty() {
                 continue;
             }
-            let request: JsonRpcRequest =
-                serde_json::from_str(&line).context("invalid JSON-RPC request")?;
+            let request: JsonRpcRequest = match serde_json::from_str(&line) {
+                Ok(req) => req,
+                Err(err) => {
+                    let resp = JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: None,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32700,
+                            message: format!("invalid JSON-RPC request: {err}"),
+                            data: None,
+                        }),
+                    };
+                    write_json(&writer, &resp).await?;
+                    continue;
+                }
+            };
+
+            if !authed {
+                let supplied = request
+                    .params
+                    .get("token")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if matches!(request.method.as_str(), "initialize" | "auth/handshake")
+                    && expected_token.as_deref() == Some(supplied)
+                {
+                    authed = true;
+                } else {
+                    let resp = JsonRpcResponse {
+                        jsonrpc: "2.0",
+                        id: request.id,
+                        result: None,
+                        error: Some(JsonRpcError {
+                            code: -32001,
+                            message: "unauthorized: pass valid `params.token` on initialize".into(),
+                            data: None,
+                        }),
+                    };
+                    write_json(&writer, &resp).await?;
+                    continue;
+                }
+            }
+
             let shutdown = request.method == "shutdown";
             let response = self.handle_request(request, writer.clone()).await;
             write_json(&writer, &response).await?;
             if shutdown {
                 break;
             }
+        }
+        if let Some(handle) = broadcast_task {
+            handle.abort();
         }
         Ok(())
     }
@@ -176,10 +363,64 @@ impl CodexHarnessServer {
         Ok(serde_json::to_value(session)?)
     }
 
+    async fn thread_list(&self) -> Result<Value> {
+        let sessions = self.sessions.lock().await;
+        let steer = self.steer_queues.lock().await;
+        let mut list: Vec<Value> = sessions
+            .values()
+            .map(|s| {
+                json!({
+                    "thread_id": s.id,
+                    "title": s.title,
+                    "message_count": s.messages.len(),
+                    "updated_at": s.updated_at,
+                    "running": steer.contains_key(&s.id),
+                    "source": "memory",
+                })
+            })
+            .collect();
+        let shared = crate::cli_handoff::list_shared_sessions(
+            &crate::cli_handoff::default_shared_sessions_dir(),
+        );
+        for s in shared {
+            if !sessions.contains_key(&s.id) {
+                list.push(json!({
+                    "thread_id": s.id,
+                    "title": s.title,
+                    "message_count": s.messages.len(),
+                    "updated_at": s.updated_at,
+                    "running": false,
+                    "source": "shared_disk",
+                }));
+            }
+        }
+        Ok(json!({ "threads": list }))
+    }
+
     async fn thread_read(&self, params: &Value) -> Result<Value> {
-        let id = required_string(params, "thread_id")?;
+        let id = required_thread_id(params)?;
         let sessions = self.sessions.lock().await;
         let session = sessions.get(id).cloned().context("thread not found")?;
+        Ok(serde_json::to_value(session)?)
+    }
+
+    async fn thread_resume(&self, params: &Value) -> Result<Value> {
+        let id = required_thread_id(params)?;
+        {
+            let sessions = self.sessions.lock().await;
+            if let Some(existing) = sessions.get(id) {
+                return Ok(serde_json::to_value(existing)?);
+            }
+        }
+        let session = crate::cli_handoff::load_shared_session(
+            &crate::cli_handoff::default_shared_sessions_dir(),
+            id,
+        )
+        .with_context(|| format!("thread `{id}` not found in memory or shared sessions"))?;
+        self.sessions
+            .lock()
+            .await
+            .insert(session.id.clone(), session.clone());
         Ok(serde_json::to_value(session)?)
     }
 
@@ -254,10 +495,17 @@ impl CodexHarnessServer {
             (session.messages, session.engine)
         };
         messages.push(Message::user(prompt));
+        let interactive_approvals = params
+            .get("interactive_approvals")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let workspace = self.workspace_dir.clone();
         let model_config = self.model_config.clone();
         let sessions = self.sessions.clone();
         let turns = self.turns.clone();
+        let steer_queues = self.steer_queues.clone();
+        let event_bus = self.event_bus.clone();
+        let pending_approvals = self.pending_approvals.clone();
         let thread_for_task = thread_id.clone();
         let turn_for_task = turn_id.clone();
         let (event_tx, mut event_rx) = mpsc::channel(128);
@@ -266,7 +514,45 @@ impl CodexHarnessServer {
                 EngineKind::CodexCompatible => PolicyProfile::CodexStrict,
                 EngineKind::PiNative => PolicyProfile::PiBalanced,
             };
-            let agent = PiAgent::with_profile(workspace, model_config, profile);
+            let mut agent = PiAgent::with_profile(workspace, model_config, profile);
+            steer_queues
+                .lock()
+                .await
+                .insert(thread_for_task.clone(), agent.steer_queue.clone());
+            let mut approval_forwarder = None;
+            if interactive_approvals {
+                let (approval_tx, mut approval_rx) = mpsc::channel::<crate::agent::ToolApprovalRequest>(16);
+                agent.tool_approvals = Some(approval_tx);
+                let writer_for_app = writer.clone();
+                let pending_for_app = pending_approvals.clone();
+                let tid = thread_for_task.clone();
+                let turn_id_app = turn_for_task.clone();
+                approval_forwarder = Some(tokio::spawn(async move {
+                    while let Some(req) = approval_rx.recv().await {
+                        let approval_id = format!("apr-{}", crate::auth::random_id_for_tests());
+                        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                        pending_for_app.lock().await.insert(approval_id.clone(), res_tx);
+                        let notification = json!({
+                            "jsonrpc": "2.0",
+                            "method": "approval/request",
+                            "params": {
+                                "approval_id": approval_id,
+                                "thread_id": tid,
+                                "turn_id": turn_id_app,
+                                "tool_name": req.call.name,
+                                "arguments": req.call.arguments,
+                                "reason": req.reason,
+                                "approval_key": req.approval_key,
+                            },
+                        });
+                        let _ = write_json(&writer_for_app, &notification).await;
+                        let decision = res_rx
+                            .await
+                            .unwrap_or(crate::runtime::ToolApprovalDecision::Deny { reason: None });
+                        let _ = req.decision.send(decision);
+                    }
+                }));
+            }
             let task = tokio::spawn(async move {
                 let mut messages = messages;
                 let result = agent.run_turn(&mut messages, event_tx).await;
@@ -286,6 +572,7 @@ impl CodexHarnessServer {
                                 event,
                             },
                         });
+                        let _ = event_bus.send(notification.clone());
                         let _ = write_json(&writer, &notification).await;
                     }
                     result = &mut task, if outcome.is_none() => {
@@ -296,6 +583,9 @@ impl CodexHarnessServer {
                 if outcome.is_some() && event_rx.is_empty() {
                     break;
                 }
+            }
+            if let Some(handle) = approval_forwarder {
+                handle.abort();
             }
             let (result, messages) = outcome.context("turn did not produce a result")?;
             let mut sessions = sessions.lock().await;
@@ -315,7 +605,9 @@ impl CodexHarnessServer {
                     "ok": result.is_ok(),
                 },
             });
+            let _ = event_bus.send(completed.clone());
             let _ = write_json(&writer, &completed).await;
+            steer_queues.lock().await.remove(&thread_for_task);
             turns.lock().await.remove(&turn_for_task);
             Ok::<(), anyhow::Error>(())
         });
@@ -330,6 +622,62 @@ impl CodexHarnessServer {
         }))
     }
 
+    async fn turn_steer(&self, params: &Value) -> Result<Value> {
+        let thread_id = required_thread_id(params)?.to_owned();
+        let message = params
+            .get("message")
+            .or_else(|| params.get("input"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .context("steer message/input is required")?
+            .to_owned();
+        let queue = self.steer_queues.lock().await.get(&thread_id).cloned();
+        if let Some(q) = queue {
+            if let Ok(mut guard) = q.lock() {
+                guard.push_back(message.clone());
+            }
+            let _ = self.event_bus.send(json!({
+                "jsonrpc": "2.0",
+                "method": "turn/steered",
+                "params": {
+                    "thread_id": thread_id,
+                    "message": message,
+                },
+            }));
+            Ok(json!({ "thread_id": thread_id, "accepted": true }))
+        } else {
+            Ok(json!({
+                "thread_id": thread_id,
+                "accepted": false,
+                "reason": "no active turn running on thread"
+            }))
+        }
+    }
+
+    async fn lsp_diagnostics(&self, params: &Value) -> Result<Value> {
+        let ws = params
+            .get("workspace_dir")
+            .or_else(|| params.get("workspaceDir"))
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.workspace_dir.clone());
+        let file_path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mgr = {
+            let mut guard = self.lsp_managers.lock().await;
+            guard
+                .entry(ws.clone())
+                .or_insert_with(|| Arc::new(crate::lsp::LspManager::new(ws)))
+                .clone()
+        };
+        let diags = mgr.diagnostics(file_path).await?;
+        Ok(json!({ "diagnostics": diags }))
+    }
+
     async fn turn_interrupt(&self, params: &Value) -> Result<Value> {
         let turn_id = required_string(params, "turn_id")?;
         let handle = self.turns.lock().await.remove(turn_id);
@@ -339,6 +687,111 @@ impl CodexHarnessServer {
         } else {
             Ok(json!({"turn_id": turn_id, "status": "not_found"}))
         }
+    }
+
+    async fn approval_respond(&self, params: &Value) -> Result<Value> {
+        let approval_id = required_string(params, "approval_id")?;
+        let decision_str = params
+            .get("decision")
+            .and_then(Value::as_str)
+            .unwrap_or("deny");
+        let decision = match decision_str {
+            "allow_once" | "approve" | "allow" => crate::runtime::ToolApprovalDecision::AllowOnce,
+            "allow_session" | "allow_for_session" => {
+                crate::runtime::ToolApprovalDecision::AllowForSession
+            }
+            _ => crate::runtime::ToolApprovalDecision::Deny { reason: None },
+        };
+        let sender = self.pending_approvals.lock().await.remove(approval_id);
+        if let Some(tx) = sender {
+            let _ = tx.send(decision);
+            Ok(json!({ "approval_id": approval_id, "resolved": true }))
+        } else {
+            Ok(json!({ "approval_id": approval_id, "resolved": false }))
+        }
+    }
+
+    fn model_list(&self) -> Result<Value> {
+        let catalog = crate::codex_config::load_default_model_catalog();
+        Ok(json!({
+            "active_model": self.model_config.model,
+            "provider": self.model_config.provider,
+            "models": catalog.into_iter().map(|entry| json!({
+                "slug": entry.slug,
+                "display_name": entry.display_name,
+                "description": entry.description,
+                "supported_reasoning_levels": entry.supported_reasoning_levels,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
+    fn skills_list(&self) -> Result<Value> {
+        let registry = crate::skills::SkillRegistry::with_workspace_skills(&self.workspace_dir);
+        let items: Vec<Value> = registry
+            .all()
+            .iter()
+            .map(|skill| json!({
+                "id": skill.id,
+                "name": skill.name,
+                "description": skill.description,
+                "category": skill.category,
+            }))
+            .collect();
+        Ok(json!({ "skills": items }))
+    }
+
+    fn mcp_server_list(&self) -> Result<Value> {
+        let mut servers = crate::mcp::builtin_presets();
+        if let Some(dir) = crate::codex_config::default_codex_dir() {
+            for discovered in crate::mcp::discover_codex_mcp_servers(&dir) {
+                if !servers.iter().any(|s| s.id == discovered.id) {
+                    servers.push(discovered);
+                }
+            }
+        }
+        Ok(json!({
+            "servers": servers.into_iter().map(|s| json!({
+                "id": s.id,
+                "name": s.name,
+                "transport": format!("{:?}", s.transport),
+                "command": s.command,
+                "url": s.url,
+                "enabled": s.enabled,
+            })).collect::<Vec<_>>()
+        }))
+    }
+
+    async fn review_start(&self, params: &Value) -> Result<Value> {
+        let base = params.get("base").and_then(Value::as_str);
+        let staged = params
+            .get("staged")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let diff = crate::headless::collect_git_diff_for_review(&self.workspace_dir, base, staged)?;
+        let prompt = crate::headless::build_structured_review_prompt(&diff);
+        Ok(json!({
+            "base": base.unwrap_or("working_tree"),
+            "diff_bytes": diff.len(),
+            "diff": diff,
+            "prompt": prompt,
+        }))
+    }
+
+    async fn turn_diff(&self) -> Result<Value> {
+        let stat_out = tokio::process::Command::new("git")
+            .args(["diff", "--stat"])
+            .current_dir(&self.workspace_dir)
+            .output()
+            .await?;
+        let diff_out = tokio::process::Command::new("git")
+            .args(["diff", "--no-color"])
+            .current_dir(&self.workspace_dir)
+            .output()
+            .await?;
+        Ok(json!({
+            "stat": String::from_utf8_lossy(&stat_out.stdout).to_string(),
+            "diff": String::from_utf8_lossy(&diff_out.stdout).to_string(),
+        }))
     }
 }
 
@@ -373,6 +826,15 @@ where
     writer.write_all(b"\n").await?;
     writer.flush().await?;
     Ok(())
+}
+
+fn required_thread_id(params: &Value) -> Result<&str> {
+    params
+        .get("thread_id")
+        .or_else(|| params.get("threadId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .context("thread_id is required")
 }
 
 fn required_string<'a>(params: &'a Value, name: &str) -> Result<&'a str> {
@@ -490,5 +952,26 @@ mod tests {
                 .and_then(Value::as_str),
             Some("pi_native")
         );
+
+        let ide_resp = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(4)),
+                    method: "ide/context".into(),
+                    params: json!({
+                        "editor": "VS Code",
+                        "active_file": "src/main.rs",
+                        "cursor_line": 10
+                    }),
+                },
+                output_clone_unused_check(),
+            )
+            .await;
+        assert!(ide_resp.error.is_none());
+    }
+
+    fn output_clone_unused_check() -> Arc<Mutex<BufWriter<tokio::io::Sink>>> {
+        Arc::new(Mutex::new(BufWriter::new(tokio::io::sink())))
     }
 }

@@ -10,12 +10,80 @@ pub mod ws;
 use crate::tools::image_utils::DEFAULT_MAX_IMAGE_EDGE;
 use crate::tools::{Tool, ToolExecutionOutput, WorkspacePath};
 use crate::types::ImageAttachment;
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+pub use cdp::{capture_cdp_preview, inspect_cdp_element_at, interact_cdp_preview};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CdpInteractionKind {
+    Click { x_norm: f32, y_norm: f32 },
+    Scroll { x_norm: f32, y_norm: f32, delta_y: f32 },
+    TypeText { text: String, submit: bool },
+    KeyPress { key: String },
+    Navigate { url: String },
+    Back,
+    Forward,
+    Reload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewViewport {
+    #[default]
+    Desktop,
+    Tablet,
+    Mobile,
+}
+
+impl PreviewViewport {
+    pub const ALL: [Self; 3] = [Self::Desktop, Self::Tablet, Self::Mobile];
+
+    pub const fn dimensions(self) -> (u32, u32) {
+        match self {
+            Self::Desktop => (1280, 800),
+            Self::Tablet => (768, 1024),
+            Self::Mobile => (390, 844),
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Desktop",
+            Self::Tablet => "Tablet",
+            Self::Mobile => "Mobile",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdpPreviewCapture {
+    pub png_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub page_title: String,
+    pub page_url: String,
+    pub console_errors: Vec<String>,
+    pub failed_requests: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CdpDomHit {
+    pub selector: String,
+    pub tag: String,
+    pub text: String,
+    pub styles: String,
+    pub rect_x: Option<f32>,
+    pub rect_y: Option<f32>,
+    pub rect_w: Option<f32>,
+    pub rect_h: Option<f32>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BrowserBinary {
@@ -244,11 +312,23 @@ pub fn format_compact_snapshot(snapshot: &BrowserSnapshot) -> String {
 pub struct BrowserTool {
     workspace_dir: PathBuf,
     backend: Arc<dyn BrowserBackend>,
+    default_cdp_url: Option<String>,
 }
 
 impl BrowserTool {
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
         Self::with_backend(workspace_dir, Arc::new(cdp::CdpBrowserBackend::new()))
+    }
+
+    pub fn with_default_cdp_url(
+        workspace_dir: impl Into<PathBuf>,
+        default_cdp_url: Option<String>,
+    ) -> Self {
+        let mut tool = Self::new(workspace_dir);
+        tool.default_cdp_url = default_cdp_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        tool
     }
 
     pub fn with_backend(
@@ -258,8 +338,167 @@ impl BrowserTool {
         Self {
             workspace_dir: workspace_dir.into(),
             backend,
+            default_cdp_url: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChromeCdpTab {
+    pub title: String,
+    pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChromeCdpProbe {
+    pub browser_version: String,
+    pub debugger_url: String,
+    pub tabs: Vec<ChromeCdpTab>,
+}
+
+pub fn normalize_cdp_http_endpoint(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("http://127.0.0.1:9222".to_string());
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let parsed = url::Url::parse(trimmed).context("Invalid CDP HTTP URL")?;
+        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let port = parsed.port_or_known_default().unwrap_or(9222);
+        return Ok(format!("{}://{}:{}", parsed.scheme(), host, port));
+    }
+    if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        let parsed = url::Url::parse(trimmed).context("Invalid CDP WebSocket URL")?;
+        let scheme = if parsed.scheme() == "wss" {
+            "https"
+        } else {
+            "http"
+        };
+        let host = parsed.host_str().unwrap_or("127.0.0.1");
+        let port = parsed.port_or_known_default().unwrap_or(9222);
+        return Ok(format!("{scheme}://{host}:{port}"));
+    }
+    Ok(format!("http://{}", trimmed.trim_end_matches('/')))
+}
+
+pub async fn probe_chrome_cdp(cdp_endpoint: &str) -> Result<ChromeCdpProbe> {
+    let base = normalize_cdp_http_endpoint(cdp_endpoint)?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .context("Failed to build CDP HTTP client")?;
+    let ver_json: Value = client
+        .get(format!("{base}/json/version"))
+        .send()
+        .await
+        .with_context(|| format!("Failed to reach Chrome CDP at {base}"))?
+        .error_for_status()
+        .context("Chrome CDP /json/version returned error")?
+        .json()
+        .await
+        .context("Invalid JSON from /json/version")?;
+    let browser_version = ver_json
+        .get("Browser")
+        .and_then(Value::as_str)
+        .unwrap_or("Chrome CDP")
+        .to_string();
+    let debugger_url = ver_json
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .unwrap_or(&base)
+        .to_string();
+
+    let tabs_raw: Vec<Value> = client
+        .get(format!("{base}/json/list"))
+        .send()
+        .await
+        .with_context(|| format!("Failed to fetch Chrome tabs at {base}/json/list"))?
+        .json()
+        .await
+        .unwrap_or_default();
+    let tabs = tabs_raw
+        .into_iter()
+        .filter(|t| t.get("type").and_then(Value::as_str).unwrap_or("page") == "page")
+        .take(20)
+        .map(|t| ChromeCdpTab {
+            title: t
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(untitled)")
+                .to_string(),
+            url: t
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+        })
+        .collect();
+
+    Ok(ChromeCdpProbe {
+        browser_version,
+        debugger_url,
+        tabs,
+    })
+}
+
+pub fn chrome_debug_launch_command(port: u16) -> String {
+    let bin = discover_browser_binaries()
+        .into_iter()
+        .next()
+        .map(|b| b.executable_path.display().to_string())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome".into()
+            } else if cfg!(target_os = "windows") {
+                "chrome.exe".into()
+            } else {
+                "google-chrome".into()
+            }
+        });
+    let profile = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".codex-native")
+        .join("chrome-bridge-profile");
+    format!(
+        "\"{bin}\" --remote-debugging-port={port} --user-data-dir=\"{}\"",
+        profile.display()
+    )
+}
+
+pub fn launch_chrome_with_debugging(port: u16) -> Result<String> {
+    let binary = discover_browser_binaries()
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("No Chrome/Chromium/Edge binary found on this machine"))?;
+    let profile_dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".codex-native")
+        .join("chrome-bridge-profile");
+    std::fs::create_dir_all(&profile_dir).with_context(|| {
+        format!(
+            "Failed to create Chrome bridge profile dir {}",
+            profile_dir.display()
+        )
+    })?;
+
+    std::process::Command::new(&binary.executable_path)
+        .arg(format!("--remote-debugging-port={port}"))
+        .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("Failed to launch {}", binary.name))?;
+
+    Ok(format!(
+        "Launched {} on http://127.0.0.1:{port} (profile: {})",
+        binary.name,
+        profile_dir.display()
+    ))
 }
 
 #[async_trait]
@@ -425,7 +664,8 @@ impl Tool for BrowserTool {
                     cdp_url: arguments
                         .get("cdp_url")
                         .and_then(Value::as_str)
-                        .map(str::to_string),
+                        .map(str::to_string)
+                        .or_else(|| self.default_cdp_url.clone()),
                     executable_path: arguments
                         .get("executable_path")
                         .and_then(Value::as_str)
@@ -735,5 +975,21 @@ mod tests {
             .execute_rich(json!({"action": "screenshot", "save_path": "../escape.png"}))
             .await
             .is_err());
+    }
+
+    #[test]
+    fn normalizes_cdp_endpoint_and_builds_launch_cmd() {
+        assert_eq!(
+            normalize_cdp_http_endpoint("127.0.0.1:9222").unwrap(),
+            "http://127.0.0.1:9222"
+        );
+        assert_eq!(
+            normalize_cdp_http_endpoint("ws://127.0.0.1:9333/devtools/browser/1").unwrap(),
+            "http://127.0.0.1:9333"
+        );
+        let cmd = chrome_debug_launch_command(9222);
+        assert!(cmd.contains("--remote-debugging-port=9222"));
+        assert_eq!(PreviewViewport::Desktop.dimensions(), (1280, 800));
+        assert_eq!(PreviewViewport::Mobile.dimensions(), (390, 844));
     }
 }

@@ -76,11 +76,195 @@ pub enum ToolPolicyVerdict {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRuleAction {
+    #[default]
+    Allow,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRuleScope {
+    Global,
+    #[default]
+    Project,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalRuleSource {
+    #[default]
+    Local,
+    CodexImported,
+    ExternalCodexLive,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct ApprovalRule {
+    pub id: String,
+    /// Tool name filter (e.g. `"bash"`, `"write_file"`, or `"*"`).
+    pub tool: String,
+    /// Prefix (`cargo test *`), exact string, or `re:<regex>` matched against command/path/args.
+    pub pattern: String,
+    pub action: ApprovalRuleAction,
+    pub scope: ApprovalRuleScope,
+    pub enabled: bool,
+    #[serde(default)]
+    pub source: ApprovalRuleSource,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolApprovalDecision {
     AllowOnce,
     AllowForSession,
-    Deny { reason: Option<String> },
+    AllowWithRule {
+        pattern: String,
+        scope: ApprovalRuleScope,
+    },
+    Deny {
+        reason: Option<String>,
+    },
+}
+
+pub fn suggest_command_prefix(command: &str) -> String {
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    if tokens.is_empty() {
+        return "*".into();
+    }
+    if tokens.len() >= 2 && !tokens[1].starts_with('-') {
+        format!("{} {} *", tokens[0], tokens[1])
+    } else {
+        format!("{} *", tokens[0])
+    }
+}
+
+pub fn extract_tool_target_string(tool_name: &str, arguments: &serde_json::Value) -> String {
+    match tool_name {
+        "bash" | "exec_command" | "execute" | "shell" => arguments
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        "write_file" | "edit_file" | "read_file" => arguments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        "apply_patch" => arguments
+            .get("patch")
+            .or_else(|| arguments.get("input"))
+            .and_then(|v| v.as_str())
+            .map(|p| crate::tools::apply_patch::extract_patch_paths(p).join(", "))
+            .unwrap_or_default(),
+        "desktop" | "browser" | "office" => arguments
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        _ => arguments.to_string(),
+    }
+}
+
+fn rule_matches_target(pattern: &str, target: &str) -> bool {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
+    if pat == "*" {
+        return true;
+    }
+    if let Some(re_src) = pat.strip_prefix("re:") {
+        return regex::Regex::new(re_src)
+            .map(|re| re.is_match(target))
+            .unwrap_or(false);
+    }
+    if let Some(prefix) = pat.strip_suffix('*') {
+        let p = prefix.trim_end();
+        if p.is_empty() {
+            return true;
+        }
+        return target == p || target.starts_with(&format!("{p} ")) || target.starts_with(prefix);
+    }
+    target == pat
+}
+
+pub fn match_approval_rule<'a>(
+    rules: &'a [ApprovalRule],
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> Option<&'a ApprovalRule> {
+    let target = extract_tool_target_string(tool_name, arguments);
+    let matches_rule = |rule: &&ApprovalRule| -> bool {
+        if !rule.enabled {
+            return false;
+        }
+        let tool_pat = rule.tool.trim();
+        let tool_ok = tool_pat.is_empty() || tool_pat == "*" || tool_pat == tool_name;
+        tool_ok && rule_matches_target(&rule.pattern, &target)
+    };
+    // Denylist rules always take strict precedence over Allowlist rules.
+    if let Some(deny) = rules
+        .iter()
+        .find(|r| r.action == ApprovalRuleAction::Deny && matches_rule(r))
+    {
+        return Some(deny);
+    }
+    rules
+        .iter()
+        .find(|r| r.action == ApprovalRuleAction::Allow && matches_rule(r))
+}
+
+pub fn evaluate_tool_policy_with_rules(
+    profile: PolicyProfile,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    desktop_control_enabled: bool,
+    sandbox_mode: crate::sandbox::SandboxMode,
+    rules: &[ApprovalRule],
+) -> ToolPolicyVerdict {
+    if sandbox_mode == crate::sandbox::SandboxMode::ReadOnly
+        && matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+    {
+        return ToolPolicyVerdict::Deny {
+            reason:
+                "只读沙箱模式禁止写入或修改文件。 / Read-only sandbox forbids write_file/edit_file."
+                    .into(),
+        };
+    }
+
+    if let Some(rule) = match_approval_rule(rules, tool_name, arguments) {
+        if rule.action == ApprovalRuleAction::Deny {
+            return ToolPolicyVerdict::Deny {
+                reason: format!(
+                    "被审批黑名单规则拦截 ({} -> `{}`) / Blocked by deny rule ({} -> `{}`)",
+                    rule.tool, rule.pattern, rule.tool, rule.pattern
+                ),
+            };
+        }
+    }
+
+    let base = evaluate_tool_policy_full(
+        profile,
+        tool_name,
+        arguments,
+        desktop_control_enabled,
+        sandbox_mode,
+    );
+
+    if matches!(base, ToolPolicyVerdict::RequireApproval { .. }) {
+        if let Some(rule) = match_approval_rule(rules, tool_name, arguments) {
+            if rule.action == ApprovalRuleAction::Allow {
+                return ToolPolicyVerdict::Allow;
+            }
+        }
+    }
+    base
 }
 
 pub fn is_desktop_write_action(arguments: &serde_json::Value) -> bool {
@@ -100,6 +284,25 @@ pub fn evaluate_tool_policy(
     arguments: &serde_json::Value,
 ) -> ToolPolicyVerdict {
     evaluate_tool_policy_with_options(profile, tool_name, arguments, true)
+}
+
+pub fn evaluate_tool_policy_full(
+    profile: PolicyProfile,
+    tool_name: &str,
+    arguments: &serde_json::Value,
+    desktop_control_enabled: bool,
+    sandbox_mode: crate::sandbox::SandboxMode,
+) -> ToolPolicyVerdict {
+    if sandbox_mode == crate::sandbox::SandboxMode::ReadOnly
+        && matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+    {
+        return ToolPolicyVerdict::Deny {
+            reason:
+                "只读沙箱模式禁止写入或修改文件。 / Read-only sandbox forbids write_file/edit_file."
+                    .into(),
+        };
+    }
+    evaluate_tool_policy_with_options(profile, tool_name, arguments, desktop_control_enabled)
 }
 
 pub fn evaluate_tool_policy_with_options(
@@ -141,7 +344,7 @@ pub fn evaluate_tool_policy_with_options(
         return ToolPolicyVerdict::Allow;
     }
 
-    if tool_name == "bash" {
+    if matches!(tool_name, "bash" | "exec_command") {
         if let Some(command) = arguments.get("command").and_then(|v| v.as_str()) {
             let normalized = command
                 .to_ascii_lowercase()
@@ -213,10 +416,13 @@ pub fn evaluate_tool_policy_with_options(
 
     if profile == PolicyProfile::CodexStrict {
         match tool_name {
-            "read_file" | "grep" | "find_files" | "todo" | "calc" | "delegate_subagent" => {
+            "read_file" | "read_skill" | "mcp_read_resource" | "mcp_get_prompt"
+            | "search_codex_memory" | "grep" | "find" | "find_files" | "todo" | "calc"
+            | "web_search" | "fetch_url" | "ask_user_question" | "render_nsh_ui"
+            | "delegate_subagent" => {
                 return ToolPolicyVerdict::Allow;
             }
-            "write_file" | "edit_file" => {
+            "write_file" | "edit_file" | "apply_patch" => {
                 return ToolPolicyVerdict::RequireApproval {
                     reason: "修改工作区文件 / Modify workspace file".into(),
                     approval_key: format!("tool:{tool_name}"),
@@ -612,5 +818,59 @@ mod tests {
             ),
             ToolPolicyVerdict::Allow
         );
+    }
+
+    #[test]
+    fn approval_rules_enforce_denylist_precedence_and_prefix_allowlist() {
+        let rules = vec![
+            ApprovalRule {
+                id: "allow-cargo".into(),
+                tool: "bash".into(),
+                pattern: "cargo test *".into(),
+                action: ApprovalRuleAction::Allow,
+                scope: ApprovalRuleScope::Project,
+                enabled: true,
+                source: ApprovalRuleSource::Local,
+            },
+            ApprovalRule {
+                id: "deny-push".into(),
+                tool: "bash".into(),
+                pattern: "re:git\\s+push\\s+(-f|--force)".into(),
+                action: ApprovalRuleAction::Deny,
+                scope: ApprovalRuleScope::Global,
+                enabled: true,
+                source: ApprovalRuleSource::Local,
+            },
+        ];
+
+        assert_eq!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::CodexStrict,
+                "bash",
+                &json!({"command": "cargo test --lib && echo done"}),
+                true,
+                crate::sandbox::SandboxMode::WorkspaceWrite,
+                &rules
+            ),
+            ToolPolicyVerdict::Allow
+        );
+
+        assert!(matches!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::PiBalanced,
+                "bash",
+                &json!({"command": "git push --force origin main"}),
+                true,
+                crate::sandbox::SandboxMode::WorkspaceWrite,
+                &rules
+            ),
+            ToolPolicyVerdict::Deny { .. }
+        ));
+
+        assert_eq!(
+            suggest_command_prefix("cargo test --lib foo"),
+            "cargo test *"
+        );
+        assert_eq!(suggest_command_prefix("ls -la"), "ls *");
     }
 }

@@ -7,6 +7,13 @@ use std::path::Path;
 use crate::types::{EngineKind, Message, Role, SessionSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MessageBranchPoint {
+    pub anchor_index: usize,
+    pub branches: Vec<Vec<Message>>,
+    pub active_branch: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Session {
     pub id: String,
@@ -21,6 +28,32 @@ pub struct Session {
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub raw_events: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branch_points: Vec<MessageBranchPoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_branch: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sandbox_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_sandbox_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_project_id: Option<String>,
 }
 
 impl Default for Session {
@@ -47,7 +80,46 @@ impl Session {
             parent_session_id: None,
             schema_version: 1,
             raw_events: Vec::new(),
+            branch_points: Vec::new(),
+            worktree_path: None,
+            worktree_branch: None,
+            base_branch: None,
+            pinned: false,
+            archived: false,
+            remote_sandbox_id: None,
+            remote_sandbox_endpoint: None,
+            cwd: None,
+            git_branch: None,
+            model: None,
+            model_provider: None,
+            codex_project_id: None,
         }
+    }
+
+    pub fn effective_workspace(&self, project_root: &Path) -> std::path::PathBuf {
+        if let Some(wt) = self
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let wt_path = std::path::PathBuf::from(wt);
+            if wt_path.exists() {
+                return wt_path;
+            }
+        }
+        if let Some(cwd) = self
+            .cwd
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            let cwd_path = std::path::PathBuf::from(cwd);
+            if cwd_path.is_dir() {
+                return cwd_path;
+            }
+        }
+        project_root.to_path_buf()
     }
 
     pub fn set_engine(&mut self, engine: EngineKind) {
@@ -66,6 +138,14 @@ impl Session {
         fork.set_engine(engine);
         fork.codex_thread_id = None;
         fork.raw_events = self.raw_events.clone();
+        fork.branch_points = Vec::new();
+        fork.worktree_path = None;
+        fork.worktree_branch = None;
+        fork.base_branch = None;
+        fork.pinned = false;
+        fork.archived = false;
+        fork.remote_sandbox_id = None;
+        fork.remote_sandbox_endpoint = None;
         fork
     }
 
@@ -73,6 +153,82 @@ impl Session {
         self.set_engine(EngineKind::CodexCompatible);
         self.codex_thread_id = Some(thread_id.into());
         self.updated_at = now_ms();
+    }
+
+    /// Saves the current suffix from `anchor_index` onward into a branch point, then switches to a new branch starting with `replacement_prefix`.
+    pub fn fork_branch_at(
+        &mut self,
+        anchor_index: usize,
+        replacement_prefix: Vec<Message>,
+    ) -> usize {
+        if anchor_index > self.messages.len() {
+            return 0;
+        }
+        let current_suffix = self.messages.split_off(anchor_index);
+        self.branch_points
+            .retain(|bp| bp.anchor_index <= anchor_index);
+        let active_idx = if let Some(bp) = self
+            .branch_points
+            .iter_mut()
+            .find(|bp| bp.anchor_index == anchor_index)
+        {
+            let active = bp.active_branch.min(bp.branches.len().saturating_sub(1));
+            if active < bp.branches.len() {
+                bp.branches[active] = current_suffix;
+            }
+            bp.branches.push(replacement_prefix.clone());
+            bp.active_branch = bp.branches.len() - 1;
+            bp.active_branch
+        } else {
+            self.branch_points.push(MessageBranchPoint {
+                anchor_index,
+                branches: vec![current_suffix, replacement_prefix.clone()],
+                active_branch: 1,
+            });
+            1
+        };
+        self.messages.extend(replacement_prefix);
+        self.updated_at = now_ms();
+        active_idx
+    }
+
+    /// Switches active branch at `anchor_index` by `delta` (-1 or +1) and returns `(1-based_idx, total)`.
+    pub fn switch_branch_at(
+        &mut self,
+        anchor_index: usize,
+        delta: isize,
+    ) -> Option<(usize, usize)> {
+        let bp_idx = self
+            .branch_points
+            .iter()
+            .position(|bp| bp.anchor_index == anchor_index)?;
+        if self.branch_points[bp_idx].branches.len() < 2 || anchor_index > self.messages.len() {
+            return None;
+        }
+        let current_suffix = self.messages.split_off(anchor_index);
+        let bp = &mut self.branch_points[bp_idx];
+        let old_active = bp.active_branch.min(bp.branches.len() - 1);
+        bp.branches[old_active] = current_suffix;
+        let len = bp.branches.len() as isize;
+        let next_active = (old_active as isize + delta).rem_euclid(len) as usize;
+        bp.active_branch = next_active;
+        let next_suffix = bp.branches[next_active].clone();
+        let total = bp.branches.len();
+        self.messages.extend(next_suffix);
+        self.updated_at = now_ms();
+        Some((next_active + 1, total))
+    }
+
+    /// Returns `(1-based_active, total_branches)` when a message index has multiple branches.
+    pub fn branch_indicator(&self, anchor_index: usize) -> Option<(usize, usize)> {
+        let bp = self
+            .branch_points
+            .iter()
+            .find(|bp| bp.anchor_index == anchor_index)?;
+        if bp.branches.len() < 2 {
+            return None;
+        }
+        Some((bp.active_branch.min(bp.branches.len() - 1) + 1, bp.branches.len()))
     }
 
     pub fn import_codex_json(raw: &str) -> Result<Self> {
@@ -835,5 +991,29 @@ mod tests {
         assert_eq!(session.messages[1].reasoning.as_deref(), Some("Thinking"));
         assert_eq!(session.messages[2].content, "Reply legacy");
         assert_eq!(session.raw_events.len(), 4);
+    }
+
+    #[test]
+    fn message_branching_edit_regenerate_and_switch_preserves_branches() {
+        let mut s = Session::new("s1", "Demo");
+        s.messages.push(Message::user("first prompt"));
+        s.messages.push(Message::assistant("first reply"));
+
+        let active = s.fork_branch_at(0, vec![Message::user("edited prompt")]);
+        assert_eq!(active, 1);
+        assert_eq!(s.messages.len(), 1);
+        assert_eq!(s.messages[0].content, "edited prompt");
+        s.messages.push(Message::assistant("edited reply"));
+        assert_eq!(s.branch_indicator(0), Some((2, 2)));
+
+        let switched = s.switch_branch_at(0, -1).unwrap();
+        assert_eq!(switched, (1, 2));
+        assert_eq!(s.messages.len(), 2);
+        assert_eq!(s.messages[0].content, "first prompt");
+        assert_eq!(s.messages[1].content, "first reply");
+
+        let back = s.switch_branch_at(0, 1).unwrap();
+        assert_eq!(back, (2, 2));
+        assert_eq!(s.messages[1].content, "edited reply");
     }
 }

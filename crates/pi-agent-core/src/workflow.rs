@@ -27,6 +27,16 @@ pub struct Node {
     pub status: Status,
     #[serde(default)]
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_stat: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch_preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_summary: Option<String>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Stage {

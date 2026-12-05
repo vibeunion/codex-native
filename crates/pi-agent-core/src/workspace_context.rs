@@ -5,14 +5,64 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_INSTRUCTION_FILE_BYTES: usize = 16 * 1024;
-const MAX_INSTRUCTION_TOTAL_BYTES: usize = 32 * 1024;
-const INSTRUCTION_CANDIDATES: &[&str] = &["AGENTS.md", "CLAUDE.md", ".zcode/AGENTS.md"];
+const MAX_INSTRUCTION_TOTAL_BYTES: usize = 48 * 1024;
+const INSTRUCTION_CANDIDATES: &[&str] = &[
+    "AGENTS.md",
+    "AGENTS.override.md",
+    "CLAUDE.md",
+    ".zcode/AGENTS.md",
+    ".cursorrules",
+    ".windsurfrules",
+];
+
+#[allow(dead_code)]
+fn strip_leading_frontmatter(raw: &str) -> &str {
+    let trimmed = raw.trim_start();
+    if let Some(after_open) = trimmed.strip_prefix("---\n") {
+        if let Some(end) = after_open.find("\n---") {
+            return after_open[end + 4..].trim();
+        }
+    }
+    trimmed
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceInstruction {
     pub path: PathBuf,
     pub label: String,
     pub content: String,
+    pub scope_dir: Option<String>,
+    pub globs: Vec<String>,
+    pub always_apply: bool,
+    pub estimated_tokens: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptContextItem {
+    pub label: String,
+    pub category: String,
+    pub tokens: usize,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptContextBreakdown {
+    pub system_tokens: usize,
+    pub instruction_items: Vec<PromptContextItem>,
+    pub skills_tokens: usize,
+    pub memories_tokens: usize,
+    pub ide_tokens: usize,
+    pub tools_tokens: usize,
+    pub history_tokens: usize,
+    pub total_tokens: usize,
+}
+
+pub fn estimate_tokens(text: &str) -> usize {
+    if text.is_empty() {
+        return 0;
+    }
+    let chars = text.chars().count();
+    (chars + 3) / 4
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +76,10 @@ pub enum ProfileSource {
 pub struct SubagentProfile {
     pub name: String,
     pub description: String,
+    #[serde(default)]
+    pub description_zh: String,
+    #[serde(default)]
+    pub description_en: String,
     pub source: ProfileSource,
     pub system_prompt: String,
     pub path: Option<PathBuf>,
@@ -35,6 +89,22 @@ pub struct SubagentProfile {
     pub max_turns: Option<usize>,
     pub permission_mode: Option<String>,
     pub memory: Option<String>,
+}
+
+impl SubagentProfile {
+    pub fn localized_description(&self, chinese: bool) -> &str {
+        if chinese {
+            if self.description_zh.trim().is_empty() {
+                &self.description
+            } else {
+                &self.description_zh
+            }
+        } else if self.description_en.trim().is_empty() {
+            &self.description
+        } else {
+            &self.description_en
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,8 +147,136 @@ fn read_contained_utf8(root: &Path, candidate: &Path, max_bytes: usize) -> Optio
 }
 
 pub fn discover_instructions(workspace_dir: &Path) -> Vec<WorkspaceInstruction> {
+    discover_instructions_with_home(workspace_dir, None)
+}
+
+pub fn discover_instructions_with_home(
+    workspace_dir: &Path,
+    user_home: Option<&Path>,
+) -> Vec<WorkspaceInstruction> {
+    discover_instructions_for_paths(workspace_dir, user_home, &[])
+}
+
+pub fn matches_glob_pattern(pattern: &str, rel_path: &str) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    if pat.is_empty() {
+        return false;
+    }
+    let norm_path = rel_path.trim().replace('\\', "/");
+    let norm_path = norm_path.trim_start_matches("./");
+    let pat_clean = pat.trim_start_matches("./");
+    if pat_clean == "*" || pat_clean == "**" || pat_clean == "**/*" {
+        return true;
+    }
+    let p_chars: Vec<char> = pat_clean.chars().collect();
+    let s_chars: Vec<char> = norm_path.chars().collect();
+    glob_match_chars(&p_chars, &s_chars)
+}
+
+fn glob_match_chars(pat: &[char], text: &[char]) -> bool {
+    if pat.is_empty() {
+        return text.is_empty();
+    }
+    if pat.len() >= 2 && pat[0] == '*' && pat[1] == '*' {
+        let mut rest_pat = &pat[2..];
+        if rest_pat.first() == Some(&'/') {
+            rest_pat = &rest_pat[1..];
+        }
+        for idx in 0..=text.len() {
+            if glob_match_chars(rest_pat, &text[idx..]) {
+                return true;
+            }
+        }
+        return false;
+    }
+    match pat[0] {
+        '*' => {
+            for idx in 0..=text.len() {
+                if idx > 0 && text[idx - 1] == '/' {
+                    break;
+                }
+                if glob_match_chars(&pat[1..], &text[idx..]) {
+                    return true;
+                }
+            }
+            false
+        }
+        '?' => !text.is_empty() && text[0] != '/' && glob_match_chars(&pat[1..], &text[1..]),
+        ch => !text.is_empty() && text[0] == ch && glob_match_chars(&pat[1..], &text[1..]),
+    }
+}
+
+fn parse_mdc_metadata(raw: &str) -> (Vec<String>, bool, String) {
+    let Some((fm, body)) = split_frontmatter(raw) else {
+        return (Vec::new(), true, raw.trim().to_string());
+    };
+    let map = parse_frontmatter_map(&fm);
+    let mut globs = Vec::new();
+    match map.get("globs") {
+        Some(FrontmatterValue::Scalar(s)) => {
+            for part in s.split(',') {
+                let p = unquote_scalar(part);
+                if !p.is_empty() {
+                    globs.push(p);
+                }
+            }
+        }
+        Some(FrontmatterValue::List(items)) => {
+            for item in items {
+                let p = unquote_scalar(item);
+                if !p.is_empty() {
+                    globs.push(p);
+                }
+            }
+        }
+        None => {}
+    }
+    let always_apply = match map.get("alwaysApply").or_else(|| map.get("always_apply")) {
+        Some(FrontmatterValue::Scalar(s)) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "no"
+        ),
+        _ => globs.is_empty(),
+    };
+    (globs, always_apply, body.trim().to_string())
+}
+
+pub fn discover_instructions_for_paths(
+    workspace_dir: &Path,
+    user_home: Option<&Path>,
+    active_paths: &[PathBuf],
+) -> Vec<WorkspaceInstruction> {
     let mut instructions = Vec::new();
+    let mut seen_canon = std::collections::HashSet::new();
     let mut total_bytes = 0usize;
+
+    if let Some(home) = user_home {
+        let codex_dir = home.join(".codex");
+        for file_name in ["AGENTS.md", "AGENTS.override.md"] {
+            if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
+                break;
+            }
+            let candidate = codex_dir.join(file_name);
+            let remaining = MAX_INSTRUCTION_TOTAL_BYTES - total_bytes;
+            let cap = MAX_INSTRUCTION_FILE_BYTES.min(remaining);
+            if let Some(content) = read_contained_utf8(&codex_dir, &candidate, cap) {
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    seen_canon.insert(canon);
+                }
+                total_bytes += content.len();
+                let estimated_tokens = estimate_tokens(&content);
+                instructions.push(WorkspaceInstruction {
+                    path: candidate,
+                    label: format!("~/.codex/{file_name}"),
+                    content,
+                    scope_dir: None,
+                    globs: Vec::new(),
+                    always_apply: true,
+                    estimated_tokens,
+                });
+            }
+        }
+    }
 
     for rel in INSTRUCTION_CANDIDATES {
         if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
@@ -88,16 +286,203 @@ pub fn discover_instructions(workspace_dir: &Path) -> Vec<WorkspaceInstruction> 
         let remaining = MAX_INSTRUCTION_TOTAL_BYTES - total_bytes;
         let cap = MAX_INSTRUCTION_FILE_BYTES.min(remaining);
         if let Some(content) = read_contained_utf8(workspace_dir, &candidate, cap) {
+            if let Ok(canon) = fs::canonicalize(&candidate) {
+                if !seen_canon.insert(canon) {
+                    continue;
+                }
+            }
             total_bytes += content.len();
+            let estimated_tokens = estimate_tokens(&content);
             instructions.push(WorkspaceInstruction {
                 path: candidate,
                 label: (*rel).to_string(),
                 content,
+                scope_dir: None,
+                globs: Vec::new(),
+                always_apply: true,
+                estimated_tokens,
             });
         }
     }
 
+    // Nested directory-scoped AGENTS.md / AGENTS.override.md / CLAUDE.md along active paths.
+    let ws_canon = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let mut rel_active_strings: Vec<String> = Vec::new();
+    let mut nested_dirs: Vec<PathBuf> = Vec::new();
+    for raw_path in active_paths {
+        let abs = if raw_path.is_absolute() {
+            raw_path.clone()
+        } else {
+            ws_canon.join(raw_path)
+        };
+        if let Ok(rel) = abs.strip_prefix(&ws_canon) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if !rel_str.is_empty() {
+                rel_active_strings.push(rel_str);
+            }
+            let dir_target = if abs.is_dir() {
+                abs.clone()
+            } else {
+                abs.parent().map(Path::to_path_buf).unwrap_or_else(|| ws_canon.clone())
+            };
+            let mut cursor = dir_target.as_path();
+            let mut chain = Vec::new();
+            while cursor.starts_with(&ws_canon) && cursor != ws_canon {
+                chain.push(cursor.to_path_buf());
+                let Some(parent) = cursor.parent() else {
+                    break;
+                };
+                cursor = parent;
+            }
+            chain.reverse();
+            for d in chain {
+                if !nested_dirs.contains(&d) {
+                    nested_dirs.push(d);
+                }
+            }
+        }
+    }
+
+    for dir in nested_dirs {
+        let rel_dir = dir
+            .strip_prefix(&ws_canon)
+            .unwrap_or(&dir)
+            .to_string_lossy()
+            .replace('\\', "/");
+        for fname in ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md"] {
+            if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
+                break;
+            }
+            let candidate = dir.join(fname);
+            let remaining = MAX_INSTRUCTION_TOTAL_BYTES - total_bytes;
+            let cap = MAX_INSTRUCTION_FILE_BYTES.min(remaining);
+            if let Some(content) = read_contained_utf8(workspace_dir, &candidate, cap) {
+                if let Ok(canon) = fs::canonicalize(&candidate) {
+                    if !seen_canon.insert(canon) {
+                        continue;
+                    }
+                }
+                total_bytes += content.len();
+                let estimated_tokens = estimate_tokens(&content);
+                instructions.push(WorkspaceInstruction {
+                    path: candidate,
+                    label: format!("{rel_dir}/{fname}"),
+                    content,
+                    scope_dir: Some(rel_dir.clone()),
+                    globs: Vec::new(),
+                    always_apply: false,
+                    estimated_tokens,
+                });
+            }
+        }
+    }
+
+    let cursor_rules_dir = workspace_dir.join(".cursor").join("rules");
+    if cursor_rules_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&cursor_rules_dir) {
+            let mut rule_paths: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    matches!(
+                        p.extension().and_then(|e| e.to_str()),
+                        Some("mdc") | Some("md")
+                    )
+                })
+                .collect();
+            rule_paths.sort();
+            for candidate in rule_paths {
+                if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
+                    break;
+                }
+                let remaining = MAX_INSTRUCTION_TOTAL_BYTES - total_bytes;
+                let cap = MAX_INSTRUCTION_FILE_BYTES.min(remaining);
+                if let Some(raw_content) = read_contained_utf8(workspace_dir, &candidate, cap) {
+                    let (globs, always_apply, body) = parse_mdc_metadata(&raw_content);
+                    if body.is_empty() {
+                        continue;
+                    }
+                    let glob_matched = always_apply
+                        || globs.is_empty()
+                        || (!rel_active_strings.is_empty()
+                            && globs.iter().any(|g| {
+                                rel_active_strings
+                                    .iter()
+                                    .any(|rp| matches_glob_pattern(g, rp))
+                            }));
+                    if !glob_matched {
+                        continue;
+                    }
+                    total_bytes += body.len();
+                    let fname = candidate
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("rule.mdc");
+                    let estimated_tokens = estimate_tokens(&body);
+                    instructions.push(WorkspaceInstruction {
+                        path: candidate.clone(),
+                        label: format!(".cursor/rules/{fname}"),
+                        content: body,
+                        scope_dir: None,
+                        globs,
+                        always_apply,
+                        estimated_tokens,
+                    });
+                }
+            }
+        }
+    }
+
     instructions
+}
+
+pub fn build_prompt_context_breakdown(
+    system_base_tokens: usize,
+    instructions: &[WorkspaceInstruction],
+    disabled_labels: &std::collections::HashSet<String>,
+    skills_tokens: usize,
+    memories_tokens: usize,
+    ide_tokens: usize,
+    tools_tokens: usize,
+    history_tokens: usize,
+) -> PromptContextBreakdown {
+    let mut instruction_items = Vec::new();
+    let mut active_instr_tokens = 0usize;
+    for instr in instructions {
+        let enabled = !disabled_labels.contains(&instr.label);
+        if enabled {
+            active_instr_tokens = active_instr_tokens.saturating_add(instr.estimated_tokens);
+        }
+        instruction_items.push(PromptContextItem {
+            label: instr.label.clone(),
+            category: if instr.scope_dir.is_some() {
+                "nested_rule".into()
+            } else if !instr.globs.is_empty() {
+                "glob_rule".into()
+            } else {
+                "rule".into()
+            },
+            tokens: instr.estimated_tokens,
+            enabled,
+        });
+    }
+    let total_tokens = system_base_tokens
+        .saturating_add(active_instr_tokens)
+        .saturating_add(skills_tokens)
+        .saturating_add(memories_tokens)
+        .saturating_add(ide_tokens)
+        .saturating_add(tools_tokens)
+        .saturating_add(history_tokens);
+    PromptContextBreakdown {
+        system_tokens: system_base_tokens,
+        instruction_items,
+        skills_tokens,
+        memories_tokens,
+        ide_tokens,
+        tools_tokens,
+        history_tokens,
+        total_tokens,
+    }
 }
 
 pub fn format_instructions_appendix(instructions: &[WorkspaceInstruction]) -> String {
@@ -292,7 +677,10 @@ pub fn parse_subagent_profile(
             }),
         );
     };
-    let Some(description_raw) = scalar_field(&map, "description") else {
+    let Some(description_raw) = scalar_field(&map, "description")
+        .or_else(|| scalar_field(&map, "description_zh"))
+        .or_else(|| scalar_field(&map, "description_en"))
+    else {
         return (
             None,
             Some(ProfileDiagnostic {
@@ -303,6 +691,12 @@ pub fn parse_subagent_profile(
         );
     };
     let description = description_raw.replace("\\n", "\n");
+    let description_zh = scalar_field(&map, "description_zh")
+        .map(|s| s.replace("\\n", "\n"))
+        .unwrap_or_else(|| description.clone());
+    let description_en = scalar_field(&map, "description_en")
+        .map(|s| s.replace("\\n", "\n"))
+        .unwrap_or_else(|| description.clone());
 
     let mut diagnostic = None;
     let memory = scalar_field(&map, "memory").and_then(|value| {
@@ -347,6 +741,8 @@ pub fn parse_subagent_profile(
     let profile = SubagentProfile {
         name,
         description,
+        description_zh,
+        description_en,
         source,
         system_prompt: body.trim().to_string(),
         path,
@@ -364,16 +760,38 @@ pub fn discover_subagent_profiles(
     workspace_dir: &Path,
     user_home: Option<&Path>,
 ) -> (Vec<SubagentProfile>, Vec<ProfileDiagnostic>) {
+    discover_subagent_profiles_with_extra_dirs(workspace_dir, user_home, &[])
+}
+
+pub fn discover_subagent_profiles_with_extra_dirs(
+    workspace_dir: &Path,
+    user_home: Option<&Path>,
+    extra_agent_dirs: &[PathBuf],
+) -> (Vec<SubagentProfile>, Vec<ProfileDiagnostic>) {
     let mut by_name: BTreeMap<String, SubagentProfile> = BTreeMap::new();
     let mut diagnostics = Vec::new();
 
     let mut roots: Vec<(PathBuf, PathBuf, ProfileSource)> = Vec::new();
     if let Some(home) = user_home {
-        for rel in [".agents/agents", ".zcode/agents"] {
+        for rel in [
+            ".codex/agents",
+            ".agents/agents",
+            ".zcode/agents",
+            ".codex-native/agents",
+        ] {
             roots.push((home.to_path_buf(), home.join(rel), ProfileSource::User));
         }
     }
-    for rel in [".agents/agents", ".zcode/agents", ".claude/agents"] {
+    for extra_dir in extra_agent_dirs {
+        roots.push((extra_dir.clone(), extra_dir.clone(), ProfileSource::User));
+    }
+    for rel in [
+        ".codex/agents",
+        ".agents/agents",
+        ".zcode/agents",
+        ".codex-native/agents",
+        ".claude/agents",
+    ] {
         roots.push((
             workspace_dir.to_path_buf(),
             workspace_dir.join(rel),
@@ -412,16 +830,65 @@ pub fn discover_subagent_profiles(
     (by_name.into_values().collect(), diagnostics)
 }
 
+pub fn save_subagent_profile(
+    workspace_dir: &Path,
+    name: &str,
+    description: &str,
+    system_prompt: &str,
+    tools: &[String],
+    max_turns: Option<usize>,
+) -> anyhow::Result<PathBuf> {
+    let clean_name = slugify(name);
+    let body = system_prompt.trim();
+    anyhow::ensure!(!body.is_empty(), "Subagent system prompt must not be empty");
+    let dir = workspace_dir.join(".agents").join("agents");
+    fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{clean_name}.md"));
+
+    let mut fm = vec![
+        format!("name: {}", clean_name),
+        format!(
+            "description: \"{}\"",
+            if description.trim().is_empty() {
+                clean_name.clone()
+            } else {
+                description.trim().replace('"', "\\\"")
+            }
+        ),
+    ];
+    let clean_tools: Vec<String> = tools
+        .iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if !clean_tools.is_empty() {
+        fm.push(format!("tools: [{}]", clean_tools.join(", ")));
+    }
+    if let Some(mt) = max_turns.filter(|&n| n > 0) {
+        fm.push(format!("maxTurns: {mt}"));
+    }
+    let content = format!("---\n{}\n---\n\n{}\n", fm.join("\n"), body);
+    fs::write(&path, content)?;
+    Ok(path)
+}
+
+pub fn delete_subagent_profile(path: &Path) -> anyhow::Result<()> {
+    if path.exists() {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub fn discover_skills(workspace_dir: &Path, user_home: Option<&Path>) -> Vec<Skill> {
     let mut by_id: BTreeMap<String, Skill> = BTreeMap::new();
     let mut roots: Vec<(PathBuf, PathBuf)> = Vec::new();
 
     if let Some(home) = user_home {
-        for rel in [".agents/skills", ".zcode/skills"] {
+        for rel in [".codex/skills", ".agents/skills", ".zcode/skills", ".codex-native/skills"] {
             roots.push((home.to_path_buf(), home.join(rel)));
         }
     }
-    for rel in [".agents/skills", ".zcode/skills"] {
+    for rel in [".codex/skills", ".agents/skills", ".zcode/skills", ".codex-native/skills"] {
         roots.push((workspace_dir.to_path_buf(), workspace_dir.join(rel)));
     }
 
@@ -445,46 +912,32 @@ pub fn discover_skills(workspace_dir: &Path, user_home: Option<&Path>) -> Vec<Sk
                 .and_then(|s| s.to_str())
                 .unwrap_or("skill")
                 .to_string();
-            let (fm_name, fm_desc, body) = match split_frontmatter(&content) {
-                Some((fm, body)) => {
-                    let map = parse_frontmatter_map(&fm);
-                    (
-                        scalar_field(&map, "name"),
-                        scalar_field(&map, "description"),
-                        body,
-                    )
-                }
-                None => (None, None, content),
-            };
-            let name = fm_name.unwrap_or_else(|| folder_name.clone());
-            let description = fm_desc.unwrap_or_else(|| {
-                body.lines()
-                    .map(str::trim)
-                    .find(|line| !line.is_empty() && !line.starts_with('#'))
-                    .unwrap_or("Workspace skill")
-                    .chars()
-                    .take(160)
-                    .collect()
-            });
-            let slug = slugify(&name);
+            let parsed = crate::skills::parse_skill_markdown_frontmatter(&content, &folder_name);
+            let slug = slugify(&parsed.slug_source);
             let id = format!("workspace-{slug}");
             let snippet = format!(
-                "### Skill: {name}\n{}\n{}",
-                description,
-                body.trim().lines().take(24).collect::<Vec<_>>().join("\n")
+                "### Skill: {} (id: `{id}`)\n{}\n(使用 `read_skill` 工具并传入 `id=\"{id}\"` 加载完整说明、脚本与参考文件。)",
+                parsed.name_zh, parsed.description_zh
+            );
+            let snippet_en = format!(
+                "### Skill: {} (id: `{id}`)\n{}\n(Use tool `read_skill` with `id=\"{id}\"` to load full instructions, scripts, and references.)",
+                parsed.name_en, parsed.description_en
             );
             by_id.insert(
                 id.clone(),
                 Skill {
                     id,
-                    name: name.clone(),
-                    name_en: name,
+                    name: parsed.name_zh,
+                    name_en: parsed.name_en,
                     category: SkillCategory::General,
                     icon: "🧩".into(),
-                    description: description.clone(),
-                    description_en: description,
+                    description: parsed.description_zh,
+                    description_en: parsed.description_en,
                     system_prompt_snippet: snippet,
+                    system_prompt_snippet_en: snippet_en,
                     cli_examples: Vec::new(),
+                    source_path: Some(skill_file),
+                    plugin_id: None,
                 },
             );
         }
@@ -706,14 +1159,47 @@ mod tests {
         assert_eq!(instructions.len(), 1);
         assert!(format_instructions_appendix(&instructions).contains("Use cargo test."));
 
+        fs::create_dir_all(home.path().join(".codex")).unwrap();
+        fs::write(
+            home.path().join(".codex/AGENTS.md"),
+            "# Global Codex Rules\nPrefer concise diffs.",
+        )
+        .unwrap();
+        let with_home = discover_instructions_with_home(ws.path(), Some(home.path()));
+        assert_eq!(with_home.len(), 2);
+        assert_eq!(with_home[0].label, "~/.codex/AGENTS.md");
+        assert!(with_home[0].content.contains("Prefer concise diffs."));
+
         let skills = discover_skills(ws.path(), Some(home.path()));
         assert_eq!(skills.len(), 1);
         assert_eq!(skills[0].name, "Rust Check");
 
+        fs::create_dir_all(home.path().join(".codex/agents")).unwrap();
+        fs::write(
+            home.path().join(".codex/agents/codex-reviewer.md"),
+            "---\nname: codex-reviewer\ndescription: Global Codex reviewer\ntools: [read_file]\n---\nReview.",
+        )
+        .unwrap();
         let (profiles, diags) = discover_subagent_profiles(ws.path(), Some(home.path()));
         assert!(diags.is_empty());
-        assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].name, "auditor");
+        assert_eq!(profiles.len(), 2);
+        assert!(profiles.iter().any(|p| p.name == "auditor"));
+        assert!(profiles.iter().any(|p| p.name == "codex-reviewer"));
+
+        let created = save_subagent_profile(
+            ws.path(),
+            "perf-reviewer",
+            "Check allocation hot paths",
+            "Inspect loops and allocations.",
+            &["read_file".into(), "grep".into()],
+            Some(8),
+        )
+        .unwrap();
+        let (profiles2, _) = discover_subagent_profiles(ws.path(), Some(home.path()));
+        assert!(profiles2.iter().any(|p| p.name == "perf-reviewer"));
+        delete_subagent_profile(&created).unwrap();
+        let (profiles3, _) = discover_subagent_profiles(ws.path(), Some(home.path()));
+        assert!(!profiles3.iter().any(|p| p.name == "perf-reviewer"));
     }
 
     #[test]
@@ -739,5 +1225,62 @@ mod tests {
         )
         .unwrap();
         assert!(discover_instructions(ws.path()).is_empty());
+    }
+
+    #[test]
+    fn discovers_cursorrules_windsurfrules_and_cursor_mdc_rules() {
+        let ws = tempdir().unwrap();
+        fs::write(ws.path().join(".cursorrules"), "Always run cargo test.").unwrap();
+        fs::write(ws.path().join(".windsurfrules"), "Prefer immutable data.").unwrap();
+        fs::create_dir_all(ws.path().join(".cursor/rules")).unwrap();
+        fs::write(
+            ws.path().join(".cursor/rules/rust.mdc"),
+            "---\ndescription: Rust style\n---\nAvoid unwrap in production code.",
+        )
+        .unwrap();
+
+        let list = discover_instructions(ws.path());
+        assert_eq!(list.len(), 3);
+        assert!(list.iter().any(|i| i.label == ".cursorrules"));
+        assert!(list.iter().any(|i| i.label == ".windsurfrules"));
+        let mdc = list.iter().find(|i| i.label == ".cursor/rules/rust.mdc").unwrap();
+        assert_eq!(mdc.content, "Avoid unwrap in production code.");
+    }
+
+    #[test]
+    fn nested_agents_and_mdc_globs_activate_for_matching_paths() {
+        let ws = tempdir().unwrap();
+        fs::create_dir_all(ws.path().join("packages/web/src")).unwrap();
+        fs::create_dir_all(ws.path().join(".cursor/rules")).unwrap();
+        fs::write(ws.path().join("AGENTS.md"), "Root rule.").unwrap();
+        fs::write(ws.path().join("packages/web/AGENTS.md"), "Use React 19 patterns.").unwrap();
+        fs::write(
+            ws.path().join(".cursor/rules/frontend.mdc"),
+            "---\nglobs: packages/web/**/*.tsx\nalwaysApply: false\n---\nUse CSS modules.",
+        )
+        .unwrap();
+
+        let root_only = discover_instructions_for_paths(ws.path(), None, &[]);
+        assert!(root_only.iter().any(|i| i.label == "AGENTS.md"));
+        assert!(!root_only.iter().any(|i| i.label == "packages/web/AGENTS.md"));
+        assert!(!root_only.iter().any(|i| i.label == ".cursor/rules/frontend.mdc"));
+
+        let web_active = discover_instructions_for_paths(
+            ws.path(),
+            None,
+            &[PathBuf::from("packages/web/src/App.tsx")],
+        );
+        assert!(web_active.iter().any(|i| i.label == "packages/web/AGENTS.md"));
+        assert!(web_active.iter().any(|i| i.label == ".cursor/rules/frontend.mdc"));
+    }
+
+    #[test]
+    fn subagent_profile_supports_bilingual_descriptions() {
+        let md = "---\nname: security-auditor\ndescription: Audit code for security risks\ndescription_zh: 审计代码安全漏洞与权限边界\ndescription_en: Audit code for security vulnerabilities\n---\nCheck secrets and inputs.";
+        let (profile, diag) = parse_subagent_profile(md, None, ProfileSource::User);
+        assert!(diag.is_none());
+        let p = profile.unwrap();
+        assert_eq!(p.localized_description(true), "审计代码安全漏洞与权限边界");
+        assert_eq!(p.localized_description(false), "Audit code for security vulnerabilities");
     }
 }

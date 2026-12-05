@@ -30,6 +30,7 @@ fn action_frame(button: Button, radius: Pixels) -> Button {
 }
 
 /// Form actions size to their content; navigation rows deliberately fill theirs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn save_button(label: &'static str, font_size: Pixels) -> Button {
     action_frame(
         Button::new("save-settings")

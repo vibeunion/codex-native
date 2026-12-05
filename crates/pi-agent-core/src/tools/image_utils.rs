@@ -112,6 +112,65 @@ pub fn process_encoded_image(
     Ok(processed)
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
+pub struct VisualPin {
+    pub x_norm: f32,
+    pub y_norm: f32,
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element_text: Option<String>,
+}
+
+/// Renders numbered visual comment pins directly onto an encoded PNG/JPEG screenshot.
+pub fn render_visual_pins_overlay(
+    raw: &[u8],
+    pins: &[VisualPin],
+    format: &str,
+) -> Result<ProcessedImage> {
+    let decoded = image::load_from_memory(raw).context("Failed to decode preview screenshot")?;
+    let (orig_w, orig_h) = decoded.dimensions();
+    let rgba = decoded.to_rgba8();
+    let (mut resized, original_width, original_height, scale_factor) =
+        resize_rgba_image(rgba, DEFAULT_MAX_IMAGE_EDGE);
+    let w = resized.width() as i32;
+    let h = resized.height() as i32;
+    let marks: Vec<SomMark> = pins
+        .iter()
+        .enumerate()
+        .map(|(idx, pin)| {
+            let cx = (pin.x_norm.clamp(0.0, 1.0) * w as f32).round() as i32;
+            let cy = (pin.y_norm.clamp(0.0, 1.0) * h as f32).round() as i32;
+            let box_w = 56;
+            let box_h = 36;
+            SomMark {
+                label: format!("{}", idx + 1),
+                x: (cx - box_w / 2).clamp(0, (w - box_w).max(0)),
+                y: (cy - box_h / 2).clamp(0, (h - box_h).max(0)),
+                width: box_w.min(w.max(2)),
+                height: box_h.min(h.max(2)),
+            }
+        })
+        .collect();
+    if !marks.is_empty() {
+        draw_som_overlay(&mut resized, &marks);
+    }
+    let width = resized.width();
+    let height = resized.height();
+    let (mime_type, bytes) = encode_rgba_image(&resized, format, DEFAULT_JPEG_QUALITY)?;
+    let _ = (orig_w, orig_h);
+    Ok(ProcessedImage {
+        mime_type,
+        bytes,
+        width,
+        height,
+        original_width,
+        original_height,
+        scale_factor,
+    })
+}
+
 const SOM_PALETTE: [Rgba<u8>; 6] = [
     Rgba([229, 57, 53, 255]),  // Red
     Rgba([30, 136, 229, 255]), // Blue
@@ -356,5 +415,25 @@ mod tests {
         );
         // Border pixel of first mark should no longer be plain white.
         assert_ne!(*img.get_pixel(20, 25), Rgba([255, 255, 255, 255]));
+    }
+
+    #[test]
+    fn render_visual_pins_overlay_encodes_numbered_pins() {
+        let img = RgbaImage::from_pixel(200, 120, Rgba([240, 240, 240, 255]));
+        let (_mime, raw_png) = encode_rgba_image(&img, "png", 80).unwrap();
+        let out = render_visual_pins_overlay(
+            &raw_png,
+            &[VisualPin {
+                x_norm: 0.5,
+                y_norm: 0.5,
+                note: "Fix button spacing".into(),
+                selector: Some("button.primary".into()),
+                element_text: Some("Submit".into()),
+            }],
+            "png",
+        )
+        .unwrap();
+        assert_eq!(out.mime_type, "image/png");
+        assert_ne!(out.bytes, raw_png);
     }
 }

@@ -60,9 +60,16 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "review",
         aliases: &[],
-        usage: "/review",
-        summary_zh: "打开或关闭右侧 Git 变更审查面板",
-        summary_en: "Toggle the Git diff review pane",
+        usage: "/review [ai]",
+        summary_zh: "打开右侧 Git 变更审查面板，或执行 /review ai 生成结构化 P0/P1/P2 问题清单",
+        summary_en: "Toggle Git review pane, or run `/review ai` for structured P0/P1/P2 findings",
+    },
+    SlashCommandSpec {
+        name: "import",
+        aliases: &[],
+        usage: "/import",
+        summary_zh: "一键从本地 Claude Code / Cursor 导入历史会话、MCP 配置与规则",
+        summary_en: "Import local Claude Code & Cursor sessions, MCP servers, and rules",
     },
     SlashCommandSpec {
         name: "settings",
@@ -85,6 +92,55 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "撤销最近一轮的文件修改并恢复快照",
         summary_en: "Rewind file changes from the latest snapshotted turn",
     },
+    SlashCommandSpec {
+        name: "plan",
+        aliases: &[],
+        usage: "/plan [on|off]",
+        summary_zh: "开启或关闭只读计划模式（先分析方案再批准执行）",
+        summary_en: "Toggle read-only Plan Mode (analyze and propose plan before editing)",
+    },
+    SlashCommandSpec {
+        name: "worktree",
+        aliases: &["wt"],
+        usage: "/worktree [apply|clean]",
+        summary_zh: "新建 Git Worktree 隔离线程，或应用/清理当前 Worktree",
+        summary_en: "Create an isolated Git Worktree thread, or apply/clean the active worktree",
+    },
+    SlashCommandSpec {
+        name: "bisect",
+        aliases: &[],
+        usage: "/bisect <good_ref> <test_cmd>",
+        summary_zh: "启动 AI 自动 git bisect 二分排查并定位引入回归的提交",
+        summary_en: "Run AI-driven `git bisect` to pinpoint the commit that introduced a regression",
+    },
+    SlashCommandSpec {
+        name: "status",
+        aliases: &[],
+        usage: "/status",
+        summary_zh: "显示当前模型、沙箱后端、MCP、Git 分支与上下文预算摘要",
+        summary_en: "Show active model, sandbox backend, MCP, Git branch, and Context X-Ray summary",
+    },
+    SlashCommandSpec {
+        name: "export",
+        aliases: &[],
+        usage: "/export [md|json]",
+        summary_zh: "导出当前会话为 Markdown 或 JSON 文件",
+        summary_en: "Export the active conversation to Markdown or JSON",
+    },
+    SlashCommandSpec {
+        name: "mcp",
+        aliases: &[],
+        usage: "/mcp",
+        summary_zh: "列出已连接的 MCP 服务器、工具数量与延迟加载统计",
+        summary_en: "List connected MCP servers, exposed tool counts, and deferred-loading stats",
+    },
+    SlashCommandSpec {
+        name: "clean",
+        aliases: &[],
+        usage: "/clean",
+        summary_zh: "清理当前仓库中已合并或超过 7 天未动且干净的 Git Worktree",
+        summary_en: "Prune merged or clean stale (7d+) Git worktrees in this repository",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -101,9 +157,18 @@ pub enum SlashCommand {
     SwitchMode { mode: Option<String> },
     SwitchModel { model: Option<String> },
     ToggleReview,
+    RunAiReview,
+    ImportExternal,
     OpenSettings { section: Option<String> },
     InitWorkspace { notes: Option<String> },
     RewindLatest,
+    TogglePlanMode { enabled: Option<bool> },
+    Worktree { action: Option<String> },
+    Bisect { args: String },
+    ShowStatus,
+    ExportSession { format: Option<String> },
+    McpStatus,
+    CleanWorktrees,
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -153,10 +218,33 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "fork" => Some(SlashCommand::ForkSession),
         "mode" => Some(SlashCommand::SwitchMode { mode: opt_rest }),
         "model" => Some(SlashCommand::SwitchModel { model: opt_rest }),
-        "review" => Some(SlashCommand::ToggleReview),
+        "review" => {
+            if rest.eq_ignore_ascii_case("ai") || rest.eq_ignore_ascii_case("run") {
+                Some(SlashCommand::RunAiReview)
+            } else {
+                Some(SlashCommand::ToggleReview)
+            }
+        }
+        "import" => Some(SlashCommand::ImportExternal),
         "settings" => Some(SlashCommand::OpenSettings { section: opt_rest }),
         "init" => Some(SlashCommand::InitWorkspace { notes: opt_rest }),
         "rewind" => Some(SlashCommand::RewindLatest),
+        "plan" => {
+            let enabled = match rest.to_lowercase().as_str() {
+                "on" | "1" | "true" | "enable" => Some(true),
+                "off" | "0" | "false" | "disable" => Some(false),
+                _ => None,
+            };
+            Some(SlashCommand::TogglePlanMode { enabled })
+        }
+        "worktree" | "wt" => Some(SlashCommand::Worktree { action: opt_rest }),
+        "bisect" => Some(SlashCommand::Bisect {
+            args: rest.to_string(),
+        }),
+        "status" => Some(SlashCommand::ShowStatus),
+        "export" => Some(SlashCommand::ExportSession { format: opt_rest }),
+        "mcp" => Some(SlashCommand::McpStatus),
+        "clean" => Some(SlashCommand::CleanWorktrees),
         _ => None,
     }
 }
@@ -351,6 +439,34 @@ mod tests {
             parse_slash_command("/rewind"),
             Some(SlashCommand::RewindLatest)
         );
+        assert_eq!(
+            parse_slash_command("/plan"),
+            Some(SlashCommand::TogglePlanMode { enabled: None })
+        );
+        assert_eq!(
+            parse_slash_command("/plan on"),
+            Some(SlashCommand::TogglePlanMode {
+                enabled: Some(true)
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/plan off"),
+            Some(SlashCommand::TogglePlanMode {
+                enabled: Some(false)
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/worktree apply"),
+            Some(SlashCommand::Worktree {
+                action: Some("apply".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/wt"),
+            Some(SlashCommand::Worktree { action: None })
+        );
+        assert_eq!(parse_slash_command("/review ai"), Some(SlashCommand::RunAiReview));
+        assert_eq!(parse_slash_command("/import"), Some(SlashCommand::ImportExternal));
     }
 
     #[test]

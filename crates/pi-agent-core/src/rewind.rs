@@ -296,6 +296,61 @@ pub fn rewind_turn(
     })
 }
 
+pub fn rewind_single_file(
+    workspace_dir: &Path,
+    record: &TurnRewindRecord,
+    rel_path: &str,
+    force: bool,
+) -> Result<RewindOutcome> {
+    let subset: Vec<FileBaseline> = record
+        .files
+        .iter()
+        .filter(|f| f.path == rel_path)
+        .cloned()
+        .collect();
+    if subset.is_empty() {
+        return Ok(RewindOutcome::Unrewoundable {
+            reasons: vec![format!("{rel_path}: not recorded in turn checkpoint")],
+        });
+    }
+    let single_record = TurnRewindRecord {
+        turn_id: record.turn_id.clone(),
+        files: subset,
+        rewound: false,
+    };
+    rewind_turn(workspace_dir, &single_record, force)
+}
+
+pub fn preview_file_checkpoint_diff(workspace_dir: &Path, baseline: &FileBaseline) -> String {
+    let before = baseline.content.as_deref().unwrap_or("");
+    let current = WorkspacePath::new(workspace_dir)
+        .for_write(&baseline.path)
+        .ok()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    if before == current {
+        return format!("(no changes since baseline for {})", baseline.path);
+    }
+    let mut out = format!("--- {} (before turn)\n+++ {} (current)\n", baseline.path, baseline.path);
+    let b_lines: Vec<&str> = before.lines().collect();
+    let c_lines: Vec<&str> = current.lines().collect();
+    let max_len = b_lines.len().max(c_lines.len()).min(240);
+    for idx in 0..max_len {
+        match (b_lines.get(idx), c_lines.get(idx)) {
+            (Some(b), Some(c)) if b == c => out.push_str(&format!(" {b}\n")),
+            (b_opt, c_opt) => {
+                if let Some(b) = b_opt {
+                    out.push_str(&format!("-{b}\n"));
+                }
+                if let Some(c) = c_opt {
+                    out.push_str(&format!("+{c}\n"));
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +453,30 @@ mod tests {
     fn rejects_workspace_traversal_in_baseline_and_rewind() {
         let ws = tempdir().unwrap();
         assert!(capture_file_baseline(ws.path(), "../outside.txt").is_err());
+    }
+
+    #[test]
+    fn single_file_rewind_leaves_other_files_untouched() {
+        let ws = tempdir().unwrap();
+        fs::write(ws.path().join("a.txt"), "before-a\n").unwrap();
+        fs::write(ws.path().join("b.txt"), "before-b\n").unwrap();
+
+        let mut ba = capture_file_baseline(ws.path(), "a.txt").unwrap();
+        let mut bb = capture_file_baseline(ws.path(), "b.txt").unwrap();
+        fs::write(ws.path().join("a.txt"), "after-a\n").unwrap();
+        fs::write(ws.path().join("b.txt"), "after-b\n").unwrap();
+        record_after_state(ws.path(), &mut ba).unwrap();
+        record_after_state(ws.path(), &mut bb).unwrap();
+
+        let record = TurnRewindRecord {
+            turn_id: "t-single".into(),
+            files: vec![ba.clone(), bb],
+            rewound: false,
+        };
+        assert!(preview_file_checkpoint_diff(ws.path(), &ba).contains("-before-a"));
+        let res = rewind_single_file(ws.path(), &record, "a.txt", false).unwrap();
+        assert!(matches!(res, RewindOutcome::Restored { .. }));
+        assert_eq!(fs::read_to_string(ws.path().join("a.txt")).unwrap(), "before-a\n");
+        assert_eq!(fs::read_to_string(ws.path().join("b.txt")).unwrap(), "after-b\n");
     }
 }

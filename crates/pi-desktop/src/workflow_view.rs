@@ -31,12 +31,13 @@ impl WorkflowScope<'_> {
     }
 }
 
-/// Only restore legacy disclosure keys when they identify a single target.
-/// Shared legacy IDs cannot be attributed to a particular chat safely.
-pub(super) fn migrate_disclosures(saved: &mut desktop_state::SavedDesktop) {
+pub(super) fn migrate_disclosure_keys(
+    expanded_tools: &mut HashSet<String>,
+    task_states: &HashMap<String, crate::task_state::TaskState>,
+) {
     let mut targets: HashMap<String, Option<String>> = HashMap::new();
     let mut register = |legacy: String, qualified: String| {
-        if !saved.expanded_tools.contains(&legacy) {
+        if !expanded_tools.contains(&legacy) {
             return;
         }
         targets
@@ -48,7 +49,7 @@ pub(super) fn migrate_disclosures(saved: &mut desktop_state::SavedDesktop) {
             })
             .or_insert(Some(qualified));
     };
-    for (session, state) in &saved.task_states {
+    for (session, state) in task_states {
         for workflow in &state.workflows {
             let scope = WorkflowScope {
                 session,
@@ -72,11 +73,18 @@ pub(super) fn migrate_disclosures(saved: &mut desktop_state::SavedDesktop) {
     }
     for (legacy, target) in targets {
         // Consume recognized old keys once, so a later collapse stays collapsed.
-        saved.expanded_tools.remove(&legacy);
+        expanded_tools.remove(&legacy);
         if let Some(target) = target {
-            saved.expanded_tools.insert(target);
+            expanded_tools.insert(target);
         }
     }
+}
+
+/// Only restore legacy disclosure keys when they identify a single target.
+/// Shared legacy IDs cannot be attributed to a particular chat safely.
+#[allow(dead_code)]
+pub(super) fn migrate_disclosures(saved: &mut desktop_state::SavedDesktop) {
+    migrate_disclosure_keys(&mut saved.expanded_tools, &saved.task_states);
 }
 
 pub(super) fn status_label(status: Status, chinese: bool) -> &'static str {
@@ -1451,12 +1459,176 @@ impl PiDesktopApp {
                 .child(content)
                 .into_any_element()
         };
+        let is_running_agent = node.status == Status::Running && node.kind == NodeKind::Agent;
+        let wf_id_for_ctrl = scope.workflow.to_string();
+        let node_id_for_ctrl = node.id.clone();
+        let steer_targeted = self.subagent_steer_target.as_ref()
+            == Some(&(wf_id_for_ctrl.clone(), node_id_for_ctrl.clone()));
         div()
             .w_full()
             .min_w_0()
             .v_flex()
             .gap_1()
             .child(pill)
+            .when(is_running_agent, |row| {
+                let wf_s = wf_id_for_ctrl.clone();
+                let nd_s = node_id_for_ctrl.clone();
+                let wf_stop = wf_id_for_ctrl.clone();
+                let nd_stop = node_id_for_ctrl.clone();
+                let steer_lbl = self.tr("纠偏", "Steer");
+                let stop_lbl = self.tr("中止", "Stop");
+                row.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(6.))
+                        .child(
+                            Button::new(format!("{detail_key}-steer-btn"))
+                                .ghost()
+                                .xsmall()
+                                .selected(steer_targeted)
+                                .child(steer_lbl)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let target = (wf_s.clone(), nd_s.clone());
+                                    if this.subagent_steer_target.as_ref() == Some(&target) {
+                                        this.subagent_steer_target = None;
+                                    } else {
+                                        this.subagent_steer_target = Some(target);
+                                        let focus = this.subagent_steer_input.focus_handle(cx);
+                                        window.focus(&focus, cx);
+                                    }
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new(format!("{detail_key}-stop-btn"))
+                                .ghost()
+                                .xsmall()
+                                .child(stop_lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.stop_subagent_node(wf_stop.clone(), nd_stop.clone(), cx);
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                )
+            })
+            .when(steer_targeted && is_running_agent, |row| {
+                let wf_send = wf_id_for_ctrl.clone();
+                let nd_send = node_id_for_ctrl.clone();
+                row.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .pl(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(gpui_kit::component::input::Input::new(&self.subagent_steer_input).h(px(26.))),
+                        )
+                        .child(
+                            Button::new(format!("{detail_key}-steer-send"))
+                                .primary()
+                                .xsmall()
+                                .child(self.tr("发送", "Send"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.steer_subagent_node(
+                                        wf_send.clone(),
+                                        nd_send.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                    cx.stop_propagation();
+                                })),
+                        ),
+                )
+            })
+            .when_some(node.worktree_path.clone(), |row, wt_path| {
+                let branch_txt = node.branch_name.clone().unwrap_or_else(|| "worktree".into());
+                let diff_txt = node.diff_stat.clone();
+                let test_txt = node.test_summary.clone();
+                let wt_apply = wt_path.clone();
+                let wt_clean = wt_path;
+                let branch_clean = node.branch_name.clone();
+                let finished = node.status != Status::Running;
+                row.child(
+                    div()
+                        .v_flex()
+                        .gap(px(4.))
+                        .pl(px(8.))
+                        .pr(px(4.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(rgba(c.card_user_bg))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_medium()
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(format!("Branch: {branch_txt}")),
+                                )
+                                .when(finished, |actions| {
+                                    actions
+                                        .child(
+                                            Button::new(format!("{detail_key}-wt-apply"))
+                                                .primary()
+                                                .xsmall()
+                                                .child(self.tr("应用到主工作区", "Apply to Main"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.apply_swarm_node_worktree_action(
+                                                        wt_apply.clone(),
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new(format!("{detail_key}-wt-clean"))
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("清理", "Clean Worktree"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_swarm_node_worktree_action(
+                                                        wt_clean.clone(),
+                                                        branch_clean.clone(),
+                                                        cx,
+                                                    );
+                                                    cx.stop_propagation();
+                                                })),
+                                        )
+                                }),
+                        )
+                        .when_some(diff_txt, |col, stat| {
+                            col.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgba(c.foreground_subtlest))
+                                    .child(stat),
+                            )
+                        })
+                        .when_some(test_txt, |col, summary| {
+                            let is_fail = summary.starts_with("FAIL");
+                            col.child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(if is_fail {
+                                        rgb(c.workflow_error)
+                                    } else {
+                                        rgba(c.foreground_subtle)
+                                    })
+                                    .child(summary),
+                            )
+                        }),
+                )
+            })
             .when(expanded, |row| {
                 row.child(
                     div()
@@ -2075,6 +2247,11 @@ mod visual_identity_tests {
                 avatar_index: Some(index as i32),
                 status,
                 detail: String::new(),
+                worktree_path: None,
+                branch_name: None,
+                diff_stat: None,
+                patch_preview: None,
+                test_summary: None,
             });
         }
         let roster = super::stage_roster(&nodes).expect("seven nodes use the roster");
@@ -2098,6 +2275,11 @@ mod visual_identity_tests {
                 avatar_index: None,
                 status: Status::Completed,
                 detail: String::new(),
+                worktree_path: None,
+                branch_name: None,
+                diff_stat: None,
+                patch_preview: None,
+                test_summary: None,
             })
             .collect();
         nodes[0].status = Status::Waiting;

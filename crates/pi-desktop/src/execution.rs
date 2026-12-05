@@ -12,6 +12,13 @@ pub(crate) struct PendingApproval {
     pub responder: Option<tokio::sync::oneshot::Sender<pi_agent_core::ToolApprovalDecision>>,
 }
 
+pub(crate) struct PendingUserQuestion {
+    pub id: String,
+    pub questions: Vec<pi_agent_core::UserQuestionItem>,
+    pub selections: Vec<HashSet<String>>,
+    pub responder: Option<tokio::sync::oneshot::Sender<pi_agent_core::UserQuestionResponse>>,
+}
+
 pub(crate) struct ActiveRun {
     pub generation: u64,
     pub abort_handle: Option<tokio::task::AbortHandle>,
@@ -19,6 +26,9 @@ pub(crate) struct ActiveRun {
     pub status_message: String,
     pub workflow_controls: pi_agent_core::workflow_control::WorkflowControls,
     pub pending_approval: Option<PendingApproval>,
+    pub pending_question: Option<PendingUserQuestion>,
+    pub steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    pub automation_source: Option<(String, String)>,
 }
 
 struct HtmlPreviewNotice;
@@ -88,6 +98,42 @@ pub fn open_html_artifact(
         return Err(error);
     }
     Ok(file_path)
+}
+
+async fn expand_mcp_resource_refs(
+    mgr: &pi_agent_core::mcp::McpManager,
+    base_prompt: String,
+) -> String {
+    if !base_prompt.contains("@mcp:") {
+        return base_prompt;
+    }
+    let mut mcp_refs = Vec::new();
+    for tok in base_prompt.split_whitespace() {
+        let clean = tok.trim_end_matches([',', '.', ';', ')']);
+        if let Some(after) = clean.strip_prefix("@mcp:") {
+            if let Some((srv, uri)) = after.split_once(':') {
+                mcp_refs.push((srv.to_string(), uri.to_string()));
+            }
+        }
+    }
+    if mcp_refs.is_empty() {
+        return base_prompt;
+    }
+    let mut appendix = String::new();
+    for (srv, uri) in mcp_refs {
+        if let Ok(contents) = mgr.read_resource(&srv, &uri).await {
+            for c in contents {
+                if let Some(txt) = c.text {
+                    let clamped: String = txt.chars().take(12_000).collect();
+                    appendix.push_str(&format!(
+                        "\n\n<mcp-resource server=\"{srv}\" uri=\"{}\">\n{clamped}\n</mcp-resource>",
+                        c.uri
+                    ));
+                }
+            }
+        }
+    }
+    format!("{base_prompt}{appendix}")
 }
 
 fn local_command(prompt: &str) -> Option<String> {
@@ -232,6 +278,33 @@ impl PiDesktopApp {
                         .unwrap_or("");
                     self.open_html_preview(content, window, cx);
                     return;
+                } else if act == "mermaid_export_svg" {
+                    let raw_id = payload
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("diagram");
+                    let svg = payload
+                        .get("svg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if !svg.is_empty() {
+                        let safe_id: String = raw_id
+                            .chars()
+                            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+                            .collect();
+                        let dir = self.active_workspace_dir().join(".codex").join("diagrams");
+                        let target = dir.join(format!("{safe_id}.svg"));
+                        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&target, svg)) {
+                            Ok(()) => {
+                                self.status_message = format!("Exported SVG: {}", target.display());
+                            }
+                            Err(err) => {
+                                self.run_error = Some(format!("SVG export failed: {err}"));
+                            }
+                        }
+                        cx.notify();
+                    }
+                    return;
                 }
             }
         }
@@ -251,6 +324,61 @@ impl PiDesktopApp {
         self.trigger_send(window, cx);
     }
 
+    #[cfg(feature = "nsh-ui")]
+    pub fn start_nsh_submission_poller(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self._nsh_submission_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut last_seq = pi_agent_core::tools::nsh_ui::submission_seq();
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(120))
+                    .await;
+                let cur_seq = pi_agent_core::tools::nsh_ui::submission_seq();
+                if cur_seq == last_seq {
+                    continue;
+                }
+                last_seq = cur_seq;
+                let submissions = pi_agent_core::tools::nsh_ui::drain_submissions();
+                if submissions.is_empty() {
+                    continue;
+                }
+                if this
+                    .update_in(cx, |this, _window, cx| {
+                        for sub in submissions {
+                            this.handle_nsh_ui_submission(sub, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    #[cfg(feature = "nsh-ui")]
+    pub fn handle_nsh_ui_submission(
+        &mut self,
+        submission: pi_agent_core::tools::nsh_ui::NshAgentSubmission,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = format!(
+            "[NSH UI 操作回调] action={} payload={}",
+            submission.action_id, submission.payload_json
+        );
+        if self.is_session_executing(&self.session.id) {
+            self.task_states
+                .entry(self.session.id.clone())
+                .or_default()
+                .enqueue(prompt);
+            self.status_message = format!("已排队 NSH UI 回调【{}】", submission.action_id);
+            self.persist_active_session();
+            cx.notify();
+            return;
+        }
+        self.status_message = format!("已派发 NSH UI 回调【{}】", submission.action_id);
+        self.submit_prompt(prompt, cx);
+    }
+
     pub fn compact_active_session(&mut self, instructions: Option<String>, cx: &mut Context<Self>) {
         if self.is_executing {
             return;
@@ -263,12 +391,13 @@ impl PiDesktopApp {
             },
         );
         self.tokens_used = report.post_tokens;
-        self.status_message = if report.compacted_turns == 0 && report.cleared_tool_results == 0 {
+        let routed = self.preferences.model_routing.compact_model.trim();
+        let mut status = if report.compacted_turns == 0 && report.cleared_tool_results == 0 {
             self.tr(
                 "上下文已足够精简，无需压缩。",
                 "Context is already compact; no changes made.",
             )
-            .into()
+            .to_string()
         } else if self.language == Language::Chinese {
             format!(
                 "已压缩上下文：{} → {} tokens（折叠 {} 轮，清理 {} 条工具输出）",
@@ -286,19 +415,140 @@ impl PiDesktopApp {
                 report.cleared_tool_results
             )
         };
+        if !routed.is_empty() {
+            status.push_str(&format!(" · route: {routed}"));
+        }
+        self.status_message = status;
         self.capture_task_state();
         self.persist_active_session();
         cx.notify();
     }
 
     pub fn trigger_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.input_state.read(cx).value().to_string();
-        if prompt.trim().is_empty() {
+        let mut prompt = self.input_state.read(cx).value().to_string();
+        if prompt.trim().is_empty() && self.active_draft_images().is_empty() {
             return;
         }
         self.input_state
             .update(cx, |input, cx| input.clean(window, cx));
         self.drafts.remove(&self.session.id);
+
+        let trimmed_prompt = prompt.trim();
+        if !trimmed_prompt.is_empty()
+            && self
+                .preferences
+                .prompt_history
+                .last()
+                .is_none_or(|last| last != trimmed_prompt)
+        {
+            self.preferences
+                .prompt_history
+                .push(trimmed_prompt.to_string());
+            if self.preferences.prompt_history.len() > 100 {
+                let excess = self.preferences.prompt_history.len() - 100;
+                self.preferences.prompt_history.drain(..excess);
+            }
+        }
+        self.prompt_history_cursor = None;
+        self.prompt_history_stashed_draft.clear();
+
+        if trimmed_prompt == "/side" || trimmed_prompt.starts_with("/side ") {
+            let question = trimmed_prompt
+                .strip_prefix("/side")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            self.side_chat_open = true;
+            if !question.is_empty() {
+                self.side_chat_input
+                    .update(cx, |i, cx| i.set_value(question, window, cx));
+            }
+            cx.notify();
+            return;
+        }
+        if trimmed_prompt == "/personality" || trimmed_prompt.starts_with("/personality ") {
+            let arg = trimmed_prompt
+                .strip_prefix("/personality")
+                .unwrap_or("")
+                .trim();
+            if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+                let is_zh = self.language == Language::Chinese;
+                let opts = pi_agent_core::AgentPersonality::ALL
+                    .into_iter()
+                    .map(|p| {
+                        let mark = if p == self.preferences.personality { "✓ " } else { "" };
+                        let label = if is_zh { p.label_zh() } else { p.label_en() };
+                        format!("- {mark}`{}` ({label})", p.label_en().to_lowercase())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let cur = if is_zh {
+                    self.preferences.personality.label_zh()
+                } else {
+                    self.preferences.personality.label_en()
+                };
+                self.session.messages.push(Message::assistant(format!(
+                    "**Personality**: {cur}\n\n{opts}\n\nUse `/personality <pragmatic|friendly|concise|detailed|none>`."
+                )));
+                self.persist_active_session();
+            } else if let Some(next) = pi_agent_core::AgentPersonality::from_str_loose(arg) {
+                self.set_personality(next, cx);
+                let label = if self.language == Language::Chinese {
+                    next.label_zh()
+                } else {
+                    next.label_en()
+                };
+                self.status_message = format!("Personality: {label}");
+            } else {
+                self.run_error = Some(format!(
+                    "Unknown personality `{arg}` (choose pragmatic, friendly, concise, detailed, none)"
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        if trimmed_prompt == "/memory" || trimmed_prompt == "/memory distill" {
+            self.distill_active_session_memories(cx);
+            return;
+        }
+        if let Some(rest) = trimmed_prompt.strip_prefix("/mcp:") {
+            let (cmd_part, args_part) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if let Some((srv_id, prompt_name)) = cmd_part.split_once(':') {
+                let server_id = srv_id.trim().to_string();
+                let prompt_name = prompt_name.trim().to_string();
+                let extra_args = args_part.trim().to_string();
+                let mgr = self.mcp_manager.clone();
+                let worker = self.runtime.spawn(async move {
+                    let mut arg_map = std::collections::HashMap::new();
+                    if !extra_args.is_empty() {
+                        arg_map.insert("input".to_string(), extra_args);
+                    }
+                    mgr.get_prompt(&server_id, &prompt_name, arg_map).await
+                });
+                cx.spawn(async move |this, cx| {
+                    let res = worker.await;
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok((_desc, msgs))) => {
+                                let expanded = msgs
+                                    .into_iter()
+                                    .map(|m| format!("[{}] {}", m.role, m.text))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                if !expanded.trim().is_empty() {
+                                    this.submit_prompt(expanded, cx);
+                                }
+                            }
+                            Ok(Err(err)) => this.run_error = Some(err.to_string()),
+                            Err(err) => this.run_error = Some(err.to_string()),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
 
         if let Some(cmd) = crate::workbench::parse_slash_command(&prompt) {
             match cmd {
@@ -369,19 +619,31 @@ impl PiDesktopApp {
                 crate::workbench::SlashCommand::SwitchModel { model } => {
                     match model.as_deref().map(str::trim) {
                         None | Some("") | Some("list") => {
-                            let list = MODELS
-                                .iter()
-                                .map(|(name, id)| format!("- `{id}` ({name})"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
+                            let enabled = self.provider_registry.enabled_models();
+                            let list = if enabled.is_empty() {
+                                MODELS
+                                    .iter()
+                                    .map(|(name, id)| format!("- `{id}` ({name})"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            } else {
+                                enabled
+                                    .iter()
+                                    .map(|m| {
+                                        let src = self.provider_registry.source_label(&m.source);
+                                        format!("- `{}` ({} · {src})", m.model_id, m.display_name)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            };
                             let msg = if self.language == Language::Chinese {
                                 format!(
-                                    "当前模型：`{}`\n\n内置模型：\n{list}",
+                                    "当前模型：`{}`\n\n已开启模型：\n{list}",
                                     self.model_identifier
                                 )
                             } else {
                                 format!(
-                                    "Current model: `{}`\n\nBuilt-in models:\n{list}",
+                                    "Current model: `{}`\n\nEnabled models:\n{list}",
                                     self.model_identifier
                                 )
                             };
@@ -390,29 +652,55 @@ impl PiDesktopApp {
                         }
                         Some(query) => {
                             let q_lower = query.to_ascii_lowercase();
-                            let matched_id = MODELS
-                                .iter()
-                                .find(|(_, id)| id.eq_ignore_ascii_case(query))
+                            let matched_key = self
+                                .provider_registry
+                                .enabled_models()
+                                .into_iter()
+                                .find(|m| {
+                                    m.key == query
+                                        || m.model_id.eq_ignore_ascii_case(query)
+                                        || m.display_name.eq_ignore_ascii_case(query)
+                                })
                                 .or_else(|| {
-                                    MODELS.iter().find(|(name, id)| {
-                                        name.to_ascii_lowercase().contains(&q_lower)
-                                            || id.to_ascii_lowercase().contains(&q_lower)
+                                    self.provider_registry.enabled_models().into_iter().find(|m| {
+                                        m.model_id.to_ascii_lowercase().contains(&q_lower)
+                                            || m.display_name.to_ascii_lowercase().contains(&q_lower)
                                     })
                                 })
-                                .map(|(_, id)| (*id).to_string())
-                                .unwrap_or_else(|| query.to_string());
-                            self.model_identifier = matched_id.clone();
-                            self.preferences.model = matched_id.clone();
-                            self.settings_saved = false;
-                            self.settings_model_input.update(cx, |input, cx| {
-                                input.set_value(matched_id.clone(), window, cx);
-                            });
-                            self.persist_active_session();
-                            self.status_message = if self.language == Language::Chinese {
-                                format!("已切换模型：{matched_id}")
+                                .map(|m| m.key.clone());
+
+                            if let Some(key) = matched_key {
+                                self.select_managed_model(&key, window, cx);
+                                self.status_message = if self.language == Language::Chinese {
+                                    format!("已切换模型：{}", self.model_identifier)
+                                } else {
+                                    format!("Switched model: {}", self.model_identifier)
+                                };
                             } else {
-                                format!("Switched model: {matched_id}")
-                            };
+                                let matched_id = MODELS
+                                    .iter()
+                                    .find(|(_, id)| id.eq_ignore_ascii_case(query))
+                                    .or_else(|| {
+                                        MODELS.iter().find(|(name, id)| {
+                                            name.to_ascii_lowercase().contains(&q_lower)
+                                                || id.to_ascii_lowercase().contains(&q_lower)
+                                        })
+                                    })
+                                    .map(|(_, id)| (*id).to_string())
+                                    .unwrap_or_else(|| query.to_string());
+                                self.model_identifier = matched_id.clone();
+                                self.preferences.model = matched_id.clone();
+                                self.settings_saved = false;
+                                self.settings_model_input.update(cx, |input, cx| {
+                                    input.set_value(matched_id.clone(), window, cx);
+                                });
+                                self.persist_active_session();
+                                self.status_message = if self.language == Language::Chinese {
+                                    format!("已切换模型：{matched_id}")
+                                } else {
+                                    format!("Switched model: {matched_id}")
+                                };
+                            }
                         }
                     }
                     cx.notify();
@@ -420,6 +708,42 @@ impl PiDesktopApp {
                 }
                 crate::workbench::SlashCommand::ToggleReview => {
                     self.toggle_review(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::RunAiReview => {
+                    self.run_structured_ai_review(cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::ImportExternal => {
+                    self.import_claude_code_and_cursor_action(cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::TogglePlanMode { enabled } => {
+                    let next = enabled.unwrap_or_else(|| !self.is_plan_mode_active());
+                    self.set_plan_mode(next, cx);
+                    self.status_message = if next {
+                        self.tr("已进入只读计划模式 (/plan)", "Plan Mode enabled (read-only)")
+                    } else {
+                        self.tr("已退出计划模式", "Plan Mode disabled")
+                    }
+                    .into();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::Worktree { action } => {
+                    match action.as_deref().map(str::to_lowercase).as_deref() {
+                        Some("apply") => self.apply_active_worktree(cx),
+                        Some("clean") | Some("remove") => self.cleanup_active_worktree(cx),
+                        _ => self.new_worktree_conversation(window, cx),
+                    }
+                    return;
+                }
+                crate::workbench::SlashCommand::Bisect { args } => {
+                    let mut parts = args.trim().splitn(2, char::is_whitespace);
+                    let good_ref = parts.next().unwrap_or("");
+                    let test_cmd = parts.next().unwrap_or("");
+                    let prompt = crate::review::build_ai_bisect_prompt(good_ref, test_cmd);
+                    self.submit_prompt(prompt, cx);
                     return;
                 }
                 crate::workbench::SlashCommand::OpenSettings { section } => {
@@ -477,7 +801,11 @@ impl PiDesktopApp {
                         .draft_files
                         .remove(&self.session.id)
                         .unwrap_or_default();
-                    self.submit_prompt_with_context(objective, skills, files, cx);
+                    let images = self
+                        .draft_images
+                        .remove(&self.session.id)
+                        .unwrap_or_default();
+                    self.submit_prompt_with_attachments(objective, skills, files, images, cx);
                     return;
                 }
                 crate::workbench::SlashCommand::ResumeGoal => {
@@ -522,6 +850,127 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
+                crate::workbench::SlashCommand::ShowStatus => {
+                    let sb_cfg = self.effective_sandbox_config();
+                    let sb_summary = pi_agent_core::sandbox_status_summary(
+                        sb_cfg.clone(),
+                        self.language == Language::Chinese,
+                    );
+                    let xray = self.compute_context_xray_breakdown(cx);
+                    let mcp_list = self.mcp_manager.server_summaries();
+                    let mcp_connected = mcp_list.iter().filter(|s| s.3).count();
+                    let branch = if self.review.active_branch.trim().is_empty() {
+                        "HEAD".to_string()
+                    } else {
+                        self.review.active_branch.clone()
+                    };
+                    let domains_str = if sb_cfg.allowed_domains.is_empty() {
+                        "*".to_string()
+                    } else {
+                        sb_cfg.allowed_domains.join(", ")
+                    };
+                    let summary = format!(
+                        "**Session Status**\n\
+                         - Model: `{}` (Auth: `{:?}`)\n\
+                         - Sandbox: `{}` (Mode: `{}`, Net: `{}`, Domains: `{}`)\n\
+                         - Workspace: `{}` (Branch: `{}`)\n\
+                         - MCP Connected: {}/{}\n\
+                         - Context X-Ray: ~{} tok (System {}, History {}, Tools {})",
+                        self.effective_model_id(),
+                        self.preferences.auth_provider,
+                        sb_summary,
+                        sb_cfg.mode.as_str(),
+                        sb_cfg.allow_network,
+                        domains_str,
+                        self.active_workspace_dir().display(),
+                        branch,
+                        mcp_connected,
+                        mcp_list.len(),
+                        xray.total_tokens,
+                        xray.system_tokens,
+                        xray.history_tokens,
+                        xray.tools_tokens,
+                    );
+                    self.session.messages.push(Message::assistant(summary));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::ExportSession { format } => {
+                    let wants_json = format
+                        .as_deref()
+                        .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"));
+                    if wants_json {
+                        self.export_active_session_json(cx);
+                    } else {
+                        self.export_active_session_markdown(cx);
+                    }
+                    self.session
+                        .messages
+                        .push(Message::assistant(self.export_notice.clone()));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::McpStatus => {
+                    let servers = self.mcp_manager.server_summaries();
+                    let deferred = self.mcp_manager.deferred_stats_preview(
+                        self.preferences
+                            .mcp_deferred_loading
+                            .then_some(pi_agent_core::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
+                    );
+                    let mut lines = Vec::new();
+                    if servers.is_empty() {
+                        lines.push("- No MCP servers configured/connected.".to_string());
+                    } else {
+                        for (id, name, tool_cnt, connected) in servers {
+                            lines.push(format!(
+                                "- **{}** (`{}`): {} · {} tool(s)",
+                                name,
+                                id,
+                                if connected { "connected" } else { "disconnected" },
+                                tool_cnt
+                            ));
+                        }
+                    }
+                    if deferred.deferred_tools > 0 {
+                        lines.push(format!(
+                            "\nDeferred discovery active (`mcp_search_tools`): {} tool(s) deferred (~{} tokens saved).",
+                            deferred.deferred_tools, deferred.estimated_tokens_saved
+                        ));
+                    }
+                    self.session.messages.push(Message::assistant(format!(
+                        "**MCP Servers Status**\n{}",
+                        lines.join("\n")
+                    )));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::CleanWorktrees => {
+                    self.prune_stale_worktrees_action(cx);
+                    self.session.messages.push(Message::assistant(
+                        self.tr(
+                            "正在后台清理已合并或超过 7 天未更新的 Git Worktree...",
+                            "Pruning merged and stale (7d+) Git worktrees in the background...",
+                        )
+                        .to_string(),
+                    ));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+            }
+        } else if let Some(rest_cmd) = prompt.trim_start().strip_prefix('/') {
+            let (name_tok, args) = rest_cmd
+                .split_once(char::is_whitespace)
+                .unwrap_or((rest_cmd, ""));
+            if let Some(tmpl) = self
+                .custom_prompts
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name_tok.trim()))
+            {
+                prompt = pi_agent_core::custom_prompts::expand_prompt_template(&tmpl.body, args);
             }
         }
 
@@ -542,7 +991,96 @@ impl PiDesktopApp {
             .draft_files
             .remove(&self.session.id)
             .unwrap_or_default();
-        self.submit_prompt_with_context(prompt, skills, files, cx);
+        let images = self
+            .draft_images
+            .remove(&self.session.id)
+            .unwrap_or_default();
+
+        if prompt.trim_start().starts_with("/mcp:") {
+            let all_prompts = self.mcp_manager.all_prompts();
+            let raw_cmd = prompt
+                .trim_start()
+                .strip_prefix("/mcp:")
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or("");
+            let declared_args = raw_cmd
+                .split_once(':')
+                .and_then(|(srv, pname)| {
+                    all_prompts
+                        .iter()
+                        .find(|(sid, sname, desc)| {
+                            (sid == srv || sname == srv) && desc.name == pname
+                        })
+                        .map(|(_, _, desc)| desc.arguments.clone())
+                })
+                .unwrap_or_default();
+            if let Some(inv) = pi_agent_core::mcp::parse_mcp_slash_invocation(&prompt, &declared_args)
+            {
+                let mgr = self.mcp_manager.clone();
+                let worker = self.runtime.spawn(async move {
+                    let (desc, msgs) = mgr
+                        .get_prompt(&inv.server, &inv.prompt_name, inv.arguments)
+                        .await?;
+                    let mut parts = Vec::new();
+                    if let Some(d) = desc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        parts.push(format!("[MCP Prompt Description: {d}]"));
+                    }
+                    for m in msgs {
+                        if !m.text.trim().is_empty() {
+                            parts.push(m.text);
+                        }
+                    }
+                    if !inv.trailing_text.is_empty() {
+                        parts.push(inv.trailing_text);
+                    }
+                    let expanded = parts.join("\n\n");
+                    Ok::<String, anyhow::Error>(expand_mcp_resource_refs(&mgr, expanded).await)
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = worker.await;
+                    let _ = this.update(cx, |this, cx| match outcome {
+                        Ok(Ok(enriched)) => {
+                            this.submit_prompt_with_attachments(enriched, skills, files, images, cx);
+                        }
+                        Ok(Err(err)) => {
+                            this.run_error = Some(format!(
+                                "{}: {err:#}",
+                                this.tr("MCP Prompt 调用失败", "MCP Prompt failed")
+                            ));
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            this.run_error = Some(format!("MCP Prompt task error: {err}"));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+
+        if prompt.contains("@mcp:") {
+            let mgr = self.mcp_manager.clone();
+            let base_prompt = prompt;
+            let worker = self
+                .runtime
+                .spawn(async move { expand_mcp_resource_refs(&mgr, base_prompt).await });
+            cx.spawn(async move |this, cx| {
+                if let Ok(enriched) = worker.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.submit_prompt_with_attachments(enriched, skills, files, images, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        if self.best_of_n > 1 && self.editing_message_id.is_none() {
+            self.launch_best_of_n_arena(prompt, cx);
+            return;
+        }
+        self.submit_prompt_with_attachments(prompt, skills, files, images, cx);
     }
 
     pub(crate) fn is_session_executing(&self, session_id: &str) -> bool {
@@ -577,7 +1115,7 @@ impl PiDesktopApp {
         }
     }
 
-    fn session_ref(&self, session_id: &str) -> Option<&Session> {
+    pub(crate) fn session_ref(&self, session_id: &str) -> Option<&Session> {
         if self.session.id == session_id {
             Some(&self.session)
         } else {
@@ -585,7 +1123,7 @@ impl PiDesktopApp {
         }
     }
 
-    fn session_mut(&mut self, session_id: &str) -> Option<&mut Session> {
+    pub(crate) fn session_mut(&mut self, session_id: &str) -> Option<&mut Session> {
         if self.session.id == session_id {
             Some(&mut self.session)
         } else {
@@ -594,7 +1132,7 @@ impl PiDesktopApp {
     }
 
     pub fn submit_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        self.submit_prompt_with_context(prompt, Vec::new(), Vec::new(), cx);
+        self.submit_prompt_with_attachments(prompt, Vec::new(), Vec::new(), Vec::new(), cx);
     }
     pub fn submit_prompt_with_skills(
         &mut self,
@@ -602,7 +1140,7 @@ impl PiDesktopApp {
         skills: Vec<String>,
         cx: &mut Context<Self>,
     ) {
-        self.submit_prompt_with_context(prompt, skills, Vec::new(), cx);
+        self.submit_prompt_with_attachments(prompt, skills, Vec::new(), Vec::new(), cx);
     }
     pub fn submit_prompt_with_context(
         &mut self,
@@ -611,8 +1149,156 @@ impl PiDesktopApp {
         files: Vec<String>,
         cx: &mut Context<Self>,
     ) {
+        self.submit_prompt_with_attachments(prompt, skills, files, Vec::new(), cx);
+    }
+
+    pub fn effective_model_id(&self) -> String {
+        self.project_overrides
+            .model
+            .clone()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.model_identifier.clone())
+    }
+
+    pub fn effective_reasoning_effort(&self) -> pi_agent_core::ReasoningEffort {
+        self.project_overrides
+            .reasoning_effort
+            .unwrap_or(self.preferences.reasoning_effort)
+    }
+
+    pub fn effective_policy_profile(&self) -> pi_agent_core::PolicyProfile {
+        self.project_overrides
+            .policy_profile
+            .unwrap_or(self.preferences.policy_profile)
+    }
+
+    pub fn effective_sandbox_config(&self) -> pi_agent_core::SandboxConfig {
+        let img = self.preferences.sandbox_container_image.trim();
+        let writable_roots: Vec<std::path::PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .filter_map(|p| {
+                let t = p.trim();
+                (!t.is_empty()).then(|| std::path::PathBuf::from(t))
+            })
+            .collect();
+        pi_agent_core::SandboxConfig {
+            mode: self
+                .project_overrides
+                .sandbox_mode
+                .unwrap_or(self.preferences.sandbox_mode),
+            allow_network: self.preferences.sandbox_allow_network,
+            backend: self.preferences.sandbox_backend,
+            container_image: (!img.is_empty()).then(|| img.to_string()),
+            writable_roots,
+            allowed_domains: self.preferences.sandbox_allowed_domains.clone(),
+        }
+    }
+
+    pub fn resolve_basic_model_config(
+        &self,
+    ) -> Option<(ModelConfig, Vec<(String, String)>)> {
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let preferred_model = self.effective_model_id();
+        let target = if self.project_overrides.model.is_some() {
+            self.provider_registry
+                .resolve_target(&preferred_model, &creds, env_fallback)
+        } else {
+            self.provider_registry
+                .active_model()
+                .and_then(|active| {
+                    self.provider_registry
+                        .resolve_target(&active.key, &creds, env_fallback)
+                })
+                .or_else(|| {
+                    self.provider_registry
+                        .resolve_target(&preferred_model, &creds, env_fallback)
+                })
+        };
+        if let Some(resolved) = target {
+            let mut headers = Vec::new();
+            if let Some(acct_hdr) = resolved.account_id_header {
+                headers.push(("chatgpt-account-id".to_string(), acct_hdr));
+            }
+            let cfg = ModelConfig {
+                provider: resolved.wire_api.as_provider_tag().into(),
+                model: resolved.model_id,
+                api_base: Some(resolved.base_url),
+                api_key: resolved
+                    .bearer_token
+                    .or_else(|| (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())),
+                temperature: 0.2,
+                max_tokens: Some(8192),
+            };
+            return Some((cfg, headers));
+        }
+        if !self.api_key.trim().is_empty() {
+            return Some((
+                ModelConfig {
+                    provider: "openai-compatible".into(),
+                    model: preferred_model,
+                    api_base: Some(self.api_base.clone()),
+                    api_key: Some(self.api_key.clone()),
+                    temperature: 0.2,
+                    max_tokens: Some(8192),
+                },
+                Vec::new(),
+            ));
+        }
+        None
+    }
+
+    pub fn steer_active_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let instruction = self.input_state.read(cx).value().trim().to_string();
+        if instruction.is_empty() {
+            return;
+        }
+        let Some(run) = self.active_runs.get(&self.session.id) else {
+            return;
+        };
+        if let Ok(mut q) = run.steer_queue.lock() {
+            q.push_back(instruction);
+        }
+        self.input_state
+            .update(cx, |input, cx| input.clean(window, cx));
+        self.drafts.remove(&self.session.id);
+        self.status_message = self
+            .tr(
+                "已发送纠偏指令，将在当前步骤完成后注入",
+                "Steer queued for the next agent step",
+            )
+            .into();
+        cx.notify();
+    }
+
+    pub fn submit_prompt_with_attachments(
+        &mut self,
+        prompt: String,
+        skills: Vec<String>,
+        files: Vec<String>,
+        images: Vec<pi_agent_core::ImageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(editing_id) = self.editing_message_id.take() {
+            if !self.is_session_executing(&self.session.id) {
+                if let Some(pos) = self
+                    .session
+                    .messages
+                    .iter()
+                    .position(|m| m.id == editing_id)
+                {
+                    if self.editing_rewind_files {
+                        self.rewind_turn_files(&editing_id, cx);
+                        self.editing_rewind_files = false;
+                    }
+                    self.session.fork_branch_at(pos, Vec::new());
+                }
+            }
+        }
         let session_id = self.session.id.clone();
-        self.submit_prompt_for_session(session_id, prompt, skills, files, cx);
+        self.submit_prompt_for_session(session_id, prompt, skills, files, images, cx);
     }
 
     pub(crate) fn submit_prompt_for_session(
@@ -621,15 +1307,45 @@ impl PiDesktopApp {
         prompt: String,
         skills: Vec<String>,
         files: Vec<String>,
+        images: Vec<pi_agent_core::ImageAttachment>,
         cx: &mut Context<Self>,
     ) {
-        if self.is_session_executing(&session_id) || prompt.trim().is_empty() {
+        if self.is_session_executing(&session_id)
+            || (prompt.trim().is_empty() && images.is_empty())
+        {
             return;
         }
+        self.ensure_session_loaded(&session_id);
         let Some(existing_session) = self.session_ref(&session_id).cloned() else {
             return;
         };
         let is_active = self.session.id == session_id;
+        let today = desktop_state::today_utc_date();
+        let today_usd: f64 = self
+            .usage_ledger
+            .iter()
+            .filter(|e| e.date == today)
+            .map(|e| e.cost_usd)
+            .sum();
+        let session_stats = pi_agent_core::compact::estimate_context_usage(
+            &existing_session.messages,
+            &self.effective_model_id(),
+        );
+        let is_auto = self.automation_run_starts.contains_key(&session_id);
+        if let Some(reason) = desktop_state::check_budget_status_localized(
+            &self.preferences.budget,
+            today_usd,
+            session_stats.estimated_cost_usd,
+            is_auto,
+            self.language == Language::Chinese,
+        ) {
+            self.budget_notice = reason.clone();
+            if is_active {
+                self.run_error = Some(reason);
+            }
+            cx.notify();
+            return;
+        }
         if is_active {
             self.run_error = None;
             self.run_stopped = false;
@@ -657,6 +1373,9 @@ impl PiDesktopApp {
                 status_message: working_label,
                 workflow_controls: Default::default(),
                 pending_approval: None,
+                pending_question: None,
+                steer_queue: Arc::default(),
+                automation_source: None,
             },
         );
         self.unread_completed_sessions.remove(&session_id);
@@ -665,8 +1384,14 @@ impl PiDesktopApp {
             .messages
             .iter()
             .any(|m| m.role == pi_agent_core::Role::User);
-        let new_title: Option<String> =
-            needs_title.then(|| prompt.trim().chars().take(48).collect());
+        let new_title: Option<String> = needs_title.then(|| {
+            let trimmed = prompt.trim();
+            if trimmed.is_empty() && !images.is_empty() {
+                self.tr("图片分析", "Image analysis").to_string()
+            } else {
+                trimmed.chars().take(48).collect()
+            }
+        });
         if let Some(title) = &new_title {
             if let Some(entry) = self
                 .conversations
@@ -676,13 +1401,31 @@ impl PiDesktopApp {
                 entry.title = title.clone();
             }
         }
+        let prompt = self.expand_virtual_mentions_in_prompt(&session_id, prompt.trim());
+        let prompt = if is_active && self.ide_context_attached {
+            if let Some(ref ide_ctx) = self.ide_context {
+                let ws_dir = self.session_workspace_dir(&session_id);
+                if let Some(block) = pi_agent_core::format_ide_context_prompt(ide_ctx, &ws_dir) {
+                    format!("{block}\n\n{prompt}")
+                } else {
+                    prompt
+                }
+            } else {
+                prompt
+            }
+        } else {
+            prompt
+        };
         if let Some(target) = self.session_mut(&session_id) {
             if let Some(title) = new_title {
                 target.title = title;
             }
-            target
-                .messages
-                .push(Message::user_with_context(prompt.trim(), skills, files));
+            target.messages.push(Message::user_with_attachments(
+                prompt.trim(),
+                skills,
+                files,
+                images,
+            ));
             target.updated_at = desktop_state::now() as i64 * 1000;
         }
         if is_active {
@@ -691,18 +1434,20 @@ impl PiDesktopApp {
         }
         self.sync_active_run_view();
         self.persist_active_session();
+        cx.emit(projects::ProjectEvent::RefreshTree);
         if !self.storage_error.is_empty() {
             self.fail_unsaved_run_for_session(&session_id, cx);
             return;
         }
         if is_active {
             self.scroll_pinned = true;
-            self.scroll.scroll_to_bottom();
+            self.transcript_list.set_follow_mode(gpui::FollowMode::Tail);
+            self.transcript_list.scroll_to_end();
         }
         cx.notify();
         if let Some(command) = local_command(&prompt) {
             self.start_local_command_for_session(session_id, generation, command, cx);
-        } else if !self.api_key.trim().is_empty() {
+        } else if self.has_active_model_credential() || !self.api_key.trim().is_empty() {
             self.start_agent_turn_for_session(session_id, generation, cx);
         } else {
             self.active_runs.remove(&session_id);
@@ -743,7 +1488,12 @@ impl PiDesktopApp {
         command: String,
         cx: &mut Context<Self>,
     ) {
-        let agent = self.agent.clone();
+        let run_workspace = self.session_workspace_dir(&session_id);
+        let agent = PiAgent::with_profile(
+            run_workspace,
+            self.agent.model_config.clone(),
+            self.preferences.policy_profile,
+        );
         let id = desktop_state::new_id();
         let mut call = Message::assistant("");
         call.tool_calls = Some(vec![pi_agent_core::ToolCall {
@@ -826,6 +1576,61 @@ impl PiDesktopApp {
         })
         .detach();
     }
+
+    pub(crate) fn restart_active_turn_for_regenerate(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_runs.contains_key(&session_id) {
+            return;
+        }
+        let is_active = self.session.id == session_id;
+        if is_active {
+            self.run_error = None;
+            self.run_stopped = false;
+        }
+        self.task_states
+            .entry(session_id.clone())
+            .or_default()
+            .begin();
+        self.run_generation += 1;
+        let generation = self.run_generation;
+        let working_label: String = self.tr("正在重新生成", "Regenerating").into();
+        self.active_runs.insert(
+            session_id.clone(),
+            ActiveRun {
+                generation,
+                abort_handle: None,
+                stopped: false,
+                status_message: working_label,
+                workflow_controls: Default::default(),
+                pending_approval: None,
+                pending_question: None,
+                steer_queue: Arc::default(),
+                automation_source: None,
+            },
+        );
+        self.sync_active_run_view();
+        self.persist_active_session();
+        if self.has_active_model_credential() || !self.api_key.trim().is_empty() {
+            self.start_agent_turn_for_session(session_id, generation, cx);
+        } else {
+            self.active_runs.remove(&session_id);
+            if is_active {
+                self.run_error = Some(
+                    self.tr(
+                        "请在设置中配置 API Key 后重试。",
+                        "Configure an API key in Settings, then retry.",
+                    )
+                    .into(),
+                );
+            }
+            self.sync_active_run_view();
+        }
+        cx.notify();
+    }
+
     fn start_agent_turn_for_session(
         &mut self,
         session_id: String,
@@ -839,20 +1644,275 @@ impl PiDesktopApp {
         let (tx, mut rx) = tokio::sync::mpsc::channel(100);
         let (checkpoint_tx, mut checkpoints) = tokio::sync::mpsc::channel(1);
         let (approval_tx, mut approvals) = tokio::sync::mpsc::channel(1);
-        let model = ModelConfig {
-            provider: "openai-compatible".into(),
-            model: self.model_identifier.clone(),
-            api_base: Some(self.api_base.clone()),
-            api_key: Some(self.api_key.clone()),
-            temperature: 0.2,
-            max_tokens: Some(8192),
+        let (question_tx, mut questions) =
+            tokio::sync::mpsc::unbounded_channel::<pi_agent_core::UserQuestionRequest>();
+
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let preferred_model = self.effective_model_id();
+        let target = if self.project_overrides.model.is_some() {
+            self.provider_registry
+                .resolve_target(&preferred_model, &creds, env_fallback)
+        } else {
+            self.provider_registry
+                .active_model()
+                .and_then(|active| {
+                    self.provider_registry
+                        .resolve_target(&active.key, &creds, env_fallback)
+                })
+                .or_else(|| {
+                    self.provider_registry
+                        .resolve_target(&preferred_model, &creds, env_fallback)
+                })
         };
-        let profile = self.preferences.policy_profile;
-        let mut agent = PiAgent::with_profile(self.workspace_dir.clone(), model, profile);
+
+        let (model, extra_headers, active_account_id, fallback_accounts) = match target {
+            Some(resolved) => {
+                let mut headers = Vec::new();
+                if let Some(acct_hdr) = resolved.account_id_header {
+                    headers.push(("chatgpt-account-id".to_string(), acct_hdr));
+                }
+                let cfg = ModelConfig {
+                    provider: resolved.wire_api.as_provider_tag().into(),
+                    model: resolved.model_id,
+                    api_base: Some(resolved.base_url),
+                    api_key: resolved.bearer_token.or_else(|| {
+                        (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())
+                    }),
+                    temperature: 0.2,
+                    max_tokens: Some(8192),
+                };
+                (
+                    cfg,
+                    headers,
+                    resolved.active_account_id,
+                    resolved.fallback_accounts,
+                )
+            }
+            None => (
+                ModelConfig {
+                    provider: "openai-compatible".into(),
+                    model: preferred_model,
+                    api_base: Some(self.api_base.clone()),
+                    api_key: Some(self.api_key.clone()),
+                    temperature: 0.2,
+                    max_tokens: Some(8192),
+                },
+                Vec::new(),
+                None,
+                Vec::new(),
+            ),
+        };
+
+        let profile = self.effective_policy_profile();
+        let run_workspace = self.session_workspace_dir(&session_id);
+        let reasoning_effort = self.effective_reasoning_effort();
+        let web_search_enabled = self.preferences.web_search_enabled;
+        let sandbox_cfg = self.effective_sandbox_config();
+        let sandbox_mode = sandbox_cfg.mode;
+        let image_api_base = model.api_base.clone().unwrap_or_default();
+        let image_api_key = model.api_key.clone().unwrap_or_default();
+        let mut agent = PiAgent::with_profile(run_workspace.clone(), model.clone(), profile);
+        agent.personality = self.preferences.personality;
+        let mut custom_note = self.preferences.custom_personality_note.trim().to_string();
+        if !self.preferences.model_routing.subagent_model.trim().is_empty() {
+            if !custom_note.is_empty() {
+                custom_note.push('\n');
+            }
+            custom_note.push_str(&format!(
+                "Preferred subagent model tier: {}.",
+                self.preferences.model_routing.subagent_model.trim()
+            ));
+        }
+        agent.custom_personality_note = (!custom_note.is_empty()).then_some(custom_note);
+        let mut active_ctx_paths: Vec<PathBuf> = self
+            .active_draft_files()
+            .iter()
+            .map(|f| run_workspace.join(f))
+            .collect();
+        if let Some(ide_file) = self
+            .ide_context
+            .as_ref()
+            .and_then(|ctx| ctx.active_file.as_deref())
+        {
+            active_ctx_paths.push(PathBuf::from(ide_file));
+        }
+        agent.active_context_paths = active_ctx_paths;
+        agent.disabled_instruction_labels = self.disabled_instruction_labels.clone();
+        agent.include_skills_in_prompt = self.context_include_skills;
+        if self.preferences.use_local_memories && self.context_include_memories {
+            let ws_key = run_workspace.display().to_string();
+            let app_mem =
+                pi_agent_core::format_memories_appendix(&self.local_memories, &ws_key, 4000);
+            if !app_mem.is_empty() {
+                agent.local_memory_appendix = Some(app_mem);
+            }
+        }
+        agent.set_process_manager(self.agent_process_manager.clone());
+        agent.set_sandbox_config(sandbox_cfg);
+        let cdp_override = self.preferences.browser_cdp_url.trim().to_string();
+        if !cdp_override.is_empty() {
+            agent.tools.register(Arc::new(
+                pi_agent_core::tools::browser::BrowserTool::with_default_cdp_url(
+                    run_workspace.clone(),
+                    Some(cdp_override),
+                ),
+            ));
+        }
+        if !image_api_key.trim().is_empty()
+            && sandbox_mode != pi_agent_core::SandboxMode::ReadOnly
+        {
+            agent.tools.register(Arc::new(pi_agent_core::GenerateImageTool::new(
+                run_workspace,
+                image_api_base,
+                image_api_key,
+                self.preferences.proxy.clone(),
+            )));
+        }
+        let cache_retention = (!self.preferences.prompt_cache_retention.trim().is_empty())
+            .then(|| self.preferences.prompt_cache_retention.clone());
+        agent.tools.register(Arc::new(pi_agent_core::WebSearchTool::with_config(
+            self.preferences.web_search_config.clone(),
+        )));
+        agent.auto_compact_threshold_pct = self.preferences.auto_compact_enabled.then_some(80);
+        agent.client = pi_agent_core::LlmClient::new()
+            .with_extra_headers(extra_headers)
+            .with_reasoning_effort(reasoning_effort)
+            .with_web_search(web_search_enabled)
+            .with_prompt_cache_retention(cache_retention.clone())
+            .with_prompt_cache_key(Some(session_id.clone()));
+        agent.plan_mode = self.plan_mode_sessions.contains(&session_id);
         agent.tool_checkpoints = Some(checkpoint_tx);
         agent.tool_approvals = Some(approval_tx);
+        agent.set_question_handler(question_tx);
+        let mut combined_rules = self.project_approval_rules.clone();
+        combined_rules.extend(self.approval_rules.iter().cloned());
+        if self.preferences.codex_rules_enabled && self.preferences.codex_auto_sync_enabled {
+            let _ = pi_agent_core::merge_codex_approval_rules(
+                &mut combined_rules,
+                self.codex_approval_rules.clone(),
+            );
+        }
+        agent.set_approval_rules(combined_rules);
+        let mut combined_hooks = self.lifecycle_hooks.clone();
+        if let Some(ref snap) = self.codex_plugins {
+            for hook in snap.active_hooks(&self.preferences.codex_plugin_overrides) {
+                if !combined_hooks.iter().any(|h| h.id == hook.id) {
+                    combined_hooks.push(hook);
+                }
+            }
+        }
+        agent.set_hooks(combined_hooks);
+        agent.set_skills(self.skill_registry.clone());
+        agent.set_extra_agent_dirs(self.active_plugin_agent_dirs());
+        agent.mcp_manager = Some(self.mcp_manager.clone());
+        if (self.codex_shell_env_from_managed || self.preferences.codex_auto_sync_enabled)
+            && !self.codex_shell_env_policy.is_default()
+        {
+            agent.set_shell_env_policy(self.codex_shell_env_policy.clone());
+        }
+        if self.preferences.codex_memories_enabled {
+            if let Some(ref mem) = self.codex_memory_overview {
+                agent.set_codex_memories(
+                    mem.codex_home.clone(),
+                    (!mem.summary_excerpt.is_empty()).then(|| mem.summary_excerpt.clone()),
+                );
+            }
+        }
+        agent.disabled_skills = self.disabled_skills.clone();
+        agent.additional_workspaces = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         agent.desktop_control_enabled = self.preferences.desktop_control_enabled;
-        self.mcp_manager.register_tools_into(&mut agent.tools);
+        let deferred_threshold = self
+            .preferences
+            .mcp_deferred_loading
+            .then_some(pi_agent_core::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD);
+        let mcp_stats = self
+            .mcp_manager
+            .register_tools_into_with_deferred(&mut agent.tools, deferred_threshold);
+        agent.deferred_mcp_active_tools = mcp_stats.deferred_active_set;
+        let mut used_daemon_remote = false;
+        if self.remote_sandbox_plugin_enabled() {
+            let (remote_id, remote_ep) = if self.session.id == session_id {
+                (
+                    self.session.remote_sandbox_id.clone(),
+                    self.session.remote_sandbox_endpoint.clone(),
+                )
+            } else if let Some(hist) = self.session_history.get(&session_id) {
+                (
+                    hist.remote_sandbox_id.clone(),
+                    hist.remote_sandbox_endpoint.clone(),
+                )
+            } else {
+                (None, None)
+            };
+            if let Some(sandbox_id) = remote_id.filter(|s| !s.trim().is_empty()) {
+                let endpoint = remote_ep
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| self.preferences.remote_sandbox.endpoint_url.clone());
+                let token = CredentialStore::new(CredentialStore::default_path())
+                    .get_named_secret("remote_sandbox_token")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if let Ok(client) =
+                    pi_agent_core::RemoteSandboxClient::new(&endpoint, &token, &self.preferences.proxy)
+                {
+                    pi_agent_core::remote_sandbox::register_remote_sandbox_tools(
+                        &mut agent.tools,
+                        Arc::new(client),
+                        sandbox_id,
+                    );
+                    used_daemon_remote = true;
+                }
+            }
+        }
+        if !used_daemon_remote
+            && self.preferences.direct_remote.enabled
+            && !self.preferences.direct_remote.target.trim().is_empty()
+        {
+            pi_agent_core::ssh_bridge::register_direct_remote_tools(
+                &mut agent.tools,
+                self.preferences.direct_remote.clone(),
+            );
+        }
+        let fallback_targets: Vec<(ModelConfig, Vec<(String, String)>)> = self
+            .preferences
+            .model_routing
+            .fallback_models
+            .iter()
+            .filter(|slug| !slug.trim().is_empty() && slug.trim() != model.model.as_str())
+            .filter_map(|slug| {
+                self.provider_registry
+                    .resolve_target(slug.trim(), &creds, env_fallback)
+                    .map(|resolved| {
+                        let mut headers = Vec::new();
+                        if let Some(acct_hdr) = resolved.account_id_header {
+                            headers.push(("chatgpt-account-id".to_string(), acct_hdr));
+                        }
+                        let cfg = ModelConfig {
+                            provider: resolved.wire_api.as_provider_tag().into(),
+                            model: resolved.model_id,
+                            api_base: Some(resolved.base_url),
+                            api_key: resolved.bearer_token.or_else(|| {
+                                (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())
+                            }),
+                            temperature: 0.2,
+                            max_tokens: Some(8192),
+                        };
+                        (cfg, headers)
+                    })
+            })
+            .collect();
+
+        agent.dlp_config.enabled = self.preferences.dlp_guard_enabled;
+        agent.enforce_dangerous_command_guard = self.preferences.enforce_dangerous_command_guard;
+        agent.audit_log_path = Some(pi_agent_core::default_audit_log_path());
+        agent.audit_session_id = session_id.clone();
         agent.preapproved_keys = self
             .session_always_approved_tools
             .get(&session_id)
@@ -861,11 +1921,112 @@ impl PiDesktopApp {
         if let Some(run) = self.active_runs.get_mut(&session_id) {
             if run.generation == generation {
                 run.workflow_controls = agent.workflow_controls.clone();
+                agent.steer_queue = run.steer_queue.clone();
             }
         }
         self.sync_active_run_view();
+        let cache_session_id = session_id.clone();
         let worker = self.runtime.spawn(async move {
-            let outcome = agent.run_turn(&mut messages, tx).await;
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            if let Some(ref acct_id) = active_account_id {
+                if let Ok(Some(cred)) = creds.get_account_token(acct_id) {
+                    if cred.is_expired(now_secs) {
+                        if let Some(ref refresh_tok) = cred.refresh_token {
+                            if let Ok(cfg) =
+                                pi_agent_core::auth::OAuthProviderConfig::from_environment(
+                                    cred.provider,
+                                )
+                            {
+                                if let Ok(new_tok) = pi_agent_core::auth::refresh_access_token(
+                                    &reqwest::Client::new(),
+                                    &cfg,
+                                    refresh_tok,
+                                )
+                                .await
+                                {
+                                    let updated =
+                                        pi_agent_core::auth::AccountCredential::from_oauth_token(
+                                            acct_id.clone(),
+                                            new_tok,
+                                        );
+                                    agent.model_config.api_key = Some(updated.access_token.clone());
+                                    let _ = creds.save_account_token(updated);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let initial_len = messages.len();
+            let mut outcome = agent.run_turn(&mut messages, tx.clone()).await;
+            if let Err(ref err) = outcome {
+                let err_str = err.to_string();
+                let is_retryable_auth_or_limit = (err_str.contains("401")
+                    || err_str.contains("403")
+                    || err_str.contains("429"))
+                    && messages.len() == initial_len;
+                if is_retryable_auth_or_limit && !fallback_accounts.is_empty() {
+                    for candidate in fallback_accounts {
+                        let mut retry_headers = Vec::new();
+                        if let Some(hdr) = candidate.account_id_header {
+                            retry_headers.push(("chatgpt-account-id".to_string(), hdr));
+                        }
+                        agent.model_config.api_key = Some(candidate.bearer_token);
+                        agent.client = pi_agent_core::LlmClient::new()
+                            .with_extra_headers(retry_headers)
+                            .with_reasoning_effort(reasoning_effort)
+                            .with_web_search(web_search_enabled)
+                            .with_prompt_cache_retention(cache_retention.clone())
+                            .with_prompt_cache_key(Some(cache_session_id.clone()));
+                        let retry_outcome = agent.run_turn(&mut messages, tx.clone()).await;
+                        if retry_outcome.is_ok() {
+                            outcome = retry_outcome;
+                            break;
+                        }
+                        outcome = retry_outcome;
+                    }
+                }
+            }
+            if let Err(ref err) = outcome {
+                let err_str = err.to_string().to_ascii_lowercase();
+                let is_failover_err = (err_str.contains("429")
+                    || err_str.contains("500")
+                    || err_str.contains("502")
+                    || err_str.contains("503")
+                    || err_str.contains("504")
+                    || err_str.contains("529")
+                    || err_str.contains("overloaded")
+                    || err_str.contains("timed out")
+                    || err_str.contains("rate"))
+                    && messages.len() == initial_len;
+                if is_failover_err && !fallback_targets.is_empty() {
+                    for (idx, (fb_model, fb_headers)) in fallback_targets.into_iter().enumerate() {
+                        let _ = tx.try_send(AgentEvent::ProviderRetry {
+                            attempt: idx + 1,
+                            max_retries: 1,
+                            delay_ms: 0,
+                            reason: format!("Failover -> {}", fb_model.model),
+                        });
+                        agent.model_config = fb_model;
+                        agent.client = pi_agent_core::LlmClient::new()
+                            .with_extra_headers(fb_headers)
+                            .with_reasoning_effort(reasoning_effort)
+                            .with_web_search(web_search_enabled)
+                            .with_prompt_cache_retention(cache_retention.clone())
+                            .with_prompt_cache_key(Some(cache_session_id.clone()));
+                        let fb_outcome = agent.run_turn(&mut messages, tx.clone()).await;
+                        if fb_outcome.is_ok() {
+                            outcome = fb_outcome;
+                            break;
+                        }
+                        outcome = fb_outcome;
+                    }
+                }
+            }
             (outcome, messages)
         });
         if let Some(run) = self.active_runs.get_mut(&session_id) {
@@ -877,9 +2038,17 @@ impl PiDesktopApp {
             loop {
                 tokio::select! {
                     Some(event) = rx.recv() => {
+                        let mut batch = Vec::with_capacity(16);
+                        batch.push(event);
+                        while batch.len() < 64 {
+                            match rx.try_recv() {
+                                Ok(ev) => batch.push(ev),
+                                Err(_) => break,
+                            }
+                        }
                         if this.update(cx, |this, cx| {
                             if this.active_runs.get(&session_id).is_some_and(|r| r.generation == generation) {
-                                this.apply_agent_event_for_session(&session_id, event, cx);
+                                this.apply_agent_event_batch_for_session(&session_id, batch, cx);
                             }
                         }).is_err() {
                             worker.abort();
@@ -902,14 +2071,12 @@ impl PiDesktopApp {
                             else {
                                 anyhow::bail!("Run is no longer active");
                             };
-                            for event in pending_events {
-                                this.apply_agent_event_for_session(&session_id, event, cx);
-                            }
+                            this.apply_agent_event_batch_for_session(&session_id, pending_events, cx);
                             if stopped {
                                 anyhow::bail!("Run was stopped");
                             }
                             this.capture_tool_baseline_for_session(&session_id, &checkpoint.call);
-                            this.persist_active_session();
+                            this.persist_active_session_sync();
                             if !this.storage_error.is_empty() {
                                 anyhow::bail!("{}", this.storage_error);
                             }
@@ -937,9 +2104,7 @@ impl PiDesktopApp {
                             if !is_current {
                                 return false;
                             }
-                            for event in pending_events {
-                                this.apply_agent_event_for_session(&session_id, event, cx);
-                            }
+                            this.apply_agent_event_batch_for_session(&session_id, pending_events, cx);
                             if let Some(run) = this.active_runs.get_mut(&session_id) {
                                 if run.generation == generation && !run.stopped {
                                     run.status_message = waiting_label;
@@ -949,6 +2114,38 @@ impl PiDesktopApp {
                                         approval_key: approval_key.clone(),
                                         responder: decision_opt.take(),
                                     });
+                                    if this.preferences.desktop_notifications_enabled {
+                                        let title = this.tr("需要工具审批", "Approval required");
+                                        let body = format!("{}: {}", call.name, reason);
+                                        crate::notifications::send_desktop_notification(title, &body);
+                                    }
+                                    if this.preferences.sound_chime_enabled {
+                                        crate::notifications::play_notification_chime(
+                                            crate::notifications::NotificationSoundKind::NeedsApproval,
+                                        );
+                                    }
+                                    crate::notifications::write_tray_status_snapshot(
+                                        this.active_runs.len(),
+                                        this.active_runs
+                                            .values()
+                                            .filter(|r| r.pending_approval.is_some())
+                                            .count(),
+                                        this.automation_inbox
+                                            .iter()
+                                            .filter(|i| i.unread && i.status == "failed")
+                                            .count(),
+                                        this.update_info
+                                            .as_ref()
+                                            .filter(|u| u.has_update)
+                                            .map(|u| u.latest_version.as_str()),
+                                    );
+                                    this.native_tray.update_status(
+                                        this.active_runs.len(),
+                                        this.active_runs
+                                            .values()
+                                            .filter(|r| r.pending_approval.is_some())
+                                            .count(),
+                                    );
                                     this.sync_active_run_view();
                                     cx.notify();
                                     return true;
@@ -960,6 +2157,53 @@ impl PiDesktopApp {
                             if let Some(decision_tx) = decision_opt.take() {
                                 let _ = decision_tx.send(pi_agent_core::ToolApprovalDecision::Deny {
                                     reason: Some("Run is no longer active".into()),
+                                });
+                            }
+                        }
+                    }
+                    Some(q_req) = questions.recv() => {
+                        let waiting_q_label: String = this.update(cx, |this, _| {
+                            this.tr("等待选择回答", "Awaiting answer").to_string()
+                        }).unwrap_or_else(|_| "Awaiting answer".to_string());
+                        let mut answer_opt = Some(q_req.answer_tx);
+                        let req_id = q_req.id;
+                        let q_items = q_req.questions;
+                        let accepted = this.update(cx, |this, cx| {
+                            let is_current = this
+                                .active_runs
+                                .get(&session_id)
+                                .is_some_and(|r| r.generation == generation && !r.stopped);
+                            if !is_current {
+                                return false;
+                            }
+                            if let Some(run) = this.active_runs.get_mut(&session_id) {
+                                run.status_message = waiting_q_label;
+                                let selections = vec![HashSet::new(); q_items.len()];
+                                run.pending_question = Some(PendingUserQuestion {
+                                    id: req_id,
+                                    questions: q_items.clone(),
+                                    selections,
+                                    responder: answer_opt.take(),
+                                });
+                                if this.preferences.desktop_notifications_enabled {
+                                    let title = this.tr("需要确认选择", "Clarification needed");
+                                    let body = q_items
+                                        .first()
+                                        .map(|q| q.question.as_str())
+                                        .unwrap_or("");
+                                    crate::notifications::send_desktop_notification(title, body);
+                                }
+                                this.sync_active_run_view();
+                                cx.notify();
+                                return true;
+                            }
+                            false
+                        }).unwrap_or(false);
+                        if !accepted {
+                            if let Some(ans_tx) = answer_opt.take() {
+                                let _ = ans_tx.send(pi_agent_core::UserQuestionResponse {
+                                    answers: Vec::new(),
+                                    cancelled: true,
                                 });
                             }
                         }
@@ -1017,7 +2261,37 @@ impl PiDesktopApp {
         })
         .detach();
     }
-    fn apply_agent_event_for_session(
+    fn apply_agent_event_batch_for_session(
+        &mut self,
+        session_id: &str,
+        events: Vec<AgentEvent>,
+        cx: &mut Context<Self>,
+    ) {
+        if events.is_empty() {
+            return;
+        }
+        let pure_stream_delta = self.session.id == session_id
+            && self.split_session_id.as_deref() != Some(session_id)
+            && self.session.messages.len() >= 2
+            && events
+                .iter()
+                .all(|e| matches!(e, AgentEvent::TextDelta(_) | AgentEvent::Thought(_)));
+        for event in events {
+            self.apply_agent_event_for_session_inner(session_id, event, cx);
+        }
+        if self.session.id == session_id && self.scroll_pinned {
+            self.transcript_list.set_follow_mode(gpui::FollowMode::Tail);
+            self.transcript_list.scroll_to_end();
+        }
+        self.schedule_save(cx);
+        if pure_stream_delta {
+            self.notify_transcript(cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn apply_agent_event_for_session_inner(
         &mut self,
         session_id: &str,
         event: AgentEvent,
@@ -1137,11 +2411,97 @@ impl PiDesktopApp {
                     }
                 } else {
                     self.record_tool_diff_for_session(session_id, &id, &name);
+                    #[cfg(feature = "nsh-ui")]
+                    if name == "render_nsh_ui" {
+                        if let Some(ui) = pi_agent_core::tools::nsh_ui::parse_nsh_ui_tool_output(&output)
+                        {
+                            self.nsh_surfaces
+                                .borrow_mut()
+                                .remember_sidebar_bundle(&ui.id, &ui.compiled_js);
+                            if ui.placement == "sidebar" && self.session.id == session_id {
+                                self.artifact_pane = Some(crate::ArtifactPaneState {
+                                    id: ui.id,
+                                    title: ui.title,
+                                    kind: "nsh_ui".to_string(),
+                                    content: ui.tsx,
+                                });
+                                self.artifact_visible = true;
+                                self.artifact_view_mode = crate::ArtifactViewMode::Preview;
+                            }
+                        }
+                    }
                 }
                 if let Some(target) = self.session_mut(session_id) {
                     target.messages.push(Message::tool_result_with_images(
                         id, name, output, images, is_error,
                     ));
+                }
+            }
+            AgentEvent::SteerInjected { content } => {
+                if let Some(target) = self.session_mut(session_id) {
+                    target.messages.push(Message::user(format!("[Steer]: {content}")));
+                }
+            }
+            AgentEvent::AutoCompacted {
+                pre_tokens,
+                post_tokens,
+            } => {
+                if self.session.id == session_id {
+                    self.tokens_used = post_tokens;
+                    self.status_message = if self.language == Language::Chinese {
+                        format!("上下文已自动压缩：{pre_tokens} -> {post_tokens} tokens")
+                    } else {
+                        format!("Auto-compacted context: {pre_tokens} -> {post_tokens} tokens")
+                    };
+                }
+            }
+            AgentEvent::HookExecuted { event, name, ok, output } => {
+                if self.session.id == session_id {
+                    let preview: String = output.chars().take(60).collect();
+                    self.status_message = if ok {
+                        format!("Hook [{event}] {name}: ok {preview}")
+                    } else {
+                        format!("Hook [{event}] {name}: failed {preview}")
+                    };
+                }
+            }
+            AgentEvent::ProviderTelemetry(info) => {
+                if info.has_any() {
+                    let entry = self.last_provider_telemetry.get_or_insert_with(Default::default);
+                    if info.requests_limit.is_some() { entry.requests_limit = info.requests_limit; }
+                    if info.requests_remaining.is_some() { entry.requests_remaining = info.requests_remaining; }
+                    if info.requests_reset.is_some() { entry.requests_reset = info.requests_reset; }
+                    if info.tokens_limit.is_some() { entry.tokens_limit = info.tokens_limit; }
+                    if info.tokens_remaining.is_some() { entry.tokens_remaining = info.tokens_remaining; }
+                    if info.tokens_reset.is_some() { entry.tokens_reset = info.tokens_reset; }
+                    if info.input_tokens.is_some() { entry.input_tokens = info.input_tokens; }
+                    if info.cached_input_tokens.is_some() { entry.cached_input_tokens = info.cached_input_tokens; }
+                    if info.output_tokens.is_some() { entry.output_tokens = info.output_tokens; }
+                }
+            }
+            AgentEvent::ProviderRetry {
+                attempt,
+                max_retries,
+                delay_ms,
+                reason,
+            } => {
+                if self.session.id == session_id {
+                    self.status_message = if self.language == Language::Chinese {
+                        format!("连接重试 ({attempt}/{max_retries}, {delay_ms}ms): {reason}")
+                    } else {
+                        format!("Retrying LLM ({attempt}/{max_retries}, {delay_ms}ms): {reason}")
+                    };
+                }
+            }
+            AgentEvent::DlpRedacted { count, categories } => {
+                self.dlp_redacted_count = self.dlp_redacted_count.saturating_add(count);
+                if self.session.id == session_id {
+                    let cats = categories.join(", ");
+                    self.status_message = if self.language == Language::Chinese {
+                        format!("🛡 DLP 已自动脱敏 {count} 处敏感信息 ({cats})")
+                    } else {
+                        format!("🛡 DLP redacted {count} secret(s): {cats}")
+                    };
                 }
             }
             AgentEvent::Completed { total_tokens } => {
@@ -1153,6 +2513,21 @@ impl PiDesktopApp {
                     if self.session.id == session_id {
                         self.tokens_used = tokens as usize;
                     }
+                    let model_id = self.effective_model_id();
+                    let pricing = pi_agent_core::compact::model_pricing(&model_id);
+                    let in_tok = (tokens * 7) / 10;
+                    let out_tok = tokens.saturating_sub(in_tok);
+                    let cost = (in_tok as f64 / 1_000_000.0) * pricing.input_per_1m
+                        + (out_tok as f64 / 1_000_000.0) * pricing.output_per_1m;
+                    let proj = self.workspace_name();
+                    desktop_state::record_usage_entry(
+                        &mut self.usage_ledger,
+                        &proj,
+                        &model_id,
+                        in_tok,
+                        out_tok,
+                        cost,
+                    );
                 }
             }
             AgentEvent::Error(error) => {
@@ -1168,15 +2543,11 @@ impl PiDesktopApp {
                 }
             }
         }
-        if self.session.id == session_id && self.scroll_pinned {
-            self.scroll.scroll_to_bottom();
-        }
-        self.schedule_save(cx);
-        cx.notify();
     }
     fn finish_run_for_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let finished_run = self.active_runs.remove(session_id);
         let was_stopped = finished_run.as_ref().is_some_and(|r| r.stopped);
+        let automation_source = finished_run.and_then(|r| r.automation_source);
         if self.session.id == session_id {
             self.active_automation_tool = None;
             self.close_floating_hud(cx);
@@ -1223,8 +2594,23 @@ impl PiDesktopApp {
             }
         }
 
+        if !was_stopped && existing_error.is_none() && self.preferences.generate_local_memories {
+            let ws_key = self.session_workspace_dir(session_id).display().to_string();
+            if let Some(target_session) = self.session_ref(session_id) {
+                let incoming = pi_agent_core::distill_session_memories(target_session, &ws_key);
+                if !incoming.is_empty()
+                    && pi_agent_core::merge_memories(&mut self.local_memories, incoming) > 0
+                {
+                    let _ = pi_agent_core::save_memories(
+                        &pi_agent_core::default_memory_store_path(),
+                        &self.local_memories,
+                    );
+                }
+            }
+        }
+
         if self.session.id == session_id {
-            self.status_message = status_text;
+            self.status_message = status_text.clone();
             self.run_error = self
                 .task_states
                 .get(session_id)
@@ -1233,23 +2619,187 @@ impl PiDesktopApp {
             self.unread_completed_sessions
                 .insert(session_id.to_string());
         }
+        if !was_stopped && self.preferences.desktop_notifications_enabled {
+            let thread_title = self
+                .session_ref(session_id)
+                .map(|s| s.title.as_str())
+                .unwrap_or("Codex");
+            crate::notifications::send_desktop_notification(&status_text, thread_title);
+        }
+        if self.ai_review_session_id.as_deref() == Some(session_id) {
+            self.ai_review_session_id = None;
+            if !was_stopped && existing_error.is_none() {
+                if let Some(target_session) = self.session_ref(session_id) {
+                    let reply = target_session
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == pi_agent_core::Role::Assistant && !m.content.trim().is_empty())
+                        .map(|m| m.content.as_str())
+                        .unwrap_or("");
+                    let findings = pi_agent_core::parse_ai_review_findings(reply);
+                    self.ai_review_notice = if self.language == Language::Chinese {
+                        format!("AI 结构化审查完成，发现 {} 条问题", findings.len())
+                    } else {
+                        format!("Structured AI review complete: {} finding(s)", findings.len())
+                    };
+                    self.ai_review_findings = findings;
+                    self.right_panel_tab = RightPanelTab::Diff;
+                    self.review_visible = true;
+                }
+            }
+        }
+
+        if let Some((auto_id, auto_name)) = automation_source {
+            let now_secs = desktop_state::now();
+            let started_at = self
+                .automation_run_starts
+                .remove(session_id)
+                .unwrap_or(now_secs);
+            let duration_secs = now_secs.saturating_sub(started_at);
+            if let Some(job) = self.automations.iter_mut().find(|a| a.id == auto_id) {
+                job.last_run_at = Some(now_secs);
+                job.last_status = Some(status_text.clone());
+            }
+            if let Some(session_snap) = self.session_ref(session_id).cloned() {
+                let summary = session_snap
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == pi_agent_core::Role::Assistant && !m.content.trim().is_empty())
+                    .map(|m| m.content.chars().take(180).collect::<String>())
+                    .unwrap_or_else(|| status_text.clone());
+                let run_status = if existing_error.is_some() {
+                    "failed".to_string()
+                } else if was_stopped {
+                    "stopped".to_string()
+                } else {
+                    "completed".to_string()
+                };
+                let usage_est = pi_agent_core::compact::estimate_context_usage(
+                    &session_snap.messages,
+                    &self.effective_model_id(),
+                );
+                let diff_summary = session_snap
+                    .worktree_branch
+                    .clone()
+                    .unwrap_or_else(|| "workspace".into());
+                let input_tokens = session_snap
+                    .messages
+                    .iter()
+                    .filter(|m| m.role != pi_agent_core::Role::Assistant)
+                    .map(|m| m.content.chars().count() as u64 / 4)
+                    .sum::<u64>();
+                let output_tokens = (usage_est.estimated_tokens as u64).saturating_sub(input_tokens);
+                self.automation_runs.insert(
+                    0,
+                    desktop_state::AutomationRunRecord {
+                        id: desktop_state::new_id(),
+                        automation_id: auto_id.clone(),
+                        automation_name: auto_name.clone(),
+                        session_id: session_id.to_string(),
+                        started_at,
+                        finished_at: now_secs,
+                        duration_secs,
+                        status: run_status.clone(),
+                        input_tokens,
+                        output_tokens,
+                        cost_usd: format!("${:.4}", usage_est.estimated_cost_usd),
+                        diff_summary,
+                        summary: summary.clone(),
+                    },
+                );
+                if self.automation_runs.len() > 100 {
+                    self.automation_runs.truncate(100);
+                }
+                self.automation_inbox.insert(
+                    0,
+                    desktop_state::AutomationInboxItem {
+                        id: desktop_state::new_id(),
+                        automation_id: auto_id,
+                        automation_name: auto_name,
+                        session_id: session_id.to_string(),
+                        created_at: now_secs,
+                        status: run_status,
+                        summary,
+                        worktree_path: session_snap.worktree_path,
+                        worktree_branch: session_snap.worktree_branch,
+                        base_branch: session_snap.base_branch,
+                        unread: true,
+                        archived: false,
+                    },
+                );
+                if self.automation_inbox.len() > 100 {
+                    self.automation_inbox.truncate(100);
+                }
+            }
+        }
 
         self.sync_active_run_view();
+        if let Some(s) = self.session_ref(session_id) {
+            let _ = pi_agent_core::save_shared_session(
+                &pi_agent_core::default_shared_sessions_dir(),
+                s,
+            );
+        }
+        self.audit_entries =
+            pi_agent_core::read_audit_entries(&pi_agent_core::default_audit_log_path(), 120);
+        let arena_done = !self
+            .task_states
+            .get(session_id)
+            .is_some_and(|s| s.error.is_some());
+        let session_tokens = self
+            .task_states
+            .get(session_id)
+            .map(|s| s.tokens)
+            .unwrap_or(0);
+        let session_diff_summary = self
+            .session_ref(session_id)
+            .and_then(|s| s.worktree_branch.clone())
+            .unwrap_or_else(|| "worktree".into());
+        let now_s = desktop_state::now();
+        if let Some(ref mut arena) = self.active_arena {
+            let started = arena.started_at;
+            for cand in &mut arena.candidates {
+                if cand.session_id == session_id {
+                    cand.status = if was_stopped {
+                        "stopped".into()
+                    } else if arena_done {
+                        "completed".into()
+                    } else {
+                        "failed".into()
+                    };
+                    cand.tokens = session_tokens;
+                    cand.elapsed_secs = now_s.saturating_sub(started);
+                    cand.diff_summary = session_diff_summary.clone();
+                }
+            }
+        }
         self.persist_active_session();
+        cx.emit(projects::ProjectEvent::RefreshTree);
         if self
             .task_states
             .get(session_id)
             .is_some_and(|s| s.error.is_none())
         {
-            if let Some(prompt) = self
-                .task_states
-                .entry(session_id.to_string())
-                .or_default()
-                .next_prompt()
-            {
+            let next_follow_up = self
+                .follow_up_queues
+                .get_mut(session_id)
+                .and_then(|q| {
+                    q.iter()
+                        .position(|item| item.mode == desktop_state::QueuedPromptMode::AfterTurn)
+                        .map(|idx| q.remove(idx).text)
+                });
+            if let Some(prompt) = next_follow_up.or_else(|| {
+                self.task_states
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .next_prompt()
+            }) {
                 self.submit_prompt_for_session(
                     session_id.to_string(),
                     prompt,
+                    Vec::new(),
                     Vec::new(),
                     Vec::new(),
                     cx,
@@ -1258,6 +2808,60 @@ impl PiDesktopApp {
         }
         if self.review_visible && self.session.id == session_id {
             self.refresh_review(cx);
+        }
+        if self.preferences.sound_chime_enabled && !was_stopped {
+            let had_error = self
+                .task_states
+                .get(session_id)
+                .is_some_and(|s| s.error.is_some());
+            crate::notifications::play_notification_chime(if had_error {
+                crate::notifications::NotificationSoundKind::Error
+            } else {
+                crate::notifications::NotificationSoundKind::Completed
+            });
+        }
+        crate::notifications::write_tray_status_snapshot(
+            self.active_runs.len(),
+            self.active_runs
+                .values()
+                .filter(|r| r.pending_approval.is_some())
+                .count(),
+            self.automation_inbox
+                .iter()
+                .filter(|i| i.unread && i.status == "failed")
+                .count(),
+            self.update_info
+                .as_ref()
+                .filter(|u| u.has_update)
+                .map(|u| u.latest_version.as_str()),
+        );
+        self.native_tray.update_status(
+            self.active_runs.len(),
+            self.active_runs
+                .values()
+                .filter(|r| r.pending_approval.is_some())
+                .count(),
+        );
+        if self.preferences.tts_on_completion
+            && self
+                .task_states
+                .get(session_id)
+                .is_some_and(|s| s.error.is_none())
+        {
+            let title = if self.session.id == session_id {
+                self.session.title.as_str()
+            } else {
+                self.session_history
+                    .get(session_id)
+                    .map(|s| s.title.as_str())
+                    .unwrap_or("Task")
+            };
+            crate::notifications::speak_completion_summary(&format!(
+                "Completed: {title}"
+            ));
+        }
+        if self.preferences.gist_sync.enabled && self.preferences.gist_sync.auto_sync {
+            self.gist_sync_dirty_at = Some(desktop_state::now());
         }
         cx.notify();
     }
@@ -1275,16 +2879,39 @@ impl PiDesktopApp {
         let Some(mut pending) = run.pending_approval.take() else {
             return;
         };
+        run.status_message = working_label;
+        let mut should_persist = false;
         if decision == pi_agent_core::ToolApprovalDecision::AllowForSession {
             self.session_always_approved_tools
                 .entry(session_id.to_string())
                 .or_default()
                 .insert(pending.approval_key.clone());
+        } else if let pi_agent_core::ToolApprovalDecision::AllowWithRule { ref pattern, scope } =
+            decision
+        {
+            let new_rule = pi_agent_core::ApprovalRule {
+                id: desktop_state::new_id(),
+                tool: pending.call.name.clone(),
+                pattern: pattern.clone(),
+                action: pi_agent_core::ApprovalRuleAction::Allow,
+                scope,
+                enabled: true,
+                source: pi_agent_core::ApprovalRuleSource::Local,
+            };
+            match scope {
+                pi_agent_core::ApprovalRuleScope::Global => self.approval_rules.push(new_rule),
+                pi_agent_core::ApprovalRuleScope::Project => {
+                    self.project_approval_rules.push(new_rule)
+                }
+            }
+            should_persist = true;
         }
         if let Some(tx) = pending.responder.take() {
             let _ = tx.send(decision);
         }
-        run.status_message = working_label;
+        if should_persist {
+            self.persist_active_session();
+        }
         self.sync_active_run_view();
         cx.notify();
     }
@@ -1314,6 +2941,376 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn active_pending_question(&self) -> Option<&PendingUserQuestion> {
+        self.active_runs
+            .get(&self.session.id)
+            .and_then(|run| run.pending_question.as_ref())
+    }
+
+    pub(crate) fn toggle_user_question_option(
+        &mut self,
+        session_id: &str,
+        q_idx: usize,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(run) = self.active_runs.get_mut(session_id) {
+            if let Some(pending) = run.pending_question.as_mut() {
+                let multi = pending
+                    .questions
+                    .get(q_idx)
+                    .is_some_and(|q| q.multi_select);
+                if let Some(set) = pending.selections.get_mut(q_idx) {
+                    if multi {
+                        if !set.remove(&label) {
+                            set.insert(label);
+                        }
+                    } else {
+                        set.clear();
+                        set.insert(label);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn submit_user_question_response(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let custom_note = self.user_question_input.read(cx).value().trim().to_string();
+        let working_label: String = self.tr("正在执行", "Working").into();
+        let Some(run) = self.active_runs.get_mut(session_id) else {
+            return;
+        };
+        let Some(mut pending) = run.pending_question.take() else {
+            return;
+        };
+        run.status_message = working_label;
+        let mut answers: Vec<Vec<String>> = pending
+            .selections
+            .iter()
+            .map(|set| {
+                let mut items: Vec<String> = set.iter().cloned().collect();
+                items.sort();
+                items
+            })
+            .collect();
+        if !custom_note.is_empty() {
+            if let Some(last) = answers.last_mut() {
+                last.push(custom_note);
+            } else {
+                answers.push(vec![custom_note]);
+            }
+        }
+        if let Some(tx) = pending.responder.take() {
+            let _ = tx.send(pi_agent_core::UserQuestionResponse {
+                answers,
+                cancelled: false,
+            });
+        }
+        self.user_question_input
+            .update(cx, |input, cx| input.clean(window, cx));
+        self.sync_active_run_view();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_user_question(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        let working_label: String = self.tr("正在执行", "Working").into();
+        if let Some(run) = self.active_runs.get_mut(session_id) {
+            if let Some(mut pending) = run.pending_question.take() {
+                if let Some(tx) = pending.responder.take() {
+                    let _ = tx.send(pi_agent_core::UserQuestionResponse {
+                        answers: Vec::new(),
+                        cancelled: true,
+                    });
+                }
+            }
+            run.status_message = working_label;
+        }
+        self.sync_active_run_view();
+        cx.notify();
+    }
+
+    fn expand_virtual_mentions_in_prompt(&self, session_id: &str, prompt: &str) -> String {
+        let ws = self.session_workspace_dir(session_id);
+        let mut blocks = Vec::new();
+
+        // 1. Always include Pinned Workspace Context Files when configured.
+        if !self.project_overrides.pinned_files.is_empty() {
+            let mut pin_parts = Vec::new();
+            for rel in self.project_overrides.pinned_files.iter().take(6) {
+                if let Some(safe) = crate::review::workspace_relative_path(&ws, rel) {
+                    if let Ok(content) = crate::file_browser::read_preview_file(&ws, &safe, 16_384) {
+                        let snippet: String = content.chars().take(4000).collect();
+                        pin_parts.push(format!("#### `{safe}`\n```\n{}\n```", snippet.trim()));
+                    }
+                }
+            }
+            if !pin_parts.is_empty() {
+                blocks.push(format!(
+                    "[Pinned Context Files]:\n{}",
+                    pin_parts.join("\n\n")
+                ));
+            }
+        }
+
+        // 2. Scan for `@doc:<slug>` and `@agent:<name>` references.
+        let docs_dir = pi_agent_core::default_docs_cache_dir();
+        let home = pi_agent_core::workspace_context::user_home_dir();
+        let extra_agent_dirs = self.active_plugin_agent_dirs();
+        let (subagents, _) =
+            pi_agent_core::workspace_context::discover_subagent_profiles_with_extra_dirs(
+                &ws,
+                home.as_deref(),
+                &extra_agent_dirs,
+            );
+        for tok in prompt.split_whitespace() {
+            let clean_tok = tok.trim_end_matches([',', '.', ':', ';']);
+            if let Some(slug) = clean_tok.strip_prefix("@doc:") {
+                if !slug.trim().is_empty() {
+                    match pi_agent_core::doc_cache::load_cached_doc_text(&docs_dir, slug, 8000) {
+                        Ok(doc_text) => blocks.push(format!(
+                            "[@doc:{slug} — Cached Web Documentation]:\n```text\n{}\n```",
+                            doc_text.trim()
+                        )),
+                        Err(err) => blocks.push(format!("[@doc:{slug} unavailable: {err}]")),
+                    }
+                }
+            } else if let Some(sym_spec) = clean_tok.strip_prefix("@sym:") {
+                let mut parts = sym_spec.splitn(3, ':');
+                if let (Some(fpath), Some(line_str)) = (parts.next(), parts.next()) {
+                    if let Ok(line_num) = line_str.parse::<usize>() {
+                        if let Some(snippet) =
+                            crate::workbench::mentions::resolve_symbol_mention_snippet(
+                                &ws, fpath, line_num,
+                            )
+                        {
+                            blocks.push(snippet);
+                        }
+                    }
+                }
+            } else if let Some(agent_name) = clean_tok.strip_prefix("@agent:") {
+                if let Some(profile) = subagents
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(agent_name.trim()))
+                {
+                    let tools_line = profile
+                        .tools
+                        .as_ref()
+                        .map(|t| format!("\nAllowed tools: {}", t.join(", ")))
+                        .unwrap_or_default();
+                    blocks.push(format!(
+                        "[@agent:{} — Subagent Profile Instructions]:{}\n{}",
+                        profile.name, tools_line, profile.system_prompt
+                    ));
+                }
+            }
+        }
+
+        let found = crate::workbench::mentions::extract_virtual_mentions_from_prompt(prompt);
+        for tok in found {
+            match tok {
+                "@diff" => {
+                    let diff_out = std::process::Command::new("git")
+                        .args(["diff", "HEAD"])
+                        .current_dir(&ws)
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let snippet: String = diff_out.chars().take(8000).collect();
+                    blocks.push(format!(
+                        "[@diff — Workspace Git Diff]:\n```diff\n{}\n```",
+                        if snippet.trim().is_empty() {
+                            "(working tree clean)"
+                        } else {
+                            snippet.trim()
+                        }
+                    ));
+                }
+                "@commit" => {
+                    let log_out = std::process::Command::new("git")
+                        .args(["log", "-n", "8", "--stat"])
+                        .current_dir(&ws)
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                        .unwrap_or_default();
+                    let snippet: String = log_out.chars().take(6000).collect();
+                    blocks.push(format!("[@commit — Recent Commits]:\n```text\n{}\n```", snippet.trim()));
+                }
+                "@pr" => {
+                    let summary = crate::github::list_open_prs(&ws, &self.preferences.proxy)
+                        .map(|prs| {
+                            prs.into_iter()
+                                .take(5)
+                                .map(|p| {
+                                    format!(
+                                        "- #{} {} ({} -> {}, {})",
+                                        p.number, p.title, p.head_ref, p.base_ref, p.checks_summary
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_else(|e| format!("(gh pr unavailable: {e})"));
+                    blocks.push(format!("[@pr — Open GitHub PRs]:\n{summary}"));
+                }
+                "@issue" => {
+                    let summary = crate::github::list_open_issues(&ws, &self.preferences.proxy)
+                        .map(|issues| {
+                            issues
+                                .into_iter()
+                                .take(5)
+                                .map(|i| format!("- #{} {} ({})", i.number, i.title, i.author))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .unwrap_or_else(|e| format!("(gh issue unavailable: {e})"));
+                    blocks.push(format!("[@issue — Open GitHub Issues]:\n{summary}"));
+                }
+                "@terminal" => {
+                    let term_text = self
+                        .pty_manager
+                        .active_tab()
+                        .map(|tab| tab.tail_plain_text(80))
+                        .unwrap_or_else(|| "(no active PTY terminal output)".into());
+                    blocks.push(format!("[@terminal — Recent PTY Output]:\n```text\n{term_text}\n```"));
+                }
+                "@docs" => {
+                    let entries = pi_agent_core::doc_cache::list_cached_docs(&docs_dir);
+                    if entries.is_empty() {
+                        blocks.push("[@docs — No cached web docs yet; add URLs in Settings -> Agent Capabilities]".into());
+                    } else {
+                        let mut parts = Vec::new();
+                        for entry in entries.into_iter().take(4) {
+                            let excerpt = pi_agent_core::doc_cache::load_cached_doc_text(
+                                &docs_dir,
+                                &entry.slug,
+                                2500,
+                            )
+                            .unwrap_or_default();
+                            parts.push(format!(
+                                "#### @doc:{} ({})\nSource: {}\n```text\n{}\n```",
+                                entry.slug,
+                                entry.title,
+                                entry.url,
+                                excerpt.trim()
+                            ));
+                        }
+                        blocks.push(format!("[@docs — Cached Web Documentation]:\n{}", parts.join("\n\n")));
+                    }
+                }
+                "@problems" => {
+                    let diags = self
+                        .lsp_manager
+                        .as_ref()
+                        .map(|m| m.cached_diagnostics_snapshot())
+                        .unwrap_or_default();
+                    if diags.is_empty() {
+                        blocks.push("[@problems — Cached LSP Diagnostics]: (no active errors/warnings cached)".into());
+                    } else {
+                        let summary: Vec<String> = diags
+                            .into_iter()
+                            .take(40)
+                            .map(|d| {
+                                format!(
+                                    "- [{}] {}:{}:{}: {}",
+                                    d.severity, d.file, d.line, d.col, d.message
+                                )
+                            })
+                            .collect();
+                        blocks.push(format!(
+                            "[@problems — Cached LSP Diagnostics ({} shown)]:\n{}",
+                            summary.len(),
+                            summary.join("\n")
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 4. Scan for `@folder:<rel_path>` mentions safely inside the workspace.
+        for raw_folder in crate::workbench::mentions::extract_prefixed_mentions(prompt, "@folder:")
+            .into_iter()
+            .take(4)
+        {
+            if let Some(rel) = crate::review::workspace_relative_path(&ws, &raw_folder) {
+                let target_dir = ws.join(&rel);
+                if target_dir.is_dir() {
+                    let listing = collect_bounded_folder_listing(&target_dir, &ws, 120);
+                    blocks.push(format!(
+                        "[@folder:{} — Workspace Directory Listing ({} item(s))]:\n```text\n{}\n```",
+                        rel,
+                        listing.len(),
+                        if listing.is_empty() {
+                            "(empty directory)".to_string()
+                        } else {
+                            listing.join("\n")
+                        }
+                    ));
+                }
+            }
+        }
+
+        // 5. Scan for `@url:<http(s)://...>` mentions and fetch clean text on the Tokio runtime.
+        let url_targets: Vec<String> =
+            crate::workbench::mentions::extract_prefixed_mentions(prompt, "@url:")
+                .into_iter()
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .take(3)
+                .collect();
+        for url in url_targets {
+            let proxy_cfg = self.preferences.proxy.clone();
+            let cache_dir = docs_dir.clone();
+            let url_clone = url.clone();
+            let fetched = self.runtime.block_on(async move {
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(6),
+                    pi_agent_core::doc_cache::fetch_and_cache_doc(
+                        &url_clone,
+                        None,
+                        &cache_dir,
+                        &proxy_cfg,
+                    ),
+                )
+                .await
+            });
+            match fetched {
+                Ok(Ok(entry)) => {
+                    let excerpt = pi_agent_core::doc_cache::load_cached_doc_text(
+                        &docs_dir,
+                        &entry.slug,
+                        6000,
+                    )
+                    .unwrap_or_default();
+                    blocks.push(format!(
+                        "[@url:{} — {}]:\n```text\n{}\n```",
+                        url,
+                        entry.title,
+                        excerpt.trim()
+                    ));
+                }
+                Ok(Err(err)) => {
+                    blocks.push(format!("[@url:{} — Fetch failed: {}]", url, err));
+                }
+                Err(_) => {
+                    blocks.push(format!("[@url:{} — Fetch timed out after 6s]", url));
+                }
+            }
+        }
+        if blocks.is_empty() {
+            prompt.to_string()
+        } else {
+            format!("{prompt}\n\n---\n{}", blocks.join("\n\n"))
+        }
+    }
+
     pub(crate) fn stop_session_run(&mut self, session_id: &str, cx: &mut Context<Self>) {
         let stopping_label: String = self.tr("正在停止", "Stopping").into();
         let reason: String = self
@@ -1330,6 +3327,14 @@ impl PiDesktopApp {
                 if let Some(tx) = pending.responder.take() {
                     let _ = tx.send(pi_agent_core::ToolApprovalDecision::Deny {
                         reason: Some("Stopped by user".into()),
+                    });
+                }
+            }
+            if let Some(mut pending_q) = run.pending_question.take() {
+                if let Some(tx) = pending_q.responder.take() {
+                    let _ = tx.send(pi_agent_core::UserQuestionResponse {
+                        answers: Vec::new(),
+                        cancelled: true,
                     });
                 }
             }
@@ -1375,7 +3380,11 @@ impl PiDesktopApp {
                 .files
                 .clone()
                 .unwrap_or_default();
-            self.submit_prompt_with_context(prompt, skills, files, cx);
+            let images = self.session.messages[last]
+                .images
+                .clone()
+                .unwrap_or_default();
+            self.submit_prompt_with_attachments(prompt, skills, files, images, cx);
         }
     }
 
@@ -1393,18 +3402,28 @@ impl PiDesktopApp {
         session_id: &str,
         call: &pi_agent_core::ToolCall,
     ) {
-        if !matches!(call.name.as_str(), "write_file" | "edit_file") {
+        if !matches!(call.name.as_str(), "write_file" | "edit_file" | "apply_patch") {
             return;
         }
-        let Some(path) = call
-            .arguments
-            .get("path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return;
+        let paths: Vec<String> = if call.name == "apply_patch" {
+            call.arguments
+                .get("patch")
+                .or_else(|| call.arguments.get("input"))
+                .and_then(|v| v.as_str())
+                .map(pi_agent_core::extract_patch_paths)
+                .unwrap_or_default()
+        } else {
+            call.arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .into_iter()
+                .collect()
         };
+        if paths.is_empty() {
+            return;
+        }
         let Some(turn_id) = self.active_user_turn_id_for_session(session_id) else {
             return;
         };
@@ -1417,64 +3436,75 @@ impl PiDesktopApp {
                 files: Vec::new(),
                 rewound: false,
             });
-        if !record.files.iter().any(|existing| existing.path == path) {
-            if let Ok(baseline) =
-                pi_agent_core::rewind::capture_file_baseline(&self.workspace_dir, path)
-            {
-                record.files.push(baseline);
+        for path in paths {
+            if !record.files.iter().any(|existing| existing.path == path) {
+                if let Ok(baseline) =
+                    pi_agent_core::rewind::capture_file_baseline(&self.workspace_dir, &path)
+                {
+                    record.files.push(baseline);
+                }
             }
         }
     }
 
     fn record_tool_diff_for_session(&mut self, session_id: &str, call_id: &str, name: &str) {
-        if !matches!(name, "write_file" | "edit_file") {
+        if !matches!(name, "write_file" | "edit_file" | "apply_patch") {
             return;
         }
-        let path = self.session_ref(session_id).and_then(|session| {
-            session
-                .messages
-                .iter()
-                .rev()
-                .find_map(|msg| {
-                    msg.tool_calls
-                        .as_ref()?
-                        .iter()
-                        .find(|call| call.id == call_id)
-                        .and_then(|call| call.arguments.get("path"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.trim().to_string())
+        let paths: Vec<String> = self
+            .session_ref(session_id)
+            .and_then(|session| {
+                session.messages.iter().rev().find_map(|msg| {
+                    let call = msg.tool_calls.as_ref()?.iter().find(|c| c.id == call_id)?;
+                    if name == "apply_patch" {
+                        call.arguments
+                            .get("patch")
+                            .or_else(|| call.arguments.get("input"))
+                            .and_then(|v| v.as_str())
+                            .map(pi_agent_core::extract_patch_paths)
+                    } else {
+                        call.arguments
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(|s| vec![s.trim().to_string()])
+                    }
                 })
-                .filter(|s| !s.is_empty())
-        });
-        let Some(path) = path else {
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        if paths.is_empty() {
             return;
-        };
+        }
         let Some(turn_id) = self.active_user_turn_id_for_session(session_id) else {
             return;
         };
         let state = self.task_states.entry(session_id.to_string()).or_default();
-        let counts = state
-            .rewind_records
-            .get_mut(&turn_id)
-            .and_then(|record| record.files.iter_mut().find(|f| f.path == path))
-            .and_then(|baseline| {
-                pi_agent_core::rewind::record_after_state(&self.workspace_dir, baseline)
-                    .ok()
-                    .flatten()
-            });
-        let changes = state.file_changes.entry(turn_id).or_default();
-        let (additions, deletions) = counts
-            .map(|c| (Some(c.additions), Some(c.deletions)))
-            .unwrap_or((None, None));
-        if let Some(existing) = changes.items.iter_mut().find(|item| item.path == path) {
-            existing.additions = additions;
-            existing.deletions = deletions;
-        } else {
-            changes.items.push(crate::task_state::FileChangeItem {
-                path,
-                additions,
-                deletions,
-            });
+        for path in paths {
+            let counts = state
+                .rewind_records
+                .get_mut(&turn_id)
+                .and_then(|record| record.files.iter_mut().find(|f| f.path == path))
+                .and_then(|baseline| {
+                    pi_agent_core::rewind::record_after_state(&self.workspace_dir, baseline)
+                        .ok()
+                        .flatten()
+                });
+            let changes = state.file_changes.entry(turn_id.clone()).or_default();
+            let (additions, deletions) = counts
+                .map(|c| (Some(c.additions), Some(c.deletions)))
+                .unwrap_or((None, None));
+            if let Some(existing) = changes.items.iter_mut().find(|item| item.path == path) {
+                existing.additions = additions;
+                existing.deletions = deletions;
+            } else {
+                changes.items.push(crate::task_state::FileChangeItem {
+                    path,
+                    additions,
+                    deletions,
+                });
+            }
         }
     }
 
@@ -1502,7 +3532,8 @@ impl PiDesktopApp {
             return;
         }
 
-        match pi_agent_core::rewind::rewind_turn(&self.workspace_dir, &record, false) {
+        let rewind_root = self.active_workspace_dir();
+        match pi_agent_core::rewind::rewind_turn(&rewind_root, &record, false) {
             Ok(pi_agent_core::rewind::RewindOutcome::Restored {
                 restored_files,
                 removed_files,
@@ -1568,6 +3599,44 @@ impl PiDesktopApp {
         };
         cx.notify();
     }
+}
+
+fn collect_bounded_folder_listing(
+    target_dir: &std::path::Path,
+    workspace_root: &std::path::Path,
+    max_entries: usize,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![target_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut children: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for p in children {
+            if out.len() >= max_entries {
+                return out;
+            }
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if matches!(name, ".git" | "target" | "node_modules" | ".next" | "dist") {
+                continue;
+            }
+            let rel = p
+                .strip_prefix(workspace_root)
+                .unwrap_or(&p)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if p.is_dir() {
+                out.push(format!("{rel}/"));
+                stack.push(p);
+            } else {
+                let bytes = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                out.push(format!("{rel} ({bytes} B)"));
+            }
+        }
+    }
+    out
 }
 #[cfg(test)]
 mod tests {

@@ -7,9 +7,10 @@ license.workspace = true
 description = "Pi coding agent core runtime written in pure Rust"
 
 [features]
-default = ["codex-harness", "pi-native"]
+default = ["codex-harness", "pi-native", "nsh-ui"]
 codex-harness = []
 pi-native = []
+nsh-ui = ["dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine"]
 
 [dependencies]
 aes-gcm = "0.11.1"
@@ -32,6 +33,10 @@ rusqlite = { workspace = true }
 toml = "0.8.23"
 xcap = "0.9.11"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+nsh-core = { version = "0.8.1", optional = true }
+nsh-base = { version = "0.8.1", default-features = false, features = ["plot"], optional = true }
+nsh-bundler = { version = "0.8.1", default-features = false, optional = true }
+nsh-engine = { version = "0.8.1", default-features = false, features = ["js-core"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27.0"
@@ -62,3 +67,11 @@ path = "src/bin/sensenova_live_test.rs"
 name = "codex-harness"
 path = "src/bin/codex_harness.rs"
 required-features = ["codex-harness"]
+
+[[bin]]
+name = "codex-exec"
+path = "src/bin/codex_exec.rs"
+
+[[bin]]
+name = "codex-cli"
+path = "src/bin/codex_cli.rs"

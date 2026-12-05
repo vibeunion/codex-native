@@ -187,8 +187,12 @@ fn setup_wrapper() -> Div {
 
 fn setup_message(language: Language) -> &'static str {
     match language {
-        Language::Chinese => "当前没有可用模型。请配置自定义模型。",
-        Language::English => "No model available. Set a custom model.",
+        Language::Chinese => {
+            "内置 Codex 兼容引擎已就绪（无需安装 Codex Desktop / CLI）。请配置模型或登录账号。"
+        }
+        Language::English => {
+            "Built-in Codex engine is ready (no Codex Desktop or CLI needed). Configure a model or sign in."
+        }
     }
 }
 
@@ -983,11 +987,11 @@ mod tests {
         }
         assert_eq!(
             setup_message(Language::Chinese),
-            "当前没有可用模型。请配置自定义模型。"
+            "内置 Codex 兼容引擎已就绪（无需安装 Codex Desktop / CLI）。请配置模型或登录账号。"
         );
         assert_eq!(
             setup_message(Language::English),
-            "No model available. Set a custom model."
+            "Built-in Codex engine is ready (no Codex Desktop or CLI needed). Configure a model or sign in."
         );
     }
 

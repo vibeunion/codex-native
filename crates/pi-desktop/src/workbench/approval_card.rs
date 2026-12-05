@@ -145,8 +145,33 @@ impl PiDesktopApp {
         let allow_session_label = self.tr("本会话总是允许", "Always allow in session");
         let deny_label = self.tr("拒绝", "Deny");
 
+        let rule_pattern = match pending.call.name.as_str() {
+            "bash" | "execute" | "shell" => pending
+                .call
+                .arguments
+                .get("command")
+                .and_then(|v| v.as_str())
+                .map(pi_agent_core::suggest_command_prefix)
+                .unwrap_or_else(|| "*".into()),
+            "write_file" | "edit_file" => pending
+                .call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| "*".into()),
+            _ => "*".into(),
+        };
+        let allow_rule_label = format!(
+            "{} ({})",
+            self.tr("始终允许规则", "Always allow rule"),
+            rule_pattern.chars().take(24).collect::<String>()
+        );
+
         let sid_once = session_id.clone();
         let sid_session = session_id.clone();
+        let sid_rule = session_id.clone();
         let sid_deny = session_id;
 
         Some(
@@ -291,6 +316,38 @@ impl PiDesktopApp {
                                             this.resolve_tool_approval(
                                                 &sid_session,
                                                 ToolApprovalDecision::AllowForSession,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("approval-allow-rule")
+                                        .ghost()
+                                        .small()
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .rounded(px(8.))
+                                        .border_1()
+                                        .border_color(rgba(c.dock_border))
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(Icon::new(Glyph::ShieldCheck).size(px(14.)))
+                                                .child(
+                                                    div()
+                                                        .text_size(self.ui_text(12.))
+                                                        .child(allow_rule_label),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.resolve_tool_approval(
+                                                &sid_rule,
+                                                ToolApprovalDecision::AllowWithRule {
+                                                    pattern: rule_pattern.clone(),
+                                                    scope: pi_agent_core::ApprovalRuleScope::Project,
+                                                },
                                                 cx,
                                             );
                                         })),

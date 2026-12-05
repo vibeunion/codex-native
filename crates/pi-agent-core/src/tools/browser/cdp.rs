@@ -919,6 +919,409 @@ async fn wait_for_devtools_endpoint(
     }
 }
 
+/// Captures a live CDP screenshot + console/network diagnostics for the preview panel.
+pub async fn capture_cdp_preview(
+    url: &str,
+    viewport: super::PreviewViewport,
+    cdp_endpoint: Option<&str>,
+) -> Result<super::CdpPreviewCapture> {
+    validate_browser_url(url)?;
+    let (vw, vh) = viewport.dimensions();
+    let backend = CdpBrowserBackend::new();
+    backend
+        .open(BrowserOpenOptions {
+            url: None,
+            headless: true,
+            cdp_url: cdp_endpoint.map(str::to_string),
+            ..Default::default()
+        })
+        .await?;
+
+    let result: Result<super::CdpPreviewCapture> = async {
+        {
+            let mut guard = backend.session.lock().await;
+            let session = require_session(&mut guard)?;
+            let _ = session
+                .send_cdp(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": vw,
+                        "height": vh,
+                        "deviceScaleFactor": 1,
+                        "mobile": viewport == super::PreviewViewport::Mobile,
+                    }),
+                )
+                .await;
+            let hook_script = r#"(() => {
+                window.__codex_errors__ = [];
+                window.addEventListener('error', (e) => {
+                    window.__codex_errors__.push(String(e.message || e.type));
+                });
+                window.addEventListener('unhandledrejection', (e) => {
+                    window.__codex_errors__.push(String(e.reason || 'unhandledrejection'));
+                });
+            })()"#;
+            let _ = session.eval_json(hook_script, false).await;
+            navigate_session(session, url, 15).await?;
+        }
+
+        let shot = backend
+            .screenshot(BrowserScreenshotOptions {
+                full_page: false,
+                format: "png".into(),
+                annotate: false,
+                max_edge: 1600,
+                save_path: None,
+            })
+            .await?;
+
+        let mut guard = backend.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let telemetry = session
+            .eval_json(
+                r#"(() => {
+                    const errs = Array.isArray(window.__codex_errors__) ? window.__codex_errors__.slice(0, 12) : [];
+                    const failed = performance.getEntriesByType('resource')
+                        .filter((r) => typeof r.responseStatus === 'number' && r.responseStatus >= 400)
+                        .slice(0, 12)
+                        .map((r) => `${r.responseStatus} ${r.name}`);
+                    return {
+                        title: document.title || '',
+                        url: location.href || '',
+                        errors: errs,
+                        failed
+                    };
+                })()"#,
+                false,
+            )
+            .await
+            .unwrap_or_else(|_| json!({}));
+
+        let png_bytes = BASE64
+            .decode(&shot.data_base64)
+            .context("Failed to decode CDP preview screenshot")?;
+        Ok(super::CdpPreviewCapture {
+            png_bytes,
+            width: shot.width.unwrap_or(vw),
+            height: shot.height.unwrap_or(vh),
+            page_title: telemetry
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            page_url: telemetry
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url)
+                .to_string(),
+            console_errors: telemetry
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            failed_requests: telemetry
+                .get("failed")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+    .await;
+
+    let _ = backend.close().await;
+    result
+}
+
+/// Inspects the DOM element at normalized `(x_norm, y_norm)` coordinates via CDP.
+pub async fn inspect_cdp_element_at(
+    url: &str,
+    x_norm: f32,
+    y_norm: f32,
+    viewport: super::PreviewViewport,
+    cdp_endpoint: Option<&str>,
+) -> Result<super::CdpDomHit> {
+    validate_browser_url(url)?;
+    let (vw, vh) = viewport.dimensions();
+    let backend = CdpBrowserBackend::new();
+    backend
+        .open(BrowserOpenOptions {
+            url: None,
+            headless: true,
+            cdp_url: cdp_endpoint.map(str::to_string),
+            ..Default::default()
+        })
+        .await?;
+
+    let result: Result<super::CdpDomHit> = async {
+        let mut guard = backend.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let _ = session
+            .send_cdp(
+                "Emulation.setDeviceMetricsOverride",
+                json!({
+                    "width": vw,
+                    "height": vh,
+                    "deviceScaleFactor": 1,
+                    "mobile": viewport == super::PreviewViewport::Mobile,
+                }),
+            )
+            .await;
+        navigate_session(session, url, 15).await?;
+        let px_x = (x_norm.clamp(0.0, 1.0) * vw as f32).round();
+        let px_y = (y_norm.clamp(0.0, 1.0) * vh as f32).round();
+        let script = format!(
+            r#"(() => {{
+                const el = document.elementFromPoint({px_x}, {px_y});
+                if (!el) return {{ selector: '', tag: '', text: '', styles: '' }};
+                const tag = (el.tagName || '').toLowerCase();
+                const idPart = el.id ? '#' + el.id : '';
+                const clsList = typeof el.className === 'string'
+                    ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 3).map((c) => '.' + c).join('')
+                    : '';
+                const testId = el.getAttribute('data-testid');
+                const selector = testId ? `[data-testid="${{testId}}"]` : `${{tag}}${{idPart}}${{clsList}}`;
+                const cs = window.getComputedStyle(el);
+                const styles = `display:${{cs.display}}; font:${{cs.fontSize}}; color:${{cs.color}}; padding:${{cs.padding}}`;
+                const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 100);
+                const rect = el.getBoundingClientRect();
+                const vw = Math.max(window.innerWidth || 1, 1);
+                const vh = Math.max(window.innerHeight || 1, 1);
+                return {{
+                    selector,
+                    tag,
+                    text,
+                    styles,
+                    rect_x: rect.left / vw,
+                    rect_y: rect.top / vh,
+                    rect_w: rect.width / vw,
+                    rect_h: rect.height / vh
+                }};
+            }})()"#
+        );
+        let val = session.eval_json(&script, false).await?;
+        Ok(serde_json::from_value(val).unwrap_or_default())
+    }
+    .await;
+
+    let _ = backend.close().await;
+    result
+}
+
+/// Dispatches a live interactive action on an active CDP page and returns a fresh preview snapshot.
+pub async fn interact_cdp_preview(
+    url: &str,
+    viewport: super::PreviewViewport,
+    action: super::CdpInteractionKind,
+    cdp_endpoint: Option<&str>,
+) -> Result<super::CdpPreviewCapture> {
+    validate_browser_url(url)?;
+    let (vw, vh) = viewport.dimensions();
+    let backend = CdpBrowserBackend::new();
+    backend
+        .open(BrowserOpenOptions {
+            url: None,
+            headless: true,
+            cdp_url: cdp_endpoint.map(str::to_string),
+            ..Default::default()
+        })
+        .await?;
+
+    let result: Result<super::CdpPreviewCapture> = async {
+        {
+            let mut guard = backend.session.lock().await;
+            let session = require_session(&mut guard)?;
+            let _ = session
+                .send_cdp(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": vw,
+                        "height": vh,
+                        "deviceScaleFactor": 1,
+                        "mobile": viewport == super::PreviewViewport::Mobile,
+                    }),
+                )
+                .await;
+            let current_url = session
+                .eval_json("location.href || ''", false)
+                .await
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            if current_url.is_empty() || current_url == "about:blank" {
+                navigate_session(session, url, 15).await?;
+            }
+
+            match action {
+                super::CdpInteractionKind::Click { x_norm, y_norm } => {
+                    let px_x = (x_norm.clamp(0.0, 1.0) * vw as f32).round();
+                    let px_y = (y_norm.clamp(0.0, 1.0) * vh as f32).round();
+                    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] {
+                        let _ = session
+                            .send_cdp(
+                                "Input.dispatchMouseEvent",
+                                json!({
+                                    "type": kind,
+                                    "x": px_x,
+                                    "y": px_y,
+                                    "button": "left",
+                                    "clickCount": 1,
+                                }),
+                            )
+                            .await;
+                    }
+                }
+                super::CdpInteractionKind::Scroll {
+                    x_norm,
+                    y_norm,
+                    delta_y,
+                } => {
+                    let px_x = (x_norm.clamp(0.0, 1.0) * vw as f32).round();
+                    let px_y = (y_norm.clamp(0.0, 1.0) * vh as f32).round();
+                    let _ = session
+                        .send_cdp(
+                            "Input.dispatchMouseEvent",
+                            json!({
+                                "type": "mouseWheel",
+                                "x": px_x,
+                                "y": px_y,
+                                "deltaX": 0.0,
+                                "deltaY": delta_y,
+                            }),
+                        )
+                        .await;
+                }
+                super::CdpInteractionKind::TypeText { text, submit } => {
+                    if !text.is_empty() {
+                        let _ = session.send_cdp("Input.insertText", json!({ "text": text })).await;
+                    }
+                    if submit {
+                        for kind in ["keyDown", "keyUp"] {
+                            let _ = session
+                                .send_cdp(
+                                    "Input.dispatchKeyEvent",
+                                    json!({
+                                        "type": kind,
+                                        "key": "Enter",
+                                        "code": "Enter",
+                                        "windowsVirtualKeyCode": 13,
+                                        "nativeVirtualKeyCode": 13,
+                                    }),
+                                )
+                                .await;
+                        }
+                    }
+                }
+                super::CdpInteractionKind::KeyPress { key } => {
+                    for kind in ["keyDown", "keyUp"] {
+                        let _ = session
+                            .send_cdp("Input.dispatchKeyEvent", json!({ "type": kind, "key": key }))
+                            .await;
+                    }
+                }
+                super::CdpInteractionKind::Navigate { url: target_url } => {
+                    validate_browser_url(&target_url)?;
+                    navigate_session(session, &target_url, 15).await?;
+                }
+                super::CdpInteractionKind::Back => {
+                    let _ = session.eval_json("history.back(); true", false).await;
+                }
+                super::CdpInteractionKind::Forward => {
+                    let _ = session.eval_json("history.forward(); true", false).await;
+                }
+                super::CdpInteractionKind::Reload => {
+                    let _ = session.send_cdp("Page.reload", json!({ "ignoreCache": false })).await;
+                }
+            }
+        }
+
+        tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        let shot = backend
+            .screenshot(BrowserScreenshotOptions {
+                full_page: false,
+                format: "png".into(),
+                annotate: false,
+                max_edge: 1600,
+                save_path: None,
+            })
+            .await?;
+        let mut guard = backend.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let telemetry = session
+            .eval_json(
+                r#"(() => {
+                    const errs = Array.isArray(window.__codex_errors__) ? window.__codex_errors__.slice(0, 12) : [];
+                    const failed = performance.getEntriesByType('resource')
+                        .filter((r) => typeof r.responseStatus === 'number' && r.responseStatus >= 400)
+                        .slice(0, 12)
+                        .map((r) => `${r.responseStatus} ${r.name}`);
+                    return {
+                        title: document.title || '',
+                        url: location.href || '',
+                        errors: errs,
+                        failed
+                    };
+                })()"#,
+                false,
+            )
+            .await
+            .unwrap_or_else(|_| json!({}));
+        let png_bytes = BASE64
+            .decode(&shot.data_base64)
+            .context("Failed to decode CDP interactive preview screenshot")?;
+        Ok(super::CdpPreviewCapture {
+            png_bytes,
+            width: shot.width.unwrap_or(vw),
+            height: shot.height.unwrap_or(vh),
+            page_title: telemetry
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            page_url: telemetry
+                .get("url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(url)
+                .to_string(),
+            console_errors: telemetry
+                .get("errors")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            failed_requests: telemetry
+                .get("failed")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+    }
+    .await;
+
+    let _ = backend.close().await;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

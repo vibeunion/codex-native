@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Codex Native Browser Bridge</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; width: 320px; padding: 12px; background: #14161a; color: #eceff4; }
+    h1 { font-size: 14px; margin: 0 0 8px; }
+    .card { background: #1e222a; border: 1px solid #2e3440; border-radius: 8px; padding: 8px; margin-bottom: 10px; font-size: 12px; }
+    button { background: #3b82f6; color: #fff; border: 0; border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 12px; }
+    ul { margin: 6px 0 0; padding-left: 16px; max-height: 160px; overflow: auto; }
+    li { margin-bottom: 4px; word-break: break-all; }
+    code { color: #93c5fd; }
+  </style>
+</head>
+<body>
+  <h1>Codex Native Chrome Bridge</h1>
+  <div class="card">
+    <div>Local CDP status: <strong id="cdp-status">Checking...</strong></div>
+    <div style="margin-top:4px;">Endpoint: <code id="cdp-url">http://127.0.0.1:9222</code></div>
+    <button id="copy-cdp" style="margin-top:8px;">Copy CDP Endpoint</button>
+  </div>
+  <div class="card">
+    <strong>Open Chrome Tabs</strong>
+    <ul id="tabs-list"></ul>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>
