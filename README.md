@@ -152,27 +152,38 @@ published as a separate release asset.
 
 ---
 
-## 🪟 Windows 自安装与系统集成 (Self-Installation)
+## 🪟 Windows 安装与系统集成 (Inno Setup & System Integration)
 
-Codex Native 提供了现代跨平台桌面工具标准的**免提权用户级自安装系统**（参考 VS Code User Setup、Rustup 与 Ollama 方案）：
+Codex Native 在 Windows 上提供了标准的 **Inno Setup 6 图形化安装向导（推荐）**，支持免管理员权限用户级安装（参考 VS Code User Setup）：
 
-### 1. 单文件自安装（二进制原生支持）
-直接下载或分发单文件 `codex-native.exe`，无需外部安装包即可实现自部署：
+### 1. 标准图形化安装向导（推荐）
+直接从 Release 下载并双击运行 **`codex-native-windows-x64-setup.exe`**：
+* 完整的原生 Windows 向导界面（简体中文 / English），支持自定义安装路径、勾选桌面快捷方式与用户 `PATH`；
+* 一次打包主程序 `codex-native.exe`、`office-cli.exe`、`calc-cli.exe`、Whisper 语音模型与微软签名版 `coreutils.exe`；
+* 支持安装完成后一键启动，以及通过 Windows「设置 → 应用」标准卸载。
+
+本地也可以直接使用 Inno Setup 6 编译安装包（需先准备 `dist\windows\` 目录）：
 ```powershell
-# 一键自安装至用户程序目录，配置桌面/开始菜单快捷方式与全局环境变量 PATH
+iscc /DAppVersion=0.2.0 /DSourceDir=dist\windows /DOutputDir=dist scripts\installer.iss
+```
+
+### 2. 命令行 / 便携运行（单文件或压缩包）
+若下载便携压缩包 `codex-native-windows-x64.zip` 或单文件 `codex-native.exe`，可直接双击便携启动，或通过 CLI 参数完成安装与维护：
+```powershell
+# 注册用户目录安装、桌面/开始菜单快捷方式与用户环境变量 PATH
 .\codex-native.exe --install
 
-# 纯便携运行模式（不写注册表与系统路径）
+# 便携模式直接运行（与直接双击相同）
 .\codex-native.exe --portable
 
-# 查看当前安装状态
+# 查看当前安装、Coreutils 与 PowerShell 状态
 .\codex-native.exe --install-status
 
-# 干净卸载（清理快捷方式、环境变量与文件）
+# 清理快捷方式、环境变量与安装文件
 .\codex-native.exe --uninstall
 ```
 
-### 2. PowerShell 一键远程/本地快速安装
+### 3. PowerShell 一键远程/本地快速安装
 通过一行 PowerShell 命令自动安装并启动：
 ```powershell
 # 本地脚本安装
@@ -182,8 +193,16 @@ Codex Native 提供了现代跨平台桌面工具标准的**免提权用户级�
 irm https://raw.githubusercontent.com/vibeunion/codex-native/main/scripts/install.ps1 | iex
 ```
 
-### 3. 图形界面内一键修复与集成
-打开 Codex Native 桌面端后，点击左下角 **设置 (Settings) -> Windows 系统集成与自安装**，即可随时一键执行自安装或修复快捷方式。
+### 4. 图形界面内一键修复与集成
+打开 Codex Native 桌面端后，点击左下角 **设置 (Settings) -> Windows 安装与系统集成**，即可随时一键修复快捷方式，并查看 Coreutils 与 PowerShell 状态。
+
+### 4. 默认附带 Microsoft Coreutils 与 PowerShell 7 升级建议
+* **默认安装 Coreutils**：Windows 安装包默认包含微软签名版 [`microsoft/coreutils`](https://github.com/microsoft/coreutils)（MIT License）。安装脚本与自安装器会自动将其免提权部署至 `%LOCALAPPDATA%\Programs\<AppName>\coreutils\bin`（通过 NTFS 硬链接提供 `ls`、`cat`、`grep`、`find` 等 UNIX 常用命令）并加入用户 `PATH`；如不需要可在运行 `install.ps1` 时传入 `-NoCoreutils`。
+* **建议升级到最新版 PowerShell 7**：Coreutils 要求 **PowerShell 7.4+**（推荐升级到 **PowerShell 7.6+ / 最新版** 以支持 `~` 路径展开与完整字节流管道）。如果当前仍在使用 Windows PowerShell 5.x，安装器、命令行状态检查与桌面端都会提示你升级，可通过以下命令一键安装/升级：
+```powershell
+winget install --id Microsoft.PowerShell --source winget
+# 或从官方发布页下载最新版：https://github.com/PowerShell/PowerShell/releases/latest
+```
 
 ---
 

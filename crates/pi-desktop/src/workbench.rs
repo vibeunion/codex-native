@@ -5,8 +5,10 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 use interactions::*;
+mod approval_card;
 mod composer_toolbar;
 mod draft_prompts;
+pub(crate) mod mentions;
 mod recovery;
 mod run_notice;
 mod slash_commands;
@@ -890,6 +892,11 @@ impl Render for PiDesktopApp {
                 cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| this.toggle_terminal(cx)))
+            .on_action(cx.listener(|this, _: &EmergencyStop, _, cx| {
+                if this.is_executing {
+                    this.stop_run(cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.search_open {
                     this.search_open = false;
@@ -923,6 +930,7 @@ impl Render for PiDesktopApp {
                 this.show_settings = false;
                 this.focus_composer(window, cx);
             }))
+            .relative()
             .size_full()
             .h_flex()
             .bg(rgb(colors.root_bg))
@@ -1014,6 +1022,14 @@ impl Render for PiDesktopApp {
             .when(self.search_open, |root| {
                 root.child(self.search_modal(&colors, cx))
             })
+            .when(
+                self.floating_hud_window.is_none()
+                    && automation_ui::should_show_floating_stop_bar(
+                        self.is_executing,
+                        self.active_automation_tool.as_ref(),
+                    ),
+                |root| root.child(self.automation_stop_bar(&colors, cx)),
+            )
     }
 }
 
@@ -1148,7 +1164,7 @@ impl PiDesktopApp {
                                     .p_0()
                                     .icon(Glyph::ArrowLeft)
                                     .tooltip(self.tr("返回", "Back"))
-                                    .disabled(self.is_executing || self.nav_back_stack.is_empty())
+                                    .disabled(self.nav_back_stack.is_empty())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.navigate_back(window, cx);
                                     })),
@@ -1162,9 +1178,7 @@ impl PiDesktopApp {
                                     .p_0()
                                     .icon(Glyph::ArrowRight)
                                     .tooltip(self.tr("前进", "Forward"))
-                                    .disabled(
-                                        self.is_executing || self.nav_forward_stack.is_empty(),
-                                    )
+                                    .disabled(self.nav_forward_stack.is_empty())
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.navigate_forward(window, cx);
                                     })),
@@ -1287,7 +1301,6 @@ impl PiDesktopApp {
                                     ),
                             )
                             .accessibility_label(self.tr("新建任务", "New Task"))
-                            .disabled(self.is_executing)
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.new_conversation(window, cx)
@@ -1364,7 +1377,9 @@ impl PiDesktopApp {
                                         self.tr("打开项目目录", "Open project folder"),
                                         Glyph::Plus,
                                     )
-                                    .disabled(self.is_executing || self.project_selecting)
+                                    .disabled(
+                                        self.any_session_executing() || self.project_selecting,
+                                    )
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
                                             this.select_project(None, window, cx);
@@ -1382,7 +1397,9 @@ impl PiDesktopApp {
                                     .justify_start()
                                     .px(px(8.))
                                     .w_full()
-                                    .disabled(self.is_executing || self.project_selecting)
+                                    .disabled(
+                                        self.any_session_executing() || self.project_selecting,
+                                    )
                                     .tooltip(self.workspace_dir.display().to_string())
                                     .accessibility_label(self.workspace_name())
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -1453,6 +1470,14 @@ impl PiDesktopApp {
                             let app = cx.entity().downgrade();
                             let fork_label = self.tr("分叉会话", "Fork session");
                             let delete_label = self.tr("删除会话", "Delete session");
+                            let row_executing = self.is_session_executing(&entry.id);
+                            let row_needs_approval = self.session_needs_approval(&entry.id);
+                            let row_unread = self.unread_completed_sessions.contains(&entry.id);
+                            let row_has_error = self
+                                .task_states
+                                .get(&entry.id)
+                                .and_then(|s| s.error.as_ref())
+                                .is_some();
                             div()
                                 .w_full()
                                 .h_flex()
@@ -1468,7 +1493,6 @@ impl PiDesktopApp {
                                         .px(px(8.))
                                         .selected(entry.is_active)
                                         .toggled(entry.is_active)
-                                        .disabled(self.is_executing)
                                         .flex_1()
                                         .min_w_0()
                                         .child(
@@ -1477,13 +1501,51 @@ impl PiDesktopApp {
                                                 .h_flex()
                                                 .items_center()
                                                 .gap_2()
-                                                .when(entry.is_active && self.is_executing, |row| {
+                                                .when(row_needs_approval, |row| {
+                                                    row.child(
+                                                        Icon::new(Glyph::Hand)
+                                                            .size(px(14.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(c.workflow_active)),
+                                                    )
+                                                })
+                                                .when(!row_needs_approval && row_executing, |row| {
                                                     row.child(
                                                         Icon::new(Glyph::Loader)
                                                             .size(px(14.))
+                                                            .flex_shrink_0()
                                                             .text_color(rgba(c.foreground_subtle)),
                                                     )
                                                 })
+                                                .when(
+                                                    !row_needs_approval
+                                                        && !row_executing
+                                                        && row_unread,
+                                                    |row| {
+                                                        row.child(
+                                                            div()
+                                                                .size(px(7.))
+                                                                .flex_shrink_0()
+                                                                .rounded_full()
+                                                                .bg(rgb(c.accent_green)),
+                                                        )
+                                                    },
+                                                )
+                                                .when(
+                                                    !row_needs_approval
+                                                        && !row_executing
+                                                        && !row_unread
+                                                        && row_has_error,
+                                                    |row| {
+                                                        row.child(
+                                                            div()
+                                                                .size(px(7.))
+                                                                .flex_shrink_0()
+                                                                .rounded_full()
+                                                                .bg(rgb(c.workflow_error)),
+                                                        )
+                                                    },
+                                                )
                                                 .child(
                                                     div()
                                                         .min_w_0()
@@ -1507,7 +1569,7 @@ impl PiDesktopApp {
                                         .p_0()
                                         .flex_shrink_0()
                                         .icon(Glyph::Ellipsis)
-                                        .disabled(self.is_executing)
+                                        .disabled(row_executing)
                                         .accessibility_label(self.tr("会话操作", "Session actions"))
                                         .dropdown_menu_with_anchor(
                                             Anchor::BottomRight,
@@ -1938,14 +2000,12 @@ impl PiDesktopApp {
                         self.t().new_conversation,
                         Glyph::SquarePen,
                     )
-                    .disabled(self.is_executing)
                     .on_click(cx.listener(|this, _, window, cx| this.new_conversation(window, cx))),
                 )
             })
             .when(compact, |row| {
                 row.children([
                     icon_button("compact-new", self.t().new_conversation, Glyph::SquarePen)
-                        .disabled(self.is_executing)
                         .on_click(
                             cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
                         ),
@@ -2105,7 +2165,6 @@ impl PiDesktopApp {
                         entry.title.clone(),
                         Glyph::MessageSquare,
                     )
-                    .disabled(self.is_executing)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_conversation(&id, window, cx)
                     }))
@@ -2192,6 +2251,12 @@ impl PiDesktopApp {
                         .child(
                             draft_bottom_dock()
                                 .children(self.pending_recovery_banner(content_width, c, cx))
+                                .children(self.powershell_upgrade_notice(
+                                    content_width,
+                                    true,
+                                    c,
+                                    cx,
+                                ))
                                 .children(self.draft_onboard_banner(content_width, c, cx))
                                 .child(self.queue_view(content_width, c, cx))
                                 .child(self.composer(content_width, c, window, cx))
@@ -2324,6 +2389,8 @@ impl PiDesktopApp {
                     }),
             )
             .children(self.pending_recovery_banner(content_width, c, cx))
+            .children(self.powershell_upgrade_notice(content_width, false, c, cx))
+            .children(self.codex_import_notice(content_width, false, c, cx))
             .child(self.queue_view(content_width, c, cx))
             .child(
                 div()
@@ -2717,7 +2784,13 @@ impl PiDesktopApp {
         let mut view = div().w_full().min_w_0().v_flex().gap(px(16.));
         if user {
             let (body, epilogue) = split_user_input_epilogue(&message.content, None);
-            if body.trim().is_empty() && epilogue.is_none() {
+            let attached_skills = message.skills.as_deref().unwrap_or(&[]);
+            let attached_files = message.files.as_deref().unwrap_or(&[]);
+            if body.trim().is_empty()
+                && epilogue.is_none()
+                && attached_skills.is_empty()
+                && attached_files.is_empty()
+            {
                 return div().into_any_element();
             }
             let bubble_width = user_message_bubble_width(content_width);
@@ -2726,6 +2799,107 @@ impl PiDesktopApp {
             let copy_text = message.content.clone();
 
             let mut bubble_card = user_message_bubble_frame(bubble_width, c);
+
+            if !attached_skills.is_empty() || !attached_files.is_empty() {
+                let inspect_hint = self.tr("点击查看说明", "Click to view instructions");
+                let file_hint = self.tr("点击查看文件变更", "Click to open in review");
+                let skill_pills = attached_skills.iter().map(|skill_id| {
+                    let display_name = self.skill_display_name(skill_id);
+                    let skill_opt = self.skill_registry.get(skill_id).cloned();
+                    let tooltip = format!("{display_name} · {inspect_hint}");
+                    Button::new(format!("msg-skill-{}-{skill_id}", message.id))
+                        .ghost()
+                        .small()
+                        .h(px(22.))
+                        .px(px(8.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .bg(rgb(c.card_bg))
+                        .tooltip(tooltip)
+                        .accessibility_label(display_name.clone())
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .max_w(px(220.))
+                                .child(
+                                    Icon::new(Glyph::WandSparkles)
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(rgba(c.foreground_subtle)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(self.ui_text(12.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(display_name),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(skill) = skill_opt.as_ref() {
+                                this.open_skill_detail(skill, window, cx);
+                            }
+                        }))
+                });
+                let file_pills = attached_files.iter().enumerate().map(|(idx, rel_path)| {
+                    let short_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+                    let path_for_click = rel_path.clone();
+                    let tooltip = format!("{rel_path} · {file_hint}");
+                    Button::new(format!("msg-file-{}-{idx}", message.id))
+                        .ghost()
+                        .small()
+                        .h(px(22.))
+                        .px(px(8.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .bg(rgb(c.card_bg))
+                        .tooltip(tooltip)
+                        .accessibility_label(rel_path.clone())
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .min_w_0()
+                                .max_w(px(220.))
+                                .child(
+                                    Icon::new(Glyph::FileText)
+                                        .size(px(12.))
+                                        .flex_shrink_0()
+                                        .text_color(rgba(c.foreground_subtle)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(self.ui_text(12.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(short_name),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_review_file(path_for_click.clone(), window, cx);
+                        }))
+                });
+                bubble_card = bubble_card.child(
+                    div()
+                        .id(format!("user-skills-{}", message.id))
+                        .w_full()
+                        .min_w_0()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .children(skill_pills)
+                        .children(file_pills),
+                );
+            }
 
             if !body.trim().is_empty() {
                 let text: SharedString = body.to_string().into();
@@ -3007,6 +3181,56 @@ impl PiDesktopApp {
                                     })
                                 }),
                         ),
+                )
+                .when(
+                    matches!(tool.name.as_str(), "desktop" | "browser") && !tool.images.is_empty(),
+                    |view| {
+                        let mut cards = view;
+                        for (idx, attachment) in tool.images.iter().enumerate() {
+                            let cache_key = format!("{}:{idx}", message.id);
+                            let Some(img_handle) = self.cached_tool_image(&cache_key, attachment)
+                            else {
+                                continue;
+                            };
+                            let dims = match (attachment.width, attachment.height) {
+                                (Some(w), Some(h)) => format!("{w}×{h}"),
+                                _ => attachment.mime_type.clone(),
+                            };
+                            let action_label =
+                                argument_text(arguments.as_ref(), "action").unwrap_or("screenshot");
+                            cards = cards.child(
+                                div()
+                                    .mt(px(6.))
+                                    .mb(px(4.))
+                                    .p(px(10.))
+                                    .rounded(px(10.))
+                                    .border_1()
+                                    .border_color(rgba(c.settings_border))
+                                    .bg(rgb(c.panel_bg))
+                                    .v_flex()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.))
+                                            .text_size(self.ui_text(12.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(format!("{} · {}", tool.name, action_label))
+                                            .child(dims),
+                                    )
+                                    .child(
+                                        gpui_kit::img(img_handle)
+                                            .max_h(px(220.))
+                                            .max_w_full()
+                                            .object_fit(gpui_kit::ObjectFit::Contain)
+                                            .rounded(px(6.)),
+                                    ),
+                            );
+                        }
+                        cards
+                    },
                 )
                 .when(expanded, |view| {
                     let (_, output_max_height) = raw_tool_output_presentation(&tool.name);
@@ -3732,15 +3956,35 @@ impl PiDesktopApp {
             self.preferences.policy_profile,
             self.language == Language::Chinese,
         );
+        let draft_text = self.input_state.read(cx).value().to_string();
         let slash_suggestions: Vec<&'static slash_commands::SlashCommandSpec> = if self.is_executing
         {
             Vec::new()
         } else {
-            let draft_text = self.input_state.read(cx).value();
             extract_active_slash_query(&draft_text)
                 .map(|query| filter_slash_commands(query).into_iter().take(6).collect())
                 .unwrap_or_default()
         };
+        let (skill_mention_token, skill_suggestions, file_mention_token, file_suggestions) =
+            if !self.is_executing && slash_suggestions.is_empty() {
+                match mentions::extract_active_mention(&draft_text) {
+                    Some(mentions::ActiveMention::Skill { token_start, query }) => (
+                        Some(token_start),
+                        mentions::filter_skills(self.skill_registry.all(), query),
+                        None,
+                        Vec::new(),
+                    ),
+                    Some(mentions::ActiveMention::File { token_start, query }) => (
+                        None,
+                        Vec::new(),
+                        Some(token_start),
+                        mentions::filter_workspace_files(&self.workspace_files, query),
+                    ),
+                    None => (None, Vec::new(), None, Vec::new()),
+                }
+            } else {
+                (None, Vec::new(), None, Vec::new())
+            };
         let model_label = if empty && self.model_identifier.is_empty() {
             self.tr("管理模型", "Manage Models").to_string()
         } else {
@@ -3776,6 +4020,12 @@ impl PiDesktopApp {
             }),
             self.is_executing,
         );
+        let attached_skills = self.active_draft_skills().to_vec();
+        let attached_files = self.active_draft_files().to_vec();
+        let composer_inspect_hint = self.tr("点击查看说明", "Click to view instructions");
+        let composer_remove_label = self.tr("移除技能", "Remove skill");
+        let composer_remove_file_label = self.tr("移除文件", "Remove file");
+        let composer_busy = self.is_executing;
         let voice_recording = matches!(self.voice_status, voice_input::VoiceStatus::Recording);
         let voice_transcribing =
             matches!(self.voice_status, voice_input::VoiceStatus::Transcribing);
@@ -3792,6 +4042,7 @@ impl PiDesktopApp {
             self.tr("语音输入", "Voice input")
         };
         composer_dock(empty)
+            .children(self.approval_card(target_width, empty, c, cx))
             .children(self.run_notice(target_width, empty, c, cx))
             .child(
                 composer_column(target_width, empty)
@@ -3870,6 +4121,170 @@ impl PiDesktopApp {
                                 })),
                         )
                     })
+                    .when(!skill_suggestions.is_empty(), |col| {
+                        let is_zh = self.language == Language::Chinese;
+                        let token_start = skill_mention_token.unwrap_or(0);
+                        let cleaned_draft =
+                            mentions::strip_active_mention(&draft_text, token_start);
+                        col.child(
+                            div()
+                                .id("skill-mention-suggestions")
+                                .w_full()
+                                .mb(px(6.))
+                                .p(px(4.))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(rgba(c.settings_border))
+                                .bg(rgb(c.card_bg))
+                                .shadow_md()
+                                .v_flex()
+                                .gap(px(2.))
+                                .children(skill_suggestions.into_iter().map(|skill| {
+                                    let skill_id = skill.id.clone();
+                                    let name = if is_zh {
+                                        skill.name.clone()
+                                    } else {
+                                        skill.name_en.clone()
+                                    };
+                                    let desc = if is_zh {
+                                        skill.description.clone()
+                                    } else {
+                                        skill.description_en.clone()
+                                    };
+                                    let next_text = cleaned_draft.clone();
+                                    Button::new(format!("skill-mention-opt-{}", skill.id))
+                                        .ghost()
+                                        .small()
+                                        .h_auto()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .rounded(px(8.))
+                                        .justify_start()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .min_w_0()
+                                                .child(
+                                                    Icon::new(Glyph::WandSparkles)
+                                                        .size(px(14.))
+                                                        .flex_shrink_0()
+                                                        .text_color(rgba(c.foreground_subtle)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_medium()
+                                                        .text_size(self.ui_text(13.))
+                                                        .text_color(rgb(c.text_primary))
+                                                        .child(format!("${}", skill.id)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(self.ui_text(12.))
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .child(format!("{name} · {desc}")),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.input_state.update(cx, |input, cx| {
+                                                input.set_value(next_text.clone(), window, cx);
+                                                input.focus(window, cx);
+                                            });
+                                            this.drafts
+                                                .insert(this.session.id.clone(), next_text.clone());
+                                            this.attach_draft_skill_inline(skill_id.clone(), cx);
+                                        }))
+                                })),
+                        )
+                    })
+                    .when(!file_suggestions.is_empty(), |col| {
+                        let token_start = file_mention_token.unwrap_or(0);
+                        let cleaned_draft =
+                            mentions::strip_active_mention(&draft_text, token_start);
+                        col.child(
+                            div()
+                                .id("file-mention-suggestions")
+                                .w_full()
+                                .mb(px(6.))
+                                .p(px(4.))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(rgba(c.settings_border))
+                                .bg(rgb(c.card_bg))
+                                .shadow_md()
+                                .v_flex()
+                                .gap(px(2.))
+                                .children(file_suggestions.into_iter().enumerate().map(
+                                    |(idx, rel_path)| {
+                                        let rel = rel_path.to_string();
+                                        let basename = rel_path
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or(rel_path)
+                                            .to_string();
+                                        let next_text = cleaned_draft.clone();
+                                        Button::new(format!("file-mention-opt-{idx}"))
+                                            .ghost()
+                                            .small()
+                                            .h_auto()
+                                            .w_full()
+                                            .px(px(8.))
+                                            .py(px(6.))
+                                            .rounded(px(8.))
+                                            .justify_start()
+                                            .child(
+                                                div()
+                                                    .w_full()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(8.))
+                                                    .min_w_0()
+                                                    .child(
+                                                        Icon::new(Glyph::FileText)
+                                                            .size(px(14.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgba(c.foreground_subtle)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .font_medium()
+                                                            .text_size(self.ui_text(13.))
+                                                            .text_color(rgb(c.text_primary))
+                                                            .child(basename),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(self.ui_text(12.))
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .child(rel.clone()),
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.input_state.update(cx, |input, cx| {
+                                                    input.set_value(next_text.clone(), window, cx);
+                                                    input.focus(window, cx);
+                                                });
+                                                this.drafts.insert(
+                                                    this.session.id.clone(),
+                                                    next_text.clone(),
+                                                );
+                                                this.attach_draft_file(rel.clone(), cx);
+                                            }))
+                                    },
+                                )),
+                        )
+                    })
                     .rounded(px(16.))
                     .when(empty, |card| {
                         card.bg(if Theme::global(cx).is_dark() {
@@ -3904,6 +4319,199 @@ impl PiDesktopApp {
                                 style
                                     .border_color(rgba(c.dock_border_active))
                                     .bg(rgb(c.dock_bg))
+                            })
+                            .when(!attached_skills.is_empty() || !attached_files.is_empty(), |surface| {
+                                surface.child(
+                                    div()
+                                        .id("composer-attached-skills")
+                                        .w_full()
+                                        .min_w_0()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .children(attached_skills.iter().map(|skill_id| {
+                                            let display_name = self.skill_display_name(skill_id);
+                                            let inspect_id = skill_id.clone();
+                                            let remove_id = skill_id.clone();
+                                            let tooltip = format!(
+                                                "{display_name} · {composer_inspect_hint}"
+                                            );
+                                            div()
+                                                .id(format!("composer-skill-chip-{skill_id}"))
+                                                .h(px(24.))
+                                                .max_w(px(260.))
+                                                .min_w_0()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .pl(px(8.))
+                                                .pr(px(4.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(rgba(c.dock_border))
+                                                .bg(rgba(c.card_user_bg))
+                                                .child(
+                                                    Button::new(format!(
+                                                        "composer-skill-inspect-{skill_id}"
+                                                    ))
+                                                    .ghost()
+                                                    .small()
+                                                    .h(px(20.))
+                                                    .p_0()
+                                                    .min_w_0()
+                                                    .tooltip(tooltip)
+                                                    .accessibility_label(display_name.clone())
+                                                    .child(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .min_w_0()
+                                                            .child(
+                                                                Icon::new(Glyph::WandSparkles)
+                                                                    .size(px(12.))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(rgba(
+                                                                        c.foreground_subtle,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(self.ui_text(12.))
+                                                                    .text_color(rgb(c.text_primary))
+                                                                    .child(display_name),
+                                                            ),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            if let Some(skill) = this
+                                                                .skill_registry
+                                                                .get(&inspect_id)
+                                                                .cloned()
+                                                            {
+                                                                this.open_skill_detail(
+                                                                    &skill, window, cx,
+                                                                );
+                                                            }
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    Button::new(format!(
+                                                        "composer-skill-remove-{skill_id}"
+                                                    ))
+                                                    .ghost()
+                                                    .small()
+                                                    .h(px(18.))
+                                                    .w(px(18.))
+                                                    .p_0()
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .tooltip(composer_remove_label)
+                                                    .accessibility_label(composer_remove_label)
+                                                    .disabled(composer_busy)
+                                                    .child(
+                                                        Icon::new(Glyph::X)
+                                                            .size(px(12.))
+                                                            .text_color(rgba(c.foreground_subtle)),
+                                                    )
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.detach_draft_skill(&remove_id, cx);
+                                                        },
+                                                    )),
+                                                )
+                                        }))
+                                        .children(attached_files.iter().enumerate().map(
+                                            |(idx, rel_path)| {
+                                                let short_name = rel_path
+                                                    .rsplit('/')
+                                                    .next()
+                                                    .unwrap_or(rel_path)
+                                                    .to_string();
+                                                let remove_path = rel_path.clone();
+                                                let tooltip = rel_path.clone();
+                                                div()
+                                                    .id(format!("composer-file-chip-{idx}"))
+                                                    .h(px(24.))
+                                                    .max_w(px(260.))
+                                                    .min_w_0()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .pl(px(8.))
+                                                    .pr(px(4.))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgba(c.dock_border))
+                                                    .bg(rgba(c.card_user_bg))
+                                                    .tooltip(move |window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            tooltip.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .min_w_0()
+                                                            .child(
+                                                                Icon::new(Glyph::FileText)
+                                                                    .size(px(12.))
+                                                                    .flex_shrink_0()
+                                                                    .text_color(rgba(
+                                                                        c.foreground_subtle,
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(self.ui_text(12.))
+                                                                    .text_color(rgb(c.text_primary))
+                                                                    .child(short_name),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new(format!(
+                                                            "composer-file-remove-{idx}"
+                                                        ))
+                                                        .ghost()
+                                                        .small()
+                                                        .h(px(18.))
+                                                        .w(px(18.))
+                                                        .p_0()
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .tooltip(composer_remove_file_label)
+                                                        .accessibility_label(
+                                                            composer_remove_file_label,
+                                                        )
+                                                        .disabled(composer_busy)
+                                                        .child(
+                                                            Icon::new(Glyph::X)
+                                                                .size(px(12.))
+                                                                .text_color(rgba(
+                                                                    c.foreground_subtle,
+                                                                )),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.detach_draft_file(
+                                                                    &remove_path,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                            },
+                                        )),
+                                )
                             })
                             .child(
                                 Textarea::new(&self.input_state)
@@ -4808,7 +5416,8 @@ impl PiDesktopApp {
                         } else {
                             skill.description_en.clone()
                         };
-                        let prompt = format!("{}\n\n任务 / Task: ", skill.system_prompt_snippet);
+                        let attached = self.active_draft_skills().iter().any(|id| id == &skill.id);
+                        let skill_id = skill.id.clone();
                         let detail = skill.clone();
                         div()
                             .id(format!("skill-row-{}", skill.id))
@@ -4879,18 +5488,22 @@ impl PiDesktopApp {
                             .child(
                                 action(
                                     format!("use-{}", skill.id),
-                                    self.tr("用于任务", "Use in task"),
-                                    Glyph::Plus,
+                                    if attached {
+                                        self.tr("已添加", "Added")
+                                    } else {
+                                        self.tr("用于任务", "Use in task")
+                                    },
+                                    if attached { Glyph::Check } else { Glyph::Plus },
                                 )
+                                .selected(attached)
                                 .disabled(self.is_executing)
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        this.input_state.update(cx, |input, cx| {
-                                            input.set_value(prompt.clone(), window, cx)
-                                        });
-                                        this.drafts.insert(this.session.id.clone(), prompt.clone());
-                                        this.persist_active_session();
-                                        this.focus_composer(window, cx);
+                                        if attached {
+                                            this.detach_draft_skill(&skill_id, cx);
+                                        } else {
+                                            this.attach_draft_skill(skill_id.clone(), window, cx);
+                                        }
                                     },
                                 )),
                             )

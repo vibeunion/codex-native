@@ -31,6 +31,12 @@ pub struct Preferences {
     pub policy_profile: PolicyProfile,
     #[serde(default)]
     pub auth_provider: Option<AuthProvider>,
+    #[serde(default)]
+    pub codex_import_prompt_dismissed: bool,
+    #[serde(default)]
+    pub desktop_control_enabled: bool,
+    #[serde(default)]
+    pub mcp_servers: Vec<pi_agent_core::mcp::McpServerConfig>,
 }
 fn default_ui_font_size() -> u8 {
     14
@@ -63,6 +69,9 @@ impl Default for Preferences {
             engine: EngineKind::default(),
             policy_profile: PolicyProfile::default(),
             auth_provider: None,
+            codex_import_prompt_dismissed: false,
+            desktop_control_enabled: false,
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -106,6 +115,10 @@ pub struct SavedDesktop {
     pub task_states: HashMap<String, crate::task_state::TaskState>,
     pub active_id: String,
     pub drafts: HashMap<String, String>,
+    #[serde(default)]
+    pub draft_skills: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub draft_files: HashMap<String, Vec<String>>,
     pub expanded_tools: HashSet<String>,
     pub automations: Vec<Automation>,
     pub agentconfig_configurations: Vec<crate::agentconfig_sources::Configuration>,
@@ -161,15 +174,16 @@ pub fn new_id() -> String {
     )
 }
 impl Store {
+    #[cfg(test)]
+    pub(crate) fn for_path(path: PathBuf) -> Self {
+        Self {
+            path,
+            observed_revision: Cell::new(None),
+        }
+    }
+
     pub fn for_workspace(workspace: &Path) -> Self {
-        let root = resolve_state_root(
-            std::env::var_os("APP_STATE_DIR")
-                .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
-                .map(PathBuf::from),
-            std::env::var_os("HOME")
-                .or_else(|| std::env::var_os("USERPROFILE"))
-                .map(PathBuf::from),
-        );
+        let root = state_root();
         // Fixed FNV-1a isolates workspaces without storing chat history inside Git repositories.
         let hash = workspace
             .to_string_lossy()
@@ -279,6 +293,149 @@ pub fn validate_endpoint(endpoint: &str) -> bool {
     })
 }
 
+pub fn state_root() -> PathBuf {
+    resolve_state_root(
+        std::env::var_os("APP_STATE_DIR")
+            .or_else(|| std::env::var_os("CODEX_NATIVE_STATE_DIR"))
+            .map(PathBuf::from),
+        std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from),
+    )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProjectRegistryEntry {
+    pub path: PathBuf,
+    pub name: Option<String>,
+    pub codex_project_id: Option<String>,
+    pub last_opened_at: u64,
+}
+
+impl Default for ProjectRegistryEntry {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            name: None,
+            codex_project_id: None,
+            last_opened_at: 0,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProjectRegistry {
+    pub entries: Vec<ProjectRegistryEntry>,
+}
+
+impl ProjectRegistry {
+    /// Inserts or updates a project root while preserving an existing symlink alias key.
+    pub fn upsert(
+        &mut self,
+        path: PathBuf,
+        name: Option<String>,
+        codex_project_id: Option<String>,
+        opened_at: u64,
+    ) -> PathBuf {
+        let canonical = path.canonicalize().ok();
+        if let Some(existing) = self.entries.iter_mut().find(|entry| {
+            entry.path == path
+                || (canonical.is_some() && entry.path.canonicalize().ok() == canonical)
+        }) {
+            if let Some(name) = name.filter(|n| !n.trim().is_empty()) {
+                existing.name = Some(name);
+            }
+            if let Some(project_id) = codex_project_id.filter(|id| !id.trim().is_empty()) {
+                existing.codex_project_id = Some(project_id);
+            }
+            existing.last_opened_at = existing.last_opened_at.max(opened_at);
+            return existing.path.clone();
+        }
+        let stored = canonical.unwrap_or(path);
+        let stored_ret = stored.clone();
+        self.entries.push(ProjectRegistryEntry {
+            path: stored,
+            name: name.filter(|n| !n.trim().is_empty()),
+            codex_project_id: codex_project_id.filter(|id| !id.trim().is_empty()),
+            last_opened_at: opened_at,
+        });
+        stored_ret
+    }
+
+    pub fn roots(&self) -> Vec<PathBuf> {
+        let mut indexed: Vec<(usize, &ProjectRegistryEntry)> =
+            self.entries.iter().enumerate().collect();
+        indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+            b.last_opened_at
+                .cmp(&a.last_opened_at)
+                .then_with(|| idx_a.cmp(idx_b))
+        });
+        indexed
+            .into_iter()
+            .map(|(_, entry)| entry.path.clone())
+            .collect()
+    }
+}
+
+pub struct ProjectRegistryStore {
+    path: PathBuf,
+}
+
+impl ProjectRegistryStore {
+    pub fn default_store() -> Self {
+        Self::for_root(state_root())
+    }
+
+    pub fn for_root(root: PathBuf) -> Self {
+        Self {
+            path: root.join("projects.json"),
+        }
+    }
+
+    pub fn load(&self) -> anyhow::Result<ProjectRegistry> {
+        match fs::read(&self.path) {
+            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(ProjectRegistry::default())
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    pub fn save(&self, registry: &ProjectRegistry) -> anyhow::Result<()> {
+        let parent = self.path.parent().expect("registry parent");
+        fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        let encoded = serde_json::to_vec_pretty(registry)?;
+        let temp = parent.join(format!("projects-{}.tmp", new_id()));
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        let written = (|| -> anyhow::Result<()> {
+            file.write_all(&encoded)?;
+            file.sync_all()?;
+            drop(file);
+            fs::rename(&temp, &self.path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        written
+    }
+}
+
 fn resolve_state_root(explicit_root: Option<PathBuf>, home_dir: Option<PathBuf>) -> PathBuf {
     if let Some(root) = explicit_root.filter(|path| !path.as_os_str().is_empty()) {
         return root;
@@ -379,11 +536,29 @@ mod tests {
         state.sessions.insert("a".into(), session);
         state.active_id = "a".into();
         state.drafts.insert("a".into(), "未发送".into());
+        state
+            .draft_skills
+            .insert("a".into(), vec!["office-table-analytics".into()]);
+        state
+            .draft_files
+            .insert("a".into(), vec!["src/main.rs".into()]);
         store.save(&state).unwrap();
         store.save(&state).unwrap();
         let restored = store.load().unwrap();
         assert_eq!(restored.sessions["a"].messages[0].content, "draft survives");
         assert_eq!(restored.drafts["a"], "未发送");
+        assert_eq!(
+            restored.draft_skills.get("a").map(Vec::as_slice),
+            Some(&["office-table-analytics".to_string()][..])
+        );
+        assert_eq!(
+            restored.draft_files.get("a").map(Vec::as_slice),
+            Some(&["src/main.rs".to_string()][..])
+        );
+        let legacy_json = r#"{"sessions":{},"active_id":"a","drafts":{}}"#;
+        let legacy: SavedDesktop = serde_json::from_str(legacy_json).unwrap();
+        assert!(legacy.draft_skills.is_empty());
+        assert!(legacy.draft_files.is_empty());
         assert!(!fs::read_to_string(&store.path).unwrap().contains("api_key"));
         fs::write(&store.path, "broken").unwrap();
         assert!(store.load().is_err());
@@ -564,5 +739,68 @@ mod tests {
             resolve_state_root(Some(explicit.clone()), Some(home)),
             explicit
         );
+    }
+
+    #[test]
+    fn project_registry_round_trip_deduplicates_aliases_and_sorts_by_recency() {
+        let temp = tempfile::tempdir().unwrap();
+        let state_dir = temp.path().join("state");
+        let proj_a = temp.path().join("alpha");
+        let proj_b = temp.path().join("beta");
+        fs::create_dir_all(&proj_a).unwrap();
+        fs::create_dir_all(&proj_b).unwrap();
+
+        let store = ProjectRegistryStore::for_root(state_dir);
+        let mut reg = store.load().unwrap();
+        assert!(reg.entries.is_empty());
+
+        let stored_a = reg.upsert(proj_a.clone(), Some("Alpha".into()), Some("p-a".into()), 10);
+        let stored_b = reg.upsert(proj_b.clone(), None, None, 20);
+        assert_eq!(reg.roots(), vec![stored_b.clone(), stored_a.clone()]);
+
+        #[cfg(unix)]
+        {
+            let alias_a = temp.path().join("alpha-link");
+            std::os::unix::fs::symlink(&proj_a, &alias_a).unwrap();
+            let resolved = reg.upsert(alias_a, Some("Alpha Renamed".into()), None, 30);
+            assert_eq!(resolved, stored_a);
+            assert_eq!(reg.entries.len(), 2);
+            assert_eq!(reg.roots(), vec![stored_a.clone(), stored_b.clone()]);
+        }
+
+        store.save(&reg).unwrap();
+        let reloaded = store.load().unwrap();
+        assert_eq!(reloaded, reg);
+    }
+
+    #[test]
+    fn codex_import_prompt_dismissed_defaults_false_and_roundtrips() {
+        let legacy: super::Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.codex_import_prompt_dismissed);
+
+        let updated = super::Preferences {
+            codex_import_prompt_dismissed: true,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&updated).unwrap();
+        let decoded: super::Preferences = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.codex_import_prompt_dismissed);
+    }
+
+    #[test]
+    fn desktop_control_and_mcp_servers_default_safely_and_roundtrip() {
+        let legacy: super::Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.desktop_control_enabled);
+        assert!(legacy.mcp_servers.is_empty());
+
+        let updated = super::Preferences {
+            desktop_control_enabled: true,
+            mcp_servers: pi_agent_core::mcp::builtin_presets(),
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&updated).unwrap();
+        let decoded: super::Preferences = serde_json::from_str(&encoded).unwrap();
+        assert!(decoded.desktop_control_enabled);
+        assert_eq!(decoded.mcp_servers.len(), 4);
     }
 }

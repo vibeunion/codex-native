@@ -655,10 +655,31 @@ impl From<OAuthToken> for CredentialRecord {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredApiKey {
+    pub api_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+}
+
+impl StoredApiKey {
+    pub fn matches_api_base(&self, api_base: &str) -> bool {
+        let Some(saved) = self.api_base.as_deref() else {
+            return false;
+        };
+        let saved = saved.trim().trim_end_matches('/');
+        let current = api_base.trim().trim_end_matches('/');
+        !saved.is_empty() && saved == current
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct CredentialFile {
     version: u32,
+    #[serde(default)]
     records: HashMap<AuthProvider, CredentialRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    api_key: Option<StoredApiKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -682,15 +703,25 @@ impl CredentialStore {
         Self { path: path.into() }
     }
 
-    pub fn load(&self) -> Result<HashMap<AuthProvider, CredentialRecord>> {
+    fn load_file(&self) -> Result<CredentialFile> {
         match fs::read(&self.path) {
-            Ok(bytes) => Ok(serde_json::from_slice::<CredentialFile>(&bytes)?.records),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Ok(bytes) => Ok(serde_json::from_slice::<CredentialFile>(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(CredentialFile::default())
+            }
             Err(error) => Err(error.into()),
         }
     }
 
-    pub fn save(&self, record: CredentialRecord) -> Result<()> {
+    fn write_file(&self, file: &CredentialFile) -> Result<()> {
+        if file.records.is_empty() && file.api_key.is_none() {
+            match fs::remove_file(&self.path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            return Ok(());
+        }
         let parent = self
             .path
             .parent()
@@ -701,11 +732,10 @@ impl CredentialStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
-        let mut records = self.load()?;
-        records.insert(record.provider, record);
         let payload = serde_json::to_vec_pretty(&CredentialFile {
             version: 1,
-            records,
+            records: file.records.clone(),
+            api_key: file.api_key.clone(),
         })?;
         let temp = parent.join(format!(".credentials-{}.tmp", random_urlsafe(12)));
         let mut options = OpenOptions::new();
@@ -715,37 +745,53 @@ impl CredentialStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&temp)?;
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, &self.path)?;
-        Ok(())
+        let mut temp_file = options.open(&temp)?;
+        let written = (|| -> Result<()> {
+            temp_file.write_all(&payload)?;
+            temp_file.sync_all()?;
+            drop(temp_file);
+            fs::rename(&temp, &self.path)?;
+            Ok(())
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&temp);
+        }
+        written
+    }
+
+    pub fn load(&self) -> Result<HashMap<AuthProvider, CredentialRecord>> {
+        Ok(self.load_file()?.records)
+    }
+
+    pub fn save(&self, record: CredentialRecord) -> Result<()> {
+        let mut file = self.load_file()?;
+        file.records.insert(record.provider, record);
+        self.write_file(&file)
     }
 
     pub fn remove(&self, provider: AuthProvider) -> Result<()> {
-        let mut records = self.load()?;
-        records.remove(&provider);
-        if records.is_empty() {
-            match fs::remove_file(&self.path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-            return Ok(());
+        let mut file = self.load_file()?;
+        file.records.remove(&provider);
+        self.write_file(&file)
+    }
+
+    pub fn load_api_key(&self) -> Result<Option<StoredApiKey>> {
+        Ok(self.load_file()?.api_key)
+    }
+
+    pub fn save_api_key(&self, record: StoredApiKey) -> Result<()> {
+        if record.api_key.trim().is_empty() {
+            bail!("API key must not be empty");
         }
-        let record = records
-            .values()
-            .next()
-            .cloned()
-            .context("credential store became inconsistent")?;
-        let _ = record;
-        let payload = serde_json::to_vec_pretty(&CredentialFile {
-            version: 1,
-            records,
-        })?;
-        fs::write(&self.path, payload)?;
-        Ok(())
+        let mut file = self.load_file()?;
+        file.api_key = Some(record);
+        self.write_file(&file)
+    }
+
+    pub fn remove_api_key(&self) -> Result<()> {
+        let mut file = self.load_file()?;
+        file.api_key = None;
+        self.write_file(&file)
     }
 }
 
@@ -931,5 +977,73 @@ mod tests {
             resolve_default_credentials_path(Some(explicit.clone()), Some(home)),
             explicit
         );
+    }
+
+    #[test]
+    fn stored_api_key_roundtrips_and_coexists_with_oauth_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = CredentialStore::new(temp.path().join("credentials.json"));
+
+        store
+            .save(CredentialRecord {
+                provider: AuthProvider::DeepSeek,
+                access_token: "oauth-access".into(),
+                refresh_token: None,
+                token_type: "Bearer".into(),
+                expires_at: None,
+            })
+            .unwrap();
+        store
+            .save_api_key(StoredApiKey {
+                api_key: "sk-imported".into(),
+                api_base: Some("https://relay.example.com/v1/".into()),
+            })
+            .unwrap();
+
+        assert_eq!(
+            store.load().unwrap()[&AuthProvider::DeepSeek].access_token,
+            "oauth-access"
+        );
+        let loaded_key = store.load_api_key().unwrap().expect("expected stored key");
+        assert_eq!(loaded_key.api_key, "sk-imported");
+        assert!(loaded_key.matches_api_base("https://relay.example.com/v1"));
+        assert!(loaded_key.matches_api_base("https://relay.example.com/v1/"));
+        assert!(!loaded_key.matches_api_base("https://other.example.com/v1"));
+
+        store.remove(AuthProvider::DeepSeek).unwrap();
+        assert!(store.load().unwrap().is_empty());
+        assert_eq!(
+            store.load_api_key().unwrap().unwrap().api_key,
+            "sk-imported"
+        );
+
+        store.remove_api_key().unwrap();
+        assert!(store.load_api_key().unwrap().is_none());
+        assert!(!temp.path().join("credentials.json").exists());
+    }
+
+    #[test]
+    fn stored_api_key_matches_api_base_requires_non_empty_saved_base() {
+        let without_base = StoredApiKey {
+            api_key: "sk-test".into(),
+            api_base: None,
+        };
+        assert!(!without_base.matches_api_base("https://api.openai.com/v1"));
+
+        let blank_base = StoredApiKey {
+            api_key: "sk-test".into(),
+            api_base: Some("   ".into()),
+        };
+        assert!(!blank_base.matches_api_base(""));
+    }
+
+    #[test]
+    fn legacy_credentials_file_without_api_key_deserializes() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("credentials.json");
+        fs::write(&path, r#"{"version":1,"records":{}}"#).unwrap();
+        let store = CredentialStore::new(path);
+        assert!(store.load().unwrap().is_empty());
+        assert!(store.load_api_key().unwrap().is_none());
     }
 }

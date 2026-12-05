@@ -989,11 +989,11 @@ impl OfficeTool {
 
 #[async_trait]
 impl Tool for OfficeTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "office"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Native Rust high-performance office suite tool. Supports querying/filtering/aggregating CSV and TSV tables, two-way Markdown table conversion, DOCX text extraction, presentation slide deck generation (Marp/Slidev), ASCII/Unicode charts, and formal office reports."
     }
 

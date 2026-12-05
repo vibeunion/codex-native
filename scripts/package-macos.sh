@@ -11,6 +11,7 @@ app_name="${APP_BRAND_NAME:-Codex Native}"
 app_dir_name="${app_name//\//-}.app"
 app="$output_dir/$app_dir_name"
 signing_identity="${MACOS_SIGNING_IDENTITY:-}"
+adhoc_sign="${MACOS_ADHOC_SIGN:-0}"
 require_signing="${MACOS_REQUIRE_SIGNING:-0}"
 require_notarization="${MACOS_REQUIRE_NOTARIZATION:-0}"
 notarization_requested=0
@@ -53,6 +54,9 @@ for binary in codex-native office-cli calc-cli; do
 done
 icon_path="$script_dir/macos/AppIcon.icns"
 [[ -f "$icon_path" ]] || { printf '%s\n' "Missing app icon: $icon_path" >&2; exit 1; }
+entitlements_path="$script_dir/macos/entitlements.plist"
+[[ -f "$entitlements_path" ]] || { printf '%s\n' "Missing entitlements: $entitlements_path" >&2; exit 1; }
+plutil -lint "$entitlements_path" >/dev/null
 if [[ -n "$whisper_model_path" ]]; then
     [[ -f "$whisper_model_path" ]] || {
         printf '%s\n' "Missing Whisper model: $whisper_model_path" >&2
@@ -62,8 +66,14 @@ fi
 
 if [[ -n "$signing_identity" ]]; then
     for binary in codex-native office-cli calc-cli; do
-        codesign --force --options runtime --timestamp \
-            --sign "$signing_identity" "$binary_dir/$binary"
+        if [[ "$binary" == "codex-native" ]]; then
+            codesign --force --options runtime --timestamp \
+                --entitlements "$entitlements_path" \
+                --sign "$signing_identity" "$binary_dir/$binary"
+        else
+            codesign --force --options runtime --timestamp \
+                --sign "$signing_identity" "$binary_dir/$binary"
+        fi
     done
 fi
 
@@ -83,7 +93,12 @@ plutil -lint "$app/Contents/Info.plist"
 
 if [[ -n "$signing_identity" ]]; then
     codesign --force --options runtime --timestamp \
+        --entitlements "$entitlements_path" \
         --sign "$signing_identity" "$app"
+elif [[ "$adhoc_sign" == "1" ]]; then
+    codesign --force --deep --sign - \
+        --identifier com.native.desktop \
+        --entitlements "$entitlements_path" "$app"
 fi
 
 if [[ "$notarization_requested" == "1" ]]; then

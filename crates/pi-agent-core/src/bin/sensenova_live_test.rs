@@ -67,6 +67,7 @@ async fn main() -> Result<()> {
                 name,
                 output,
                 is_error,
+                ..
             } => {
                 tool_failed |= is_error;
                 verified_tool_output |=

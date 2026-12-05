@@ -77,6 +77,7 @@ impl PiDesktopApp {
             .unwrap_or_default();
         self.run_error = state.error;
         self.tokens_used = state.tokens;
+        self.sync_active_run_view();
     }
 
     pub fn run_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {

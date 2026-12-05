@@ -2,7 +2,9 @@ use crate::types::{Message, Role};
 use std::collections::HashSet;
 
 pub const CLEARED_TOOL_RESULT_MARKER: &str = "[Old tool result content cleared]";
+pub const FOLDED_IMAGE_MARKER: &str = "[Historical screenshot omitted to save vision tokens]";
 pub const DEFAULT_KEEP_RECENT_TOOL_RESULTS: usize = 5;
+pub const DEFAULT_KEEP_RECENT_IMAGE_MESSAGES: usize = 2;
 pub const DEFAULT_KEEP_RECENT_TURNS: usize = 4;
 pub const DEFAULT_AUTO_COMPACT_THRESHOLD_TOKENS: usize = 64_000;
 pub const DEFAULT_MIN_TOKEN_SAVINGS: usize = 256;
@@ -34,6 +36,8 @@ impl Default for MicrocompactConfig {
                 "write_file".into(),
                 "office".into(),
                 "calc".into(),
+                "browser".into(),
+                "desktop".into(),
             ],
         }
     }
@@ -85,6 +89,49 @@ pub struct ManualCompactReport {
     pub cleared_tool_results: usize,
 }
 
+/// Non-destructively clones `messages` and drops multimodal images from older
+/// tool results beyond the most recent `keep_recent` image-bearing tool messages,
+/// preserving canonical session history for UI replay while bounding LLM vision tokens.
+pub fn prune_historical_tool_images(messages: &[Message], keep_recent: usize) -> Vec<Message> {
+    let mut cloned = messages.to_vec();
+    let image_indices: Vec<usize> = cloned
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, msg)| {
+            (msg.role == Role::Tool
+                && msg
+                    .tool_result
+                    .as_ref()
+                    .is_some_and(|r| !r.images.is_empty()))
+            .then_some(idx)
+        })
+        .collect();
+
+    let keep_start = image_indices.len().saturating_sub(keep_recent);
+    for &idx in &image_indices[..keep_start] {
+        let msg = &mut cloned[idx];
+        let Some(result) = msg.tool_result.as_mut() else {
+            continue;
+        };
+        let removed_count = result.images.len();
+        result.images.clear();
+        let note = format!("{FOLDED_IMAGE_MARKER} ({removed_count} image(s))");
+        if !result.output.contains(FOLDED_IMAGE_MARKER) {
+            if !result.output.is_empty() {
+                result.output.push('\n');
+            }
+            result.output.push_str(&note);
+        }
+        if !msg.content.contains(FOLDED_IMAGE_MARKER) {
+            if !msg.content.is_empty() {
+                msg.content.push('\n');
+            }
+            msg.content.push_str(&note);
+        }
+    }
+    cloned
+}
+
 /// Deterministic character-based token estimate across message text, reasoning, and tool payloads.
 pub fn estimate_message_tokens(messages: &[Message]) -> usize {
     messages.iter().map(estimate_single_message_tokens).sum()
@@ -105,6 +152,10 @@ fn estimate_single_message_tokens(message: &Message) -> usize {
         chars += result.name.chars().count();
         if result.output != message.content {
             chars += result.output.chars().count();
+        }
+        for image in &result.images {
+            // Base64 screenshots carry substantial token cost even when text output is short.
+            chars += image.data_base64.len().max(4096);
         }
     }
     chars.div_ceil(4) + 4
@@ -187,21 +238,33 @@ pub fn microcompact_messages(
         let message = &mut messages[index];
         let old_content =
             std::mem::replace(&mut message.content, CLEARED_TOOL_RESULT_MARKER.into());
-        let old_output = message
+        let (old_output, old_images) = message
             .tool_result
             .as_mut()
-            .map(|result| std::mem::replace(&mut result.output, CLEARED_TOOL_RESULT_MARKER.into()));
-        backups.push((index, old_content, old_output));
+            .map(|result| {
+                (
+                    Some(std::mem::replace(
+                        &mut result.output,
+                        CLEARED_TOOL_RESULT_MARKER.into(),
+                    )),
+                    std::mem::take(&mut result.images),
+                )
+            })
+            .unwrap_or((None, Vec::new()));
+        backups.push((index, old_content, old_output, old_images));
     }
 
     let post_tokens = estimate_message_tokens(messages);
     let tokens_saved = pre_tokens.saturating_sub(post_tokens);
     if tokens_saved < config.min_token_savings {
-        for (index, old_content, old_output) in backups {
+        for (index, old_content, old_output, old_images) in backups {
             let message = &mut messages[index];
             message.content = old_content;
-            if let (Some(result), Some(output)) = (message.tool_result.as_mut(), old_output) {
-                result.output = output;
+            if let Some(result) = message.tool_result.as_mut() {
+                if let Some(output) = old_output {
+                    result.output = output;
+                }
+                result.images = old_images;
             }
         }
         return MicrocompactReport {
@@ -560,5 +623,63 @@ mod tests {
         assert_eq!(report.compacted_turns, 0);
         assert_eq!(short.len(), before.len());
         assert_eq!(short[0].content, "hi");
+    }
+
+    #[test]
+    fn microcompact_clears_old_browser_and_desktop_images() {
+        let img = crate::ImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: "A".repeat(4000),
+            width: Some(800),
+            height: Some(600),
+        };
+        let mut messages = vec![
+            Message::tool_result_with_images("1", "browser", "shot 1", vec![img.clone()], false),
+            Message::tool_result_with_images("2", "desktop", "shot 2", vec![img], false),
+        ];
+        let cfg = MicrocompactConfig {
+            threshold_tokens: 100,
+            keep_recent_tool_results: 1,
+            min_token_savings: 100,
+            ..Default::default()
+        };
+        let report = microcompact_messages(&mut messages, &cfg);
+        assert_eq!(report.reason, MicrocompactReason::Applied);
+        assert!(messages[0].tool_result.as_ref().unwrap().images.is_empty());
+        assert_eq!(messages[1].tool_result.as_ref().unwrap().images.len(), 1);
+    }
+
+    #[test]
+    fn prune_historical_tool_images_keeps_latest_n_without_mutating_source() {
+        let img = crate::ImageAttachment {
+            mime_type: "image/jpeg".into(),
+            data_base64: "AQID".into(),
+            width: Some(1280),
+            height: Some(720),
+        };
+        let messages = vec![
+            Message::tool_result_with_images("1", "desktop", "shot 1", vec![img.clone()], false),
+            Message::tool_result_with_images("2", "browser", "shot 2", vec![img.clone()], false),
+            Message::tool_result_with_images("3", "desktop", "shot 3", vec![img.clone()], false),
+            Message::tool_result_with_images("4", "browser", "shot 4", vec![img], false),
+        ];
+
+        let pruned = prune_historical_tool_images(&messages, 2);
+        // Canonical input remains untouched
+        assert_eq!(messages[0].tool_result.as_ref().unwrap().images.len(), 1);
+        assert_eq!(messages[1].tool_result.as_ref().unwrap().images.len(), 1);
+
+        // Older 2 are folded, latest 2 retain images
+        assert!(pruned[0].tool_result.as_ref().unwrap().images.is_empty());
+        assert!(pruned[0].content.contains(FOLDED_IMAGE_MARKER));
+        assert!(pruned[1].tool_result.as_ref().unwrap().images.is_empty());
+        assert!(pruned[1]
+            .tool_result
+            .as_ref()
+            .unwrap()
+            .output
+            .contains(FOLDED_IMAGE_MARKER));
+        assert_eq!(pruned[2].tool_result.as_ref().unwrap().images.len(), 1);
+        assert_eq!(pruned[3].tool_result.as_ref().unwrap().images.len(), 1);
     }
 }

@@ -68,12 +68,24 @@ pub struct ToolCall {
     pub arguments: serde_json::Value,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageAttachment {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub height: Option<u32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolResult {
     pub tool_call_id: String,
     pub name: String,
     pub output: String,
     pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +99,10 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_result: Option<ToolResult>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub skills: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub files: Option<Vec<String>>,
     pub timestamp: i64,
 }
 
@@ -99,6 +115,8 @@ impl Message {
             reasoning: None,
             tool_calls: None,
             tool_result: None,
+            skills: None,
+            files: None,
             timestamp: now_ms(),
         }
     }
@@ -111,6 +129,42 @@ impl Message {
             reasoning: None,
             tool_calls: None,
             tool_result: None,
+            skills: None,
+            files: None,
+            timestamp: now_ms(),
+        }
+    }
+
+    /// Creates a user message with deduplicated, non-empty attached skill IDs.
+    pub fn user_with_skills(content: impl Into<String>, skills: Vec<String>) -> Self {
+        Self::user_with_context(content, skills, Vec::new())
+    }
+
+    /// Creates a user message with deduplicated, non-empty attached skill IDs and workspace file paths.
+    pub fn user_with_context(
+        content: impl Into<String>,
+        skills: Vec<String>,
+        files: Vec<String>,
+    ) -> Self {
+        fn normalize_items(items: Vec<String>) -> Option<Vec<String>> {
+            let mut normalized = Vec::new();
+            for item in items {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() && !normalized.iter().any(|existing| existing == trimmed) {
+                    normalized.push(trimmed.to_string());
+                }
+            }
+            (!normalized.is_empty()).then_some(normalized)
+        }
+        Self {
+            id: uuid_simple(),
+            role: Role::User,
+            content: content.into(),
+            reasoning: None,
+            tool_calls: None,
+            tool_result: None,
+            skills: normalize_items(skills),
+            files: normalize_items(files),
             timestamp: now_ms(),
         }
     }
@@ -123,6 +177,8 @@ impl Message {
             reasoning: None,
             tool_calls: None,
             tool_result: None,
+            skills: None,
+            files: None,
             timestamp: now_ms(),
         }
     }
@@ -131,6 +187,16 @@ impl Message {
         tool_call_id: impl Into<String>,
         name: impl Into<String>,
         output: impl Into<String>,
+        is_error: bool,
+    ) -> Self {
+        Self::tool_result_with_images(tool_call_id, name, output, Vec::new(), is_error)
+    }
+
+    pub fn tool_result_with_images(
+        tool_call_id: impl Into<String>,
+        name: impl Into<String>,
+        output: impl Into<String>,
+        images: Vec<ImageAttachment>,
         is_error: bool,
     ) -> Self {
         let output_str = output.into();
@@ -145,7 +211,10 @@ impl Message {
                 name: name.into(),
                 output: output_str,
                 is_error,
+                images,
             }),
+            skills: None,
+            files: None,
             timestamp: now_ms(),
         }
     }
@@ -192,6 +261,8 @@ pub enum AgentEvent {
         name: String,
         output: String,
         is_error: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
     },
     Completed {
         total_tokens: Option<u64>,

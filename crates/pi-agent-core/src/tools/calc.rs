@@ -1134,11 +1134,11 @@ impl CalcTool {
 
 #[async_trait]
 impl Tool for CalcTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "calc"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "High-performance scientific, statistical, financial, and unit calculation engine powered by pure Rust. Supports complex formulas, regressions, matrices, loan PMT, CAGR, unit conversions, and date calculations."
     }
 
