@@ -495,7 +495,10 @@ pub fn install(create_desktop: bool) -> Result<()> {
     Ok(())
 }
 
-fn install_from_exe_to_dir(source_exe: &Path, install_dir: &Path) -> Result<Vec<String>> {
+fn copy_install_payload_to_dir(
+    source_exe: &Path,
+    install_dir: &Path,
+) -> Result<(InstallInfo, Vec<String>)> {
     let info = InstallInfo::with_install_dir(install_dir.to_path_buf())?;
     std::fs::create_dir_all(&info.install_dir)
         .with_context(|| format!("创建目标目录失败: {}", info.install_dir.display()))?;
@@ -524,6 +527,13 @@ fn install_from_exe_to_dir(source_exe: &Path, install_dir: &Path) -> Result<Vec<
         }
         copied_companions.push(companion.label.to_string());
     }
+
+    Ok((info, copied_companions))
+}
+
+fn install_from_exe_to_dir(source_exe: &Path, install_dir: &Path) -> Result<Vec<String>> {
+    #[cfg_attr(not(windows), allow(unused_variables))]
+    let (info, copied_companions) = copy_install_payload_to_dir(source_exe, install_dir)?;
 
     #[cfg(windows)]
     if info
@@ -593,8 +603,8 @@ pub fn uninstall() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        app_display_subtitle, app_tagline, handle_cli_args_with, install_from_exe_to_dir,
-        safe_install_app_name, InstallInfo, WHISPER_MODEL_NAME,
+        app_display_subtitle, app_tagline, copy_install_payload_to_dir, handle_cli_args_with,
+        install_from_exe_to_dir, safe_install_app_name, InstallInfo, WHISPER_MODEL_NAME,
     };
 
     #[test]
@@ -716,7 +726,7 @@ mod tests {
         std::fs::write(source_coreutils.join("LICENSE"), b"mit-license").unwrap();
         std::fs::write(source_coreutils.join("NOTICE.md"), b"notice-text").unwrap();
 
-        let copied = install_from_exe_to_dir(&source_exe, &target_dir).unwrap();
+        let (_, copied) = copy_install_payload_to_dir(&source_exe, &target_dir).unwrap();
         assert_eq!(copied, vec!["Coreutils"]);
         assert_eq!(
             std::fs::read(target_dir.join("coreutils/coreutils.exe")).unwrap(),
