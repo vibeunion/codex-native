@@ -780,6 +780,24 @@ impl PiDesktopApp {
     }
 
     fn general_settings(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let instructions =
+            pi_agent_core::workspace_context::discover_instructions(&self.workspace_dir);
+        let ignore_rules = pi_agent_core::workspace_context::load_ignore_rules(&self.workspace_dir);
+        let context_summary = {
+            let mut parts: Vec<String> = instructions.into_iter().map(|i| i.label).collect();
+            if !ignore_rules.is_empty() {
+                parts.push(".zcodeignore".into());
+            }
+            if parts.is_empty() {
+                self.tr(
+                    "未检测到（可运行 /init 生成）",
+                    "None (run /init to create)",
+                )
+                .to_string()
+            } else {
+                parts.join(", ")
+            }
+        };
         card(c)
             .child(setting_row(
                 self.tr("界面语言", "Interface language"),
@@ -803,6 +821,22 @@ impl PiDesktopApp {
                 .w_full()
                 .into_any_element(),
                 // The reference default row retains its 192px column below sm.
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("工作区上下文", "Workspace context"),
+                self.tr(
+                    "自动发现根目录 AGENTS.md / CLAUDE.md 指令与 .zcodeignore 搜索忽略规则。",
+                    "Auto-discovers AGENTS.md / CLAUDE.md instructions and .zcodeignore search rules.",
+                ),
+                div()
+                    .text_size(self.ui_text(13.))
+                    .text_color(rgba(c.foreground_subtle))
+                    .truncate()
+                    .child(context_summary)
+                    .into_any_element(),
                 false,
                 c,
             ))
@@ -1252,51 +1286,143 @@ impl PiDesktopApp {
     }
 
     fn subagents_settings(&self, narrow: bool, c: &ThemeColors) -> AnyElement {
-        card(c)
-            .child(setting_row(
-                self.tr("并行执行", "Parallel execution"),
-                self.tr(
-                    "子代理在当前工作流中并行检查工作区，并把阶段状态回传到同一会话。",
-                    "Subagents inspect the workspace in parallel and return stage status to the same conversation.",
-                ),
+        let home = pi_agent_core::workspace_context::user_home_dir();
+        let (profiles, diagnostics) = pi_agent_core::workspace_context::discover_subagent_profiles(
+            &self.workspace_dir,
+            home.as_deref(),
+        );
+        div()
+            .v_flex()
+            .gap(px(16.))
+            .child(
+                card(c)
+                    .child(setting_row(
+                        self.tr("并行执行", "Parallel execution"),
+                        self.tr(
+                            "子代理在当前工作流中并行检查工作区，并把阶段状态回传到同一会话。",
+                            "Subagents inspect the workspace in parallel and return stage status to the same conversation.",
+                        ),
+                        div()
+                            .text_size(self.ui_text(14.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(self.tr("只读", "Read-only"))
+                            .into_any_element(),
+                        narrow,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("时限", "Deadline"),
+                        self.tr(
+                            "每个子代理的请求和持续输出共用 90 秒上限。",
+                            "Each specialist shares a 90 second limit across the request and continued output.",
+                        ),
+                        div()
+                            .text_size(self.ui_text(14.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child("90s")
+                            .into_any_element(),
+                        narrow,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("停止", "Stop"),
+                        self.tr(
+                            "工作流卡片上的停止只结束该工作流中仍在运行的子代理。",
+                            "Stop on a workflow card ends only the specialists still running for that workflow.",
+                        ),
+                        div()
+                            .text_size(self.ui_text(14.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(self.tr("按工作流", "Per workflow"))
+                            .into_any_element(),
+                        narrow,
+                        c,
+                    )),
+            )
+            .child(
                 div()
-                    .text_size(self.ui_text(14.))
-                    .text_color(rgba(c.foreground_subtle))
-                    .child(self.tr("只读", "Read-only"))
-                    .into_any_element(),
-                narrow,
-                c,
-            ))
-            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
-            .child(setting_row(
-                self.tr("时限", "Deadline"),
-                self.tr(
-                    "每个子代理的请求和持续输出共用 90 秒上限。",
-                    "Each specialist shares a 90 second limit across the request and continued output.",
-                ),
-                div()
-                    .text_size(self.ui_text(14.))
-                    .text_color(rgba(c.foreground_subtle))
-                    .child("90s")
-                    .into_any_element(),
-                narrow,
-                c,
-            ))
-            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
-            .child(setting_row(
-                self.tr("停止", "Stop"),
-                self.tr(
-                    "工作流卡片上的停止只结束该工作流中仍在运行的子代理。",
-                    "Stop on a workflow card ends only the specialists still running for that workflow.",
-                ),
-                div()
-                    .text_size(self.ui_text(14.))
-                    .text_color(rgba(c.foreground_subtle))
-                    .child(self.tr("按工作流", "Per workflow"))
-                    .into_any_element(),
-                narrow,
-                c,
-            ))
+                    .v_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(self.ui_text(14.))
+                            .font_medium()
+                            .child(format!(
+                                "{} ({})",
+                                self.tr("已发现的子代理配置", "Discovered subagent profiles"),
+                                profiles.len()
+                            )),
+                    )
+                    .child(if profiles.is_empty() {
+                        card(c)
+                            .child(
+                                div()
+                                    .px(px(16.))
+                                    .py(px(12.))
+                                    .text_size(self.ui_text(13.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "未发现自定义配置。可在 .agents/agents/*.md 或 .zcode/agents/*.md 添加带 YAML frontmatter 的子代理定义。",
+                                        "No custom profiles found. Add Markdown definitions with frontmatter in .agents/agents/*.md or .zcode/agents/*.md.",
+                                    )),
+                            )
+                    } else {
+                        card(c).children(profiles.into_iter().enumerate().map(|(idx, profile)| {
+                            let scope = match profile.source {
+                                pi_agent_core::workspace_context::ProfileSource::Project => {
+                                    self.tr("项目", "Project")
+                                }
+                                pi_agent_core::workspace_context::ProfileSource::User => {
+                                    self.tr("用户", "User")
+                                }
+                            };
+                            div()
+                                .v_flex()
+                                .px(px(16.))
+                                .py(px(12.))
+                                .gap(px(4.))
+                                .when(idx > 0, |row| {
+                                    row.border_t_1().border_color(rgba(c.settings_border))
+                                })
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(14.))
+                                                .font_medium()
+                                                .child(profile.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(12.))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(scope),
+                                        ),
+                                )
+                                .child(settings_caption(profile.description, self.ui_text(14.), c))
+                        }))
+                    })
+                    .when(!diagnostics.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(self.ui_text(12.))
+                                .text_color(rgb(c.workflow_error))
+                                .child(
+                                    diagnostics
+                                        .into_iter()
+                                        .map(|d| d.message)
+                                        .collect::<Vec<_>>()
+                                        .join(" · "),
+                                ),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1499,7 +1625,13 @@ impl PiDesktopApp {
         let mono = cx.theme().mono_font_family.clone();
         let apple = cfg!(target_os = "macos");
         let narrow = window.viewport_size().width < px(640.);
-        let rows = [
+        let query = self
+            .shortcut_search_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_lowercase();
+        let all_rows = [
             (self.tr("新任务", "New task"), Shortcut::Primary("N")),
             (
                 self.tr("显示或隐藏侧栏", "Toggle sidebar"),
@@ -1521,25 +1653,62 @@ impl PiDesktopApp {
             ),
             (self.tr("返回", "Back"), Shortcut::Escape),
         ];
-        card(c)
-            .children(rows.into_iter().enumerate().map(|(index, (label, key))| {
-                shortcut_row_frame(narrow)
-                    .when(index > 0, |row| {
-                        row.border_t_1().border_color(rgba(c.settings_border))
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .when(!narrow, |label| label.flex_1())
-                            .text_size(self.ui_text(14.))
-                            .child(label),
-                    )
-                    .child(
-                        shortcut_key_group().children(key.parts(apple).into_iter().map(|part| {
-                            shortcut_keycap(part, self.ui_text(14.), apple, mono.clone(), c)
-                        })),
-                    )
-            }))
+        let rows: Vec<_> = all_rows
+            .into_iter()
+            .filter(|(label, key)| {
+                if query.is_empty() {
+                    return true;
+                }
+                let keys_text = key.parts(apple).join("+").to_lowercase();
+                label.to_lowercase().contains(&query) || keys_text.contains(&query)
+            })
+            .collect();
+        div()
+            .v_flex()
+            .gap(px(12.))
+            .child(SettingsField::new(
+                &self.shortcut_search_input,
+                settings_input(
+                    Input::new(&self.shortcut_search_input),
+                    px(32.),
+                    self.ui_text(14.),
+                    c,
+                )
+                .aria_label(self.tr("搜索快捷键", "Search shortcuts")),
+                c,
+                self.preferences.reduced_motion,
+            ))
+            .child(if rows.is_empty() {
+                card(c).child(
+                    div()
+                        .px(px(16.))
+                        .py(px(12.))
+                        .text_size(self.ui_text(14.))
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(self.tr("没有匹配的快捷键", "No matching shortcuts")),
+                )
+            } else {
+                card(c).children(rows.into_iter().enumerate().map(|(index, (label, key))| {
+                    shortcut_row_frame(narrow)
+                        .when(index > 0, |row| {
+                            row.border_t_1().border_color(rgba(c.settings_border))
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .when(!narrow, |label| label.flex_1())
+                                .text_size(self.ui_text(14.))
+                                .child(label),
+                        )
+                        .child(
+                            shortcut_key_group().children(key.parts(apple).into_iter().map(
+                                |part| {
+                                    shortcut_keycap(part, self.ui_text(14.), apple, mono.clone(), c)
+                                },
+                            )),
+                        )
+                }))
+            })
             .into_any_element()
     }
 }

@@ -524,7 +524,7 @@ impl PiDesktopApp {
                 .w_full()
                 .overflow_y_scroll()
                 .track_scroll(&pane.scroll)
-                .on_scroll_wheel(move |event, _, _| {
+                .on_scroll(move |event, _, _| {
                     wheel_landing
                         .borrow_mut()
                         .on_scroll(event.delta.pixel_delta(px(20.)));

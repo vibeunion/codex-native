@@ -9,6 +9,61 @@ mod composer_toolbar;
 mod draft_prompts;
 mod recovery;
 mod run_notice;
+mod slash_commands;
+
+pub(crate) use slash_commands::{
+    extract_active_slash_query, filter_slash_commands, format_slash_help, parse_slash_command,
+    SlashCommand,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskFilter {
+    #[default]
+    All,
+    WithChanges,
+    WithGoal,
+    WithErrors,
+}
+
+pub(crate) fn task_matches_filter(
+    filter: TaskFilter,
+    state: Option<&crate::task_state::TaskState>,
+    messages: &[Message],
+) -> bool {
+    match filter {
+        TaskFilter::All => true,
+        TaskFilter::WithChanges => {
+            state.is_some_and(|s| !s.file_changes.is_empty())
+                || messages.iter().any(|msg| {
+                    msg.tool_calls
+                        .iter()
+                        .flatten()
+                        .any(|call| matches!(call.name.as_str(), "write_file" | "edit_file"))
+                })
+        }
+        TaskFilter::WithGoal => state.is_some_and(|s| s.goal.is_some()),
+        TaskFilter::WithErrors => {
+            state.is_some_and(|s| s.error.is_some())
+                || messages
+                    .iter()
+                    .any(|msg| msg.tool_result.as_ref().is_some_and(|r| r.is_error))
+        }
+    }
+}
+
+pub(crate) fn policy_mode_label(
+    profile: pi_agent_core::PolicyProfile,
+    chinese: bool,
+) -> &'static str {
+    match (profile, chinese) {
+        (pi_agent_core::PolicyProfile::CodexStrict, true) => "变更前确认",
+        (pi_agent_core::PolicyProfile::CodexStrict, false) => "Confirm before edit",
+        (pi_agent_core::PolicyProfile::PiBalanced, true) => "均衡模式",
+        (pi_agent_core::PolicyProfile::PiBalanced, false) => "Balanced",
+        (pi_agent_core::PolicyProfile::PiUnrestricted, true) => "自动放行",
+        (pi_agent_core::PolicyProfile::PiUnrestricted, false) => "Unrestricted",
+    }
+}
 
 /// Shell geometry from the pinned Pi Desktop sidebar and header contract.
 const SIDEBAR_WIDTH: Pixels = px(268.);
@@ -1027,15 +1082,20 @@ impl PiDesktopApp {
             .conversations
             .iter()
             .filter(|entry| {
-                let has_history = if entry.id == self.session.id {
-                    !self.session.messages.is_empty()
+                let (has_history, messages) = if entry.id == self.session.id {
+                    (
+                        !self.session.messages.is_empty(),
+                        self.session.messages.as_slice(),
+                    )
+                } else if let Some(s) = self.session_history.get(&entry.id) {
+                    (!s.messages.is_empty(), s.messages.as_slice())
                 } else {
-                    self.session_history
-                        .get(&entry.id)
-                        .map(|s| !s.messages.is_empty())
-                        .unwrap_or(false)
+                    (false, &[][..])
                 };
-                has_history && (query.is_empty() || entry.title.to_lowercase().contains(&query))
+                let state = self.task_states.get(&entry.id);
+                has_history
+                    && (query.is_empty() || entry.title.to_lowercase().contains(&query))
+                    && task_matches_filter(self.task_filter, state, messages)
             })
             .collect();
         let skills_active = self.selected_nav == "skills" && !self.show_settings;
@@ -1088,7 +1148,10 @@ impl PiDesktopApp {
                                     .p_0()
                                     .icon(Glyph::ArrowLeft)
                                     .tooltip(self.tr("返回", "Back"))
-                                    .disabled(true),
+                                    .disabled(self.is_executing || self.nav_back_stack.is_empty())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_back(window, cx);
+                                    })),
                             )
                             .child(
                                 Button::new("sidebar-nav-forward")
@@ -1099,7 +1162,12 @@ impl PiDesktopApp {
                                     .p_0()
                                     .icon(Glyph::ArrowRight)
                                     .tooltip(self.tr("前进", "Forward"))
-                                    .disabled(true),
+                                    .disabled(
+                                        self.is_executing || self.nav_forward_stack.is_empty(),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate_forward(window, cx);
+                                    })),
                             ),
                     )
                     .child(
@@ -1127,11 +1195,49 @@ impl PiDesktopApp {
                                     },
                                 )),
                             )
-                            .child(icon_button(
-                                "filter-tasks",
-                                self.tr("筛选", "Filter"),
-                                Glyph::SlidersHorizontal,
-                            )),
+                            .child(
+                                icon_button(
+                                    "filter-tasks",
+                                    self.tr("筛选", "Filter"),
+                                    Glyph::SlidersHorizontal,
+                                )
+                                .selected(self.task_filter != TaskFilter::All)
+                                .dropdown_menu_with_anchor(
+                                    Anchor::BottomLeft,
+                                    {
+                                        let app = cx.entity().downgrade();
+                                        let active_filter = self.task_filter;
+                                        let all_label = self.tr("全部任务", "All tasks");
+                                        let changes_label =
+                                            self.tr("有文件变更", "With file changes");
+                                        let goal_label = self.tr("含持续目标", "With active goal");
+                                        let errors_label = self.tr("出错任务", "With errors");
+                                        move |menu, _, _| {
+                                            let entries = [
+                                                (TaskFilter::All, all_label),
+                                                (TaskFilter::WithChanges, changes_label),
+                                                (TaskFilter::WithGoal, goal_label),
+                                                (TaskFilter::WithErrors, errors_label),
+                                            ];
+                                            let mut menu = menu;
+                                            for (filter, label) in entries {
+                                                let app = app.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label)
+                                                        .checked(active_filter == filter)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = app.update(cx, |this, cx| {
+                                                                this.task_filter = filter;
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        }
+                                    },
+                                ),
+                            ),
                     ),
             )
             // Primary navigation: reference px-2, 4px rhythm, 32px rows.
@@ -1255,12 +1361,13 @@ impl PiDesktopApp {
                                 .child(
                                     icon_button(
                                         "new-project",
-                                        self.tr("新建项目", "New project"),
+                                        self.tr("打开项目目录", "Open project folder"),
                                         Glyph::Plus,
                                     )
+                                    .disabled(self.is_executing || self.project_selecting)
                                     .on_click(cx.listener(
                                         |this, _, window, cx| {
-                                            this.toggle_review(window, cx);
+                                            this.select_project(None, window, cx);
                                         },
                                     )),
                                 ),
@@ -1275,8 +1382,12 @@ impl PiDesktopApp {
                                     .justify_start()
                                     .px(px(8.))
                                     .w_full()
+                                    .disabled(self.is_executing || self.project_selecting)
                                     .tooltip(self.workspace_dir.display().to_string())
                                     .accessibility_label(self.workspace_name())
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.select_project(None, window, cx);
+                                    }))
                                     .child(
                                         div()
                                             .w_full()
@@ -1337,43 +1448,99 @@ impl PiDesktopApp {
                         )
                         .children(visible_conversations.into_iter().map(|entry| {
                             let id = entry.id.clone();
-                            Button::new(format!("history-{}", entry.id))
-                                .ghost()
-                                .small()
-                                .h(SIDEBAR_HISTORY_ROW_HEIGHT)
-                                .rounded(SIDEBAR_NAV_RADIUS)
-                                .justify_start()
-                                .px(px(8.))
-                                .selected(entry.is_active)
-                                .toggled(entry.is_active)
-                                .disabled(self.is_executing)
+                            let fork_id = entry.id.clone();
+                            let delete_id = entry.id.clone();
+                            let app = cx.entity().downgrade();
+                            let fork_label = self.tr("分叉会话", "Fork session");
+                            let delete_label = self.tr("删除会话", "Delete session");
+                            div()
                                 .w_full()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(2.))
                                 .child(
-                                    div()
-                                        .w_full()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .when(entry.is_active && self.is_executing, |row| {
-                                            row.child(
-                                                Icon::new(Glyph::Loader)
-                                                    .size(px(14.))
-                                                    .text_color(rgba(c.foreground_subtle)),
-                                            )
-                                        })
+                                    Button::new(format!("history-{}", entry.id))
+                                        .ghost()
+                                        .small()
+                                        .h(SIDEBAR_HISTORY_ROW_HEIGHT)
+                                        .rounded(SIDEBAR_NAV_RADIUS)
+                                        .justify_start()
+                                        .px(px(8.))
+                                        .selected(entry.is_active)
+                                        .toggled(entry.is_active)
+                                        .disabled(self.is_executing)
+                                        .flex_1()
+                                        .min_w_0()
                                         .child(
                                             div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .text_size(px(14.))
-                                                .child(entry.title.clone()),
+                                                .w_full()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap_2()
+                                                .when(entry.is_active && self.is_executing, |row| {
+                                                    row.child(
+                                                        Icon::new(Glyph::Loader)
+                                                            .size(px(14.))
+                                                            .text_color(rgba(c.foreground_subtle)),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .truncate()
+                                                        .text_size(px(14.))
+                                                        .child(entry.title.clone()),
+                                                ),
+                                        )
+                                        .accessibility_label(entry.title.clone())
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.activate_conversation(&id, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new(format!("history-menu-{}", entry.id))
+                                        .ghost()
+                                        .small()
+                                        .h(px(24.))
+                                        .w(px(24.))
+                                        .p_0()
+                                        .flex_shrink_0()
+                                        .icon(Glyph::Ellipsis)
+                                        .disabled(self.is_executing)
+                                        .accessibility_label(self.tr("会话操作", "Session actions"))
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomRight,
+                                            move |menu, _, _| {
+                                                let fork_app = app.clone();
+                                                let del_app = app.clone();
+                                                let fork_target = fork_id.clone();
+                                                let del_target = delete_id.clone();
+                                                menu.item(PopupMenuItem::new(fork_label).on_click(
+                                                    move |_, window, cx| {
+                                                        let _ = fork_app.update(cx, |this, cx| {
+                                                            this.fork_conversation(
+                                                                &fork_target,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                                .item(PopupMenuItem::new(delete_label).on_click(
+                                                    move |_, window, cx| {
+                                                        let _ = del_app.update(cx, |this, cx| {
+                                                            this.delete_conversation(
+                                                                &del_target,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                            },
                                         ),
                                 )
-                                .accessibility_label(entry.title.clone())
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.activate_conversation(&id, window, cx)
-                                }))
                         })),
                 ),
             )
@@ -1394,6 +1561,11 @@ impl PiDesktopApp {
                             .h(px(32.))
                             .rounded(px(8.))
                             .px_2()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_settings = true;
+                                this.settings_section = settings::Section::Providers;
+                                cx.notify();
+                            }))
                             .child(
                                 div()
                                     .h_flex()
@@ -1424,7 +1596,7 @@ impl PiDesktopApp {
                                             .child(self.tr("连接使用", "Connect")),
                                     ),
                             )
-                            .tooltip(self.tr("连接使用", "Connect")),
+                            .tooltip(self.tr("模型服务与登录设置", "Provider & Login Settings")),
                     )
                     .child(
                         div()
@@ -1438,8 +1610,13 @@ impl PiDesktopApp {
                                     .h(px(28.))
                                     .w(px(28.))
                                     .p_0()
-                                    .icon(Glyph::Smartphone)
-                                    .tooltip(self.tr("移动端互联", "Mobile Connect")),
+                                    .icon(Glyph::FileKey)
+                                    .tooltip(self.tr("配置同步与分享", "Config Sync & Share"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_settings = true;
+                                        this.settings_section = settings::Section::AgentConfig;
+                                        cx.notify();
+                                    })),
                             )
                             .child(
                                 sidebar_action("settings-nav", self.t().settings, Glyph::Settings)
@@ -2075,21 +2252,19 @@ impl PiDesktopApp {
                             cx.notify();
                         }
                     }))
-                    .on_scroll_wheel(cx.listener(
-                        |this, event: &gpui::ScrollWheelEvent, window, cx| {
-                            let delta_y = event.delta.pixel_delta(window.line_height()).y;
-                            let current = this.scroll.offset();
-                            let max = this.scroll.max_offset();
-                            let distance_to_bottom = (max.y + current.y).max(px(0.));
-                            this.scroll_pinned = crate::transcript_scroll::after_wheel(
-                                this.scroll_pinned,
-                                delta_y / px(1.),
-                                distance_to_bottom / px(1.),
-                                max.y > px(0.),
-                            );
-                            cx.notify();
-                        },
-                    ))
+                    .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, window, cx| {
+                        let delta_y = event.delta.pixel_delta(window.line_height()).y;
+                        let current = this.scroll.offset();
+                        let max = this.scroll.max_offset();
+                        let distance_to_bottom = (max.y + current.y).max(px(0.));
+                        this.scroll_pinned = crate::transcript_scroll::after_wheel(
+                            this.scroll_pinned,
+                            delta_y / px(1.),
+                            distance_to_bottom / px(1.),
+                            max.y > px(0.),
+                        );
+                        cx.notify();
+                    }))
                     .v_flex()
                     .items_center()
                     .pb(px(20.))
@@ -2894,20 +3069,18 @@ impl PiDesktopApp {
                                     .max_h(output_max_height)
                                     .overflow_y_scroll()
                                     .track_scroll(&scroll)
-                                    .on_scroll_wheel(
-                                        move |event: &gpui::ScrollWheelEvent, window, cx| {
-                                            let delta_y =
-                                                event.delta.pixel_delta(window.line_height()).y
-                                                    / px(1.);
-                                            let offset = -wheel_scroll.offset().y / px(1.);
-                                            let maximum = wheel_scroll.max_offset().y / px(1.);
-                                            if crate::transcript_scroll::nested_wheel_captures(
-                                                delta_y, offset, maximum,
-                                            ) {
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    )
+                                    .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                                        let delta_y =
+                                            event.delta.pixel_delta(window.line_height()).y
+                                                / px(1.);
+                                        let offset = -wheel_scroll.offset().y / px(1.);
+                                        let maximum = wheel_scroll.max_offset().y / px(1.);
+                                        if crate::transcript_scroll::nested_wheel_captures(
+                                            delta_y, offset, maximum,
+                                        ) {
+                                            cx.stop_propagation();
+                                        }
+                                    })
                                     .text_size(output_font_size)
                                     .line_height(px(20.))
                                     .font_family(cx.theme().mono_font_family.clone())
@@ -3208,25 +3381,23 @@ impl PiDesktopApp {
                                     .min_w_0()
                                     .overflow_y_scroll()
                                     .track_scroll(&scroll)
-                                    .on_scroll_wheel(
-                                        move |event: &gpui::ScrollWheelEvent, window, cx| {
-                                            let delta_y =
-                                                event.delta.pixel_delta(window.line_height()).y
-                                                    / px(1.);
-                                            let offset = -wheel_scroll.offset().y / px(1.);
-                                            let maximum = wheel_scroll.max_offset().y / px(1.);
-                                            if delta_y != 0. {
-                                                wheel_follow.set(reasoning_follow_after_wheel(
-                                                    offset, maximum, delta_y,
-                                                ));
-                                            }
-                                            if crate::transcript_scroll::nested_wheel_captures(
-                                                delta_y, offset, maximum,
-                                            ) {
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    )
+                                    .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                                        let delta_y =
+                                            event.delta.pixel_delta(window.line_height()).y
+                                                / px(1.);
+                                        let offset = -wheel_scroll.offset().y / px(1.);
+                                        let maximum = wheel_scroll.max_offset().y / px(1.);
+                                        if delta_y != 0. {
+                                            wheel_follow.set(reasoning_follow_after_wheel(
+                                                offset, maximum, delta_y,
+                                            ));
+                                        }
+                                        if crate::transcript_scroll::nested_wheel_captures(
+                                            delta_y, offset, maximum,
+                                        ) {
+                                            cx.stop_propagation();
+                                        }
+                                    })
                                     .text_size(text_size)
                                     .line_height(px(text_size.as_f32() * 1.5))
                                     .text_color(muted)
@@ -3450,7 +3621,7 @@ impl PiDesktopApp {
                     .track_scroll(&command_scroll)
                     .when(open, |body| body.overflow_y_scroll().focusable())
                     .when(!open, |body| body.overflow_hidden())
-                    .on_scroll_wheel(move |event: &gpui::ScrollWheelEvent, window, cx| {
+                    .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
                         let delta_y = event.delta.pixel_delta(window.line_height()).y / px(1.);
                         let offset = -wheel_scroll.offset().y / px(1.);
                         let maximum = wheel_scroll.max_offset().y / px(1.);
@@ -3557,7 +3728,19 @@ impl PiDesktopApp {
         } else {
             format!("{} tokens", self.tokens_used)
         };
-        let mode_label = self.tr("变更前确认", "Confirm before edit");
+        let mode_label = policy_mode_label(
+            self.preferences.policy_profile,
+            self.language == Language::Chinese,
+        );
+        let slash_suggestions: Vec<&'static slash_commands::SlashCommandSpec> = if self.is_executing
+        {
+            Vec::new()
+        } else {
+            let draft_text = self.input_state.read(cx).value();
+            extract_active_slash_query(&draft_text)
+                .map(|query| filter_slash_commands(query).into_iter().take(6).collect())
+                .unwrap_or_default()
+        };
         let model_label = if empty && self.model_identifier.is_empty() {
             self.tr("管理模型", "Manage Models").to_string()
         } else {
@@ -3593,10 +3776,100 @@ impl PiDesktopApp {
             }),
             self.is_executing,
         );
+        let voice_recording = matches!(self.voice_status, voice_input::VoiceStatus::Recording);
+        let voice_transcribing =
+            matches!(self.voice_status, voice_input::VoiceStatus::Transcribing);
+        let voice_icon = if voice_recording {
+            Glyph::MicOff
+        } else {
+            Glyph::Mic
+        };
+        let voice_label = if voice_recording {
+            self.tr("停止语音输入", "Stop voice input")
+        } else if voice_transcribing {
+            self.tr("正在转写", "Transcribing")
+        } else {
+            self.tr("语音输入", "Voice input")
+        };
         composer_dock(empty)
             .children(self.run_notice(target_width, empty, c, cx))
             .child(
                 composer_column(target_width, empty)
+                    .when(!slash_suggestions.is_empty(), |col| {
+                        let is_zh = self.language == Language::Chinese;
+                        col.child(
+                            div()
+                                .id("slash-command-suggestions")
+                                .w_full()
+                                .mb(px(6.))
+                                .p(px(4.))
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(rgba(c.settings_border))
+                                .bg(rgb(c.card_bg))
+                                .shadow_md()
+                                .v_flex()
+                                .gap(px(2.))
+                                .children(slash_suggestions.into_iter().map(|spec| {
+                                    let insert_cmd = format!("/{} ", spec.name);
+                                    let summary = if is_zh {
+                                        spec.summary_zh
+                                    } else {
+                                        spec.summary_en
+                                    };
+                                    Button::new(format!("slash-opt-{}", spec.name))
+                                        .ghost()
+                                        .small()
+                                        .h_auto()
+                                        .w_full()
+                                        .px(px(8.))
+                                        .py(px(6.))
+                                        .rounded(px(8.))
+                                        .justify_start()
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(10.))
+                                                .min_w_0()
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .font_medium()
+                                                        .text_size(self.ui_text(13.))
+                                                        .text_color(rgb(c.text_primary))
+                                                        .child(format!("/{}", spec.name)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(self.ui_text(12.))
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .child(summary),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(self.ui_text(11.))
+                                                        .text_color(rgba(c.foreground_subtlest))
+                                                        .child(spec.usage),
+                                                ),
+                                        )
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.input_state.update(cx, |input, cx| {
+                                                input.set_value(insert_cmd.clone(), window, cx);
+                                                input.focus(window, cx);
+                                            });
+                                            this.drafts
+                                                .insert(this.session.id.clone(), insert_cmd.clone());
+                                            cx.notify();
+                                        }))
+                                })),
+                        )
+                    })
                     .rounded(px(16.))
                     .when(empty, |card| {
                         card.bg(if Theme::global(cx).is_dark() {
@@ -3656,9 +3929,20 @@ impl PiDesktopApp {
                                                         let skills_label = self.tr("技能", "Skills");
                                                         let files_label =
                                                             self.tr("变更文件", "Changed files");
+                                                        let compact_label = self.tr(
+                                                            "压缩上下文 (/compact)",
+                                                            "Compact context (/compact)",
+                                                        );
+                                                        let fork_label = self.tr(
+                                                            "分叉会话 (/fork)",
+                                                            "Fork session (/fork)",
+                                                        );
+                                                        let busy = self.is_executing;
                                                         move |menu, _, _| {
                                                             let skills_app = app.clone();
                                                             let files_app = app.clone();
+                                                            let compact_app = app.clone();
+                                                            let fork_app = app.clone();
                                                             menu.item(
                                                                 PopupMenuItem::new(skills_label).on_click(
                                                                     move |_, _, cx| {
@@ -3685,8 +3969,51 @@ impl PiDesktopApp {
                                                                     },
                                                                 ),
                                                             )
+                                                            .item(
+                                                                PopupMenuItem::new(compact_label)
+                                                                    .disabled(busy)
+                                                                    .on_click(move |_, _, cx| {
+                                                                        let _ = compact_app.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.compact_active_session(
+                                                                                    None, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    }),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::new(fork_label)
+                                                                    .disabled(busy)
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            let _ = fork_app.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.fork_active_conversation(
+                                                                                        window, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                            )
                                                         }
                                                     }),
+                                            )
+                                            .child(
+                                                composer_toolbar::icon_button("voice-input", voice_icon)
+                                                    .ghost()
+                                                    .when(voice_recording, |button| button.secondary())
+                                                    .disabled(voice_transcribing)
+                                                    .tooltip(voice_label)
+                                                    .accessibility_label(voice_label)
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_voice_input(window, cx)
+                                                        },
+                                                    )),
                                             )
                                             .child(
                                                 composer_toolbar::button("composer-approval")
@@ -3699,7 +4026,49 @@ impl PiDesktopApp {
                                                         self.ui_text(14.), c,
                                                     ))
                                                     .accessibility_label(mode_label)
-                                                    .tooltip(mode_label),
+                                                    .tooltip(mode_label)
+                                                    .disabled(self.is_executing)
+                                                    .dropdown_menu_with_anchor(
+                                                        Anchor::BottomLeft,
+                                                        {
+                                                            let app = cx.entity().downgrade();
+                                                            let current =
+                                                                self.preferences.policy_profile;
+                                                            let is_zh =
+                                                                self.language == Language::Chinese;
+                                                            move |mut menu, _, _| {
+                                                                for profile in [
+                                                                    pi_agent_core::PolicyProfile::CodexStrict,
+                                                                    pi_agent_core::PolicyProfile::PiBalanced,
+                                                                    pi_agent_core::PolicyProfile::PiUnrestricted,
+                                                                ] {
+                                                                    let app = app.clone();
+                                                                    let label = policy_mode_label(
+                                                                        profile, is_zh,
+                                                                    );
+                                                                    menu = menu.item(
+                                                                        PopupMenuItem::new(label)
+                                                                            .checked(
+                                                                                current == profile,
+                                                                            )
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    let _ = app
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |this,
+                                                                                             cx| {
+                                                                                                this.set_policy_profile(profile, cx);
+                                                                                            },
+                                                                                        );
+                                                                                },
+                                                                            ),
+                                                                    );
+                                                                }
+                                                                menu
+                                                            }
+                                                        },
+                                                    ),
                                             )),
                                     )
                                     .child(
@@ -4174,15 +4543,45 @@ impl PiDesktopApp {
                                 },
                             ),
                     )
-                    .child(div().h_flex().items_center().gap_2().child(
-                        crate::file_summary::buttons::unavailable_rewind_button(
-                            ElementId::Name(format!("rewind-{}", mid_owned).into()),
-                            self.tr("撤销", "Rewind"),
-                            self.tr("撤销（暂不可用）", "Rewind (unavailable)"),
-                            self.ui_text(14.),
-                            c,
-                        ),
-                    )),
+                    .child(div().h_flex().items_center().gap_2().child({
+                        let task_state = self.task_states.get(&self.session.id);
+                        let can_rewind = task_state.is_some_and(|s| s.can_rewind_turn(message_id));
+                        let rewound = task_state.is_some_and(|s| s.is_turn_rewound(message_id));
+                        if can_rewind {
+                            let turn_id_for_rewind = message_id.to_string();
+                            crate::file_summary::buttons::rewind_button(
+                                ElementId::Name(format!("rewind-{}", mid_owned).into()),
+                                self.tr("撤销", "Rewind"),
+                                self.tr("撤销本轮文件修改", "Rewind file changes from this turn"),
+                                self.ui_text(14.),
+                                c,
+                                self.is_executing,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.rewind_turn_files(&turn_id_for_rewind, cx);
+                                },
+                            ))
+                        } else {
+                            let label = if rewound {
+                                self.tr("已撤销", "Rewound")
+                            } else {
+                                self.tr("撤销", "Rewind")
+                            };
+                            let accessible = if rewound {
+                                self.tr("已撤销本轮变更", "Changes already rewound")
+                            } else {
+                                self.tr("撤销（暂不可用）", "Rewind (unavailable)")
+                            };
+                            crate::file_summary::buttons::unavailable_rewind_button(
+                                ElementId::Name(format!("rewind-{}", mid_owned).into()),
+                                label,
+                                accessible,
+                                self.ui_text(14.),
+                                c,
+                            )
+                        }
+                    })),
             )
             .when(open, |panel| {
                 let items = changes.items.clone();
@@ -5187,52 +5586,6 @@ pub(crate) fn trim_epilogue_lead(text: &str) -> &str {
         }
     }
     trimmed.trim_end()
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SlashCommand {
-    Compact,
-    SendGoal { objective: String },
-    ResumeGoal,
-    ClearGoal,
-    EmptyGoal,
-}
-
-pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
-    let trimmed = input.trim();
-    if !trimmed.starts_with('/') {
-        return None;
-    }
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let cmd = parts.next()?.trim_start_matches('/').to_lowercase();
-    let rest = parts.next().map(str::trim).unwrap_or("");
-
-    match cmd.as_str() {
-        "compact" | "compress" => Some(SlashCommand::Compact),
-        "goal" | "target" => {
-            if rest.is_empty() {
-                Some(SlashCommand::EmptyGoal)
-            } else if rest.eq_ignore_ascii_case("resume") {
-                Some(SlashCommand::ResumeGoal)
-            } else if rest.eq_ignore_ascii_case("clear") || rest.eq_ignore_ascii_case("pause") {
-                Some(SlashCommand::ClearGoal)
-            } else {
-                let objective = if let Some(stripped) = rest.strip_prefix("replace ") {
-                    stripped.trim()
-                } else {
-                    rest
-                };
-                if objective.is_empty() {
-                    Some(SlashCommand::EmptyGoal)
-                } else {
-                    Some(SlashCommand::SendGoal {
-                        objective: objective.to_string(),
-                    })
-                }
-            }
-        }
-        _ => None,
-    }
 }
 
 struct ToolOutputChrome {
@@ -7732,5 +8085,63 @@ mod tests {
         assert_eq!(SIDEBAR_WIDTH, px(268.));
         assert_eq!(SIDEBAR_HIDE_BREAKPOINT, px(820.));
         assert_eq!(SIDEBAR_NAV_TO_TASKS_GAP, px(21.));
+    }
+
+    #[test]
+    fn task_filter_matches_changes_goals_and_errors() {
+        let mut state = crate::task_state::TaskState::default();
+        let clean_msgs = vec![
+            pi_agent_core::Message::user("hi"),
+            pi_agent_core::Message::assistant("ok"),
+        ];
+        assert!(super::task_matches_filter(
+            super::TaskFilter::All,
+            Some(&state),
+            &clean_msgs
+        ));
+        assert!(!super::task_matches_filter(
+            super::TaskFilter::WithGoal,
+            Some(&state),
+            &clean_msgs
+        ));
+
+        state.set_goal("Ship".into());
+        assert!(super::task_matches_filter(
+            super::TaskFilter::WithGoal,
+            Some(&state),
+            &clean_msgs
+        ));
+
+        state.interrupted("failed".into());
+        assert!(super::task_matches_filter(
+            super::TaskFilter::WithErrors,
+            Some(&state),
+            &clean_msgs
+        ));
+
+        let err_msgs = vec![pi_agent_core::Message::tool_result(
+            "1", "bash", "err", true,
+        )];
+        assert!(super::task_matches_filter(
+            super::TaskFilter::WithErrors,
+            None,
+            &err_msgs
+        ));
+    }
+
+    #[test]
+    fn policy_mode_labels_localize_all_profiles() {
+        assert_eq!(
+            super::policy_mode_label(pi_agent_core::PolicyProfile::CodexStrict, false),
+            "Confirm before edit"
+        );
+        assert_eq!(
+            super::policy_mode_label(pi_agent_core::PolicyProfile::PiBalanced, true),
+            "均衡模式"
+        );
+        assert_eq!(
+            super::policy_mode_label(pi_agent_core::PolicyProfile::PiUnrestricted, false),
+            "Unrestricted"
+        );
     }
 }

@@ -346,7 +346,8 @@ fn hydrate_credentials(mut model_config: ModelConfig) -> ModelConfig {
     if model_config.api_key.is_some() {
         return model_config;
     }
-    let Some(provider) = std::env::var("VOLT_AUTH_PROVIDER")
+    let Some(provider) = std::env::var("CODEX_NATIVE_AUTH_PROVIDER")
+        .or_else(|_| std::env::var("APP_AUTH_PROVIDER"))
         .ok()
         .and_then(|value| crate::auth::AuthProvider::parse(&value))
     else {

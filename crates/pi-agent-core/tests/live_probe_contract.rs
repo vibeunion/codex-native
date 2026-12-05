@@ -9,7 +9,7 @@ use tokio::{
     time::timeout,
 };
 
-const MARKER: &str = "SenseNova-Volt-Integration-Success";
+const MARKER: &str = "SenseNova-CodexNative-Integration-Success";
 
 fn probe_command(workspace: &std::path::Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sensenova-live-test"));

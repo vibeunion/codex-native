@@ -5,10 +5,10 @@ use std::path::PathBuf;
 #[cfg(windows)]
 use windows::*;
 
-/// Information about the Volt application installation.
+/// Information about the desktop application installation.
 #[allow(dead_code)]
 pub struct InstallInfo {
-    pub app_name: &'static str,
+    pub app_name: String,
     pub executable_name: &'static str,
     pub install_dir: PathBuf,
     pub executable_path: PathBuf,
@@ -16,10 +16,32 @@ pub struct InstallInfo {
     pub start_menu_shortcut: Option<PathBuf>,
 }
 
+fn safe_install_app_name(brand_name: &str) -> String {
+    let cleaned: String = brand_name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            ch if ch.is_control() => ' ',
+            ch => ch,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        pi_agent_core::identity::DEFAULT_BRAND_NAME.to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 impl InstallInfo {
     pub fn new() -> Result<Self> {
-        let app_name = "Volt";
-        let executable_name = if cfg!(windows) { "volt.exe" } else { "volt" };
+        let identity = pi_agent_core::AppIdentity::from_environment();
+        let app_name = safe_install_app_name(&identity.brand_name);
+        let executable_name = if cfg!(windows) {
+            "codex-native.exe"
+        } else {
+            "codex-native"
+        };
 
         let install_dir = if cfg!(windows) {
             let local_app_data = std::env::var("LOCALAPPDATA")
@@ -27,7 +49,7 @@ impl InstallInfo {
                 .context("无法定位用户安装目录")?;
             PathBuf::from(local_app_data)
                 .join("Programs")
-                .join(app_name)
+                .join(&app_name)
         } else {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
             PathBuf::from(home).join(".local").join("bin")
@@ -109,20 +131,25 @@ pub fn handle_cli_args() -> Result<bool> {
         // we can check if the user launched directly from a download folder.
         #[cfg(windows)]
         {
-            let is_spawned_by_installer = std::env::var("VOLT_SPAWNED_BY_INSTALLER").is_ok();
+            let is_spawned_by_installer = std::env::var("CODEX_NATIVE_SPAWNED_BY_INSTALLER")
+                .or_else(|_| std::env::var("APP_SPAWNED_BY_INSTALLER"))
+                .is_ok();
             if !is_spawned_by_installer && !is_running_installed() && !is_dev_environment() {
+                let info = InstallInfo::new()?;
                 println!("========================================================");
-                println!("           Volt Native AI Assistant - Windows           ");
+                println!("      {} Native AI Assistant - Windows", info.app_name);
                 println!("========================================================");
                 println!("检测到程序运行于非安装路径。");
-                println!("正在自动执行自安装（%LOCALAPPDATA%\\Programs\\Volt）...");
+                println!(
+                    "正在自动执行自安装（%LOCALAPPDATA%\\Programs\\{}）...",
+                    info.app_name
+                );
                 if let Err(e) = install(false) {
                     eprintln!("自动安装失败: {:#}", e);
                 } else {
                     println!("自安装完成！正在启动安装副本...");
-                    let info = InstallInfo::new()?;
                     std::process::Command::new(&info.executable_path)
-                        .env("VOLT_SPAWNED_BY_INSTALLER", "1")
+                        .env("CODEX_NATIVE_SPAWNED_BY_INSTALLER", "1")
                         .spawn()
                         .context("启动安装副本失败")?;
                     return Ok(true);
@@ -188,10 +215,13 @@ fn is_dev_environment() -> bool {
 }
 
 fn print_help() {
-    println!("Volt Desktop (Native AI Coding Assistant)");
+    let app_name = InstallInfo::new()
+        .map(|info| info.app_name)
+        .unwrap_or_else(|_| pi_agent_core::identity::DEFAULT_BRAND_NAME.to_string());
+    println!("{app_name} (Native AI Coding Assistant)");
     println!();
     println!("Usage:");
-    println!("  volt [OPTIONS]");
+    println!("  codex-native [OPTIONS]");
     println!();
     println!("Options:");
     println!("  --install, -i          Perform Windows self-installation (copy exe, create shortcuts, add PATH)");
@@ -199,7 +229,7 @@ fn print_help() {
     println!(
         "  --register-agentconfig Register this executable for AgentConfig links (Windows; opt-in)"
     );
-    println!("  --uninstall, -u        Cleanly uninstall Volt from Windows (remove files, shortcuts, registry)");
+    println!("  --uninstall, -u        Cleanly uninstall {app_name} from Windows (remove files, shortcuts, registry)");
     println!("  --portable, -p         Run in portable mode without installation checks");
     println!("  --install-status       Show current installation status");
     println!("  --help, -h             Show this help message");
@@ -207,7 +237,7 @@ fn print_help() {
 
 fn print_status() -> Result<()> {
     let info = InstallInfo::new()?;
-    println!("Volt Installation Status:");
+    println!("{} Installation Status:", info.app_name);
     println!("  Target Directory:  {}", info.install_dir.display());
     println!("  Executable Path:   {}", info.executable_path.display());
     println!(
@@ -245,7 +275,10 @@ pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
     let info = InstallInfo::new()?;
 
     println!("========================================================");
-    println!("   Volt Windows Self-Installation (自安装执行中...)      ");
+    println!(
+        "   {} Windows Self-Installation (自安装执行中...)",
+        info.app_name
+    );
     println!("========================================================");
     println!("目标安装目录: {}", info.install_dir.display());
 
@@ -270,6 +303,7 @@ pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
 
     #[cfg(windows)]
     {
+        let shortcut_desc = format!("{} Native AI Coding Assistant", info.app_name);
         // 3. Create Start Menu shortcut
         if let Some(start_menu) = &info.start_menu_shortcut {
             if let Some(parent) = start_menu.parent() {
@@ -280,7 +314,7 @@ pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
                 &info.executable_path,
                 start_menu,
                 &info.install_dir,
-                "Volt Native AI Assistant",
+                &shortcut_desc,
             )?;
         }
 
@@ -292,7 +326,7 @@ pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
                     &info.executable_path,
                     desktop,
                     &info.install_dir,
-                    "Volt Native AI Assistant",
+                    &shortcut_desc,
                 )?;
             }
         }
@@ -307,8 +341,11 @@ pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
     }
 
     println!("========================================================");
-    println!("✓ Volt 自安装成功完成！");
-    println!("· 可通过桌面图标、开始菜单或在终端输入 `volt` 直接启动。");
+    println!("✓ {} 自安装成功完成！", info.app_name);
+    println!(
+        "· 可通过桌面图标、开始菜单或在终端输入 `{}` 直接启动。",
+        info.executable_name.trim_end_matches(".exe")
+    );
     println!("========================================================");
     Ok(())
 }
@@ -318,7 +355,7 @@ pub fn uninstall() -> Result<()> {
     let info = InstallInfo::new()?;
 
     println!("========================================================");
-    println!("   Volt Windows Clean Uninstall (正在卸载...)          ");
+    println!("   {} Windows Clean Uninstall (正在卸载...)", info.app_name);
     println!("========================================================");
 
     #[cfg(windows)]
@@ -340,17 +377,17 @@ pub fn uninstall() -> Result<()> {
         }
 
         // 3. Remove from User PATH
-        println!("正在从 PATH 移除 Volt 路径...");
+        println!("正在从 PATH 移除 {} 路径...", info.app_name);
         remove_from_windows_path(&info.install_dir)?;
 
         // 4. Remove Registry key
         println!("正在注销 Windows 卸载项...");
-        unregister_windows_uninstall()?;
+        unregister_windows_uninstall(&info.app_name)?;
         unregister_windows_agentconfig_protocol(&info.executable_path)?;
 
         // 5. Schedule deletion of install directory
         println!("正在清理程序文件与目录...");
-        schedule_self_delete(&info.install_dir)?;
+        schedule_self_delete(&info.install_dir, info.executable_name)?;
     }
 
     #[cfg(not(windows))]
@@ -364,8 +401,32 @@ pub fn uninstall() -> Result<()> {
     #[cfg(windows)]
     println!("系统集成已移除；程序文件删除任务已启动，退出后完成。");
     #[cfg(not(windows))]
-    println!("✓ Volt 安装副本已移除。");
+    println!("✓ {} 安装副本已移除。", info.app_name);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{safe_install_app_name, InstallInfo};
+
+    #[test]
+    fn install_info_uses_codex_native_executable_name() {
+        let info = InstallInfo::new().unwrap();
+        let expected = if cfg!(windows) {
+            "codex-native.exe"
+        } else {
+            "codex-native"
+        };
+        assert_eq!(info.executable_name, expected);
+        assert!(info.executable_path.ends_with(expected));
+    }
+
+    #[test]
+    fn safe_install_app_name_sanitizes_path_separators() {
+        assert_eq!(safe_install_app_name("Codex Native"), "Codex Native");
+        assert_eq!(safe_install_app_name("Example/Labs:AI"), "Example-Labs-AI");
+        assert_eq!(safe_install_app_name(" .. "), "Codex Native");
+    }
 }
 
 // ============================================================================

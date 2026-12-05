@@ -47,6 +47,8 @@ pub struct TaskState {
     pub goal: Option<GoalState>,
     pub pending_recovery: Option<String>,
     pub file_changes: HashMap<String, TurnFileChanges>,
+    #[serde(default)]
+    pub rewind_records: HashMap<String, pi_agent_core::rewind::TurnRewindRecord>,
 }
 impl TaskState {
     pub fn update_workflow(&mut self, snapshot: pi_agent_core::workflow::WorkflowSnapshot) {
@@ -102,6 +104,23 @@ impl TaskState {
     }
     pub fn get_file_changes(&self, message_id: &str) -> Option<&TurnFileChanges> {
         self.file_changes.get(message_id)
+    }
+
+    pub fn can_rewind_turn(&self, turn_id: &str) -> bool {
+        self.rewind_records.get(turn_id).is_some_and(|record| {
+            !record.rewound
+                && !record.files.is_empty()
+                && record
+                    .files
+                    .iter()
+                    .all(|file| file.skipped_reason.is_none())
+        })
+    }
+
+    pub fn is_turn_rewound(&self, turn_id: &str) -> bool {
+        self.rewind_records
+            .get(turn_id)
+            .is_some_and(|record| record.rewound)
     }
 }
 

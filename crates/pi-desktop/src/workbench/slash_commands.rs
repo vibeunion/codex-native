@@ -1,0 +1,364 @@
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlashCommandSpec {
+    pub name: &'static str,
+    pub aliases: &'static [&'static str],
+    pub usage: &'static str,
+    pub summary_zh: &'static str,
+    pub summary_en: &'static str,
+}
+
+pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
+    SlashCommandSpec {
+        name: "help",
+        aliases: &["?"],
+        usage: "/help [command]",
+        summary_zh: "显示本地斜杠命令帮助，不发送模型请求",
+        summary_en: "Show slash command help locally without calling the model",
+    },
+    SlashCommandSpec {
+        name: "compact",
+        aliases: &["compress"],
+        usage: "/compact [instructions]",
+        summary_zh: "压缩旧轮次与冗余工具输出，释放上下文空间",
+        summary_en: "Compact earlier turns and verbose tool outputs to free context",
+    },
+    SlashCommandSpec {
+        name: "goal",
+        aliases: &["target"],
+        usage: "/goal <objective|resume|clear>",
+        summary_zh: "设定、恢复或清除当前会话的持续目标",
+        summary_en: "Set, resume, or clear the active session goal",
+    },
+    SlashCommandSpec {
+        name: "new",
+        aliases: &["clear"],
+        usage: "/new",
+        summary_zh: "开启一个新任务会话",
+        summary_en: "Start a fresh conversation task",
+    },
+    SlashCommandSpec {
+        name: "fork",
+        aliases: &[],
+        usage: "/fork",
+        summary_zh: "基于当前会话历史分叉出一个新分支会话",
+        summary_en: "Fork a new conversation branch from the current session",
+    },
+    SlashCommandSpec {
+        name: "mode",
+        aliases: &[],
+        usage: "/mode [strict|balanced|yolo]",
+        summary_zh: "查看或切换工具执行策略（严格/均衡/自动放行）",
+        summary_en: "Show or switch execution policy (strict, balanced, or yolo)",
+    },
+    SlashCommandSpec {
+        name: "model",
+        aliases: &[],
+        usage: "/model [list|<model-id>]",
+        summary_zh: "查看或切换当前模型",
+        summary_en: "Show or switch the active model",
+    },
+    SlashCommandSpec {
+        name: "review",
+        aliases: &[],
+        usage: "/review",
+        summary_zh: "打开或关闭右侧 Git 变更审查面板",
+        summary_en: "Toggle the Git diff review pane",
+    },
+    SlashCommandSpec {
+        name: "settings",
+        aliases: &[],
+        usage: "/settings [section]",
+        summary_zh: "打开设置页（可选跳转到 general/appearance/providers/shortcuts 等）",
+        summary_en: "Open Settings (optionally jump to general, appearance, providers, shortcuts)",
+    },
+    SlashCommandSpec {
+        name: "init",
+        aliases: &[],
+        usage: "/init [notes]",
+        summary_zh: "分析当前工作区并创建或更新根目录 AGENTS.md 指南",
+        summary_en: "Inspect the workspace and create or update root AGENTS.md",
+    },
+    SlashCommandSpec {
+        name: "rewind",
+        aliases: &[],
+        usage: "/rewind",
+        summary_zh: "撤销最近一轮的文件修改并恢复快照",
+        summary_en: "Rewind file changes from the latest snapshotted turn",
+    },
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SlashCommand {
+    Compact,
+    CompactWithInstructions { instructions: String },
+    SendGoal { objective: String },
+    ResumeGoal,
+    ClearGoal,
+    EmptyGoal,
+    Help { topic: Option<String> },
+    NewSession,
+    ForkSession,
+    SwitchMode { mode: Option<String> },
+    SwitchModel { model: Option<String> },
+    ToggleReview,
+    OpenSettings { section: Option<String> },
+    InitWorkspace { notes: Option<String> },
+    RewindLatest,
+}
+
+pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
+    let trimmed = input.trim();
+    if !trimmed.starts_with('/') {
+        return None;
+    }
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let cmd = parts.next()?.trim_start_matches('/').to_lowercase();
+    let rest = parts.next().map(str::trim).unwrap_or("");
+    let opt_rest = (!rest.is_empty()).then(|| rest.to_string());
+
+    match cmd.as_str() {
+        "compact" | "compress" => {
+            if rest.is_empty() {
+                Some(SlashCommand::Compact)
+            } else {
+                Some(SlashCommand::CompactWithInstructions {
+                    instructions: rest.to_string(),
+                })
+            }
+        }
+        "goal" | "target" => {
+            if rest.is_empty() {
+                Some(SlashCommand::EmptyGoal)
+            } else if rest.eq_ignore_ascii_case("resume") {
+                Some(SlashCommand::ResumeGoal)
+            } else if rest.eq_ignore_ascii_case("clear") || rest.eq_ignore_ascii_case("pause") {
+                Some(SlashCommand::ClearGoal)
+            } else {
+                let objective = if let Some(stripped) = rest.strip_prefix("replace ") {
+                    stripped.trim()
+                } else {
+                    rest
+                };
+                if objective.is_empty() {
+                    Some(SlashCommand::EmptyGoal)
+                } else {
+                    Some(SlashCommand::SendGoal {
+                        objective: objective.to_string(),
+                    })
+                }
+            }
+        }
+        "help" | "?" => Some(SlashCommand::Help { topic: opt_rest }),
+        "new" | "clear" => Some(SlashCommand::NewSession),
+        "fork" => Some(SlashCommand::ForkSession),
+        "mode" => Some(SlashCommand::SwitchMode { mode: opt_rest }),
+        "model" => Some(SlashCommand::SwitchModel { model: opt_rest }),
+        "review" => Some(SlashCommand::ToggleReview),
+        "settings" => Some(SlashCommand::OpenSettings { section: opt_rest }),
+        "init" => Some(SlashCommand::InitWorkspace { notes: opt_rest }),
+        "rewind" => Some(SlashCommand::RewindLatest),
+        _ => None,
+    }
+}
+
+pub(crate) fn extract_active_slash_query(input: &str) -> Option<&str> {
+    let line = input.rsplit('\n').next().unwrap_or(input);
+    let query = line.strip_prefix('/')?;
+    if query.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some(query)
+}
+
+fn score_fuzzy_match(text: &str, query: &str) -> Option<usize> {
+    let text_lower = text.to_lowercase();
+    let query_lower = query.trim().to_lowercase();
+    if query_lower.is_empty() {
+        return Some(0);
+    }
+    if text_lower.starts_with(&query_lower) {
+        return Some(text_lower.len() - query_lower.len());
+    }
+    if let Some(idx) = text_lower.find(&query_lower) {
+        return Some(100 + idx);
+    }
+    let mut score = 200usize;
+    let mut search_from = 0usize;
+    for ch in query_lower.chars() {
+        let found = text_lower[search_from..].find(ch)?;
+        score += found;
+        search_from += found + ch.len_utf8();
+    }
+    Some(score + text_lower.len().saturating_sub(query_lower.len()))
+}
+
+pub(crate) fn filter_slash_commands(query: &str) -> Vec<&'static SlashCommandSpec> {
+    let normalized = query.trim().to_lowercase();
+    if normalized.is_empty() {
+        return BUILTIN_SLASH_COMMANDS.iter().collect();
+    }
+    let mut scored: Vec<(usize, &'static SlashCommandSpec)> = BUILTIN_SLASH_COMMANDS
+        .iter()
+        .filter_map(|spec| {
+            let best = std::iter::once(spec.name)
+                .chain(spec.aliases.iter().copied())
+                .filter_map(|candidate| score_fuzzy_match(candidate, &normalized))
+                .min()?;
+            Some((best, spec))
+        })
+        .collect();
+    scored.sort_by(|(a_score, a), (b_score, b)| {
+        a_score
+            .cmp(b_score)
+            .then_with(|| a.name.len().cmp(&b.name.len()))
+            .then_with(|| a.name.cmp(b.name))
+    });
+    scored.into_iter().map(|(_, spec)| spec).collect()
+}
+
+pub(crate) fn format_slash_help(topic: Option<&str>, chinese: bool) -> String {
+    if let Some(topic) = topic.map(str::trim).filter(|t| !t.is_empty()) {
+        let needle = topic.trim_start_matches('/').to_lowercase();
+        if let Some(spec) = BUILTIN_SLASH_COMMANDS
+            .iter()
+            .find(|s| s.name == needle || s.aliases.iter().any(|a| *a == needle))
+        {
+            let summary = if chinese {
+                spec.summary_zh
+            } else {
+                spec.summary_en
+            };
+            let aliases = if spec.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\nAliases: {}",
+                    spec.aliases
+                        .iter()
+                        .map(|a| format!("/{a}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            return format!(
+                "**/{}** — {summary}\nUsage: `{}`{aliases}",
+                spec.name, spec.usage
+            );
+        }
+        return if chinese {
+            format!("未找到命令 `/{needle}`。输入 `/help` 查看全部命令。")
+        } else {
+            format!("Unknown command `/{needle}`. Run `/help` for all commands.")
+        };
+    }
+
+    let mut lines = vec![if chinese {
+        "### 可用斜杠命令".to_string()
+    } else {
+        "### Available Slash Commands".to_string()
+    }];
+    for spec in BUILTIN_SLASH_COMMANDS {
+        let summary = if chinese {
+            spec.summary_zh
+        } else {
+            spec.summary_en
+        };
+        lines.push(format!("- `{}` — {}", spec.usage, summary));
+    }
+    lines.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_query_extraction_matches_zcode_contract() {
+        assert_eq!(extract_active_slash_query("/"), Some(""));
+        assert_eq!(extract_active_slash_query("/com"), Some("com"));
+        assert_eq!(extract_active_slash_query("hello\n/mo"), Some("mo"));
+        assert_eq!(extract_active_slash_query("/goal test"), None);
+        assert_eq!(extract_active_slash_query("normal prompt"), None);
+    }
+
+    #[test]
+    fn fuzzy_filtering_orders_prefix_before_substring_and_subsequence() {
+        let m = filter_slash_commands("mo");
+        assert_eq!(m[0].name, "mode");
+        assert_eq!(m[1].name, "model");
+
+        let c = filter_slash_commands("cmp");
+        assert!(c.iter().any(|s| s.name == "compact"));
+    }
+
+    #[test]
+    fn parses_new_slash_commands_and_preserves_existing_contracts() {
+        assert_eq!(parse_slash_command("/compact"), Some(SlashCommand::Compact));
+        assert_eq!(
+            parse_slash_command("/compact keep file paths"),
+            Some(SlashCommand::CompactWithInstructions {
+                instructions: "keep file paths".into()
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/help"),
+            Some(SlashCommand::Help { topic: None })
+        );
+        assert_eq!(
+            parse_slash_command("/help fork"),
+            Some(SlashCommand::Help {
+                topic: Some("fork".into())
+            })
+        );
+        assert_eq!(parse_slash_command("/new"), Some(SlashCommand::NewSession));
+        assert_eq!(
+            parse_slash_command("/clear"),
+            Some(SlashCommand::NewSession)
+        );
+        assert_eq!(
+            parse_slash_command("/fork"),
+            Some(SlashCommand::ForkSession)
+        );
+        assert_eq!(
+            parse_slash_command("/mode balanced"),
+            Some(SlashCommand::SwitchMode {
+                mode: Some("balanced".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/model gpt-4o"),
+            Some(SlashCommand::SwitchModel {
+                model: Some("gpt-4o".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/review"),
+            Some(SlashCommand::ToggleReview)
+        );
+        assert_eq!(
+            parse_slash_command("/settings shortcuts"),
+            Some(SlashCommand::OpenSettings {
+                section: Some("shortcuts".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/init focus on tests"),
+            Some(SlashCommand::InitWorkspace {
+                notes: Some("focus on tests".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/rewind"),
+            Some(SlashCommand::RewindLatest)
+        );
+    }
+
+    #[test]
+    fn help_formatter_covers_overview_and_specific_topics() {
+        let all_en = format_slash_help(None, false);
+        assert!(all_en.contains("/compact"));
+        assert!(all_en.contains("/rewind"));
+        let topic_zh = format_slash_help(Some("compact"), true);
+        assert!(topic_zh.contains("/compress"));
+    }
+}

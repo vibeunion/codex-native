@@ -2,7 +2,7 @@ use anyhow::{ensure, Context as _, Result};
 use pi_agent_core::{AgentEvent, Message, ModelConfig, PiAgent};
 use tokio::sync::mpsc;
 
-const EXPECTED_OUTPUT: &str = "SenseNova-Volt-Integration-Success";
+const EXPECTED_OUTPUT: &str = "SenseNova-CodexNative-Integration-Success";
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -30,7 +30,7 @@ async fn main() -> Result<()> {
     let agent = PiAgent::new(workspace, config);
 
     let mut messages = vec![Message::user(
-        "请使用 bash 工具执行命令 `echo 'SenseNova-Volt-Integration-Success'` 并输出结果。",
+        "请使用 bash 工具执行命令 `echo 'SenseNova-CodexNative-Integration-Success'` 并输出结果。",
     )];
 
     let (tx, mut rx) = mpsc::channel::<AgentEvent>(100);

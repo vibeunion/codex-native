@@ -28,6 +28,8 @@ struct SearchWalk {
     root: Option<PathBuf>,
     pending_dir: Option<PathBuf>,
     directories: Vec<ReadDir>,
+    workspace_root: Option<PathBuf>,
+    ignore: crate::workspace_context::IgnoreRules,
 }
 impl SearchWalk {
     fn new(root: PathBuf) -> Self {
@@ -35,6 +37,22 @@ impl SearchWalk {
             root: Some(root),
             pending_dir: None,
             directories: Vec::new(),
+            workspace_root: None,
+            ignore: crate::workspace_context::IgnoreRules::default(),
+        }
+    }
+
+    fn with_ignore(
+        root: PathBuf,
+        workspace_root: PathBuf,
+        ignore: crate::workspace_context::IgnoreRules,
+    ) -> Self {
+        Self {
+            root: Some(root),
+            pending_dir: None,
+            directories: Vec::new(),
+            workspace_root: Some(workspace_root),
+            ignore,
         }
     }
 
@@ -80,6 +98,12 @@ impl SearchWalk {
                 .file_type()
                 .await
                 .with_context(|| format!("Failed to inspect search entry: {}", path.display()))?;
+            if let Some(ws_root) = &self.workspace_root {
+                let rel = path.strip_prefix(ws_root).unwrap_or(&path);
+                if self.ignore.is_ignored(rel, kind.is_dir()) {
+                    continue;
+                }
+            }
             if kind.is_dir() {
                 self.pending_dir = Some(path.clone());
             }
@@ -154,7 +178,12 @@ impl Tool for GrepTool {
         let re = Regex::new(pattern_str)?;
         let mut matches = Vec::new();
 
-        let mut entries = SearchWalk::new(root);
+        let mut entries = if explicit_file {
+            SearchWalk::new(root)
+        } else {
+            let ignore = crate::workspace_context::load_ignore_rules(&workspace_root);
+            SearchWalk::with_ignore(root, workspace_root.clone(), ignore)
+        };
         while let Some((path, is_file)) = entries.next().await? {
             if !is_file {
                 continue;
@@ -250,7 +279,9 @@ impl Tool for FindTool {
 
         let mut matches = Vec::new();
         let workspace_root = self.workspace.root()?;
-        let mut entries = SearchWalk::new(workspace_root.clone());
+        let ignore = crate::workspace_context::load_ignore_rules(&workspace_root);
+        let mut entries =
+            SearchWalk::with_ignore(workspace_root.clone(), workspace_root.clone(), ignore);
         while let Some((path, _)) = entries.next().await? {
             let rel = path.strip_prefix(&workspace_root).unwrap_or(&path);
             let rel_str = normalized_relative_path(rel);
@@ -341,5 +372,30 @@ mod tests {
         std::fs::remove_dir(&directory).unwrap();
         let error = entries.next().await.unwrap_err();
         assert!(format!("{error:#}").contains("removed"));
+    }
+
+    #[tokio::test]
+    async fn search_tools_respect_zcodeignore() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("src")).unwrap();
+        std::fs::create_dir(root.path().join("ignored_dir")).unwrap();
+        std::fs::write(root.path().join(".zcodeignore"), "ignored_dir/\n*.secret\n").unwrap();
+        std::fs::write(root.path().join("src/app.rs"), "needle").unwrap();
+        std::fs::write(root.path().join("src/key.secret"), "needle").unwrap();
+        std::fs::write(root.path().join("ignored_dir/hit.txt"), "needle").unwrap();
+
+        let find = FindTool::new(root.path().to_owned())
+            .execute(serde_json::json!({"pattern": "."}))
+            .await
+            .unwrap();
+        assert!(find.contains("src/app.rs"));
+        assert!(!find.contains("key.secret"));
+        assert!(!find.contains("ignored_dir"));
+
+        let grep = GrepTool::new(root.path().to_owned())
+            .execute(serde_json::json!({"pattern": "needle"}))
+            .await
+            .unwrap();
+        assert_eq!(grep, "src/app.rs:1: needle");
     }
 }

@@ -4,7 +4,7 @@ This is a development-only reference harness. It imports the pinned ZCode
 `WorkflowCardHeader`, `WorkflowTimeline`, theme CSS and providers directly.
 It is not bundled into the Rust/GPUI application.
 
-Run `python3 scripts/visual_parity/zcode-components/prepare.py /tmp/codex-native-zcode-reference`
+Run `bun scripts/visual_parity/zcode-components/prepare.mjs /tmp/codex-native-zcode-reference`
 from the native repository, then start Vite using the printed command from the
 reference checkout (its dependencies must already be installed). Open port 5188
 with `?theme=light` or `?theme=dark`.

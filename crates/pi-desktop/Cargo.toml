@@ -12,12 +12,13 @@ codex-harness = ["pi-agent-core/codex-harness"]
 pi-native = ["pi-agent-core/pi-native"]
 
 [[bin]]
-name = "volt"
+name = "codex-native"
 path = "src/main.rs"
 
 [dependencies]
 pi-agent-core = { path = "../pi-agent-core", default-features = false }
-gpui-kit = "0.7.3"
+gpui-kit = "0.12.0"
+cpal = "0.18.2"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

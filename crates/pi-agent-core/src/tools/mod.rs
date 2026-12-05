@@ -3,6 +3,7 @@ pub mod calc;
 pub mod fs;
 pub mod office;
 pub mod search;
+pub mod todo;
 mod workspace_path;
 
 use anyhow::Result;
@@ -41,6 +42,7 @@ impl ToolRegistry {
         registry.register(Arc::new(search::FindTool::new(ws.clone())));
         registry.register(Arc::new(calc::CalcTool::new()));
         registry.register(Arc::new(office::OfficeTool::new(ws)));
+        registry.register(Arc::new(todo::TodoTool::new()));
         registry
     }
 

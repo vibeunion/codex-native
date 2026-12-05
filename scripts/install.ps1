@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Native desktop AI coding assistant Windows One-Click Installer
 .DESCRIPTION
@@ -31,7 +31,11 @@ Write-Host ""
 
 # 1. Determine Target Installation Path
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\$AppName"
-$TargetExe = Join-Path $InstallDir "volt.exe"
+$TargetExe = Join-Path $InstallDir "codex-native.exe"
+$WhisperModelName = "ggml-base-q5_1.bin"
+$WhisperModelSha256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
+$TargetModelDir = Join-Path $InstallDir "models"
+$TargetModel = Join-Path $TargetModelDir $WhisperModelName
 
 Write-Host ">> 目标安装目录: $InstallDir" -ForegroundColor Gray
 
@@ -41,15 +45,17 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath) -and -not (Test-Path -Liter
 }
 $TempExe = $null
 $TempChecksum = $null
+$TempModel = $null
+$SourceModel = $null
 try {
 if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     $SourceExe = (Resolve-Path $LocalExePath).Path
     Write-Host ">> 使用本地预编译文件: $SourceExe" -ForegroundColor Green
-} elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot "..\target\release\volt.exe"))) {
-    $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "..\target\release\volt.exe")).Path
+} elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot "..\target\release\codex-native.exe"))) {
+    $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "..\target\release\codex-native.exe")).Path
     Write-Host ">> 使用工作区构建文件: $SourceExe" -ForegroundColor Green
-} elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot "volt.exe"))) {
-    $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "volt.exe")).Path
+} elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot "codex-native.exe"))) {
+    $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "codex-native.exe")).Path
     Write-Host ">> 使用同级目录二进制文件: $SourceExe" -ForegroundColor Green
 } else {
     # Download from GitHub Releases
@@ -61,10 +67,13 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     } elseif (-not $Tag.StartsWith('v')) { $Tag = "v$Tag" }
     if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') { throw "Invalid release tag: $Tag" }
     $ReleaseBaseUrl = "https://github.com/vibeunion/codex-native/releases/download/$Tag"
-    $DownloadUrl = "$ReleaseBaseUrl/volt-windows-x64.exe"
-    $ChecksumUrl = "$ReleaseBaseUrl/volt-windows-x64.exe.sha256"
-    $TempExe = Join-Path $env:TEMP "volt-setup-$([guid]::NewGuid().ToString('N')).exe"
+    $DownloadUrl = "$ReleaseBaseUrl/codex-native-windows-x64.exe"
+    $ChecksumUrl = "$ReleaseBaseUrl/codex-native-windows-x64.exe.sha256"
+    $ModelUrl = "$ReleaseBaseUrl/$WhisperModelName"
+    $ModelChecksumUrl = "$ReleaseBaseUrl/$WhisperModelName.sha256"
+    $TempExe = Join-Path $env:TEMP "codex-native-setup-$([guid]::NewGuid().ToString('N')).exe"
     $TempChecksum = "$TempExe.sha256"
+    $TempModel = Join-Path $env:TEMP "codex-native-setup-$([guid]::NewGuid().ToString('N'))-$WhisperModelName"
     
     try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -76,11 +85,33 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
             throw "下载文件 SHA256 校验失败"
         }
         $SourceExe = $TempExe
+        $TempModelChecksum = "$TempModel.sha256"
+        Invoke-WebRequest -Uri $ModelUrl -OutFile $TempModel -UseBasicParsing
+        Invoke-WebRequest -Uri $ModelChecksumUrl -OutFile $TempModelChecksum -UseBasicParsing
+        $ExpectedModelHash = (Get-Content -Path $TempModelChecksum -Raw).Trim().Split(' ')[0].ToLowerInvariant()
+        $ActualModelHash = (Get-FileHash -Path $TempModel -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($ExpectedModelHash -notmatch '^[0-9a-f]{64}$' -or $ExpectedModelHash -ne $ActualModelHash -or $ActualModelHash -ne $WhisperModelSha256) {
+            throw "Whisper base model SHA256 校验失败"
+        }
+        $SourceModel = $TempModel
     } catch {
         Write-Warning "从 GitHub 下载失败: $_"
         Write-Host "若未联网或处于内网，请先执行 `cargo build --release -p pi-desktop` 并在本地运行本脚本。" -ForegroundColor Yellow
         throw
     }
+}
+
+# A Windows bundle carries the model beside the executable. Local installs can
+# reuse it without another network request.
+if (-not $SourceModel) {
+    $localModelCandidates = @(
+        (Join-Path (Split-Path -Parent $SourceExe) "models\$WhisperModelName"),
+        (Join-Path (Split-Path -Parent $SourceExe) $WhisperModelName),
+        (Join-Path $PSScriptRoot "models\$WhisperModelName")
+    )
+    $SourceModel = $localModelCandidates |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
 }
 
 # 3. Create Install Directory & Copy Executable
@@ -91,6 +122,13 @@ if (-not (Test-Path $InstallDir)) {
 Write-Host ">> 正在部署 $AppName 到系统用户程序库..." -ForegroundColor Cyan
 if ([IO.Path]::GetFullPath($SourceExe) -ine [IO.Path]::GetFullPath($TargetExe)) {
     Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
+}
+if ($SourceModel) {
+    New-Item -ItemType Directory -Path $TargetModelDir -Force | Out-Null
+    Copy-Item -LiteralPath $SourceModel -Destination $TargetModel -Force
+    Write-Host ">> Whisper base 模型已安装: $TargetModel" -ForegroundColor Green
+} else {
+    Write-Warning "未找到 Whisper base 模型；可稍后设置 WHISPER_MODEL_PATH。"
 }
 
 # 4. Create Desktop Shortcut
@@ -155,7 +193,7 @@ if (-not (Test-Path $UninstallKey)) {
 }
 
 Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "$AppName (Native AI Coding Assistant)"
-Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.1.0"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.2.0"
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "$AppName Team"
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$TargetExe,0"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir
@@ -185,7 +223,7 @@ if (-not $NoLaunch) {
 }
 
 } finally {
-    foreach ($TempPath in @($TempExe, $TempChecksum)) {
+    foreach ($TempPath in @($TempExe, $TempChecksum, $TempModel, "$TempModel.sha256")) {
         if ($TempPath -and (Test-Path -LiteralPath $TempPath)) { Remove-Item -LiteralPath $TempPath -Force }
     }
 }

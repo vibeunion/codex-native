@@ -6,7 +6,7 @@
 
 use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use rand::RngCore;
+use rand::Rng;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -91,18 +91,19 @@ impl OAuthProviderConfig {
     /// Example for a provider whose public OAuth documentation supplies the
     /// endpoints:
     ///
-    /// `VOLT_CHATGPT_OAUTH_AUTH_URL`, `VOLT_CHATGPT_OAUTH_TOKEN_URL`,
-    /// `VOLT_CHATGPT_OAUTH_CLIENT_ID`, and `VOLT_CHATGPT_OAUTH_SCOPES`.
+    /// `CODEX_NATIVE_CHATGPT_OAUTH_AUTH_URL`, `CODEX_NATIVE_CHATGPT_OAUTH_TOKEN_URL`,
+    /// `CODEX_NATIVE_CHATGPT_OAUTH_CLIENT_ID`, and `CODEX_NATIVE_CHATGPT_OAUTH_SCOPES`.
     pub fn from_environment(provider: AuthProvider) -> Result<Self> {
-        let prefix = format!("VOLT_{}_OAUTH", provider.env_prefix());
+        let provider_prefix = provider.env_prefix();
+        let oauth_var = |suffix: &str| oauth_env_var(provider_prefix, suffix);
         let required = |suffix: &str| {
-            std::env::var(format!("{prefix}_{suffix}"))
-                .with_context(|| format!("missing {prefix}_{suffix}"))
+            oauth_var(suffix)
+                .with_context(|| format!("missing CODEX_NATIVE_{provider_prefix}_OAUTH_{suffix}"))
         };
         let (authorization_url, token_url, client_id) = if provider == AuthProvider::ChatGpt
-            && std::env::var(format!("{prefix}_AUTH_URL")).is_err()
-            && std::env::var(format!("{prefix}_TOKEN_URL")).is_err()
-            && std::env::var(format!("{prefix}_CLIENT_ID")).is_err()
+            && oauth_var("AUTH_URL").is_none()
+            && oauth_var("TOKEN_URL").is_none()
+            && oauth_var("CLIENT_ID").is_none()
         {
             (
                 Url::parse("https://auth.openai.com/oauth/authorize")?,
@@ -118,8 +119,8 @@ impl OAuthProviderConfig {
         };
         validate_oauth_endpoint(&authorization_url)?;
         validate_oauth_endpoint(&token_url)?;
-        let scopes = std::env::var(format!("{prefix}_SCOPES"))
-            .unwrap_or_else(|_| {
+        let scopes = oauth_var("SCOPES")
+            .unwrap_or_else(|| {
                 if provider == AuthProvider::ChatGpt {
                     "openid profile email offline_access api.connectors.read api.connectors.invoke"
                         .into()
@@ -140,8 +141,7 @@ impl OAuthProviderConfig {
         } else {
             HashMap::new()
         };
-        if let Some(configured) = std::env::var(format!("{prefix}_EXTRA_PARAMS"))
-            .ok()
+        if let Some(configured) = oauth_var("EXTRA_PARAMS")
             .map(|raw| {
                 serde_json::from_str::<HashMap<String, String>>(&raw)
                     .context("OAuth extra authorization parameters are invalid")
@@ -294,8 +294,8 @@ impl ProviderOAuthFlow {
         if provider != AuthProvider::Provider {
             bail!("Provider OAuth flow requires the matching provider");
         }
-        let base_url = std::env::var("APP_PROVIDER_OAUTH_BASE_URL")
-            .or_else(|_| std::env::var("VOLT_ZCODE_OAUTH_BASE_URL"))
+        let base_url = std::env::var("CODEX_NATIVE_ZCODE_OAUTH_BASE_URL")
+            .or_else(|_| std::env::var("APP_PROVIDER_OAUTH_BASE_URL"))
             .unwrap_or_else(|_| "https://zcode.z.ai/api/v1".into());
         let base_url = Url::parse(&format!("{}/", base_url.trim_end_matches('/')))
             .context("Provider OAuth base URL is invalid")?;
@@ -668,14 +668,14 @@ pub struct CredentialStore {
 
 impl CredentialStore {
     pub fn default_path() -> PathBuf {
-        std::env::var_os("VOLT_CREDENTIALS_FILE")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|home| home.join(".local/share/volt-desktop/credentials.json"))
-            })
-            .unwrap_or_else(|| PathBuf::from("credentials.json"))
+        resolve_default_credentials_path(
+            std::env::var_os("CODEX_NATIVE_CREDENTIALS_FILE")
+                .or_else(|| std::env::var_os("APP_CREDENTIALS_FILE"))
+                .map(PathBuf::from),
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(PathBuf::from),
+        )
     }
 
     pub fn new(path: impl Into<PathBuf>) -> Self {
@@ -772,13 +772,13 @@ fn validate_redirect_uri(uri: &str) -> Result<()> {
 
 fn random_urlsafe(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buffer);
+    rand::rng().fill_bytes(&mut buffer);
     URL_SAFE_NO_PAD.encode(buffer)
 }
 
 fn random_hex(bytes: usize) -> String {
     let mut buffer = vec![0u8; bytes];
-    rand::thread_rng().fill_bytes(&mut buffer);
+    rand::rng().fill_bytes(&mut buffer);
     buffer.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -795,6 +795,25 @@ fn unix_now() -> u64 {
 
 fn default_token_type() -> String {
     "Bearer".into()
+}
+
+fn oauth_env_var(provider_prefix: &str, suffix: &str) -> Option<String> {
+    ["CODEX_NATIVE", "APP"].into_iter().find_map(|namespace| {
+        std::env::var(format!("{namespace}_{provider_prefix}_OAUTH_{suffix}")).ok()
+    })
+}
+
+fn resolve_default_credentials_path(
+    explicit_file: Option<PathBuf>,
+    home_dir: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(file) = explicit_file.filter(|path| !path.as_os_str().is_empty()) {
+        return file;
+    }
+    home_dir
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(|home| home.join(".local/share/codex-native/credentials.json"))
+        .unwrap_or_else(|| PathBuf::from("credentials.json"))
 }
 
 #[cfg(test)]
@@ -896,5 +915,21 @@ mod tests {
         );
         assert_eq!(config.client_id, "app_EMoamEEZ73f0CkXaXp7hrann");
         assert!(config.scopes.iter().any(|scope| scope == "offline_access"));
+    }
+
+    #[test]
+    fn credential_default_path_uses_codex_native_and_explicit_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().to_path_buf();
+        let explicit = home.join("custom/credentials.json");
+
+        assert_eq!(
+            resolve_default_credentials_path(None, Some(home.clone())),
+            home.join(".local/share/codex-native/credentials.json")
+        );
+        assert_eq!(
+            resolve_default_credentials_path(Some(explicit.clone()), Some(home)),
+            explicit
+        );
     }
 }
