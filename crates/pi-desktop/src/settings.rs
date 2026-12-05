@@ -3,7 +3,9 @@ use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
+use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::Select;
+use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 mod agentconfig;
 mod buttons;
@@ -21,6 +23,8 @@ use command_motion::{CommandKind, SettingsCommand};
 use field_motion::SettingsField;
 use select_motion::SettingsSelect;
 pub(super) use select_motion::{settings_choices, SettingsChoices};
+
+struct SettingsPowerShellCopyNotice;
 
 /// Application-owned geometry with the library's native switch semantics.
 type AppearanceChangeHandler = Box<dyn Fn(&bool, &mut Window, &mut App)>;
@@ -478,6 +482,7 @@ fn settings_select<T: Styled>(control: T, font_size: Pixels, c: &ThemeColors) ->
 enum Shortcut {
     Primary(&'static str),
     PrimaryShift(&'static str),
+    EmergencyAbort,
     Escape,
 }
 
@@ -488,6 +493,8 @@ impl Shortcut {
             (Self::Primary(key), false) => vec!["Ctrl", key],
             (Self::PrimaryShift(key), true) => vec!["⇧", "⌘", key],
             (Self::PrimaryShift(key), false) => vec!["Ctrl", "Shift", key],
+            (Self::EmergencyAbort, true) => vec!["⇧", "⌘", "Esc"],
+            (Self::EmergencyAbort, false) => vec!["Ctrl", "Alt", "Esc"],
             (Self::Escape, _) => vec!["Esc"],
         }
     }
@@ -798,7 +805,7 @@ impl PiDesktopApp {
                 parts.join(", ")
             }
         };
-        card(c)
+        let general_card = card(c)
             .child(setting_row(
                 self.tr("界面语言", "Interface language"),
                 self.tr(
@@ -841,27 +848,176 @@ impl PiDesktopApp {
                 c,
             ))
             .when(cfg!(target_os = "windows"), |view| {
-                view.child(SettingsCommand::new(
-                    "install",
-                    settings_secondary_button(
-                        "install",
-                        self.tr("安装或修复快捷方式", "Install or repair shortcuts"),
-                        Glyph::Download,
-                        self.ui_text(14.),
-                    )
-                    .self_start()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.settings_error = match installer::install(true) {
-                            Ok(()) => String::new(),
-                            Err(error) => error.to_string(),
-                        };
-                        cx.notify();
-                    })),
-                    CommandKind::Neutral,
-                    c,
-                    self.preferences.reduced_motion,
-                ))
-            })
+                let install_desc = match installer::InstallInfo::new() {
+                    Ok(info) if info.executable_path.exists() => format!(
+                        "{}: {}",
+                        self.tr("已安装至", "Installed at"),
+                        info.install_dir.display()
+                    ),
+                    _ => self
+                        .tr(
+                            "当前以便携模式运行，可通过安装程序或下方按钮修复快捷方式与 PATH。",
+                            "Running in portable mode. Repair shortcuts and PATH integration below.",
+                        )
+                        .to_string(),
+                };
+                view.child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("Windows 安装与系统集成", "Windows installation"),
+                        install_desc,
+                        SettingsCommand::new(
+                            "install",
+                            settings_secondary_button(
+                                "install",
+                                self.tr("安装或修复快捷方式", "Install or repair shortcuts"),
+                                Glyph::Download,
+                                self.ui_text(14.),
+                            )
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                let task = cx
+                                    .background_executor()
+                                    .spawn(async move { installer::install(true) });
+                                cx.spawn(async move |this, cx| {
+                                    let result = task.await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        match result {
+                                            Ok(()) => {
+                                                this.settings_error.clear();
+                                                this.coreutils_status = installer::InstallInfo::new()
+                                                    .ok()
+                                                    .map(|info| {
+                                                        installer::windows_tools::detect_coreutils_status(
+                                                            &info.install_dir,
+                                                        )
+                                                    })
+                                                    .unwrap_or(
+                                                        installer::windows_tools::CoreutilsStatus::NotInstalled,
+                                                    );
+                                                this.status_message = this
+                                                    .tr(
+                                                        "Windows 安装与快捷方式已修复",
+                                                        "Windows installation and shortcuts repaired",
+                                                    )
+                                                    .to_string();
+                                            }
+                                            Err(error) => {
+                                                this.settings_error = error.to_string();
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                            CommandKind::Neutral,
+                            c,
+                            self.preferences.reduced_motion,
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        "Coreutils (microsoft/coreutils)",
+                        self.coreutils_status.status_summary(self.language),
+                        SettingsCommand::new(
+                            "open-coreutils-repo",
+                            settings_secondary_button(
+                                "open-coreutils-repo",
+                                self.tr("项目主页", "Repository"),
+                                Glyph::ExternalLink,
+                                self.ui_text(14.),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(err) = crate::execution::open_external_url(
+                                    installer::windows_tools::COREUTILS_REPO_URL,
+                                ) {
+                                    this.settings_error = err.to_string();
+                                    cx.notify();
+                                }
+                            })),
+                            CommandKind::Neutral,
+                            c,
+                            self.preferences.reduced_motion,
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        "PowerShell",
+                        self.powershell_info.status_summary(self.language),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .when(self.powershell_info.needs_upgrade_notice(), |controls| {
+                                let upgrade_cmd = self.powershell_info.upgrade_command();
+                                controls.child(SettingsCommand::new(
+                                    "settings-copy-pwsh-upgrade",
+                                    settings_secondary_button(
+                                        "settings-copy-pwsh-upgrade",
+                                        self.tr("复制升级命令", "Copy upgrade cmd"),
+                                        Glyph::Copy,
+                                        self.ui_text(14.),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            upgrade_cmd.to_string(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::new()
+                                                .id::<SettingsPowerShellCopyNotice>()
+                                                .message(this.tr(
+                                                    "已复制 PowerShell 升级命令",
+                                                    "PowerShell upgrade command copied",
+                                                )),
+                                            cx,
+                                        );
+                                    })),
+                                    CommandKind::Neutral,
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))
+                            })
+                            .child(SettingsCommand::new(
+                                "settings-open-pwsh-download",
+                                settings_secondary_button(
+                                    "settings-open-pwsh-download",
+                                    if self.powershell_info.needs_upgrade_notice() {
+                                        self.tr("升级 PowerShell 7", "Get PowerShell 7")
+                                    } else {
+                                        self.tr("下载页", "Releases")
+                                    },
+                                    Glyph::ExternalLink,
+                                    self.ui_text(14.),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(err) = crate::execution::open_external_url(
+                                        installer::windows_tools::PWSH_DOWNLOAD_URL,
+                                    ) {
+                                        this.settings_error = err.to_string();
+                                        cx.notify();
+                                    }
+                                })),
+                                CommandKind::Neutral,
+                                c,
+                                self.preferences.reduced_motion,
+                            ))
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+            });
+        div()
+            .v_flex()
+            .gap(px(16.))
+            .child(general_card)
+            .child(self.permissions_settings_card(c, cx))
+            .child(self.mcp_extensions_card(c, cx))
             .into_any_element()
     }
 
@@ -1047,6 +1203,26 @@ impl PiDesktopApp {
                 false,
                 c,
             ))
+            .child(setting_row(
+                self.tr("Codex 配置", "Codex config"),
+                self.tr(
+                    "从本机 ~/.codex 导入 Base URL、API Key 与模型名称。",
+                    "Import Base URL, API key, and model from local ~/.codex.",
+                ),
+                settings_secondary_button(
+                    "import-codex-config",
+                    self.tr("从 Codex 导入", "Import from Codex"),
+                    Glyph::Download,
+                    self.ui_text(14.),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.import_codex_config(window, cx);
+                }))
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(self.codex_import_card(c, cx))
             .child(
                 card(c)
                     .p(px(16.))
@@ -1136,8 +1312,8 @@ impl PiDesktopApp {
                                 "{} · {}",
                                 mask_api_key(&self.api_key, self.language),
                                 self.tr(
-                                    "密钥仅用于本次运行；留空保留当前密钥。",
-                                    "Key is used for this run only; leave blank to keep the current key."
+                                    "手动输入的密钥仅用于本次运行；从 Codex 导入的密钥保存在本机仅当前用户可读的凭据文件中。",
+                                    "Manual keys apply to this run only; keys imported from Codex are saved in a user-only local credential file."
                                 )
                             ),
                             self.ui_text(14.),
@@ -1147,6 +1323,396 @@ impl PiDesktopApp {
                     ),
             )
             .into_any_element()
+    }
+
+    fn codex_import_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let font_size = self.ui_text(14.);
+        let small_text = self.ui_text(12.);
+        let busy = self.codex_import_scanning || self.codex_import_running || self.is_executing;
+        let selected_count = self.codex_import_selected_projects.len();
+        let primary = cx.theme().primary;
+
+        let toggle_chip = |id: &'static str, active: bool, label: &'static str| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if active {
+                    primary
+                } else {
+                    rgba(c.settings_border).into()
+                })
+                .bg(if active {
+                    rgba(c.selected)
+                } else {
+                    rgba(0x00000000)
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(small_text)
+                        .text_color(rgb(c.text_primary))
+                        .when(active, |row| {
+                            row.child(Icon::new(Glyph::Check).size(px(12.)).flex_shrink_0())
+                        })
+                        .child(label),
+                )
+        };
+
+        let mut panel = card(c)
+            .p(px(16.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(font_size)
+                            .font_medium()
+                            .text_color(rgb(c.text_primary))
+                            .child(self.tr(
+                                "从本机 Codex 导入项目与会话",
+                                "Import projects & sessions from local Codex",
+                            )),
+                    )
+                    .child(
+                        settings_caption(
+                            self.tr(
+                                "扫描 ~/.codex（兼容 SQLite 与 JSONL），按项目归类写入并自动去重。",
+                                "Scan ~/.codex (SQLite & JSONL), route sessions by project, and deduplicate automatically.",
+                            ),
+                            font_size,
+                            c,
+                        )
+                        .line_height(relative(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        settings_secondary_button(
+                            "codex-scan-default",
+                            if self.codex_import_scanning {
+                                self.tr("扫描中...", "Scanning...")
+                            } else {
+                                self.tr("扫描 ~/.codex", "Scan ~/.codex")
+                            },
+                            Glyph::RefreshCw,
+                            font_size,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.scan_codex_home(None, window, cx);
+                        })),
+                    )
+                    .child(
+                        settings_secondary_button(
+                            "codex-pick-dir",
+                            self.tr("选择目录...", "Choose folder..."),
+                            Glyph::Folder,
+                            font_size,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_codex_home_dir(window, cx);
+                        })),
+                    ),
+            );
+
+        if let Some(ref discovery) = self.codex_import_discovery {
+            let include_archived = self.codex_import_include_archived;
+            let mut list = div()
+                .id("codex-import-project-list")
+                .v_flex()
+                .w_full()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .gap(px(4.))
+                .p(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(c.settings_border));
+
+            if discovery.projects.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(10.))
+                        .text_size(small_text)
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(self.tr(
+                            "未发现任何 Codex 项目。",
+                            "No Codex projects found in this directory.",
+                        )),
+                );
+            } else {
+                for (idx, project) in discovery.projects.iter().enumerate() {
+                    let is_selected = self
+                        .codex_import_selected_projects
+                        .contains(&project.root_path);
+                    let root_path = project.root_path.clone();
+                    let count_label = if include_archived && project.archived_session_count > 0 {
+                        match self.language {
+                            Language::Chinese => format!(
+                                "{} 活跃 · {} 归档",
+                                project.active_session_count, project.archived_session_count
+                            ),
+                            Language::English => format!(
+                                "{} active · {} archived",
+                                project.active_session_count, project.archived_session_count
+                            ),
+                        }
+                    } else {
+                        match self.language {
+                            Language::Chinese => format!("{} 条会话", project.active_session_count),
+                            Language::English => {
+                                format!("{} sessions", project.active_session_count)
+                            }
+                        }
+                    };
+                    let missing_label =
+                        (!project.exists_on_disk).then(|| self.tr("目录不存在", "Missing on disk"));
+
+                    list = list.child(
+                        Button::new(("codex-proj", idx))
+                            .ghost()
+                            .w_full()
+                            .h_auto()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .disabled(busy || !project.exists_on_disk)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_codex_import_project(root_path.clone(), cx);
+                            }))
+                            .child(
+                                h_flex()
+                                    .w_full()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .flex_shrink_0()
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(if is_selected {
+                                                primary
+                                            } else {
+                                                rgba(c.settings_border).into()
+                                            })
+                                            .bg(if is_selected {
+                                                primary
+                                            } else {
+                                                rgba(0x00000000).into()
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(is_selected, |box_el| {
+                                                box_el.child(
+                                                    Icon::new(Glyph::Check)
+                                                        .size(px(12.))
+                                                        .text_color(rgb(0xffffff)),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .text_size(font_size)
+                                                    .text_color(rgb(c.text_primary))
+                                                    .truncate()
+                                                    .child(project.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(small_text)
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .truncate()
+                                                    .child(project.root_path.display().to_string()),
+                                            ),
+                                    )
+                                    .child(
+                                        h_flex()
+                                            .flex_shrink_0()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .when_some(missing_label, |row, tag| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(small_text)
+                                                        .text_color(cx.theme().danger)
+                                                        .child(tag),
+                                                )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(small_text)
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(count_label),
+                                            ),
+                                    ),
+                            ),
+                    );
+                }
+            }
+
+            let import_label = if self.codex_import_running {
+                self.tr("正在导入...", "Importing...")
+            } else {
+                self.tr("导入所选项目", "Import selected")
+            };
+
+            panel = panel
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    toggle_chip(
+                                        "codex-toggle-archived",
+                                        self.codex_import_include_archived,
+                                        self.tr("包含已归档会话", "Include archived"),
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.codex_import_include_archived =
+                                                !this.codex_import_include_archived;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    toggle_chip(
+                                        "codex-toggle-update",
+                                        self.codex_import_update_existing,
+                                        self.tr("更新较新会话", "Update newer"),
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.codex_import_update_existing =
+                                                !this.codex_import_update_existing;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    settings_secondary_button(
+                                        "codex-select-all",
+                                        self.tr("全选", "Select all"),
+                                        Glyph::Check,
+                                        small_text,
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.select_all_codex_import_projects(cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    settings_secondary_button(
+                                        "codex-select-clear",
+                                        self.tr("清空", "Clear"),
+                                        Glyph::X,
+                                        small_text,
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.clear_codex_import_projects(cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                .child(list)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("codex-import-confirm")
+                                .primary()
+                                .small()
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(8.))
+                                .disabled(busy || selected_count == 0)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(font_size)
+                                        .child(Icon::new(Glyph::Download).size(px(14.)))
+                                        .child(format!("{import_label} ({selected_count})")),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_codex_bulk_import(window, cx);
+                                })),
+                        )
+                        .child(
+                            settings_secondary_button(
+                                "codex-import-close",
+                                self.tr("收起", "Close"),
+                                Glyph::X,
+                                font_size,
+                            )
+                            .disabled(self.codex_import_running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_codex_import_preview(cx);
+                            })),
+                        ),
+                );
+        }
+
+        if !self.codex_import_status.is_empty() {
+            panel = panel.child(
+                settings_caption(self.codex_import_status.clone(), font_size, c)
+                    .line_height(relative(1.5)),
+            );
+        }
+        if !self.codex_import_error.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_size(small_text)
+                    .line_height(relative(1.5))
+                    .text_color(cx.theme().danger)
+                    .child(self.codex_import_error.clone()),
+            );
+        }
+
+        panel.into_any_element()
     }
 
     fn appearance_settings(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
@@ -1650,6 +2216,10 @@ impl PiDesktopApp {
             (
                 self.tr("审查更改", "Review changes"),
                 Shortcut::PrimaryShift("D"),
+            ),
+            (
+                self.tr("紧急停止自动化", "Emergency stop automation"),
+                Shortcut::EmergencyAbort,
             ),
             (self.tr("返回", "Back"), Shortcut::Escape),
         ];

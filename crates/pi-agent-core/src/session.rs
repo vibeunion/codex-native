@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 
-use crate::types::{EngineKind, Message, SessionSource};
+use crate::types::{EngineKind, Message, Role, SessionSource};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -75,6 +76,10 @@ impl Session {
     }
 
     pub fn import_codex_json(raw: &str) -> Result<Self> {
+        Self::import_codex_json_with_options(raw, true)
+    }
+
+    pub fn import_codex_json_with_options(raw: &str, keep_raw_events: bool) -> Result<Self> {
         let value: Value = match serde_json::from_str(raw) {
             Ok(value) => value,
             Err(error) => {
@@ -88,42 +93,128 @@ impl Session {
                 json!({ "items": items })
             }
         };
-        Self::from_codex_value(&value)
+        Self::from_codex_value_with_options(&value, keep_raw_events)
     }
 
     pub fn from_codex_value(value: &Value) -> Result<Self> {
+        Self::from_codex_value_with_options(value, true)
+    }
+
+    pub fn from_codex_value_with_options(value: &Value, keep_raw_events: bool) -> Result<Self> {
         let root = value.get("thread").unwrap_or(value);
-        let id = first_string(root, &["thread_id", "id", "session_id"])
-            .unwrap_or_else(|| format!("codex-{}", now_ms()));
-        let title = first_string(root, &["title", "name"])
-            .unwrap_or_else(|| "Imported Codex session".into());
-        let mut session = Self::new(id.clone(), title);
-        session.engine = EngineKind::CodexCompatible;
-        session.source = SessionSource::CodexDesktop;
-        session.codex_thread_id = Some(id);
-        session.raw_events = root
-            .get("events")
-            .or_else(|| root.get("items"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
         let entries = root
             .get("messages")
             .or_else(|| root.get("items"))
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        for entry in entries {
-            if let Some(message) = message_from_codex_value(&entry) {
-                session.messages.push(message);
-            }
-        }
-        if let Some(timestamp) = root
+        let raw_events = if keep_raw_events {
+            root.get("events")
+                .or_else(|| root.get("items"))
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let is_rollout_envelope = entries.iter().any(|entry| {
+            matches!(
+                entry.get("type").and_then(Value::as_str),
+                Some(
+                    "session_meta"
+                        | "response_item"
+                        | "event_msg"
+                        | "turn_context"
+                        | "world_state"
+                        | "token_usage_record"
+                        | "compacted"
+                )
+            )
+        });
+
+        let mut id = first_string(root, &["thread_id", "id", "session_id"]);
+        let mut created_at_ms = root
+            .get("created_at")
+            .or_else(|| root.get("createdAt"))
+            .and_then(parse_timestamp_ms);
+        let mut updated_at_ms = root
             .get("updated_at")
             .or_else(|| root.get("updatedAt"))
-            .and_then(Value::as_i64)
-        {
-            session.updated_at = timestamp;
+            .and_then(parse_timestamp_ms);
+
+        let mut messages = Vec::new();
+        if is_rollout_envelope {
+            let mut call_names: HashMap<String, String> = HashMap::new();
+            for entry in &entries {
+                if let Some(ts) = entry.get("timestamp").and_then(parse_timestamp_ms) {
+                    if created_at_ms.is_none() {
+                        created_at_ms = Some(ts);
+                    }
+                    updated_at_ms = Some(updated_at_ms.map_or(ts, |prev| prev.max(ts)));
+                }
+                match entry.get("type").and_then(Value::as_str) {
+                    Some("session_meta") => {
+                        if let Some(payload) = entry.get("payload") {
+                            if id.is_none() {
+                                id = first_string(payload, &["id", "session_id", "thread_id"]);
+                            }
+                            if let Some(ts) = payload.get("timestamp").and_then(parse_timestamp_ms)
+                            {
+                                created_at_ms = Some(created_at_ms.map_or(ts, |prev| prev.min(ts)));
+                                updated_at_ms = Some(updated_at_ms.map_or(ts, |prev| prev.max(ts)));
+                            }
+                        }
+                    }
+                    Some("response_item") => {
+                        if let Some(payload) = entry.get("payload") {
+                            if let Some(message) =
+                                message_from_rollout_response_item(payload, &mut call_names)
+                            {
+                                messages.push(message);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Fallback to event_msg only when response_item yielded no messages, avoiding duplicates.
+            if messages.is_empty() {
+                for entry in &entries {
+                    if entry.get("type").and_then(Value::as_str) == Some("event_msg") {
+                        if let Some(payload) = entry.get("payload") {
+                            if let Some(message) = message_from_rollout_event_msg(payload) {
+                                messages.push(message);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            for entry in &entries {
+                if let Some(message) = message_from_codex_value(entry) {
+                    messages.push(message);
+                }
+            }
+        }
+
+        let id = id.unwrap_or_else(|| format!("codex-{}", now_ms()));
+        let explicit_title = first_string(root, &["title", "name"]);
+        let title = explicit_title
+            .or_else(|| derive_title_from_messages(&messages))
+            .unwrap_or_else(|| "Imported Codex session".into());
+
+        let mut session = Self::new(id.clone(), title);
+        session.engine = EngineKind::CodexCompatible;
+        session.source = SessionSource::CodexDesktop;
+        session.codex_thread_id = Some(id);
+        session.raw_events = raw_events;
+        session.messages = messages;
+        if let Some(ts) = created_at_ms {
+            session.created_at = ts;
+        }
+        if let Some(ts) = updated_at_ms {
+            session.updated_at = ts;
         }
         Ok(session)
     }
@@ -169,6 +260,387 @@ fn first_string(value: &Value, names: &[&str]) -> Option<String> {
     names
         .iter()
         .find_map(|name| value.get(*name).and_then(Value::as_str).map(str::to_string))
+}
+
+pub fn extract_codex_content_text(value: Option<&Value>) -> String {
+    let Some(value) = value else {
+        return String::new();
+    };
+    if let Some(text) = value.as_str() {
+        return text.to_string();
+    }
+    if let Some(items) = value.as_array() {
+        let mut parts = Vec::new();
+        for item in items {
+            if let Some(text) = item.as_str() {
+                if !text.is_empty() {
+                    parts.push(text.to_string());
+                }
+                continue;
+            }
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+            if let Some(text) = item
+                .get("text")
+                .or_else(|| item.get("input_text"))
+                .or_else(|| item.get("output_text"))
+                .and_then(Value::as_str)
+            {
+                if !text.is_empty() {
+                    parts.push(text.to_string());
+                }
+            } else if item_type.contains("image") {
+                parts.push("[image]".to_string());
+            }
+        }
+        return parts.join("\n");
+    }
+    if let Some(text) = value
+        .get("text")
+        .or_else(|| value.get("output"))
+        .and_then(Value::as_str)
+    {
+        return text.to_string();
+    }
+    String::new()
+}
+
+pub fn parse_timestamp_ms(value: &Value) -> Option<i64> {
+    if let Some(num) = value.as_i64() {
+        return Some(if num.abs() < 100_000_000_000 {
+            num * 1000
+        } else {
+            num
+        });
+    }
+    if let Some(num) = value.as_f64() {
+        if num.is_finite() {
+            return Some(if num.abs() < 100_000_000_000.0 {
+                (num * 1000.0).round() as i64
+            } else {
+                num.round() as i64
+            });
+        }
+    }
+    value.as_str().and_then(parse_iso8601_ms)
+}
+
+fn parse_iso8601_ms(raw: &str) -> Option<i64> {
+    // Expected format: YYYY-MM-DDTHH:MM:SS(.fff...)Z
+    let trimmed = raw.trim();
+    let core = trimmed.strip_suffix('Z').unwrap_or(trimmed);
+    let (date_part, time_part) = core.split_once('T')?;
+    let mut date_iter = date_part.split('-');
+    let year: i64 = date_iter.next()?.parse().ok()?;
+    let month: i64 = date_iter.next()?.parse().ok()?;
+    let day: i64 = date_iter.next()?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (hms, frac_str) = match time_part.split_once('.') {
+        Some((hms, frac)) => (hms, Some(frac)),
+        None => (time_part, None),
+    };
+    let mut hms_iter = hms.split(':');
+    let hour: i64 = hms_iter.next()?.parse().ok()?;
+    let minute: i64 = hms_iter.next()?.parse().ok()?;
+    let second: i64 = hms_iter.next()?.parse().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&minute) || !(0..=60).contains(&second) {
+        return None;
+    }
+
+    let millis: i64 = if let Some(frac) = frac_str {
+        let digits: String = frac
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .take(3)
+            .collect();
+        if digits.is_empty() {
+            0
+        } else {
+            let mut val: i64 = digits.parse().ok()?;
+            for _ in digits.len()..3 {
+                val *= 10;
+            }
+            val
+        }
+    } else {
+        0
+    };
+
+    let days = days_from_civil(year, month, day);
+    Some((days * 86_400 + hour * 3_600 + minute * 60 + second) * 1000 + millis)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn derive_title_from_messages(messages: &[Message]) -> Option<String> {
+    let first_user = messages
+        .iter()
+        .find(|m| m.role == Role::User && !m.content.trim().is_empty())?;
+    let collapsed: String = first_user
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(&collapsed, 60))
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+fn is_injected_user_wrapper(payload: &Value, text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("<environment_context>")
+        || trimmed.starts_with("<permissions instructions>")
+        || trimmed.starts_with("<INSTRUCTIONS>")
+        || trimmed.starts_with("<collaboration_mode>")
+    {
+        return true;
+    }
+    if let Some(kinds) = payload
+        .get("internal_chat_message_metadata_passthrough")
+        .and_then(|m| m.get("content_item_kinds"))
+        .and_then(Value::as_array)
+    {
+        if !kinds.is_empty()
+            && kinds.iter().all(|k| {
+                k.as_str().is_some_and(|s| {
+                    matches!(
+                        s,
+                        "environment_context"
+                            | "permissions"
+                            | "agents_md"
+                            | "developer_instructions"
+                            | "user_instructions"
+                            | "skill_instructions"
+                    )
+                })
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_tool_arguments(raw: Option<&Value>) -> Value {
+    match raw {
+        Some(Value::String(s)) => {
+            serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "raw": s }))
+        }
+        Some(other) => other.clone(),
+        None => json!({}),
+    }
+}
+
+fn output_indicates_error(payload: &Value, output_text: &str) -> bool {
+    if payload.get("is_error").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(output_text) {
+        if let Some(code) = parsed
+            .get("metadata")
+            .and_then(|m| m.get("exit_code"))
+            .or_else(|| parsed.get("exit_code"))
+            .and_then(Value::as_i64)
+        {
+            return code != 0;
+        }
+    }
+    false
+}
+
+fn message_from_rollout_response_item(
+    payload: &Value,
+    call_names: &mut HashMap<String, String>,
+) -> Option<Message> {
+    let kind = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "message" => {
+            let role = payload
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if matches!(role, "developer" | "system") {
+                return None;
+            }
+            let text = extract_codex_content_text(payload.get("content"));
+            if text.trim().is_empty() {
+                return None;
+            }
+            if role == "user" {
+                if is_injected_user_wrapper(payload, &text) {
+                    return None;
+                }
+                Some(Message::user(text))
+            } else {
+                Some(Message::assistant(text))
+            }
+        }
+        "function_call" => {
+            let call_id = first_string(payload, &["call_id", "id"])
+                .unwrap_or_else(|| format!("call-{}", now_ms()));
+            let name = first_string(payload, &["name", "tool"]).unwrap_or_else(|| "tool".into());
+            call_names.insert(call_id.clone(), name.clone());
+            let call = crate::types::ToolCall {
+                id: call_id,
+                name,
+                arguments: parse_tool_arguments(payload.get("arguments")),
+            };
+            let mut message = Message::assistant("");
+            message.tool_calls = Some(vec![call]);
+            Some(message)
+        }
+        "function_call_output" | "custom_tool_call_output" => {
+            let call_id =
+                first_string(payload, &["call_id", "tool_call_id", "id"]).unwrap_or_default();
+            let name = first_string(payload, &["name", "tool"])
+                .or_else(|| call_names.get(&call_id).cloned())
+                .unwrap_or_else(|| "tool".into());
+            let output = extract_codex_content_text(payload.get("output"));
+            let is_error = output_indicates_error(payload, &output);
+            Some(Message::tool_result(call_id, name, output, is_error))
+        }
+        "custom_tool_call" => {
+            let call_id = first_string(payload, &["call_id", "id"])
+                .unwrap_or_else(|| format!("call-{}", now_ms()));
+            let name =
+                first_string(payload, &["name", "tool"]).unwrap_or_else(|| "custom_tool".into());
+            call_names.insert(call_id.clone(), name.clone());
+            let arguments = payload
+                .get("input")
+                .map(|input| match input {
+                    Value::String(s) => {
+                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "input": s }))
+                    }
+                    other => json!({ "input": other }),
+                })
+                .unwrap_or_else(|| json!({}));
+            let mut message = Message::assistant("");
+            message.tool_calls = Some(vec![crate::types::ToolCall {
+                id: call_id,
+                name,
+                arguments,
+            }]);
+            Some(message)
+        }
+        "reasoning" => {
+            let mut summary_text = extract_codex_content_text(payload.get("summary"));
+            if summary_text.trim().is_empty() {
+                summary_text = extract_codex_content_text(payload.get("content"));
+            }
+            if summary_text.trim().is_empty() {
+                return None;
+            }
+            let mut message = Message::assistant("");
+            message.reasoning = Some(summary_text);
+            Some(message)
+        }
+        "web_search_call" => {
+            let call_id = first_string(payload, &["id", "call_id"])
+                .unwrap_or_else(|| format!("search-{}", now_ms()));
+            let query = payload
+                .get("action")
+                .and_then(|a| a.get("query"))
+                .or_else(|| payload.get("query"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let mut message = Message::assistant("");
+            message.tool_calls = Some(vec![crate::types::ToolCall {
+                id: call_id,
+                name: "web_search".into(),
+                arguments: json!({ "query": query }),
+            }]);
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+fn message_from_rollout_event_msg(payload: &Value) -> Option<Message> {
+    let kind = payload
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    match kind {
+        "user_message" => {
+            let text = payload
+                .get("message")
+                .or_else(|| payload.get("text"))
+                .or_else(|| payload.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            (!text.trim().is_empty()).then(|| Message::user(text))
+        }
+        "agent_message" => {
+            let text = payload
+                .get("message")
+                .or_else(|| payload.get("text"))
+                .or_else(|| payload.get("content"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            (!text.trim().is_empty()).then(|| Message::assistant(text))
+        }
+        "agent_reasoning" => {
+            let text = payload
+                .get("text")
+                .or_else(|| payload.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if text.trim().is_empty() {
+                return None;
+            }
+            let mut message = Message::assistant("");
+            message.reasoning = Some(text.to_string());
+            Some(message)
+        }
+        "item_completed" => {
+            let item = payload.get("item")?;
+            let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+            match item_type {
+                "userMessage" => {
+                    let text = extract_codex_content_text(item.get("content"));
+                    (!text.trim().is_empty()).then(|| Message::user(text))
+                }
+                "agentMessage" => {
+                    let text = item.get("text").and_then(Value::as_str).unwrap_or_default();
+                    (!text.trim().is_empty()).then(|| Message::assistant(text))
+                }
+                "reasoning" => {
+                    let summary = extract_codex_content_text(item.get("summary"));
+                    if summary.trim().is_empty() {
+                        return None;
+                    }
+                    let mut message = Message::assistant("");
+                    message.reasoning = Some(summary);
+                    Some(message)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
 }
 
 fn message_from_codex_value(value: &Value) -> Option<Message> {
@@ -295,5 +767,73 @@ mod tests {
         .unwrap();
         assert_eq!(session.messages.len(), 2);
         assert_eq!(session.raw_events.len(), 2);
+    }
+
+    #[test]
+    fn imports_modern_codex_rollout_jsonl_envelopes_without_duplicating_event_msg() {
+        let rollout = [
+            r#"{"timestamp":"2026-12-01T10:00:00.000Z","type":"session_meta","payload":{"id":"thread-real-1","timestamp":"2026-12-01T10:00:00.000Z","cwd":"/workspace"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:01.000Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"system prompt"}]}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:01.100Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<environment_context>hidden</environment_context>"}]}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Fix login bug"}]}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:03.000Z","type":"response_item","payload":{"type":"reasoning","summary":["Inspect auth module"]}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:04.000Z","type":"response_item","payload":{"type":"function_call","call_id":"call-9","name":"exec_command","arguments":"{\"cmd\":\"ls\"}"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:05.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-9","output":"{\"output\":\"ok\",\"metadata\":{\"exit_code\":0}}"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:06.000Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"call-10","name":"apply_patch","input":"*** Begin Patch"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:07.000Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"call-10","output":"patched"}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:08.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Done fixing login bug."}]}}"#,
+            r#"{"timestamp":"2026-12-01T10:00:08.500Z","type":"event_msg","payload":{"type":"item_completed","item":{"type":"agentMessage","text":"Done fixing login bug."}}}"#,
+        ]
+        .join("\n");
+
+        let session = Session::import_codex_json_with_options(&rollout, false).unwrap();
+        assert_eq!(session.id, "thread-real-1");
+        assert_eq!(session.codex_thread_id.as_deref(), Some("thread-real-1"));
+        assert_eq!(session.title, "Fix login bug");
+        assert!(session.raw_events.is_empty());
+        assert_eq!(session.messages.len(), 7);
+        assert_eq!(session.messages[0].role, Role::User);
+        assert_eq!(session.messages[0].content, "Fix login bug");
+        assert_eq!(
+            session.messages[1].reasoning.as_deref(),
+            Some("Inspect auth module")
+        );
+        let first_call = &session.messages[2].tool_calls.as_ref().unwrap()[0];
+        assert_eq!(first_call.name, "exec_command");
+        assert_eq!(first_call.arguments["cmd"], "ls");
+        let first_res = session.messages[3].tool_result.as_ref().unwrap();
+        assert_eq!(first_res.name, "exec_command");
+        assert!(!first_res.is_error);
+        assert_eq!(
+            session.messages[4].tool_calls.as_ref().unwrap()[0].name,
+            "apply_patch"
+        );
+        assert_eq!(
+            session.messages[5].tool_result.as_ref().unwrap().name,
+            "apply_patch"
+        );
+        assert_eq!(session.messages[6].content, "Done fixing login bug.");
+        assert!(session.created_at > 0);
+        assert!(session.updated_at >= session.created_at);
+    }
+
+    #[test]
+    fn imports_event_msg_only_rollout_as_fallback() {
+        let rollout = [
+            r#"{"type":"session_meta","payload":{"id":"thread-legacy-1"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"user_message","message":"Hello legacy"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_reasoning","text":"Thinking"}}"#,
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"Reply legacy"}}"#,
+        ]
+        .join("\n");
+
+        let session = Session::import_codex_json(&rollout).unwrap();
+        assert_eq!(session.id, "thread-legacy-1");
+        assert_eq!(session.title, "Hello legacy");
+        assert_eq!(session.messages.len(), 3);
+        assert_eq!(session.messages[0].content, "Hello legacy");
+        assert_eq!(session.messages[1].reasoning.as_deref(), Some("Thinking"));
+        assert_eq!(session.messages[2].content, "Reply legacy");
+        assert_eq!(session.raw_events.len(), 4);
     }
 }

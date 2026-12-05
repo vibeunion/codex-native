@@ -16,16 +16,19 @@ param(
     [switch]$NoStartMenuShortcut = $false,
     [switch]$NoPath = $false,
     [switch]$NoLaunch = $false,
+    [switch]$NoCoreutils = $false,
     [switch]$RegisterAgentConfig = $false,
     [string]$LocalExePath = ""
 )
 
 $ErrorActionPreference = "Stop"
 $AppName = if ([string]::IsNullOrWhiteSpace($env:APP_BRAND_NAME)) { "Codex Native" } else { $env:APP_BRAND_NAME.Trim() }
+$AppTagline = if ($AppName -match '(?i)native') { "AI Coding Assistant" } else { "Native AI Coding Assistant" }
+$AppSubtitle = "$AppName $AppTagline"
 
 Write-Host ""
 Write-Host "========================================================" -ForegroundColor Cyan
-Write-Host "      $AppName Native AI Coding Assistant - Windows 安装     " -ForegroundColor Cyan
+Write-Host "      $AppSubtitle - Windows 安装     " -ForegroundColor Cyan
 Write-Host "========================================================" -ForegroundColor Cyan
 Write-Host ""
 
@@ -36,6 +39,13 @@ $WhisperModelName = "ggml-base-q5_1.bin"
 $WhisperModelSha256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
 $TargetModelDir = Join-Path $InstallDir "models"
 $TargetModel = Join-Path $TargetModelDir $WhisperModelName
+$CoreutilsVersion = "2026.9.3"
+$CoreutilsExeSha256 = "ce0b117da06f8df2c221b2ab1a8a06f0c8ef5002ffab84912b8e2dcbe3263f8a"
+$CoreutilsZipUrl = "https://github.com/microsoft/coreutils/releases/download/v2026.9.3/coreutils-2026.9.3-x64.zip"
+$CoreutilsZipSha256 = "e01a35c1856991e313564f02b540c6079274f0ecb3be22de764edd5341eabfaa"
+$TargetCoreutilsDir = Join-Path $InstallDir "coreutils"
+$TargetCoreutilsExe = Join-Path $TargetCoreutilsDir "coreutils.exe"
+$TargetCoreutilsBinDir = Join-Path $TargetCoreutilsDir "bin"
 
 Write-Host ">> 目标安装目录: $InstallDir" -ForegroundColor Gray
 
@@ -47,6 +57,15 @@ $TempExe = $null
 $TempChecksum = $null
 $TempModel = $null
 $SourceModel = $null
+$ReleaseBaseUrl = $null
+$TempCoreutilsExe = $null
+$TempCoreutilsChecksum = $null
+$TempCoreutilsZip = $null
+$TempCoreutilsExtract = $null
+$SourceCoreutilsExe = $null
+$SourceCoreutilsDir = $null
+$CoreutilsInstalledBySelf = $false
+$SystemCoreutilsInstalled = $false
 try {
 if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     $SourceExe = (Resolve-Path $LocalExePath).Path
@@ -114,6 +133,76 @@ if (-not $SourceModel) {
         Select-Object -First 1
 }
 
+# Detect or fetch Microsoft Coreutils for Windows (https://github.com/microsoft/coreutils)
+if (-not $NoCoreutils) {
+    $SystemCoreutilsInstalled = [bool](Get-Command "coreutils-manager" -ErrorAction SilentlyContinue) -or (Test-Path -LiteralPath (Join-Path $env:ProgramFiles "coreutils\coreutils.exe") -PathType Leaf)
+    $localCoreutilsCandidates = @(
+        (Join-Path (Split-Path -Parent $SourceExe) "coreutils\coreutils.exe"),
+        (Join-Path (Split-Path -Parent $SourceExe) "coreutils.exe")
+    )
+    if (-not [string]::IsNullOrEmpty($PSScriptRoot)) {
+        $localCoreutilsCandidates += (Join-Path $PSScriptRoot "coreutils\coreutils.exe")
+    }
+    $SourceCoreutilsExe = $localCoreutilsCandidates |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+        Select-Object -First 1
+    if ($SourceCoreutilsExe) {
+        $SourceCoreutilsDir = Split-Path -Parent $SourceCoreutilsExe
+        Write-Host ">> 使用随包附带的 Microsoft Coreutils ($CoreutilsVersion): $SourceCoreutilsExe" -ForegroundColor Green
+    } elseif ($SystemCoreutilsInstalled) {
+        Write-Host ">> 检测到系统级 Microsoft Coreutils，跳过重复下载。" -ForegroundColor Gray
+    } else {
+        Write-Host ">> 正在获取 Microsoft Coreutils ($CoreutilsVersion)..." -ForegroundColor Yellow
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $TempCoreutilsExe = Join-Path $env:TEMP "codex-native-coreutils-$([guid]::NewGuid().ToString('N')).exe"
+        $fetchedCoreutils = $false
+        if ($ReleaseBaseUrl) {
+            try {
+                $CoreutilsUrl = "$ReleaseBaseUrl/coreutils-windows-x64.exe"
+                $CoreutilsChecksumUrl = "$ReleaseBaseUrl/coreutils-windows-x64.exe.sha256"
+                $TempCoreutilsChecksum = "$TempCoreutilsExe.sha256"
+                Invoke-WebRequest -Uri $CoreutilsUrl -OutFile $TempCoreutilsExe -UseBasicParsing
+                Invoke-WebRequest -Uri $CoreutilsChecksumUrl -OutFile $TempCoreutilsChecksum -UseBasicParsing
+                $ExpectedCoreHash = (Get-Content -Path $TempCoreutilsChecksum -Raw).Trim().Split(' ')[0].ToLowerInvariant()
+                $ActualCoreHash = (Get-FileHash -Path $TempCoreutilsExe -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ExpectedCoreHash -notmatch '^[0-9a-f]{64}$' -or $ExpectedCoreHash -ne $ActualCoreHash -or $ActualCoreHash -ne $CoreutilsExeSha256) {
+                    throw "Coreutils exe SHA256 校验失败"
+                }
+                $fetchedCoreutils = $true
+            } catch {
+                Write-Warning "从发布镜像获取 Coreutils 失败，尝试回退到微软官方源: $_"
+            }
+        }
+        if (-not $fetchedCoreutils) {
+            try {
+                $TempCoreutilsZip = Join-Path $env:TEMP "coreutils-$CoreutilsVersion-x64-$([guid]::NewGuid().ToString('N')).zip"
+                $TempCoreutilsExtract = Join-Path $env:TEMP "coreutils-extract-$([guid]::NewGuid().ToString('N'))"
+                Invoke-WebRequest -Uri $CoreutilsZipUrl -OutFile $TempCoreutilsZip -UseBasicParsing
+                $ActualZipHash = (Get-FileHash -Path $TempCoreutilsZip -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ActualZipHash -ne $CoreutilsZipSha256) {
+                    throw "Coreutils zip SHA256 校验失败: $ActualZipHash"
+                }
+                Expand-Archive -LiteralPath $TempCoreutilsZip -DestinationPath $TempCoreutilsExtract -Force
+                $ExtractedCoreExe = Get-ChildItem -LiteralPath $TempCoreutilsExtract -Filter "coreutils.exe" -Recurse -File | Select-Object -First 1
+                if (-not $ExtractedCoreExe) {
+                    throw "未在压缩包中找到 coreutils.exe"
+                }
+                Copy-Item -LiteralPath $ExtractedCoreExe.FullName -Destination $TempCoreutilsExe -Force
+                $ActualCoreHash = (Get-FileHash -Path $TempCoreutilsExe -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($ActualCoreHash -ne $CoreutilsExeSha256) {
+                    throw "Coreutils exe SHA256 校验失败: $ActualCoreHash"
+                }
+                $fetchedCoreutils = $true
+            } catch {
+                Write-Warning "下载 Microsoft Coreutils 失败（可稍后手动运行 winget install Microsoft.Coreutils）: $_"
+            }
+        }
+        if ($fetchedCoreutils -and (Test-Path -LiteralPath $TempCoreutilsExe -PathType Leaf)) {
+            $SourceCoreutilsExe = $TempCoreutilsExe
+        }
+    }
+}
+
 # 3. Create Install Directory & Copy Executable
 if (-not (Test-Path $InstallDir)) {
     New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
@@ -131,6 +220,28 @@ if ($SourceModel) {
     Write-Warning "未找到 Whisper base 模型；可稍后设置 WHISPER_MODEL_PATH。"
 }
 
+if (-not $NoCoreutils -and $SourceCoreutilsExe) {
+    New-Item -ItemType Directory -Path $TargetCoreutilsDir -Force | Out-Null
+    if ([IO.Path]::GetFullPath($SourceCoreutilsExe) -ine [IO.Path]::GetFullPath($TargetCoreutilsExe)) {
+        Copy-Item -LiteralPath $SourceCoreutilsExe -Destination $TargetCoreutilsExe -Force
+    }
+    if ($SourceCoreutilsDir) {
+        foreach ($doc in @("LICENSE", "NOTICE.md")) {
+            $srcDoc = Join-Path $SourceCoreutilsDir $doc
+            $dstDoc = Join-Path $TargetCoreutilsDir $doc
+            if ((Test-Path -LiteralPath $srcDoc -PathType Leaf) -and ([IO.Path]::GetFullPath($srcDoc) -ine [IO.Path]::GetFullPath($dstDoc))) {
+                Copy-Item -LiteralPath $srcDoc -Destination $dstDoc -Force
+            }
+        }
+    }
+    & $TargetCoreutilsExe coreutils-manager refresh
+    if ($LASTEXITCODE -ne 0) {
+        throw "Coreutils 硬链接初始化失败 (exit code: $LASTEXITCODE)"
+    }
+    $CoreutilsInstalledBySelf = $true
+    Write-Host ">> Microsoft Coreutils 已默认部署: $TargetCoreutilsBinDir" -ForegroundColor Green
+}
+
 # 4. Create Desktop Shortcut
 if (-not $NoDesktopShortcut) {
     $DesktopPath = [Environment]::GetFolderPath("Desktop")
@@ -141,7 +252,7 @@ if (-not $NoDesktopShortcut) {
     $Shortcut = $WshShell.CreateShortcut($ShortcutFile)
     $Shortcut.TargetPath = $TargetExe
     $Shortcut.WorkingDirectory = $InstallDir
-    $Shortcut.Description = "$AppName Native AI Coding Assistant"
+    $Shortcut.Description = $AppSubtitle
     $Shortcut.Save()
 }
 
@@ -155,18 +266,36 @@ if (-not $NoStartMenuShortcut) {
     $Shortcut = $WshShell.CreateShortcut($StartMenuFile)
     $Shortcut.TargetPath = $TargetExe
     $Shortcut.WorkingDirectory = $InstallDir
-    $Shortcut.Description = "$AppName Native AI Coding Assistant"
+    $Shortcut.Description = $AppSubtitle
     $Shortcut.Save()
 }
 
 # 6. Add to User Environment PATH
 if (-not $NoPath) {
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $Paths = $UserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) }
-    
-    if ($Paths -notcontains $InstallDir) {
+    $Paths = @($UserPath -split ';' | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $DirsToAdd = @($InstallDir)
+    if ($CoreutilsInstalledBySelf -and (Test-Path -LiteralPath $TargetCoreutilsBinDir -PathType Container) -and (-not $SystemCoreutilsInstalled)) {
+        $DirsToAdd += $TargetCoreutilsBinDir
+    }
+    $PathChanged = $false
+    foreach ($DirToAdd in $DirsToAdd) {
+        $AlreadyPresent = $false
+        foreach ($ExistingPath in $Paths) {
+            if ($ExistingPath.Trim().TrimEnd('\') -ieq $DirToAdd.TrimEnd('\')) {
+                $AlreadyPresent = $true
+                break
+            }
+        }
+        if (-not $AlreadyPresent) {
+            $Paths += $DirToAdd
+            $PathChanged = $true
+        }
+    }
+
+    if ($PathChanged) {
         Write-Host ">> 配置用户环境变量 PATH..." -ForegroundColor Cyan
-        $NewPath = if ([string]::IsNullOrWhiteSpace($UserPath)) { $InstallDir } else { "$UserPath;$InstallDir" }
+        $NewPath = $Paths -join ';'
         [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
         
         # Broadcast environment change
@@ -192,7 +321,7 @@ if (-not (Test-Path $UninstallKey)) {
     New-Item -Path $UninstallKey -Force | Out-Null
 }
 
-Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "$AppName (Native AI Coding Assistant)"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "$AppName ($AppTagline)"
 Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.2.0"
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "$AppName Team"
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$TargetExe,0"
@@ -203,8 +332,8 @@ Set-ItemProperty -Path $UninstallKey -Name "NoRepair" -Value 1 -Type DWord
 
 if ($RegisterAgentConfig) {
     # Explicit opt-in may replace a different client's association.
-    & $TargetExe --register-agentconfig
-    if ($LASTEXITCODE -ne 0) { throw "AgentConfig protocol registration failed" }
+    $regProc = Start-Process -FilePath $TargetExe -ArgumentList "--register-agentconfig" -Wait -PassThru -NoNewWindow
+    if ($regProc.ExitCode -ne 0) { throw "AgentConfig protocol registration failed ($($regProc.ExitCode))" }
 }
 
 Write-Host ""
@@ -214,7 +343,48 @@ Write-Host "========================================================" -Foregroun
 if (-not $NoDesktopShortcut) { Write-Host "· 桌面快捷方式: 已生成" -ForegroundColor White }
 if (-not $NoStartMenuShortcut) { Write-Host "· 开始菜单快捷方式已生成" -ForegroundColor White }
 if (-not $NoPath) { Write-Host "· 用户 PATH 已配置" -ForegroundColor White }
+if ($CoreutilsInstalledBySelf) { Write-Host "· Microsoft Coreutils ($CoreutilsVersion): 已安装到 $TargetCoreutilsBinDir" -ForegroundColor White }
 Write-Host ""
+
+# Check PowerShell version and prompt Windows PowerShell 5 / outdated PowerShell 7 users to upgrade
+$PwshCmd = Get-Command "pwsh.exe" -ErrorAction SilentlyContinue
+$PwshExe = if ($PwshCmd) { $PwshCmd.Source } else { Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe" }
+$PwshVersion = $null
+if ($PwshExe -and (Test-Path -LiteralPath $PwshExe -PathType Leaf)) {
+    try {
+        $RawPwshVer = (& $PwshExe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null | Select-Object -First 1)
+        if ($RawPwshVer) {
+            $CleanPwshVer = $RawPwshVer.Trim().Split('-')[0]
+            $PwshVersion = [version]$CleanPwshVer
+        }
+    } catch {
+        $PwshVersion = $null
+    }
+}
+
+$MinPwshVersion = [version]"7.4.0"
+$RecommendedPwshVersion = [version]"7.6.0"
+if (-not $PwshVersion) {
+    Write-Host "⚠ 提示：当前系统仅检测到 Windows PowerShell $($PSVersionTable.PSVersion)（未检测到 PowerShell 7）。" -ForegroundColor Yellow
+    Write-Host "  Microsoft Coreutils 需要 PowerShell 7.4+（建议升级到最新版 PowerShell 7.6+ 以获得完整支持）。" -ForegroundColor Yellow
+    Write-Host "  一键安装最新 PowerShell 7：" -ForegroundColor Yellow
+    Write-Host "    winget install --id Microsoft.PowerShell --source winget" -ForegroundColor Cyan
+    Write-Host "  或前往下载页: https://github.com/PowerShell/PowerShell/releases/latest" -ForegroundColor Gray
+    Write-Host ""
+} elseif ($PwshVersion -lt $RecommendedPwshVersion) {
+    if ($PwshVersion -lt $MinPwshVersion) {
+        Write-Host "⚠ 提示：当前 PowerShell 版本为 $PwshVersion，低于 Coreutils 最低要求的 7.4。" -ForegroundColor Yellow
+    } else {
+        Write-Host "⚠ 提示：当前 PowerShell 版本为 $PwshVersion，建议升级到最新版 PowerShell 7.6+ 以支持 ~ 路径展开。" -ForegroundColor Yellow
+    }
+    Write-Host "  一键升级到最新版 PowerShell：" -ForegroundColor Yellow
+    Write-Host "    winget upgrade --id Microsoft.PowerShell --source winget" -ForegroundColor Cyan
+    Write-Host "  或前往下载页: https://github.com/PowerShell/PowerShell/releases/latest" -ForegroundColor Gray
+    Write-Host ""
+} elseif ($PSVersionTable.PSVersion.Major -lt 7) {
+    Write-Host ">> 已检测到 PowerShell $PwshVersion；日常使用建议运行 pwsh（PowerShell 7）以获得最佳 Coreutils 兼容性。" -ForegroundColor Gray
+    Write-Host ""
+}
 
 # 8. Auto-Launch Application
 if (-not $NoLaunch) {
@@ -223,7 +393,10 @@ if (-not $NoLaunch) {
 }
 
 } finally {
-    foreach ($TempPath in @($TempExe, $TempChecksum, $TempModel, "$TempModel.sha256")) {
+    foreach ($TempPath in @($TempExe, $TempChecksum, $TempModel, "$TempModel.sha256", $TempCoreutilsExe, $TempCoreutilsChecksum, $TempCoreutilsZip)) {
         if ($TempPath -and (Test-Path -LiteralPath $TempPath)) { Remove-Item -LiteralPath $TempPath -Force }
+    }
+    if ($TempCoreutilsExtract -and (Test-Path -LiteralPath $TempCoreutilsExtract)) {
+        Remove-Item -LiteralPath $TempCoreutilsExtract -Recurse -Force
     }
 }

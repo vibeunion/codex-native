@@ -73,11 +73,11 @@ fn format_summary(items: &[TodoItem]) -> String {
 
 #[async_trait]
 impl Tool for TodoTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "todo"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Read or update a structured multi-step task checklist for the current turn/session."
     }
 

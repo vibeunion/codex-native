@@ -22,6 +22,12 @@
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Codex Native captures desktop and window screenshots when you ask the assistant to inspect or automate on-screen interfaces.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Codex Native sends Apple Events to focus or automate macOS applications when requested.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Codex Native accesses the microphone for local Whisper voice dictation.</string>
     <key>CFBundleURLTypes</key>
     <array>
         <dict>

@@ -1,12 +1,30 @@
 use anyhow::{Context, Result};
+use std::path::{Path, PathBuf};
+
 #[cfg(windows)]
 mod windows;
-use std::path::PathBuf;
-#[cfg(windows)]
-use windows::*;
+pub mod windows_tools;
+
+const WHISPER_MODEL_NAME: &str = "ggml-base-q5_1.bin";
+
+/// Return `"AI Coding Assistant"` when `app_name` already contains `"Native"`,
+/// preventing duplicated phrasing like `"Codex Native Native AI Coding Assistant"`.
+pub fn app_tagline(app_name: &str) -> &'static str {
+    if app_name.to_ascii_lowercase().contains("native") {
+        "AI Coding Assistant"
+    } else {
+        "Native AI Coding Assistant"
+    }
+}
+
+/// Format a non-duplicated product subtitle such as `"Codex Native AI Coding Assistant"`.
+pub fn app_display_subtitle(app_name: &str) -> String {
+    format!("{app_name} {}", app_tagline(app_name))
+}
 
 /// Information about the desktop application installation.
 #[allow(dead_code)]
+#[derive(Clone, Debug)]
 pub struct InstallInfo {
     pub app_name: String,
     pub executable_name: &'static str,
@@ -14,6 +32,14 @@ pub struct InstallInfo {
     pub executable_path: PathBuf,
     pub desktop_shortcut: Option<PathBuf>,
     pub start_menu_shortcut: Option<PathBuf>,
+}
+
+/// Detected companion binary or model bundled beside the executable.
+#[derive(Clone, Debug)]
+struct CompanionFile {
+    label: &'static str,
+    relative_dest: PathBuf,
+    source: PathBuf,
 }
 
 fn safe_install_app_name(brand_name: &str) -> String {
@@ -33,35 +59,44 @@ fn safe_install_app_name(brand_name: &str) -> String {
     }
 }
 
-impl InstallInfo {
-    pub fn new() -> Result<Self> {
-        let identity = pi_agent_core::AppIdentity::from_environment();
-        let app_name = safe_install_app_name(&identity.brand_name);
-        let executable_name = if cfg!(windows) {
-            "codex-native.exe"
-        } else {
-            "codex-native"
-        };
+fn platform_executable_name() -> &'static str {
+    if cfg!(windows) {
+        "codex-native.exe"
+    } else {
+        "codex-native"
+    }
+}
 
-        let install_dir = if cfg!(windows) {
+impl InstallInfo {
+    pub fn default_install_dir(app_name: &str) -> Result<PathBuf> {
+        if cfg!(windows) {
             let local_app_data = std::env::var("LOCALAPPDATA")
-                .or_else(|_| std::env::var("USERPROFILE").map(|p| format!("{}\\AppData\\Local", p)))
+                .or_else(|_| std::env::var("USERPROFILE").map(|p| format!("{p}\\AppData\\Local")))
                 .context("无法定位用户安装目录")?;
-            PathBuf::from(local_app_data)
+            Ok(PathBuf::from(local_app_data)
                 .join("Programs")
-                .join(&app_name)
+                .join(app_name))
         } else {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join(".local").join("bin")
-        };
+            Ok(PathBuf::from(home).join(".local").join("bin"))
+        }
+    }
 
+    pub fn with_install_dir(install_dir: PathBuf) -> Result<Self> {
+        let identity = pi_agent_core::AppIdentity::from_environment();
+        let app_name = safe_install_app_name(&identity.brand_name);
+        Self::with_install_dir_and_name(app_name, install_dir)
+    }
+
+    fn with_install_dir_and_name(app_name: String, install_dir: PathBuf) -> Result<Self> {
+        let executable_name = platform_executable_name();
         let executable_path = install_dir.join(executable_name);
 
         let desktop_shortcut = if cfg!(windows) {
             std::env::var("USERPROFILE").ok().map(|p| {
                 PathBuf::from(p)
                     .join("Desktop")
-                    .join(format!("{}.lnk", app_name))
+                    .join(format!("{app_name}.lnk"))
             })
         } else {
             None
@@ -71,7 +106,7 @@ impl InstallInfo {
             std::env::var("APPDATA").ok().map(|p| {
                 PathBuf::from(p)
                     .join("Microsoft\\Windows\\Start Menu\\Programs")
-                    .join(format!("{}.lnk", app_name))
+                    .join(format!("{app_name}.lnk"))
             })
         } else {
             None
@@ -86,91 +121,185 @@ impl InstallInfo {
             start_menu_shortcut,
         })
     }
+
+    pub fn new() -> Result<Self> {
+        let identity = pi_agent_core::AppIdentity::from_environment();
+        let app_name = safe_install_app_name(&identity.brand_name);
+
+        #[cfg(windows)]
+        if let Some(registered_dir) = windows::read_registered_install_dir(&app_name) {
+            let candidate_exe = registered_dir.join(platform_executable_name());
+            if candidate_exe.exists() {
+                return Self::with_install_dir_and_name(app_name, registered_dir);
+            }
+        }
+
+        let install_dir = Self::default_install_dir(&app_name)?;
+        Self::with_install_dir_and_name(app_name, install_dir)
+    }
 }
 
-/// Check if the currently running executable is already installed in the target directory.
-pub fn is_running_installed() -> bool {
-    let current_exe = match std::env::current_exe() {
-        Ok(path) => path,
-        Err(_) => return false,
-    };
-
-    let info = match InstallInfo::new() {
-        Ok(info) => info,
-        Err(_) => return false,
-    };
-
-    // Compare canonical paths if available, otherwise fallback to lowercase string comparison
-    if let (Ok(c1), Ok(c2)) = (
-        current_exe.canonicalize(),
-        info.executable_path.canonicalize(),
-    ) {
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(c1), Ok(c2)) = (a.canonicalize(), b.canonicalize()) {
         if c1 == c2 {
             return true;
         }
     }
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        false
+    }
+}
 
-    // Compare canonical or lowercase paths on Windows
-    let cur_str = current_exe.to_string_lossy().to_lowercase();
-    let target_str = info.executable_path.to_string_lossy().to_lowercase();
-    cur_str == target_str
+/// Check if the currently running executable is already installed in the target directory.
+pub fn is_running_installed() -> bool {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return false;
+    };
+
+    if let Ok(info) = InstallInfo::new() {
+        if paths_equal(&current_exe, &info.executable_path) {
+            return true;
+        }
+    }
+
+    if let Ok(identity) = std::env::var("APP_BRAND_NAME")
+        .or_else(|_| {
+            Ok::<_, std::env::VarError>(pi_agent_core::AppIdentity::from_environment().brand_name)
+        })
+        .map(|b| safe_install_app_name(&b))
+    {
+        if let Ok(default_dir) = InstallInfo::default_install_dir(&identity) {
+            if paths_equal(&current_exe, &default_dir.join(platform_executable_name())) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn detect_companion_files(source_exe: &Path) -> Vec<CompanionFile> {
+    let Some(parent) = source_exe.parent() else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let office_name = if cfg!(windows) {
+        "office-cli.exe"
+    } else {
+        "office-cli"
+    };
+    let calc_name = if cfg!(windows) {
+        "calc-cli.exe"
+    } else {
+        "calc-cli"
+    };
+
+    for (label, name) in [("office-cli", office_name), ("calc-cli", calc_name)] {
+        let candidate = parent.join(name);
+        if candidate.is_file() {
+            found.push(CompanionFile {
+                label,
+                relative_dest: PathBuf::from(name),
+                source: candidate,
+            });
+        }
+    }
+
+    let model_candidates = [
+        parent.join("models").join(WHISPER_MODEL_NAME),
+        parent.join(WHISPER_MODEL_NAME),
+    ];
+    if let Some(model_path) = model_candidates.into_iter().find(|p| p.is_file()) {
+        found.push(CompanionFile {
+            label: "Whisper",
+            relative_dest: PathBuf::from("models").join(WHISPER_MODEL_NAME),
+            source: model_path,
+        });
+    }
+
+    let coreutils_candidates = [
+        parent
+            .join(windows_tools::COREUTILS_DIR_NAME)
+            .join(windows_tools::COREUTILS_EXE_NAME),
+        parent.join(windows_tools::COREUTILS_EXE_NAME),
+    ];
+    if let Some(coreutils_path) = coreutils_candidates.into_iter().find(|p| p.is_file()) {
+        found.push(CompanionFile {
+            label: "Coreutils",
+            relative_dest: PathBuf::from(windows_tools::COREUTILS_DIR_NAME)
+                .join(windows_tools::COREUTILS_EXE_NAME),
+            source: coreutils_path,
+        });
+    }
+
+    found
+}
+
+#[allow(dead_code)]
+pub(crate) fn installed_size_kb(install_dir: &Path, executable_path: &Path) -> u64 {
+    let mut total = executable_path.metadata().map(|m| m.len()).unwrap_or(0);
+    for name in ["office-cli.exe", "calc-cli.exe", "office-cli", "calc-cli"] {
+        let path = install_dir.join(name);
+        if path.is_file() {
+            total = total.saturating_add(path.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    let model = install_dir.join("models").join(WHISPER_MODEL_NAME);
+    if model.is_file() {
+        total = total.saturating_add(model.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+    let coreutils_exe = install_dir
+        .join(windows_tools::COREUTILS_DIR_NAME)
+        .join(windows_tools::COREUTILS_EXE_NAME);
+    if coreutils_exe.is_file() {
+        total = total.saturating_add(coreutils_exe.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+    total.div_ceil(1024)
 }
 
 #[cfg(windows)]
 pub fn register_agentconfig_protocol() -> Result<()> {
-    register_windows_agentconfig_protocol(&std::env::current_exe()?)
+    windows::register_windows_agentconfig_protocol(&std::env::current_exe()?)
 }
 
-/// Handle CLI flags (--install, --uninstall, --portable, --status).
-/// Returns Ok(true) if the installer handled the command and the application should exit.
-/// Returns Ok(false) if normal application execution should continue.
+fn attach_console_if_windows() {
+    #[cfg(windows)]
+    windows::attach_parent_console();
+}
+
+/// Handle explicit CLI flags (`--install`, `--uninstall`, `--portable`, `--install-status`, `--help`).
+/// Returns `Ok(true)` if handled and the process should exit; `Ok(false)` to continue GUI launch.
 pub fn handle_cli_args() -> Result<bool> {
     let args: Vec<String> = std::env::args().collect();
+    handle_cli_args_with(&args)
+}
+
+fn handle_cli_args_with(args: &[String]) -> Result<bool> {
     if args.len() < 2 {
-        // If on Windows and not in install directory and not in development (target/debug or cargo run),
-        // we can check if the user launched directly from a download folder.
-        #[cfg(windows)]
-        {
-            let is_spawned_by_installer = std::env::var("CODEX_NATIVE_SPAWNED_BY_INSTALLER")
-                .or_else(|_| std::env::var("APP_SPAWNED_BY_INSTALLER"))
-                .is_ok();
-            if !is_spawned_by_installer && !is_running_installed() && !is_dev_environment() {
-                let info = InstallInfo::new()?;
-                println!("========================================================");
-                println!("      {} Native AI Assistant - Windows", info.app_name);
-                println!("========================================================");
-                println!("检测到程序运行于非安装路径。");
-                println!(
-                    "正在自动执行自安装（%LOCALAPPDATA%\\Programs\\{}）...",
-                    info.app_name
-                );
-                if let Err(e) = install(false) {
-                    eprintln!("自动安装失败: {:#}", e);
-                } else {
-                    println!("自安装完成！正在启动安装副本...");
-                    std::process::Command::new(&info.executable_path)
-                        .env("CODEX_NATIVE_SPAWNED_BY_INSTALLER", "1")
-                        .spawn()
-                        .context("启动安装副本失败")?;
-                    return Ok(true);
-                }
-            }
-        }
         return Ok(false);
     }
 
-    let flag = args[1].as_str();
-    match flag {
+    match args[1].as_str() {
         "--install" | "-i" | "/install" => {
-            let create_desktop = !args.iter().any(|a| a == "--no-desktop");
+            attach_console_if_windows();
+            let create_desktop = !args[2..].iter().any(|a| a == "--no-desktop");
             install(create_desktop)?;
             #[cfg(windows)]
-            if args.iter().any(|a| a == "--register-agentconfig") {
-                register_windows_agentconfig_protocol(&InstallInfo::new()?.executable_path)?;
+            if args[2..].iter().any(|a| a == "--register-agentconfig") {
+                windows::register_windows_agentconfig_protocol(
+                    &InstallInfo::new()?.executable_path,
+                )?;
             }
             Ok(true)
         }
         "--register-agentconfig" => {
+            attach_console_if_windows();
             #[cfg(windows)]
             {
                 register_agentconfig_protocol()?;
@@ -180,18 +309,18 @@ pub fn handle_cli_args() -> Result<bool> {
             anyhow::bail!("Use the app's AgentConfig settings to register links on this platform")
         }
         "--uninstall" | "-u" | "/uninstall" => {
+            attach_console_if_windows();
             uninstall()?;
             Ok(true)
         }
-        "--portable" | "-p" => {
-            // Run without self-installation
-            Ok(false)
-        }
+        "--portable" | "-p" => Ok(false),
         "--install-status" => {
+            attach_console_if_windows();
             print_status()?;
             Ok(true)
         }
         "--help" | "-h" | "/?" => {
+            attach_console_if_windows();
             print_help();
             Ok(true)
         }
@@ -199,38 +328,25 @@ pub fn handle_cli_args() -> Result<bool> {
     }
 }
 
-#[allow(dead_code)]
-fn is_dev_environment() -> bool {
-    if let Ok(exe) = std::env::current_exe() {
-        let path = exe.to_string_lossy().to_lowercase();
-        if path.contains("target\\debug")
-            || path.contains("target/debug")
-            || path.contains("target\\release")
-            || path.contains("target/release")
-        {
-            return true;
-        }
-    }
-    false
-}
-
 fn print_help() {
     let app_name = InstallInfo::new()
         .map(|info| info.app_name)
         .unwrap_or_else(|_| pi_agent_core::identity::DEFAULT_BRAND_NAME.to_string());
-    println!("{app_name} (Native AI Coding Assistant)");
+    println!("{}", app_display_subtitle(&app_name));
     println!();
     println!("Usage:");
     println!("  codex-native [OPTIONS]");
     println!();
     println!("Options:");
-    println!("  --install, -i          Perform Windows self-installation (copy exe, create shortcuts, add PATH)");
+    println!(
+        "  --install, -i          Perform Windows self-installation (copy exe, shortcuts, PATH)"
+    );
     println!("  --no-desktop           When installing, do not create a Desktop shortcut");
     println!(
         "  --register-agentconfig Register this executable for AgentConfig links (Windows; opt-in)"
     );
-    println!("  --uninstall, -u        Cleanly uninstall {app_name} from Windows (remove files, shortcuts, registry)");
-    println!("  --portable, -p         Run in portable mode without installation checks");
+    println!("  --uninstall, -u        Cleanly uninstall {app_name} from Windows");
+    println!("  --portable, -p         Run in portable mode");
     println!("  --install-status       Show current installation status");
     println!("  --help, -h             Show this help message");
 }
@@ -266,51 +382,62 @@ fn print_status() -> Result<()> {
             if start.exists() { "Found" } else { "None" }
         );
     }
+    println!(
+        "  Coreutils:         {}",
+        windows_tools::detect_coreutils_status(&info.install_dir)
+            .status_summary(crate::i18n::Language::English)
+    );
+    let ps_info = windows_tools::detect_powershell_info();
+    println!(
+        "  PowerShell:        {}",
+        ps_info.status_summary(crate::i18n::Language::English)
+    );
+    if let Some(hint) = ps_info.cli_upgrade_hint() {
+        println!("  PowerShell Hint:   {hint}");
+    }
     Ok(())
 }
 
-/// Perform Windows Self-Installation
-pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
+fn copy_file_with_lock_hint(source: &Path, destination: &Path) -> Result<()> {
+    if let Some(parent) = destination.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("创建目录失败: {}", parent.display()))?;
+    }
+    if let Err(err) = std::fs::copy(source, destination) {
+        let locked_hint = if err.kind() == std::io::ErrorKind::PermissionDenied
+            || err.raw_os_error() == Some(32)
+        {
+            "（目标文件可能正在被运行中的 Codex Native 占用，请关闭主程序窗口后重试）"
+        } else {
+            ""
+        };
+        return Err(err)
+            .with_context(|| format!("复制文件到 {} 失败{locked_hint}", destination.display()));
+    }
+    Ok(())
+}
+
+/// Perform Windows Self-Installation (copies binaries, companions, shortcuts, PATH, uninstall entry).
+pub fn install(create_desktop: bool) -> Result<()> {
     let current_exe = std::env::current_exe().context("Failed to get current executable path")?;
     let info = InstallInfo::new()?;
 
     println!("========================================================");
-    println!(
-        "   {} Windows Self-Installation (自安装执行中...)",
-        info.app_name
-    );
+    println!("  {} - Windows Setup", app_display_subtitle(&info.app_name));
     println!("========================================================");
     println!("目标安装目录: {}", info.install_dir.display());
 
-    // 1. Create target directory
-    std::fs::create_dir_all(&info.install_dir)
-        .with_context(|| format!("创建目标目录失败: {}", info.install_dir.display()))?;
-
-    // 2. Copy binary if not already running in place (case-insensitive check for Windows)
-    let is_same_binary = current_exe == info.executable_path
-        || (cfg!(windows)
-            && current_exe
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&info.executable_path.to_string_lossy()));
-
-    if !is_same_binary {
-        println!("正在复制二进制文件到安装目录...");
-        std::fs::copy(&current_exe, &info.executable_path)
-            .with_context(|| format!("复制文件到 {} 失败", info.executable_path.display()))?;
-    } else {
-        println!("程序已位于目标目录中，无需重复复制。");
-    }
+    let copied = install_from_exe_to_dir(&current_exe, &info.install_dir)?;
 
     #[cfg(windows)]
     {
-        let shortcut_desc = format!("{} Native AI Coding Assistant", info.app_name);
-        // 3. Create Start Menu shortcut
+        let shortcut_desc = app_display_subtitle(&info.app_name);
         if let Some(start_menu) = &info.start_menu_shortcut {
             if let Some(parent) = start_menu.parent() {
                 std::fs::create_dir_all(parent).context("创建快捷方式目录失败")?;
             }
             println!("正在创建开始菜单快捷方式: {}", start_menu.display());
-            create_windows_shortcut(
+            windows::create_windows_shortcut(
                 &info.executable_path,
                 start_menu,
                 &info.install_dir,
@@ -318,11 +445,10 @@ pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
             )?;
         }
 
-        // 4. Create Desktop shortcut
         if create_desktop {
             if let Some(desktop) = &info.desktop_shortcut {
                 println!("正在创建桌面快捷方式: {}", desktop.display());
-                create_windows_shortcut(
+                windows::create_windows_shortcut(
                     &info.executable_path,
                     desktop,
                     &info.install_dir,
@@ -331,63 +457,126 @@ pub fn install(#[allow(unused_variables)] create_desktop: bool) -> Result<()> {
             }
         }
 
-        // 5. Add to User PATH
         println!("正在配置用户环境变量 PATH...");
-        add_to_windows_path(&info.install_dir)?;
+        windows::add_to_windows_path(&info.install_dir)?;
+        let bundled_coreutils_bin = info
+            .install_dir
+            .join(windows_tools::COREUTILS_DIR_NAME)
+            .join(windows_tools::COREUTILS_BIN_DIR);
+        if bundled_coreutils_bin.is_dir() && !windows_tools::is_system_coreutils_installed() {
+            windows::add_to_windows_path(&bundled_coreutils_bin)?;
+        }
 
-        // 6. Register in Windows Add/Remove Programs (Registry)
         println!("正在向 Windows 注册表注册卸载项...");
-        register_windows_uninstall(&info)?;
+        windows::register_windows_uninstall(&info)?;
     }
 
+    #[cfg(not(windows))]
+    let _ = create_desktop;
+
     println!("========================================================");
-    println!("✓ {} 自安装成功完成！", info.app_name);
+    println!("✓ {} 安装成功完成！", info.app_name);
+    if !copied.is_empty() {
+        println!("· 配套组件: {}", copied.join(", "));
+    }
     println!(
         "· 可通过桌面图标、开始菜单或在终端输入 `{}` 直接启动。",
         info.executable_name.trim_end_matches(".exe")
     );
+    let coreutils_status = windows_tools::detect_coreutils_status(&info.install_dir);
+    println!(
+        "· Coreutils: {}",
+        coreutils_status.status_summary(crate::i18n::Language::Chinese)
+    );
+    if let Some(hint) = windows_tools::detect_powershell_info().cli_upgrade_hint() {
+        println!("⚠ PowerShell 升级提示: {hint}");
+    }
     println!("========================================================");
     Ok(())
 }
 
-/// Perform Clean Uninstallation
+fn install_from_exe_to_dir(source_exe: &Path, install_dir: &Path) -> Result<Vec<String>> {
+    let info = InstallInfo::with_install_dir(install_dir.to_path_buf())?;
+    std::fs::create_dir_all(&info.install_dir)
+        .with_context(|| format!("创建目标目录失败: {}", info.install_dir.display()))?;
+
+    if !paths_equal(source_exe, &info.executable_path) {
+        println!("正在复制主程序到安装目录...");
+        copy_file_with_lock_hint(source_exe, &info.executable_path)?;
+    }
+
+    let mut copied_companions = Vec::new();
+    for companion in detect_companion_files(source_exe) {
+        let dest = info.install_dir.join(&companion.relative_dest);
+        if !paths_equal(&companion.source, &dest) {
+            copy_file_with_lock_hint(&companion.source, &dest)?;
+        }
+        if companion.label == "Coreutils" {
+            if let (Some(src_dir), Some(dst_dir)) = (companion.source.parent(), dest.parent()) {
+                for doc in ["LICENSE", "NOTICE.md"] {
+                    let src_doc = src_dir.join(doc);
+                    let dst_doc = dst_dir.join(doc);
+                    if src_doc.is_file() && !paths_equal(&src_doc, &dst_doc) {
+                        copy_file_with_lock_hint(&src_doc, &dst_doc)?;
+                    }
+                }
+            }
+        }
+        copied_companions.push(companion.label.to_string());
+    }
+
+    #[cfg(windows)]
+    if info
+        .install_dir
+        .join(windows_tools::COREUTILS_DIR_NAME)
+        .join(windows_tools::COREUTILS_EXE_NAME)
+        .is_file()
+    {
+        windows::setup_bundled_coreutils(&info.install_dir)?;
+    }
+
+    Ok(copied_companions)
+}
+
+/// Perform Clean Uninstallation.
 pub fn uninstall() -> Result<()> {
     let info = InstallInfo::new()?;
 
     println!("========================================================");
-    println!("   {} Windows Clean Uninstall (正在卸载...)", info.app_name);
+    println!("  {} - Windows Clean Uninstall", info.app_name);
     println!("========================================================");
 
     #[cfg(windows)]
     {
-        // 1. Remove Desktop shortcut
         if let Some(desktop) = &info.desktop_shortcut {
             if desktop.exists() {
                 println!("正在删除桌面快捷方式...");
-                std::fs::remove_file(desktop).context("删除安装文件失败")?;
+                std::fs::remove_file(desktop).context("删除桌面快捷方式失败")?;
             }
         }
 
-        // 2. Remove Start Menu shortcut
         if let Some(start_menu) = &info.start_menu_shortcut {
             if start_menu.exists() {
                 println!("正在删除开始菜单快捷方式...");
-                std::fs::remove_file(start_menu).context("删除安装文件失败")?;
+                std::fs::remove_file(start_menu).context("删除开始菜单快捷方式失败")?;
             }
         }
 
-        // 3. Remove from User PATH
         println!("正在从 PATH 移除 {} 路径...", info.app_name);
-        remove_from_windows_path(&info.install_dir)?;
+        windows::remove_from_windows_path(&info.install_dir)?;
+        let bundled_coreutils_bin = info
+            .install_dir
+            .join(windows_tools::COREUTILS_DIR_NAME)
+            .join(windows_tools::COREUTILS_BIN_DIR);
+        windows::remove_from_windows_path(&bundled_coreutils_bin)?;
 
-        // 4. Remove Registry key
         println!("正在注销 Windows 卸载项...");
-        unregister_windows_uninstall(&info.app_name)?;
-        unregister_windows_agentconfig_protocol(&info.executable_path)?;
+        windows::unregister_windows_uninstall(&info.app_name)?;
+        windows::unregister_windows_agentconfig_protocol(&info.executable_path)?;
 
-        // 5. Schedule deletion of install directory
         println!("正在清理程序文件与目录...");
-        schedule_self_delete(&info.install_dir, info.executable_name)?;
+        windows::schedule_self_delete(&info.install_dir, info.executable_name)?;
+        println!("✓ 系统集成已移除；程序文件删除任务已启动，退出后完成。");
     }
 
     #[cfg(not(windows))]
@@ -395,19 +584,18 @@ pub fn uninstall() -> Result<()> {
         if info.executable_path.exists() {
             std::fs::remove_file(&info.executable_path).context("删除安装文件失败")?;
         }
-        println!("已移除安装副本: {}", info.executable_path.display());
+        println!("✓ {} 安装副本已移除。", info.app_name);
     }
 
-    #[cfg(windows)]
-    println!("系统集成已移除；程序文件删除任务已启动，退出后完成。");
-    #[cfg(not(windows))]
-    println!("✓ {} 安装副本已移除。", info.app_name);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{safe_install_app_name, InstallInfo};
+    use super::{
+        app_display_subtitle, app_tagline, handle_cli_args_with, install_from_exe_to_dir,
+        safe_install_app_name, InstallInfo, WHISPER_MODEL_NAME,
+    };
 
     #[test]
     fn install_info_uses_codex_native_executable_name() {
@@ -427,8 +615,120 @@ mod tests {
         assert_eq!(safe_install_app_name("Example/Labs:AI"), "Example-Labs-AI");
         assert_eq!(safe_install_app_name(" .. "), "Codex Native");
     }
-}
 
-// ============================================================================
-// Windows Platform Specific Implementations
-// ============================================================================
+    #[test]
+    fn app_display_subtitle_avoids_duplicating_native() {
+        assert_eq!(app_tagline("Codex Native"), "AI Coding Assistant");
+        assert_eq!(
+            app_display_subtitle("Codex Native"),
+            "Codex Native AI Coding Assistant"
+        );
+        assert_eq!(app_tagline("Example App"), "Native AI Coding Assistant");
+        assert_eq!(
+            app_display_subtitle("Example App"),
+            "Example App Native AI Coding Assistant"
+        );
+    }
+
+    #[test]
+    fn cli_args_bare_launch_does_not_auto_install() {
+        let args = vec!["codex-native.exe".to_string()];
+        assert!(!handle_cli_args_with(&args).unwrap());
+        let portable = vec!["codex-native.exe".to_string(), "--portable".to_string()];
+        assert!(!handle_cli_args_with(&portable).unwrap());
+        let deep_link = vec![
+            "codex-native.exe".to_string(),
+            "agentconfig://import?v=1".to_string(),
+        ];
+        assert!(!handle_cli_args_with(&deep_link).unwrap());
+    }
+
+    #[test]
+    fn install_from_exe_copies_main_binary_and_companions() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("bundle");
+        let target_dir = temp.path().join("installed");
+        std::fs::create_dir_all(source_dir.join("models")).unwrap();
+
+        let exe_name = if cfg!(windows) {
+            "codex-native.exe"
+        } else {
+            "codex-native"
+        };
+        let office_name = if cfg!(windows) {
+            "office-cli.exe"
+        } else {
+            "office-cli"
+        };
+        let calc_name = if cfg!(windows) {
+            "calc-cli.exe"
+        } else {
+            "calc-cli"
+        };
+
+        let source_exe = source_dir.join(exe_name);
+        std::fs::write(&source_exe, b"main-binary").unwrap();
+        std::fs::write(source_dir.join(office_name), b"office-bin").unwrap();
+        std::fs::write(source_dir.join(calc_name), b"calc-bin").unwrap();
+        std::fs::write(
+            source_dir.join("models").join(WHISPER_MODEL_NAME),
+            b"whisper-model",
+        )
+        .unwrap();
+
+        let copied = install_from_exe_to_dir(&source_exe, &target_dir).unwrap();
+
+        assert_eq!(
+            std::fs::read(target_dir.join(exe_name)).unwrap(),
+            b"main-binary"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join(office_name)).unwrap(),
+            b"office-bin"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join(calc_name)).unwrap(),
+            b"calc-bin"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("models").join(WHISPER_MODEL_NAME)).unwrap(),
+            b"whisper-model"
+        );
+        assert_eq!(copied, vec!["office-cli", "calc-cli", "Whisper"]);
+    }
+
+    #[test]
+    fn install_from_exe_detects_and_copies_bundled_coreutils_and_licenses() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("bundle");
+        let target_dir = temp.path().join("installed");
+        let source_coreutils = source_dir.join("coreutils");
+        std::fs::create_dir_all(&source_coreutils).unwrap();
+
+        let exe_name = if cfg!(windows) {
+            "codex-native.exe"
+        } else {
+            "codex-native"
+        };
+        let source_exe = source_dir.join(exe_name);
+        std::fs::write(&source_exe, b"main-binary").unwrap();
+        std::fs::write(source_coreutils.join("coreutils.exe"), b"coreutils-bin").unwrap();
+        std::fs::write(source_coreutils.join("LICENSE"), b"mit-license").unwrap();
+        std::fs::write(source_coreutils.join("NOTICE.md"), b"notice-text").unwrap();
+
+        let copied = install_from_exe_to_dir(&source_exe, &target_dir).unwrap();
+        assert_eq!(copied, vec!["Coreutils"]);
+        assert_eq!(
+            std::fs::read(target_dir.join("coreutils/coreutils.exe")).unwrap(),
+            b"coreutils-bin"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("coreutils/LICENSE")).unwrap(),
+            b"mit-license"
+        );
+        assert_eq!(
+            std::fs::read(target_dir.join("coreutils/NOTICE.md")).unwrap(),
+            b"notice-text"
+        );
+    }
+}

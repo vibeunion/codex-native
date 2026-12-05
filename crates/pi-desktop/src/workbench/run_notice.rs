@@ -17,6 +17,7 @@ use gpui_kit::{
 use std::time::Duration;
 
 struct CopyErrorNotice;
+struct CopyPowerShellNotice;
 
 fn column(width: Pixels, empty: bool) -> Div {
     div()
@@ -69,7 +70,15 @@ fn message_glyph(tone: ErrorBannerTone) -> Glyph {
 }
 
 fn message(tone: ErrorBannerTone, text: String, colors: &ThemeColors) -> Stateful<Div> {
-    let tooltip_text = text.clone();
+    message_with_tooltip(tone, text.clone(), text, colors)
+}
+
+fn message_with_tooltip(
+    tone: ErrorBannerTone,
+    text: String,
+    tooltip_text: String,
+    colors: &ThemeColors,
+) -> Stateful<Div> {
     div()
         .id("run-notice-message")
         .h_flex()
@@ -190,6 +199,92 @@ fn configure_button(label: &'static str, font_size: Pixels, colors: &ThemeColors
         .child(icon_action_content(Glyph::Settings, label, font_size))
 }
 
+fn codex_import_notice_visible(
+    show: bool,
+    api_key: &str,
+    dismissed: bool,
+    has_candidate: bool,
+) -> bool {
+    show && api_key.trim().is_empty() && !dismissed && has_candidate
+}
+
+fn powershell_upgrade_notice_visible(
+    show: bool,
+    info: &crate::installer::windows_tools::PowerShellInfo,
+) -> bool {
+    show && info.needs_upgrade_notice()
+}
+
+fn powershell_copy_button(label: &'static str, font_size: Pixels, colors: &ThemeColors) -> Button {
+    outline_button("copy-pwsh-upgrade", false, colors)
+        .px(px(8.))
+        .accessibility_label(label)
+        .child(icon_action_content(Glyph::Copy, label, font_size))
+}
+
+fn powershell_download_button(
+    label: &'static str,
+    font_size: Pixels,
+    colors: &ThemeColors,
+) -> Button {
+    outline_button("open-pwsh-download", false, colors)
+        .px(px(8.))
+        .accessibility_label(label)
+        .child(icon_action_content(Glyph::ExternalLink, label, font_size))
+}
+
+fn codex_import_message(
+    language: Language,
+    candidate: &pi_agent_core::codex_config::CodexImportedConfig,
+) -> String {
+    match (language, candidate.endpoint_host()) {
+        (Language::Chinese, Some(host)) => {
+            format!("检测到本地 Codex 配置（{host}），可一键导入。")
+        }
+        (Language::Chinese, None) => "检测到本地 Codex 配置（~/.codex），可一键导入。".into(),
+        (Language::English, Some(host)) => {
+            format!("Local Codex config detected ({host}). Import URL and key?")
+        }
+        (Language::English, None) => {
+            "Local Codex config detected (~/.codex). Import URL and key?".into()
+        }
+    }
+}
+
+fn codex_import_tooltip(
+    language: Language,
+    candidate: &pi_agent_core::codex_config::CodexImportedConfig,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(base_url) = candidate.base_url.as_deref() {
+        parts.push(format!("Base URL: {base_url}"));
+    }
+    if let Some(model) = candidate.model.as_deref() {
+        parts.push(match language {
+            Language::Chinese => format!("模型: {model}"),
+            Language::English => format!("Model: {model}"),
+        });
+    }
+    if candidate.api_key.is_some() {
+        parts.push(match language {
+            Language::Chinese => "API Key: 已检测到".into(),
+            Language::English => "API Key: detected".into(),
+        });
+    }
+    if parts.is_empty() {
+        codex_import_message(language, candidate)
+    } else {
+        parts.join("\n")
+    }
+}
+
+fn codex_import_button(label: &'static str, font_size: Pixels, colors: &ThemeColors) -> Button {
+    outline_button("onboard-import-codex", false, colors)
+        .px(px(8.))
+        .accessibility_label(label)
+        .child(icon_action_content(Glyph::Download, label, font_size))
+}
+
 fn dismiss_error(error: &mut Option<String>, executing: bool) -> bool {
     // Completion still needs the error to classify the run and hold queued prompts.
     !executing && error.take().is_some()
@@ -298,12 +393,112 @@ fn notice_role(tone: ErrorBannerTone) -> Role {
 }
 
 impl PiDesktopApp {
+    pub(super) fn codex_import_notice(
+        &self,
+        width: Pixels,
+        empty: bool,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let candidate = self.codex_import_candidate.as_ref()?;
+        if !codex_import_notice_visible(
+            self.show_onboard_banner,
+            &self.api_key,
+            self.preferences.codex_import_prompt_dismissed,
+            true,
+        ) {
+            return None;
+        }
+        let wrapper = if empty {
+            setup_wrapper()
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .h_flex()
+                .justify_center()
+        };
+        Some(
+            wrapper
+                .child(
+                    column(width.min(px(672.)), empty)
+                        .id("codex-import-onboard-notice")
+                        .role(Role::Alert)
+                        .child(
+                            surface(self.ui_text(14.), colors)
+                                .child(message_with_tooltip(
+                                    ErrorBannerTone::Failure,
+                                    codex_import_message(self.language, candidate),
+                                    codex_import_tooltip(self.language, candidate),
+                                    colors,
+                                ))
+                                .child(NoticeAction {
+                                    id: "onboard-import-codex",
+                                    button: codex_import_button(
+                                        self.tr("导入 Codex", "Import Codex"),
+                                        self.ui_text(14.),
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_codex_config(window, cx);
+                                    })),
+                                    colors: *colors,
+                                    disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                })
+                                .child(NoticeAction {
+                                    id: "onboard-settings",
+                                    button: configure_button(
+                                        self.tr("配置", "Set"),
+                                        self.ui_text(14.),
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_settings = true;
+                                        this.settings_section = crate::settings::Section::Providers;
+                                        this.preferences.settings_section =
+                                            Some(crate::settings::Section::Providers.key().into());
+                                        this.settings_error.clear();
+                                        this.settings_saved = false;
+                                        this.root_focus.focus(window, cx);
+                                        this.persist_active_session();
+                                        cx.notify();
+                                    })),
+                                    colors: *colors,
+                                    disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                })
+                                .child(NoticeAction {
+                                    id: "onboard-codex-dismiss",
+                                    button: dismiss_button(
+                                        "onboard-codex-dismiss",
+                                        self.tr("不再提醒", "Don't ask again"),
+                                        false,
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_codex_import_prompt(window, cx);
+                                    })),
+                                    colors: *colors,
+                                    disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(super) fn model_setup_notice(
         &self,
         width: Pixels,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if let Some(banner) = self.codex_import_notice(width, true, colors, cx) {
+            return Some(banner);
+        }
         if !setup_notice_visible(self.show_onboard_banner, &self.api_key) {
             return None;
         }
@@ -352,6 +547,106 @@ impl PiDesktopApp {
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.show_onboard_banner = false;
+                                        this.root_focus.focus(window, cx);
+                                        cx.notify();
+                                    })),
+                                    colors: *colors,
+                                    disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn powershell_upgrade_notice(
+        &self,
+        width: Pixels,
+        empty: bool,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !powershell_upgrade_notice_visible(
+            self.show_powershell_upgrade_banner,
+            &self.powershell_info,
+        ) {
+            return None;
+        }
+        let text = self.powershell_info.banner_message(self.language)?;
+        let wrapper = if empty {
+            setup_wrapper()
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .h_flex()
+                .justify_center()
+        };
+        Some(
+            wrapper
+                .child(
+                    column(width.min(px(672.)), empty)
+                        .id("powershell-upgrade-notice")
+                        .role(Role::Status)
+                        .child(
+                            surface(self.ui_text(14.), colors)
+                                .child(message(ErrorBannerTone::Failure, text, colors))
+                                .child(NoticeAction {
+                                    id: "copy-pwsh-upgrade",
+                                    button: powershell_copy_button(
+                                        self.tr("复制升级命令", "Copy upgrade cmd"),
+                                        self.ui_text(14.),
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            this.powershell_info.upgrade_command().to_string(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::new()
+                                                .id::<CopyPowerShellNotice>()
+                                                .message(this.tr(
+                                                    "已复制 PowerShell 升级命令",
+                                                    "PowerShell upgrade command copied",
+                                                )),
+                                            cx,
+                                        );
+                                    })),
+                                    colors: *colors,
+                                    disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                })
+                                .child(NoticeAction {
+                                    id: "open-pwsh-download",
+                                    button: powershell_download_button(
+                                        self.tr("下载最新版", "Download"),
+                                        self.ui_text(14.),
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Err(err) = crate::execution::open_external_url(
+                                            crate::installer::windows_tools::PWSH_DOWNLOAD_URL,
+                                        ) {
+                                            this.status_message = err.to_string();
+                                            cx.notify();
+                                        }
+                                    })),
+                                    colors: *colors,
+                                    disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                })
+                                .child(NoticeAction {
+                                    id: "dismiss-pwsh-notice",
+                                    button: dismiss_button(
+                                        "dismiss-pwsh-notice",
+                                        self.tr("关闭提示", "Dismiss"),
+                                        false,
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.show_powershell_upgrade_banner = false;
                                         this.root_focus.focus(window, cx);
                                         cx.notify();
                                     })),
@@ -794,5 +1089,89 @@ mod tests {
         assert_eq!(goal.objective, "Preserve the failed goal");
         assert_eq!(goal.status, "failed");
         assert_eq!(goal.iteration, 1);
+    }
+
+    #[test]
+    fn codex_import_notice_visibility_and_redaction_protect_api_keys() {
+        assert!(codex_import_notice_visible(true, "", false, true));
+        assert!(!codex_import_notice_visible(false, "", false, true));
+        assert!(!codex_import_notice_visible(true, "sk-set", false, true));
+        assert!(!codex_import_notice_visible(true, "", true, true));
+        assert!(!codex_import_notice_visible(true, "", false, false));
+
+        let secret = "sk-raw-secret-must-not-leak";
+        let candidate = pi_agent_core::codex_config::CodexImportedConfig {
+            provider_id: Some("custom".into()),
+            base_url: Some("https://relay.example.com/v1".into()),
+            api_key: Some(secret.into()),
+            model: Some("gpt-6.2-astra".into()),
+            wire_api: Some("responses".into()),
+            source_dir: std::path::PathBuf::from("/tmp/.codex"),
+        };
+
+        for language in [Language::Chinese, Language::English] {
+            let msg = codex_import_message(language, &candidate);
+            let tooltip = codex_import_tooltip(language, &candidate);
+            assert!(msg.contains("relay.example.com"));
+            assert!(!msg.contains(secret));
+            assert!(tooltip.contains("https://relay.example.com/v1"));
+            assert!(tooltip.contains("gpt-6.2-astra"));
+            assert!(!tooltip.contains(secret));
+        }
+    }
+
+    #[test]
+    fn codex_import_button_keeps_reference_outline_geometry() {
+        for colors in [ThemeColors::light(), ThemeColors::dark()] {
+            for size in 12..=20 {
+                for label in ["导入 Codex", "Import Codex"] {
+                    let font_size = px(size as f32);
+                    let mut button = codex_import_button(label, font_size, &colors);
+                    let style = button.style();
+                    assert_eq!(style.size.height, Some(px(24.).into()));
+                    assert_eq!(style.padding.left, Some(px(8.).into()));
+                    assert_eq!(style.padding.right, Some(px(8.).into()));
+                    assert_eq!(style.corner_radii.top_left, Some(px(6.).into()));
+                    assert_eq!(style.border_widths.top, Some(px(1.).into()));
+                    assert_eq!(style.background, Some(rgba(0x00000000).into()));
+                    assert_eq!(
+                        style.border_color,
+                        Some(rgba(colors.settings_border).into())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn powershell_upgrade_notice_visibility_and_action_keys() {
+        use crate::installer::windows_tools::{PowerShellInfo, SemVer};
+
+        let legacy = PowerShellInfo::classify(None, Some(SemVer::new(5, 1, 22621)));
+        let outdated = PowerShellInfo::classify(Some(SemVer::new(7, 4, 6)), None);
+        let current = PowerShellInfo::classify(Some(SemVer::new(7, 6, 0)), None);
+        let none = PowerShellInfo::not_detected();
+
+        assert!(powershell_upgrade_notice_visible(true, &legacy));
+        assert!(!powershell_upgrade_notice_visible(false, &legacy));
+        assert!(powershell_upgrade_notice_visible(true, &outdated));
+        assert!(!powershell_upgrade_notice_visible(true, &current));
+        assert!(!powershell_upgrade_notice_visible(true, &none));
+
+        let phases = ["pointer", "pointer-observer", "background", "border"];
+        let keys: std::collections::HashSet<_> = [
+            "copy-run-error",
+            "retry-run",
+            "dismiss-run-notice",
+            "onboard-settings",
+            "onboard-dismiss",
+            "copy-pwsh-upgrade",
+            "open-pwsh-download",
+            "dismiss-pwsh-notice",
+        ]
+        .into_iter()
+        .flat_map(|id| phases.into_iter().map(move |phase| action_key(id, phase)))
+        .collect();
+        assert_eq!(keys.len(), 32);
     }
 }

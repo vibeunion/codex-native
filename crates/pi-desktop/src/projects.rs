@@ -8,9 +8,15 @@ use gpui_kit::prelude::FluentBuilder;
 use std::path::Path;
 
 #[derive(Clone)]
-struct ProjectRequest {
+pub(super) struct ProjectRequest {
     path: PathBuf,
     intent: ProjectIntent,
+}
+
+#[derive(Clone)]
+pub(super) enum ProjectEvent {
+    Switch(ProjectRequest),
+    SyncRoots(Vec<(PathBuf, Option<String>, Option<String>)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +26,7 @@ struct ProjectIntent {
     run_generation: u64,
 }
 
-impl EventEmitter<ProjectRequest> for PiDesktopApp {}
+impl EventEmitter<ProjectEvent> for PiDesktopApp {}
 
 pub(super) fn project_name(path: &Path) -> String {
     path.file_name()
@@ -47,8 +53,14 @@ fn resolve_project(path: &Path, known: &[PathBuf]) -> anyhow::Result<PathBuf> {
         .unwrap_or(canonical))
 }
 
-fn can_leave(executing: bool, importing: bool, pending_preview: bool, read_failed: bool) -> bool {
-    !executing && !importing && !pending_preview && !read_failed
+fn can_leave(
+    executing: bool,
+    importing: bool,
+    codex_importing: bool,
+    pending_preview: bool,
+    read_failed: bool,
+) -> bool {
+    !executing && !importing && !codex_importing && !pending_preview && !read_failed
 }
 
 fn selection_is_current(expected: &ProjectIntent, active: &ProjectIntent, executing: bool) -> bool {
@@ -214,10 +226,13 @@ impl PiDesktopApp {
         let weak = cx.entity().downgrade();
         let list = self.project_menu.clone();
         let footer_owner = weak.clone();
+        let import_owner = weak.clone();
         let footer_label = self.tr("打开文件夹...", "Open Folder...");
+        let import_label = self.tr("从 Codex 导入...", "Import from Codex...");
         let placeholder = self.tr("搜索项目...", "Search projects...");
         let error = self.project_error.clone();
-        let busy = self.project_selecting || self.is_executing;
+        let busy = self.project_selecting || self.any_session_executing();
+        let import_disabled = busy || self.codex_import_running;
         let empty_label = self.tr("未找到项目", "No matching projects");
         let current_label = self.tr("当前项目", "Current project");
         let font_size = self.ui_text(14.);
@@ -270,6 +285,8 @@ impl PiDesktopApp {
                     )
                     .child(
                         div()
+                            .v_flex()
+                            .gap(px(2.))
                             .border_t_1()
                             .border_color(cx.theme().border)
                             .p(px(4.))
@@ -300,6 +317,34 @@ impl PiDesktopApp {
                                             });
                                         }
                                     }),
+                            )
+                            .child(
+                                Button::new("project-import-codex")
+                                    .ghost()
+                                    .h((font_size * 1.625 + px(8.)).max(px(28.)))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap(px(8.))
+                                            .text_size(font_size)
+                                            .line_height(relative(1.625))
+                                            .child(Icon::new(Glyph::Download).size(px(16.)))
+                                            .child(import_label),
+                                    )
+                                    .accessibility_label(import_label)
+                                    .disabled(import_disabled)
+                                    .on_click({
+                                        let owner = import_owner.clone();
+                                        move |_, window, cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.open_codex_import_wizard(window, cx);
+                                            });
+                                        }
+                                    }),
                             ),
                     )
             })
@@ -321,8 +366,9 @@ impl PiDesktopApp {
             return;
         }
         if !can_leave(
-            self.is_executing,
+            self.any_session_executing(),
             self.agentconfig_fetching,
+            self.codex_import_running,
             self.agentconfig_pending_raw.is_some() || self.agentconfig_pending_preview.is_some(),
             self.storage_read_failed,
         ) {
@@ -363,12 +409,18 @@ impl PiDesktopApp {
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.project_selecting = false;
-                if !selection_is_current(&intent, &this.project_intent(), this.is_executing) {
+                if !selection_is_current(
+                    &intent,
+                    &this.project_intent(),
+                    this.any_session_executing(),
+                ) {
                     cx.notify();
                     return;
                 }
                 match result {
-                    Ok(Some(path)) => cx.emit(ProjectRequest { path, intent }),
+                    Ok(Some(path)) => {
+                        cx.emit(ProjectEvent::Switch(ProjectRequest { path, intent }))
+                    }
                     Ok(None) => this.project_trigger_focus.focus(window, cx),
                     Err(_) => this.project_failure(
                         this.tr(
@@ -387,8 +439,9 @@ impl PiDesktopApp {
 
     fn save_before_project_switch(&mut self, cx: &mut Context<Self>) -> bool {
         if !can_leave(
-            self.is_executing,
+            self.any_session_executing(),
             self.agentconfig_fetching,
+            self.codex_import_running,
             self.agentconfig_pending_raw.is_some() || self.agentconfig_pending_preview.is_some(),
             self.storage_read_failed,
         ) {
@@ -419,21 +472,91 @@ impl PiDesktopApp {
 pub(super) struct DesktopShell {
     current: Entity<PiDesktopApp>,
     roots: Vec<PathBuf>,
+    registry_store: desktop_state::ProjectRegistryStore,
+    registry: desktop_state::ProjectRegistry,
     runtime_keys: HashMap<PathBuf, String>,
     subscription: Subscription,
+}
+
+fn filter_existing_roots(roots: Vec<PathBuf>, current: &Path) -> Vec<PathBuf> {
+    let mut filtered: Vec<PathBuf> = roots
+        .into_iter()
+        .filter(|path| path == current || path.is_dir())
+        .collect();
+    if !filtered.iter().any(|path| path == current) {
+        filtered.insert(0, current.to_path_buf());
+    }
+    filtered
 }
 
 impl DesktopShell {
     pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let current = cx.new(|cx| PiDesktopApp::new(window, cx));
-        let roots = vec![current.read(cx).workspace_dir.clone()];
-        let subscription = cx.subscribe_in(&current, window, Self::switch_project);
+        let current_dir = current.read(cx).workspace_dir.clone();
+        let registry_store = desktop_state::ProjectRegistryStore::default_store();
+        let mut registry = registry_store.load().unwrap_or_default();
+        let stored_current = registry.upsert(current_dir.clone(), None, None, desktop_state::now());
+        let _ = registry_store.save(&registry);
+        let roots = filter_existing_roots(registry.roots(), &stored_current);
+        current.update(cx, |app, cx| {
+            let roots_for_menu = roots.clone();
+            let current_for_menu = app.workspace_dir.clone();
+            app.project_menu.update(cx, |list, cx| {
+                *list.delegate_mut() = ProjectList::new(roots_for_menu, current_for_menu);
+                cx.notify();
+            });
+        });
+        let subscription = cx.subscribe_in(&current, window, Self::on_project_event);
         Self {
             current,
             roots,
+            registry_store,
+            registry,
             runtime_keys: HashMap::new(),
             subscription,
         }
+    }
+
+    fn on_project_event(
+        &mut self,
+        source: &Entity<PiDesktopApp>,
+        event: &ProjectEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ProjectEvent::Switch(request) => self.switch_project(source, request, window, cx),
+            ProjectEvent::SyncRoots(entries) => self.sync_roots(source, entries, cx),
+        }
+    }
+
+    fn sync_roots(
+        &mut self,
+        source: &Entity<PiDesktopApp>,
+        entries: &[(PathBuf, Option<String>, Option<String>)],
+        cx: &mut Context<Self>,
+    ) {
+        if source != &self.current {
+            return;
+        }
+        let now = desktop_state::now();
+        for (path, name, codex_project_id) in entries {
+            if path.is_dir() {
+                self.registry
+                    .upsert(path.clone(), name.clone(), codex_project_id.clone(), now);
+            }
+        }
+        let _ = self.registry_store.save(&self.registry);
+        let current_dir = self.current.read(cx).workspace_dir.clone();
+        self.roots = filter_existing_roots(self.registry.roots(), &current_dir);
+        let roots = self.roots.clone();
+        self.current.update(cx, |app, cx| {
+            app.project_menu.update(cx, |list, cx| {
+                *list.delegate_mut() = ProjectList::new(roots, current_dir);
+                cx.notify();
+            });
+        });
+        cx.notify();
     }
 
     fn switch_project(
@@ -447,7 +570,7 @@ impl DesktopShell {
             || !selection_is_current(
                 &request.intent,
                 &self.current.read(cx).project_intent(),
-                self.current.read(cx).is_executing,
+                self.current.read(cx).any_session_executing(),
             )
         {
             return;
@@ -485,9 +608,10 @@ impl DesktopShell {
             });
             return;
         }
-        if !self.roots.contains(&request.path) {
-            self.roots.push(request.path.clone());
-        }
+        self.registry
+            .upsert(request.path.clone(), None, None, desktop_state::now());
+        let _ = self.registry_store.save(&self.registry);
+        self.roots = filter_existing_roots(self.registry.roots(), &request.path);
         // Session-only credentials stay in memory and can only return to their own root.
         let source = self.current.read(cx);
         self.runtime_keys
@@ -508,7 +632,7 @@ impl DesktopShell {
             *app.copy_reset.borrow_mut() = None;
             app._subscriptions.clear();
         });
-        self.subscription = cx.subscribe_in(&next, window, Self::switch_project);
+        self.subscription = cx.subscribe_in(&next, window, Self::on_project_event);
         self.current = next;
         self.current
             .update(cx, |app, cx| app.focus_composer(window, cx));
@@ -588,20 +712,22 @@ mod tests {
         ] {
             assert!(!selection_is_current(&request, &current, false));
         }
-        for (executing, importing, pending_preview, read_failed) in [
-            (true, false, false, false),
-            (false, true, false, false),
-            (false, false, true, false),
-            (false, false, false, true),
+        for (executing, importing, codex_importing, pending_preview, read_failed) in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
         ] {
             assert!(!can_leave(
                 executing,
                 importing,
+                codex_importing,
                 pending_preview,
                 read_failed
             ));
         }
-        assert!(can_leave(false, false, false, false));
+        assert!(can_leave(false, false, false, false, false));
     }
 
     #[test]

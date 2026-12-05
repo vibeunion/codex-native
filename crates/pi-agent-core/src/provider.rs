@@ -236,7 +236,22 @@ fn api_message(message: &Message) -> Value {
         Role::Assistant => "assistant",
         Role::Tool => "tool",
     };
-    let mut encoded = json!({"role": role, "content": message.content});
+    let content = match (message.role == Role::Tool, &message.tool_result) {
+        (true, Some(receipt)) if !receipt.images.is_empty() => {
+            let mut parts = vec![json!({"type": "text", "text": message.content})];
+            for image in &receipt.images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{};base64,{}", image.mime_type, image.data_base64)
+                    }
+                }));
+            }
+            Value::Array(parts)
+        }
+        _ => json!(message.content),
+    };
+    let mut encoded = json!({"role": role, "content": content});
     if let Some(calls) = &message.tool_calls {
         encoded["tool_calls"] = json!(calls
             .iter()

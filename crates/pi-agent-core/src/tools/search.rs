@@ -126,11 +126,11 @@ impl GrepTool {
 
 #[async_trait]
 impl Tool for GrepTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "grep"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Search file contents for a regex pattern within the workspace. Recursive searches skip non-UTF-8 files; explicit file read errors and traversal errors are reported."
     }
 
@@ -244,11 +244,11 @@ impl FindTool {
 
 #[async_trait]
 impl Tool for FindTool {
-    fn name(&self) -> &'static str {
+    fn name(&self) -> &str {
         "find"
     }
 
-    fn description(&self) -> &'static str {
+    fn description(&self) -> &str {
         "Find file and directory paths matching a substring or pattern in the workspace."
     }
 

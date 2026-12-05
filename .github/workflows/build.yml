@@ -23,6 +23,12 @@ env:
   WHISPER_MODEL_NAME: ggml-base-q5_1.bin
   WHISPER_MODEL_URL: https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin
   WHISPER_MODEL_SHA256: 422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898
+  COREUTILS_VERSION: 2026.9.3
+  COREUTILS_ZIP_URL: https://github.com/microsoft/coreutils/releases/download/v2026.9.3/coreutils-2026.9.3-x64.zip
+  COREUTILS_ZIP_SHA256: e01a35c1856991e313564f02b540c6079274f0ecb3be22de764edd5341eabfaa
+  COREUTILS_EXE_SHA256: ce0b117da06f8df2c221b2ab1a8a06f0c8ef5002ffab84912b8e2dcbe3263f8a
+  COREUTILS_LICENSE_URL: https://raw.githubusercontent.com/microsoft/coreutils/v2026.9.3/LICENSE
+  COREUTILS_NOTICE_URL: https://raw.githubusercontent.com/microsoft/coreutils/v2026.9.3/NOTICE.md
 
 jobs:
   test:
@@ -209,6 +215,64 @@ jobs:
             throw "Whisper model SHA256 mismatch: $actual"
           }
 
+      - name: Cache Microsoft Coreutils
+        id: coreutils-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/coreutils
+          key: microsoft-coreutils-x64-${{ env.COREUTILS_EXE_SHA256 }}
+
+      - name: Download Microsoft Coreutils
+        if: steps.coreutils-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $coreutilsDir = Join-Path $env:RUNNER_TEMP "coreutils"
+          New-Item -ItemType Directory -Path $coreutilsDir -Force | Out-Null
+          $tempZip = Join-Path $env:RUNNER_TEMP "coreutils-$env:COREUTILS_VERSION-x64.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "coreutils-extract"
+          try {
+            Invoke-WebRequest -Uri $env:COREUTILS_ZIP_URL -OutFile $tempZip
+            $zipHash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($zipHash -ne $env:COREUTILS_ZIP_SHA256) {
+              throw "Coreutils zip SHA256 mismatch: $zipHash"
+            }
+            if (Test-Path -LiteralPath $extractDir) {
+              Remove-Item -LiteralPath $extractDir -Recurse -Force
+            }
+            Expand-Archive -LiteralPath $tempZip -DestinationPath $extractDir -Force
+            $extractedExe = Get-ChildItem -LiteralPath $extractDir -Filter "coreutils.exe" -Recurse -File | Select-Object -First 1
+            if (-not $extractedExe) {
+              throw "coreutils.exe not found inside downloaded archive"
+            }
+            Copy-Item -LiteralPath $extractedExe.FullName -Destination (Join-Path $coreutilsDir "coreutils.exe") -Force
+            Invoke-WebRequest -Uri $env:COREUTILS_LICENSE_URL -OutFile (Join-Path $coreutilsDir "LICENSE")
+            Invoke-WebRequest -Uri $env:COREUTILS_NOTICE_URL -OutFile (Join-Path $coreutilsDir "NOTICE.md")
+          } finally {
+            if (Test-Path -LiteralPath $tempZip) { Remove-Item -LiteralPath $tempZip -Force }
+            if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+          }
+
+      - name: Verify Microsoft Coreutils
+        shell: pwsh
+        run: |
+          $coreutilsDir = Join-Path $env:RUNNER_TEMP "coreutils"
+          $exePath = Join-Path $coreutilsDir "coreutils.exe"
+          $licensePath = Join-Path $coreutilsDir "LICENSE"
+          $noticePath = Join-Path $coreutilsDir "NOTICE.md"
+          if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
+            throw "coreutils.exe was not downloaded: $exePath"
+          }
+          $actual = (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:COREUTILS_EXE_SHA256) {
+            throw "Coreutils exe SHA256 mismatch: $actual"
+          }
+          if (-not (Test-Path -LiteralPath $licensePath -PathType Leaf)) {
+            throw "Coreutils LICENSE missing: $licensePath"
+          }
+          if (-not (Test-Path -LiteralPath $noticePath -PathType Leaf)) {
+            throw "Coreutils NOTICE.md missing: $noticePath"
+          }
+
       - name: Validate Windows package entrypoint
         shell: pwsh
         run: |
@@ -227,7 +291,56 @@ jobs:
           Copy-Item README.md dist/windows/
           New-Item -ItemType Directory -Path dist/windows/models -Force | Out-Null
           Copy-Item "$env:RUNNER_TEMP/whisper-model/$env:WHISPER_MODEL_NAME" dist/windows/models/
+          New-Item -ItemType Directory -Path dist/windows/coreutils -Force | Out-Null
+          Copy-Item "$env:RUNNER_TEMP/coreutils/coreutils.exe" dist/windows/coreutils/
+          Copy-Item "$env:RUNNER_TEMP/coreutils/LICENSE" dist/windows/coreutils/
+          Copy-Item "$env:RUNNER_TEMP/coreutils/NOTICE.md" dist/windows/coreutils/
           Compress-Archive -Path dist/windows/* -DestinationPath dist/codex-native-windows-x64.zip -Force
+
+      - name: Build Windows Inno Setup Installer
+        shell: pwsh
+        run: |
+          $inWorkspacePkg = $false
+          $version = $null
+          foreach ($line in Get-Content Cargo.toml) {
+            if ($line -eq "[workspace.package]") { $inWorkspacePkg = $true; continue }
+            if ($inWorkspacePkg -and $line -match '^\[') { break }
+            if ($inWorkspacePkg -and $line -match '^version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+              break
+            }
+          }
+          if (-not $version) { throw "Could not determine workspace version from Cargo.toml" }
+
+          $isccCandidates = @(
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+            (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe")
+          )
+          $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          if (-not $iscc) {
+            $cmd = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($cmd) { $iscc = $cmd.Source }
+          }
+          if (-not $iscc) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup" }
+            $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } | Select-Object -First 1
+          }
+          if (-not $iscc) { throw "Inno Setup compiler (ISCC.exe) not found" }
+
+          & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\dist\windows" "/DOutputDir=$PWD\dist" "scripts\installer.iss"
+          if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed ($LASTEXITCODE)" }
+          if (-not (Test-Path -LiteralPath "dist/codex-native-windows-x64-setup.exe" -PathType Leaf)) {
+            throw "Expected Inno Setup installer missing: dist/codex-native-windows-x64-setup.exe"
+          }
+
+      - name: Upload Windows Inno Setup Installer
+        uses: actions/upload-artifact@v7
+        with:
+          name: codex-native-windows-x64-setup
+          path: dist/codex-native-windows-x64-setup.exe
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Upload Windows Executable
         uses: actions/upload-artifact@v7
@@ -250,6 +363,14 @@ jobs:
         with:
           name: whisper-base-q5_1-model
           path: ${{ runner.temp }}/whisper-model/ggml-base-q5_1.bin
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload Microsoft Coreutils
+        uses: actions/upload-artifact@v7
+        with:
+          name: microsoft-coreutils-x64
+          path: ${{ runner.temp }}/coreutils/coreutils.exe
           if-no-files-found: error
           retention-days: 14
 
@@ -276,6 +397,12 @@ jobs:
           name: codex-native-windows-x64-exe
           path: dist
 
+      - name: Download Windows Inno Setup installer
+        uses: actions/download-artifact@v8
+        with:
+          name: codex-native-windows-x64-setup
+          path: dist
+
       - name: Download Windows bundle
         uses: actions/download-artifact@v8
         with:
@@ -288,15 +415,25 @@ jobs:
           name: whisper-base-q5_1-model
           path: dist
 
+      - name: Download Microsoft Coreutils
+        uses: actions/download-artifact@v8
+        with:
+          name: microsoft-coreutils-x64
+          path: dist
+
       - name: Prepare release assets
         shell: bash
         run: |
           mv dist/codex-native.exe dist/codex-native-windows-x64.exe
+          mv dist/coreutils.exe dist/coreutils-windows-x64.exe
           cd dist
           sha256sum codex-native-windows-x64.exe > codex-native-windows-x64.exe.sha256
+          sha256sum codex-native-windows-x64-setup.exe > codex-native-windows-x64-setup.exe.sha256
           sha256sum ggml-base-q5_1.bin > ggml-base-q5_1.bin.sha256
+          sha256sum coreutils-windows-x64.exe > coreutils-windows-x64.exe.sha256
           sha256sum \
             codex-native-macos-arm64.dmg \
+            codex-native-windows-x64-setup.exe \
             codex-native-windows-x64.zip \
             codex-native-windows-x64.exe > SHA256SUMS
 
@@ -318,6 +455,7 @@ jobs:
             --version "$GITHUB_REF_NAME" \
             --output dist/ctfile-links.md \
             --file dist/codex-native-macos-arm64.dmg \
+            --file dist/codex-native-windows-x64-setup.exe \
             --file dist/codex-native-windows-x64.zip \
             --file dist/codex-native-windows-x64.exe \
             --file dist/SHA256SUMS
@@ -330,12 +468,16 @@ jobs:
           body_path: dist/ctfile-links.md
           files: |
             dist/codex-native-macos-arm64.dmg
+            dist/codex-native-windows-x64-setup.exe
+            dist/codex-native-windows-x64-setup.exe.sha256
             dist/codex-native-windows-x64.zip
             dist/SHA256SUMS
             dist/codex-native-windows-x64.exe
             dist/codex-native-windows-x64.exe.sha256
             dist/ggml-base-q5_1.bin
             dist/ggml-base-q5_1.bin.sha256
+            dist/coreutils-windows-x64.exe
+            dist/coreutils-windows-x64.exe.sha256
             dist/ctfile-links.md
 
       - name: Publish CTFile links to job summary

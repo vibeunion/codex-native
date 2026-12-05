@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::select::{SelectEvent, SelectState};
 use gpui_kit::component::*;
@@ -13,9 +18,12 @@ use std::sync::Arc;
 mod agentconfig_links;
 mod agentconfig_sources;
 mod agentconfig_sync;
+mod automation_ui;
+mod codex_import;
 mod desktop_state;
 mod execution;
 mod file_summary;
+mod floating_hud;
 mod generative_ui;
 mod i18n;
 mod installer;
@@ -98,6 +106,8 @@ pub struct PiDesktopApp {
     terminal_output_scroll: ScrollHandle,
     conversations: Vec<ConversationItem>,
     drafts: HashMap<String, String>,
+    draft_skills: HashMap<String, Vec<String>>,
+    draft_files: HashMap<String, Vec<String>>,
     expanded_tools: HashSet<String>,
     hovered_message: Option<String>,
     hovered_reasoning: Option<String>,
@@ -136,7 +146,10 @@ pub struct PiDesktopApp {
     nav_back_stack: Vec<String>,
     nav_forward_stack: Vec<String>,
     show_onboard_banner: bool,
+    show_powershell_upgrade_banner: bool,
     show_quick_actions: bool,
+    powershell_info: installer::windows_tools::PowerShellInfo,
+    coreutils_status: installer::windows_tools::CoreutilsStatus,
     language: Language,
     theme_preference: ThemePreference,
     preferences: desktop_state::Preferences,
@@ -160,16 +173,39 @@ pub struct PiDesktopApp {
     agentconfig_fetching: bool,
     agentconfig_fetch_abort: Option<tokio::task::AbortHandle>,
     agentconfig_remove_target: Option<String>,
+    codex_import_discovery: Option<pi_agent_core::codex_import::CodexDiscovery>,
+    codex_import_selected_projects: HashSet<PathBuf>,
+    codex_import_include_archived: bool,
+    codex_import_update_existing: bool,
+    codex_import_scanning: bool,
+    codex_import_running: bool,
+    codex_import_status: String,
+    codex_import_error: String,
+    codex_import_candidate: Option<pi_agent_core::codex_config::CodexImportedConfig>,
     status_message: String,
     tokens_used: usize,
     is_executing: bool,
     run_error: Option<String>,
     run_stopped: bool,
     run_generation: u64,
-    running: Option<tokio::task::AbortHandle>,
+    active_runs: HashMap<String, execution::ActiveRun>,
+    unread_completed_sessions: HashSet<String>,
+    session_always_approved_tools: HashMap<String, HashSet<String>>,
+    active_automation_tool: Option<automation_ui::ActiveAutomationTool>,
+    floating_hud_window: Option<WindowHandle<floating_hud::FloatingHudView>>,
+    floating_hud_state: Option<Arc<std::sync::Mutex<floating_hud::HudSnapshot>>>,
+    floating_hud_stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    permissions_report: pi_agent_core::tools::desktop::DesktopPermissionsReport,
+    permissions_notice: String,
+    permissions_poll_task: Option<Task<()>>,
+    _global_abort_hotkey: automation_ui::GlobalAbortHotkey,
+    mcp_manager: Arc<pi_agent_core::mcp::McpManager>,
+    tool_image_cache: std::cell::RefCell<HashMap<String, Arc<gpui_kit::Image>>>,
     runtime: tokio::runtime::Runtime,
     skill_registry: SkillRegistry,
     skill_category: Option<SkillCategory>,
+    workspace_files: Vec<String>,
+    workspace_files_loaded: bool,
     store: desktop_state::Store,
     storage_error: String,
     storage_read_failed: bool,
@@ -214,6 +250,37 @@ fn mask_api_key(key: &str, language: Language) -> String {
     }
 }
 impl PiDesktopApp {
+    pub(crate) fn cached_tool_image(
+        &self,
+        key: &str,
+        attachment: &pi_agent_core::ImageAttachment,
+    ) -> Option<Arc<gpui_kit::Image>> {
+        if let Some(existing) = self.tool_image_cache.borrow().get(key).cloned() {
+            return Some(existing);
+        }
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&attachment.data_base64)
+            .ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let fmt = if attachment.mime_type.eq_ignore_ascii_case("image/jpeg")
+            || attachment.mime_type.eq_ignore_ascii_case("image/jpg")
+        {
+            gpui_kit::ImageFormat::Jpeg
+        } else {
+            gpui_kit::ImageFormat::Png
+        };
+        let image = Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
+        let mut cache = self.tool_image_cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), image.clone());
+        Some(image)
+    }
+
     fn ui_text(&self, base: f32) -> Pixels {
         px(desktop_state::ui_text_px(
             base,
@@ -267,28 +334,50 @@ impl PiDesktopApp {
             .ok()
             .or(preferences.api_base.clone())
             .unwrap_or_else(|| "https://token.sensenova.cn/v1".into());
+        let credential_store = CredentialStore::new(CredentialStore::default_path());
         let oauth_token = preferences
             .auth_provider
             .filter(|provider| provider.supplies_model_credential())
             .and_then(|provider| {
-                CredentialStore::new(CredentialStore::default_path())
+                credential_store
                     .load()
                     .ok()
                     .and_then(|records| records.get(&provider).cloned())
                     .map(|record| record.access_token)
             });
+        let stored_api_key = if preferences.auth_provider.is_none() {
+            credential_store
+                .load_api_key()
+                .ok()
+                .flatten()
+                .filter(|record| record.matches_api_base(&api_base))
+                .map(|record| record.api_key)
+        } else {
+            None
+        };
         let api_key = runtime_key.unwrap_or_else(|| {
             let configured = preferences.startup_api_key(
                 std::env::var("SENSENOVA_API_KEY")
                     .or_else(|_| std::env::var("OPENAI_API_KEY"))
                     .ok(),
             );
-            if configured.trim().is_empty() {
-                oauth_token.unwrap_or_default()
-            } else {
+            if !configured.trim().is_empty() {
                 configured
+            } else if let Some(stored) = stored_api_key.filter(|key| !key.trim().is_empty()) {
+                stored
+            } else {
+                oauth_token.unwrap_or_default()
             }
         });
+        let codex_import_candidate =
+            if api_key.trim().is_empty() && !preferences.codex_import_prompt_dismissed {
+                pi_agent_core::codex_config::discover_default()
+                    .ok()
+                    .flatten()
+                    .filter(|config| config.has_importable_data())
+            } else {
+                None
+            };
         let model_identifier = preferences.model.clone();
         let agent = Arc::new(PiAgent::new(workspace_dir.clone(), ModelConfig::default()));
         let input_state = cx.new(|cx| {
@@ -445,10 +534,11 @@ impl PiDesktopApp {
                             this.trigger_send(window, cx)
                         }
                         InputEvent::Change => {
-                            this.drafts.insert(
-                                this.session.id.clone(),
-                                this.input_state.read(cx).value().to_string(),
-                            );
+                            let value = this.input_state.read(cx).value().to_string();
+                            if !this.workspace_files_loaded && value.contains('@') {
+                                this.ensure_workspace_files_loaded();
+                            }
+                            this.drafts.insert(this.session.id.clone(), value);
                             this.schedule_save(cx);
                         }
                         _ => {}
@@ -714,6 +804,45 @@ impl PiDesktopApp {
         subscriptions
             .push(cx.subscribe(&review_search, |_, _, _event: &InputEvent, cx| cx.notify()));
         let skill_registry = SkillRegistry::with_workspace_skills(&workspace_dir);
+        let (global_abort_hotkey, mut abort_hotkey_rx) =
+            automation_ui::GlobalAbortHotkey::register();
+        let (hud_stop_tx, mut hud_stop_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mcp_manager = Arc::new(pi_agent_core::mcp::McpManager::new());
+        let runtime = tokio::runtime::Runtime::new().expect("desktop runtime");
+        let enabled_mcp_servers: Vec<_> = preferences
+            .mcp_servers
+            .iter()
+            .filter(|s| s.enabled)
+            .cloned()
+            .collect();
+        for server in enabled_mcp_servers {
+            let mgr = mcp_manager.clone();
+            runtime.spawn(async move {
+                let _ = mgr.connect_server(server).await;
+            });
+        }
+        cx.spawn(async move |this, cx| {
+            while abort_hotkey_rx.recv().await.is_some() {
+                let ok = this.update(cx, |this, cx| {
+                    this.stop_all_executing_runs(cx);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            while hud_stop_rx.recv().await.is_some() {
+                let ok = this.update(cx, |this, cx| {
+                    this.stop_all_executing_runs(cx);
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut app = Self {
             identity,
             workspace_dir,
@@ -738,6 +867,8 @@ impl PiDesktopApp {
             terminal_output_scroll: ScrollHandle::new(),
             conversations,
             drafts: saved.drafts,
+            draft_skills: saved.draft_skills,
+            draft_files: saved.draft_files,
             expanded_tools: saved.expanded_tools,
             hovered_message: None,
             hovered_reasoning: None,
@@ -779,7 +910,13 @@ impl PiDesktopApp {
             nav_back_stack: Vec::new(),
             nav_forward_stack: Vec::new(),
             show_onboard_banner: true,
+            show_powershell_upgrade_banner: true,
             show_quick_actions: true,
+            powershell_info: installer::windows_tools::PowerShellInfo::not_detected(),
+            coreutils_status: installer::InstallInfo::new()
+                .ok()
+                .map(|info| installer::windows_tools::detect_coreutils_status(&info.install_dir))
+                .unwrap_or(installer::windows_tools::CoreutilsStatus::NotInstalled),
             language,
             theme_preference: preferences.theme,
             preferences,
@@ -803,16 +940,39 @@ impl PiDesktopApp {
             agentconfig_fetching: false,
             agentconfig_fetch_abort: None,
             agentconfig_remove_target: None,
+            codex_import_discovery: None,
+            codex_import_selected_projects: HashSet::new(),
+            codex_import_include_archived: false,
+            codex_import_update_existing: false,
+            codex_import_scanning: false,
+            codex_import_running: false,
+            codex_import_status: String::new(),
+            codex_import_error: String::new(),
+            codex_import_candidate,
             status_message: String::new(),
             tokens_used: 0,
             is_executing: false,
             run_error: None,
             run_stopped: false,
             run_generation: 0,
-            running: None,
-            runtime: tokio::runtime::Runtime::new().expect("desktop runtime"),
+            active_runs: HashMap::new(),
+            unread_completed_sessions: HashSet::new(),
+            session_always_approved_tools: HashMap::new(),
+            active_automation_tool: None,
+            floating_hud_window: None,
+            floating_hud_state: None,
+            floating_hud_stop_tx: hud_stop_tx,
+            permissions_report: pi_agent_core::tools::desktop::check_permissions(),
+            permissions_notice: String::new(),
+            permissions_poll_task: None,
+            _global_abort_hotkey: global_abort_hotkey,
+            mcp_manager,
+            tool_image_cache: std::cell::RefCell::new(HashMap::new()),
+            runtime,
             skill_registry,
             skill_category: None,
+            workspace_files: Vec::new(),
+            workspace_files_loaded: false,
             store,
             storage_read_failed: !storage_error.is_empty(),
             storage_error,
@@ -847,6 +1007,20 @@ impl PiDesktopApp {
         };
         app.restore_task_state();
         app.start_timer(window, cx);
+        #[cfg(target_os = "windows")]
+        {
+            let probe = cx
+                .background_executor()
+                .spawn(async move { installer::windows_tools::detect_powershell_info() });
+            cx.spawn(async move |this, cx| {
+                let info = probe.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.powershell_info = info;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         window.activate_window();
         cx.activate(true);
         app
@@ -893,6 +1067,7 @@ fn main() {
             std::process::exit(1);
         }
     }
+    installer::windows_tools::prepend_bundled_coreutils_to_process_path();
     tracing_subscriber::fmt::init();
     let identity = AppIdentity::from_environment();
     let (url_sender, mut url_receiver) = tokio::sync::mpsc::channel(16);

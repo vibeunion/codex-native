@@ -1,9 +1,11 @@
 use super::*;
 use desktop_state::{Automation, SavedDesktop};
+use gpui_kit::component::notification::Notification;
 use pi_agent_core::agent_config::{self, ExportOptions, TrustMode};
 use pi_agent_core::ModelConfig;
 use std::fs;
 use std::time::Duration;
+struct CodexConfigImportNotice;
 extern crate gpui_kit as gpui;
 gpui_kit::actions!(
     application,
@@ -15,7 +17,8 @@ gpui_kit::actions!(
         Dismiss,
         FocusComposer,
         ToggleReview,
-        ToggleTerminal
+        ToggleTerminal,
+        EmergencyStop
     ]
 );
 #[cfg(target_os = "macos")]
@@ -40,6 +43,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-d"), ToggleReview, Some("Desktop")),
         KeyBinding::new(primary_key!("j"), ToggleTerminal, Some("Desktop")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-shift-escape"
+            } else {
+                "ctrl-alt-escape"
+            },
+            EmergencyStop,
+            Some("Desktop"),
+        ),
     ]);
 }
 impl PiDesktopApp {
@@ -534,6 +546,166 @@ impl PiDesktopApp {
         .detach();
     }
 
+    pub fn dismiss_codex_import_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.codex_import_prompt_dismissed = true;
+        self.codex_import_candidate = None;
+        self.show_onboard_banner = false;
+        self.persist_active_session();
+        self.root_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn import_codex_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let imported = match pi_agent_core::codex_config::discover_default() {
+            Ok(Some(config)) if config.has_importable_data() => config,
+            Ok(_) => {
+                let message: String = self
+                    .tr(
+                        "未在 ~/.codex 找到可导入的 Base URL 或 API Key。",
+                        "No importable Base URL or API key found in ~/.codex.",
+                    )
+                    .into();
+                self.settings_error = message.clone();
+                self.settings_saved = false;
+                if !self.show_settings {
+                    window.push_notification(
+                        Notification::error(message).id::<CodexConfigImportNotice>(),
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                let message = format!(
+                    "{}: {error:#}",
+                    self.tr("读取 Codex 配置失败", "Could not read Codex config")
+                );
+                self.settings_error = message.clone();
+                self.settings_saved = false;
+                if !self.show_settings {
+                    window.push_notification(
+                        Notification::error(message).id::<CodexConfigImportNotice>(),
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+        };
+
+        let mut imported_parts: Vec<&'static str> = Vec::new();
+        if let Some(base) = imported.base_url.as_ref() {
+            if !desktop_state::validate_endpoint(base) {
+                let message: String = self
+                    .tr(
+                        "Codex 配置中的 Base URL 不是有效的 HTTP(S) 地址。",
+                        "Base URL in Codex config is not a valid HTTP(S) URL.",
+                    )
+                    .into();
+                self.settings_error = message.clone();
+                self.settings_saved = false;
+                if !self.show_settings {
+                    window.push_notification(
+                        Notification::error(message).id::<CodexConfigImportNotice>(),
+                        cx,
+                    );
+                }
+                cx.notify();
+                return;
+            }
+            self.api_base = base.clone();
+            self.preferences.api_base = Some(base.clone());
+            self.settings_base_input.update(cx, |input, cx| {
+                input.set_value(self.api_base.clone(), window, cx);
+            });
+            imported_parts.push(self.tr("服务地址", "Base URL"));
+        }
+
+        if let Some(model) = imported.model.as_ref() {
+            self.model_identifier = model.clone();
+            self.preferences.model = model.clone();
+            self.settings_model_input.update(cx, |input, cx| {
+                input.set_value(self.model_identifier.clone(), window, cx);
+            });
+            imported_parts.push(self.tr("模型", "Model"));
+        }
+
+        let mut credential_save_error: Option<String> = None;
+        if let Some(key) = imported.api_key.clone() {
+            self.api_key = key.clone();
+            self.settings_key_input.update(cx, |input, cx| {
+                input.set_value("", window, cx);
+            });
+            self.preferences.auth_provider = None;
+            self.settings_auth_provider.update(cx, |state, cx| {
+                state.set_selected_index(
+                    Some(IndexPath::new(settings::auth_provider_index(None))),
+                    window,
+                    cx,
+                );
+            });
+            self.preferences.allow_environment_credentials = false;
+            let store = CredentialStore::new(CredentialStore::default_path());
+            if let Err(error) = store.save_api_key(pi_agent_core::auth::StoredApiKey {
+                api_key: key,
+                api_base: (!self.api_base.trim().is_empty()).then(|| self.api_base.clone()),
+            }) {
+                credential_save_error = Some(format!(
+                    "{}: {error:#}",
+                    self.tr("保存本地凭据失败", "Could not save local credentials")
+                ));
+            }
+            imported_parts.push("API Key");
+        }
+
+        self.preferences.codex_import_prompt_dismissed = true;
+        self.codex_import_candidate = None;
+        if !self.api_key.trim().is_empty() {
+            self.show_onboard_banner = false;
+        }
+        self.persist_active_session();
+
+        let separator = if self.language == Language::Chinese {
+            "、"
+        } else {
+            ", "
+        };
+        let mut summary = format!(
+            "{}（{}）",
+            self.tr("已从 Codex 导入配置", "Imported Codex config"),
+            imported_parts.join(separator)
+        );
+        if self.language == Language::English {
+            summary = format!("Imported Codex config ({})", imported_parts.join(separator));
+        }
+        if imported.uses_responses_wire_api() {
+            summary.push_str(self.tr(
+                "（注意：原配置使用 responses 协议，请确认服务端兼容 /chat/completions）",
+                " (Note: source uses responses wire API; ensure the endpoint supports /chat/completions)",
+            ));
+        }
+
+        self.status_message = summary.clone();
+        if let Some(err) = credential_save_error {
+            self.settings_error = err;
+            self.settings_saved = false;
+        } else if !self.storage_error.is_empty() {
+            self.settings_error = self.storage_error.clone();
+            self.settings_saved = false;
+        } else {
+            self.settings_error.clear();
+            self.settings_saved = true;
+        }
+        window.push_notification(
+            Notification::new()
+                .id::<CodexConfigImportNotice>()
+                .message(summary),
+            cx,
+        );
+        cx.notify();
+    }
+
     fn activate_imported_session(
         &mut self,
         mut session: Session,
@@ -592,6 +764,290 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(super) fn open_codex_import_wizard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.project_menu_open = false;
+        self.show_settings = true;
+        self.settings_section = settings::Section::Providers;
+        if self.codex_import_discovery.is_none() && !self.codex_import_scanning {
+            self.scan_codex_home(None, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn scan_codex_home(
+        &mut self,
+        explicit_dir: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.codex_import_scanning || self.codex_import_running {
+            return;
+        }
+        let target = explicit_dir.or_else(pi_agent_core::codex_import::default_codex_home);
+        let Some(codex_home) = target else {
+            self.codex_import_error = self
+                .tr(
+                    "未找到默认的 ~/.codex 目录，请手动选择。",
+                    "Could not locate ~/.codex automatically; please choose a folder.",
+                )
+                .into();
+            cx.notify();
+            return;
+        };
+        self.codex_import_scanning = true;
+        self.codex_import_error.clear();
+        self.codex_import_status = format!(
+            "{} {}...",
+            self.tr("正在扫描", "Scanning"),
+            codex_home.display()
+        );
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    pi_agent_core::codex_import::discover_codex_home(&codex_home)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.codex_import_scanning = false;
+                match result {
+                    Ok(discovery) => {
+                        let mut selected = HashSet::new();
+                        for project in &discovery.projects {
+                            if project.exists_on_disk
+                                && (project.active_session_count > 0
+                                    || project.archived_session_count > 0)
+                            {
+                                selected.insert(project.root_path.clone());
+                            }
+                        }
+                        let total_projects = discovery.projects.len();
+                        let total_threads = discovery
+                            .threads
+                            .iter()
+                            .filter(|t| !t.is_subagent)
+                            .count();
+                        this.codex_import_selected_projects = selected;
+                        this.codex_import_status = match this.language {
+                            Language::Chinese => format!(
+                                "在 {} 中发现 {total_projects} 个项目、{total_threads} 条会话。",
+                                discovery.codex_home.display()
+                            ),
+                            Language::English => format!(
+                                "Found {total_projects} projects and {total_threads} sessions in {}.",
+                                discovery.codex_home.display()
+                            ),
+                        };
+                        this.codex_import_error.clear();
+                        this.codex_import_discovery = Some(discovery);
+                    }
+                    Err(error) => {
+                        this.codex_import_status.clear();
+                        this.codex_import_error = format!(
+                            "{}: {error:#}",
+                            this.tr("扫描 Codex 目录失败", "Failed to scan Codex directory")
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_codex_home_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.codex_import_scanning || self.codex_import_running {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                self.tr(
+                    "选择 Codex 数据目录 (.codex)",
+                    "Select Codex data folder (.codex)",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let selected = receiver
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+                .and_then(|paths| paths.into_iter().next());
+            if let Some(dir) = selected {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.scan_codex_home(Some(dir), window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn toggle_codex_import_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if !self.codex_import_selected_projects.remove(&path) {
+            self.codex_import_selected_projects.insert(path);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn select_all_codex_import_projects(&mut self, cx: &mut Context<Self>) {
+        if let Some(ref discovery) = self.codex_import_discovery {
+            self.codex_import_selected_projects = discovery
+                .projects
+                .iter()
+                .filter(|p| p.exists_on_disk)
+                .map(|p| p.root_path.clone())
+                .collect();
+            cx.notify();
+        }
+    }
+
+    pub(super) fn clear_codex_import_projects(&mut self, cx: &mut Context<Self>) {
+        self.codex_import_selected_projects.clear();
+        cx.notify();
+    }
+
+    pub(super) fn close_codex_import_preview(&mut self, cx: &mut Context<Self>) {
+        if self.codex_import_running {
+            return;
+        }
+        self.codex_import_discovery = None;
+        self.codex_import_selected_projects.clear();
+        self.codex_import_error.clear();
+        cx.notify();
+    }
+
+    pub(super) fn run_codex_bulk_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_executing
+            || self.codex_import_running
+            || self.codex_import_scanning
+            || self.codex_import_selected_projects.is_empty()
+        {
+            return;
+        }
+        let Some(discovery) = self.codex_import_discovery.clone() else {
+            return;
+        };
+        let selected = self.codex_import_selected_projects.clone();
+        let options = pi_agent_core::codex_import::CodexImportOptions {
+            include_archived: self.codex_import_include_archived,
+            include_subagents: false,
+            max_sessions_per_project: None,
+            keep_raw_events: false,
+        };
+        let policy = if self.codex_import_update_existing {
+            codex_import::ConflictPolicy::UpdateIfNewer
+        } else {
+            codex_import::ConflictPolicy::SkipExisting
+        };
+        let current_workspace = self.workspace_dir.clone();
+
+        self.codex_import_running = true;
+        self.codex_import_error.clear();
+        self.codex_import_status = self
+            .tr(
+                "正在导入选中的项目与会话...",
+                "Importing selected projects and sessions...",
+            )
+            .into();
+        cx.notify();
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    codex_import::run_codex_import_background(
+                        discovery,
+                        selected,
+                        options,
+                        policy,
+                        current_workspace,
+                    )
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.codex_import_running = false;
+                let mut summary = outcome.summary;
+
+                if !outcome.current_workspace_sessions.is_empty() {
+                    if this.storage_read_failed {
+                        summary.errors.push(
+                            this.tr(
+                                "当前项目历史读取异常，已跳过写入当前工作区。",
+                                "Current workspace history could not be read; skipped merging into active workspace.",
+                            )
+                            .into(),
+                        );
+                    } else {
+                        let stats = codex_import::merge_sessions_into_map(
+                            &mut this.session_history,
+                            outcome.current_workspace_sessions,
+                            policy,
+                        );
+                        summary.imported_sessions += stats.imported;
+                        summary.updated_sessions += stats.updated;
+                        summary.skipped_sessions += stats.skipped;
+                        if let Some(updated_active) = this.session_history.get(&this.session.id) {
+                            this.session = updated_active.clone();
+                        }
+                        let mut restored: Vec<_> =
+                            this.session_history.values().cloned().collect();
+                        restored.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+                        this.conversations = restored
+                            .into_iter()
+                            .map(|entry| ConversationItem {
+                                is_active: entry.id == this.session.id,
+                                id: entry.id,
+                                title: entry.title,
+                            })
+                            .collect();
+                        this.persist_active_session();
+                    }
+                }
+
+                if !outcome.registry_entries.is_empty() {
+                    cx.emit(projects::ProjectEvent::SyncRoots(outcome.registry_entries));
+                }
+
+                this.codex_import_status = match this.language {
+                    Language::Chinese => format!(
+                        "导入完成：登记 {} 个项目，新增 {} 条会话，更新 {} 条，跳过 {} 条重复。",
+                        summary.projects_registered,
+                        summary.imported_sessions,
+                        summary.updated_sessions,
+                        summary.skipped_sessions
+                    ),
+                    Language::English => format!(
+                        "Import complete: {} projects registered, {} sessions imported, {} updated, {} skipped.",
+                        summary.projects_registered,
+                        summary.imported_sessions,
+                        summary.updated_sessions,
+                        summary.skipped_sessions
+                    ),
+                };
+                if !summary.errors.is_empty() {
+                    this.codex_import_error = summary.errors.join(" | ");
+                } else if !summary.warnings.is_empty() {
+                    let count = summary.warnings.len();
+                    let sample = summary.warnings.first().cloned().unwrap_or_default();
+                    this.codex_import_error = match this.language {
+                        Language::Chinese => format!("{count} 条提示：{sample}"),
+                        Language::English => format!("{count} notice(s): {sample}"),
+                    };
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn persist_active_session(&mut self) {
         if self.storage_read_failed {
             return;
@@ -614,6 +1070,8 @@ impl PiDesktopApp {
             task_states: self.task_states.clone(),
             active_id: self.session.id.clone(),
             drafts: self.drafts.clone(),
+            draft_skills: self.draft_skills.clone(),
+            draft_files: self.draft_files.clone(),
             expanded_tools: self.expanded_tools.clone(),
             preferences: self.preferences.clone(),
             automations: self.automations.clone(),
@@ -632,9 +1090,6 @@ impl PiDesktopApp {
         }));
     }
     pub fn new_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_executing {
-            return;
-        }
         self.project_navigation_generation = self.project_navigation_generation.wrapping_add(1);
         self.persist_active_session();
         self.remember_scroll();
@@ -642,6 +1097,7 @@ impl PiDesktopApp {
         self.nav_forward_stack.clear();
         self.workflow_pane = None;
         self.session = Session::new(desktop_state::new_id(), self.t().new_conversation);
+        self.unread_completed_sessions.remove(&self.session.id);
         self.scroll = ScrollHandle::new();
         self.scroll_pinned = true;
         for entry in &mut self.conversations {
@@ -675,6 +1131,7 @@ impl PiDesktopApp {
         self.remember_scroll();
         self.workflow_pane = None;
         self.session = session;
+        self.unread_completed_sessions.remove(id);
         (self.scroll, self.scroll_pinned) = self
             .scroll_memory
             .remove(id)
@@ -696,7 +1153,7 @@ impl PiDesktopApp {
     }
 
     pub fn activate_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_executing || self.session.id == id {
+        if self.session.id == id {
             return;
         }
         if !self.session_history.contains_key(id) {
@@ -710,9 +1167,6 @@ impl PiDesktopApp {
     }
 
     pub fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_executing {
-            return;
-        }
         while let Some(target_id) = self.nav_back_stack.pop() {
             if target_id == self.session.id || !self.session_history.contains_key(&target_id) {
                 continue;
@@ -726,9 +1180,6 @@ impl PiDesktopApp {
     }
 
     pub fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_executing {
-            return;
-        }
         while let Some(target_id) = self.nav_forward_stack.pop() {
             if target_id == self.session.id || !self.session_history.contains_key(&target_id) {
                 continue;
@@ -747,7 +1198,7 @@ impl PiDesktopApp {
     }
 
     pub fn fork_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_executing {
+        if self.is_session_executing(id) {
             return;
         }
         self.persist_active_session();
@@ -789,12 +1240,16 @@ impl PiDesktopApp {
     }
 
     pub fn delete_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_executing {
+        if self.is_session_executing(id) {
             return;
         }
         self.session_history.remove(id);
         self.task_states.remove(id);
         self.drafts.remove(id);
+        self.draft_skills.remove(id);
+        self.draft_files.remove(id);
+        self.unread_completed_sessions.remove(id);
+        self.session_always_approved_tools.remove(id);
         self.scroll_memory.remove(id);
         self.conversations.retain(|entry| entry.id != id);
         self.nav_back_stack.retain(|entry| entry != id);
@@ -835,6 +1290,110 @@ impl PiDesktopApp {
         self.input_state
             .update(cx, |input, cx| input.focus(window, cx));
         cx.notify();
+    }
+
+    pub(crate) fn active_draft_skills(&self) -> &[String] {
+        self.draft_skills
+            .get(&self.session.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn attach_draft_skill(
+        &mut self,
+        skill_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_executing {
+            return;
+        }
+        let skills = self
+            .draft_skills
+            .entry(self.session.id.clone())
+            .or_default();
+        if !skills.iter().any(|existing| existing == &skill_id) {
+            skills.push(skill_id);
+        }
+        self.persist_active_session();
+        self.focus_composer(window, cx);
+    }
+
+    pub(crate) fn detach_draft_skill(&mut self, skill_id: &str, cx: &mut Context<Self>) {
+        if let Some(skills) = self.draft_skills.get_mut(&self.session.id) {
+            skills.retain(|existing| existing != skill_id);
+            if skills.is_empty() {
+                self.draft_skills.remove(&self.session.id);
+            }
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_workspace_files_loaded(&mut self) {
+        if !self.workspace_files_loaded {
+            self.workspace_files =
+                workbench::mentions::collect_workspace_files(&self.workspace_dir, 2000);
+            self.workspace_files_loaded = true;
+        }
+    }
+
+    pub(crate) fn active_draft_files(&self) -> &[String] {
+        self.draft_files
+            .get(&self.session.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn attach_draft_skill_inline(&mut self, skill_id: String, cx: &mut Context<Self>) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        let skills = self
+            .draft_skills
+            .entry(self.session.id.clone())
+            .or_default();
+        if !skills.iter().any(|existing| existing == &skill_id) {
+            skills.push(skill_id);
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn attach_draft_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        let files = self.draft_files.entry(self.session.id.clone()).or_default();
+        if !files.iter().any(|existing| existing == &path) {
+            files.push(path);
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn detach_draft_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(files) = self.draft_files.get_mut(&self.session.id) {
+            files.retain(|existing| existing != path);
+            if files.is_empty() {
+                self.draft_files.remove(&self.session.id);
+            }
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn skill_display_name(&self, skill_id: &str) -> String {
+        match self.skill_registry.get(skill_id) {
+            Some(skill) => {
+                if self.language == Language::Chinese {
+                    skill.name.clone()
+                } else {
+                    skill.name_en.clone()
+                }
+            }
+            None => skill_id.to_string(),
+        }
     }
 
     pub fn toggle_voice_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -968,6 +1527,10 @@ impl PiDesktopApp {
             let key = self.settings_key_input.read(cx).unmask_value().to_string();
             if !key.trim().is_empty() {
                 self.api_key = key;
+                let _ = pi_agent_core::auth::CredentialStore::new(
+                    pi_agent_core::auth::CredentialStore::default_path(),
+                )
+                .remove_api_key();
             }
             self.settings_key_input.update(cx, |input, cx| {
                 // Clear the credential without emitting a user edit that cancels save feedback.
@@ -986,6 +1549,9 @@ impl PiDesktopApp {
             engine: self.session.engine,
             policy_profile: self.preferences.policy_profile,
             auth_provider: self.preferences.auth_provider,
+            codex_import_prompt_dismissed: self.preferences.codex_import_prompt_dismissed,
+            desktop_control_enabled: self.preferences.desktop_control_enabled,
+            mcp_servers: self.preferences.mcp_servers.clone(),
         };
         self.persist_active_session();
         self.settings_error = self.storage_error.clone();
@@ -1383,7 +1949,7 @@ impl PiDesktopApp {
             cx.background_executor().timer(Duration::from_secs(1)).await;
             if this
                 .update_in(cx, |this, window, cx| {
-                    if this.is_executing || this.storage_read_failed {
+                    if this.any_session_executing() || this.storage_read_failed {
                         return;
                     }
                     let now = desktop_state::now();

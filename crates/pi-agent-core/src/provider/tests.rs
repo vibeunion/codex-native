@@ -284,3 +284,31 @@ async fn error_response_size_is_bounded_without_losing_http_failure() {
     assert!(error.to_string().contains("8 KiB"));
     task.await.unwrap();
 }
+
+#[test]
+fn api_message_encodes_multimodal_tool_images_only_when_present() {
+    let plain = Message::tool_result("c1", "browser", "navigated", false);
+    let plain_json = super::api_message(&plain);
+    assert_eq!(plain_json["content"], "navigated");
+    assert_eq!(plain_json["tool_call_id"], "c1");
+
+    let with_img = Message::tool_result_with_images(
+        "c2",
+        "desktop",
+        "captured",
+        vec![crate::ImageAttachment {
+            mime_type: "image/png".into(),
+            data_base64: "AAAA".into(),
+            width: Some(1280),
+            height: Some(720),
+        }],
+        false,
+    );
+    let img_json = super::api_message(&with_img);
+    let parts = img_json["content"].as_array().expect("content array");
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "captured");
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+}
