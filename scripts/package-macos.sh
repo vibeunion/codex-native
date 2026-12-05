@@ -14,6 +14,13 @@ signing_identity="${MACOS_SIGNING_IDENTITY:-}"
 require_signing="${MACOS_REQUIRE_SIGNING:-0}"
 require_notarization="${MACOS_REQUIRE_NOTARIZATION:-0}"
 notarization_requested=0
+cleanup_dirs=()
+cleanup() {
+    if [[ ${#cleanup_dirs[@]} -gt 0 ]]; then
+        rm -rf "${cleanup_dirs[@]}"
+    fi
+}
+trap cleanup EXIT
 
 if [[ "$require_signing" == "1" && -z "$signing_identity" ]]; then
     printf '%s\n' "MACOS_SIGNING_IDENTITY is required for a release package" >&2
@@ -74,8 +81,8 @@ fi
 
 if [[ "$notarization_requested" == "1" ]]; then
     notarization_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-native-notarization.XXXXXX")"
+    cleanup_dirs+=("$notarization_dir")
     notarization_zip="$notarization_dir/${app_dir_name%.app}.zip"
-    trap 'rm -rf "$notarization_dir"' EXIT
     ditto -c -k --keepParent "$app" "$notarization_zip"
     xcrun notarytool submit "$notarization_zip" \
         --apple-id "$APPLE_ID" \
@@ -86,6 +93,31 @@ if [[ "$notarization_requested" == "1" ]]; then
     codesign --verify --deep --strict --verbose=2 "$app"
 fi
 
-tar -czf "$output_dir/codex-native-macos-arm64.tar.gz" \
-    -C "$output_dir" "$app_dir_name" \
-    -C "$binary_dir" codex-native office-cli calc-cli
+dmg_path="$output_dir/codex-native-macos-arm64.dmg"
+dmg_staging_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-native-dmg.XXXXXX")"
+cleanup_dirs+=("$dmg_staging_dir")
+ditto "$app" "$dmg_staging_dir/$app_dir_name"
+ln -s /Applications "$dmg_staging_dir/Applications"
+hdiutil create \
+    -volname "$app_name" \
+    -srcfolder "$dmg_staging_dir" \
+    -ov \
+    -format UDZO \
+    -imagekey zlib-level=9 \
+    "$dmg_path"
+hdiutil verify "$dmg_path"
+
+if [[ -n "$signing_identity" ]]; then
+    codesign --force --timestamp \
+        --sign "$signing_identity" "$dmg_path"
+fi
+
+if [[ "$notarization_requested" == "1" ]]; then
+    xcrun notarytool submit "$dmg_path" \
+        --apple-id "$APPLE_ID" \
+        --team-id "$APPLE_TEAM_ID" \
+        --password "$APPLE_APP_PASSWORD" \
+        --wait
+    xcrun stapler staple "$dmg_path"
+    xcrun stapler validate "$dmg_path"
+fi
