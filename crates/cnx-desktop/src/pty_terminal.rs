@@ -1126,6 +1126,23 @@ pub struct PtyManager {
     next_seq: usize,
 }
 
+fn default_fallback_shell() -> String {
+    #[cfg(windows)]
+    {
+        std::env::var("ComSpec")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "cmd.exe".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "/bin/sh".to_string())
+    }
+}
+
 pub fn detect_available_shells() -> Vec<String> {
     let mut out = Vec::new();
     let mut push_unique = |path: String| {
@@ -1133,19 +1150,51 @@ pub fn detect_available_shells() -> Vec<String> {
             out.push(path);
         }
     };
-    if let Ok(env_shell) = std::env::var("SHELL") {
-        push_unique(env_shell);
+    #[cfg(windows)]
+    {
+        if let Ok(comspec) = std::env::var("ComSpec") {
+            push_unique(comspec);
+        }
+        if let Ok(sys_root) = std::env::var("SYSTEMROOT") {
+            let root = Path::new(&sys_root);
+            push_unique(
+                root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            push_unique(
+                root.join(r"System32\cmd.exe")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        for candidate in [
+            r"C:\Program Files\PowerShell\7\pwsh.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            r"C:\Windows\System32\cmd.exe",
+        ] {
+            push_unique(candidate.to_string());
+        }
+        if out.is_empty() {
+            out.push(default_fallback_shell());
+        }
     }
-    for candidate in [
-        "/bin/zsh",
-        "/bin/bash",
-        "/opt/homebrew/bin/fish",
-        "/usr/local/bin/fish",
-        "/usr/bin/fish",
-        "/opt/homebrew/bin/nu",
-        "/bin/sh",
-    ] {
-        push_unique(candidate.to_string());
+    #[cfg(not(windows))]
+    {
+        if let Ok(env_shell) = std::env::var("SHELL") {
+            push_unique(env_shell);
+        }
+        for candidate in [
+            "/bin/zsh",
+            "/bin/bash",
+            "/opt/homebrew/bin/fish",
+            "/usr/local/bin/fish",
+            "/usr/bin/fish",
+            "/opt/homebrew/bin/nu",
+            "/bin/sh",
+        ] {
+            push_unique(candidate.to_string());
+        }
     }
     out
 }
@@ -1198,10 +1247,7 @@ pub fn cached_available_shells() -> Vec<String> {
         }
     }
     spawn_shells_refresh();
-    vec![std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_string())]
+    vec![default_fallback_shell()]
 }
 
 pub fn resolve_preferred_shell(preferred: Option<&str>) -> String {
@@ -1210,10 +1256,26 @@ pub fn resolve_preferred_shell(preferred: Option<&str>) -> String {
             return pref.to_string();
         }
     }
-    std::env::var("SHELL")
-        .ok()
-        .filter(|s| Path::new(s).exists())
-        .unwrap_or_else(|| "/bin/sh".to_string())
+    #[cfg(windows)]
+    {
+        if let Some(comspec) = std::env::var("ComSpec")
+            .ok()
+            .filter(|s| Path::new(s).exists())
+        {
+            return comspec;
+        }
+        detect_available_shells()
+            .into_iter()
+            .next()
+            .unwrap_or_else(default_fallback_shell)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var("SHELL")
+            .ok()
+            .filter(|s| Path::new(s).exists())
+            .unwrap_or_else(|| "/bin/sh".to_string())
+    }
 }
 
 impl PtyManager {
@@ -1522,10 +1584,21 @@ mod tests {
     #[test]
     fn detects_shells_and_falls_back_cleanly() {
         let shells = detect_available_shells();
-        assert!(shells.iter().any(|s| s == "/bin/sh"));
-        assert_eq!(resolve_preferred_shell(Some("/bin/sh")), "/bin/sh");
-        let fallback = resolve_preferred_shell(Some("/nonexistent/shell/binary"));
-        assert!(Path::new(&fallback).exists() || fallback == "/bin/sh");
+        #[cfg(unix)]
+        {
+            assert!(shells.iter().any(|s| s == "/bin/sh"));
+            assert_eq!(resolve_preferred_shell(Some("/bin/sh")), "/bin/sh");
+            let fallback = resolve_preferred_shell(Some("/nonexistent/shell/binary"));
+            assert!(Path::new(&fallback).exists() || fallback == "/bin/sh");
+        }
+        #[cfg(windows)]
+        {
+            assert!(!shells.is_empty());
+            let first = shells[0].clone();
+            assert_eq!(resolve_preferred_shell(Some(&first)), first);
+            let fallback = resolve_preferred_shell(Some(r"Z:\nonexistent\shell\binary.exe"));
+            assert!(Path::new(&fallback).exists() || fallback.eq_ignore_ascii_case("cmd.exe"));
+        }
 
         let mut mgr = PtyManager::default();
         let fb = std::env::temp_dir();

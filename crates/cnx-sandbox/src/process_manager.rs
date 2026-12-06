@@ -728,17 +728,13 @@ mod tests {
         let pm = ProcessManager::new();
         let (tx, mut rx) = tokio::sync::mpsc::channel(32);
         let cwd = std::env::temp_dir();
+        let cmd = if cfg!(windows) {
+            "echo hello_notify_stream"
+        } else {
+            "printf 'hello_notify_stream\\n'"
+        };
         let out = pm
-            .exec_command_streaming(
-                &cwd,
-                "printf 'hello_notify_stream\\n'",
-                false,
-                false,
-                Some(2000),
-                None,
-                None,
-                Some(tx),
-            )
+            .exec_command_streaming(&cwd, cmd, false, false, Some(2000), None, None, Some(tx))
             .await
             .expect("exec_command_streaming");
 
@@ -827,9 +823,10 @@ mod tests {
     async fn exited_sessions_are_pruned_above_cap() {
         let pm = ProcessManager::new();
         let cwd = std::env::temp_dir();
+        let cmd = if cfg!(windows) { "exit /b 0" } else { "true" };
         for _ in 0..25 {
             let out = pm
-                .exec_command(&cwd, "true", false, false, Some(500), None, None)
+                .exec_command(&cwd, cmd, false, false, Some(500), None, None)
                 .await
                 .expect("exec");
             assert!(!out.running);
