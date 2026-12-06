@@ -44,16 +44,38 @@ pub(crate) fn strip_active_mention(input: &str, token_start: usize) -> String {
     }
 }
 
-fn score_fuzzy_match(text: &str, query: &str) -> Option<usize> {
-    let text_lower = text.to_lowercase();
-    let query_lower = query.trim().to_lowercase();
+pub(crate) fn score_fuzzy_match_lower(text: &str, query_lower: &str) -> Option<usize> {
     if query_lower.is_empty() {
         return Some(0);
     }
-    if text_lower.starts_with(&query_lower) {
+    if text.is_ascii() && query_lower.is_ascii() {
+        let tb = text.as_bytes();
+        let qb = query_lower.as_bytes();
+        if tb.len() >= qb.len() && tb[..qb.len()].eq_ignore_ascii_case(qb) {
+            return Some(tb.len() - qb.len());
+        }
+        if let Some(idx) = tb
+            .windows(qb.len())
+            .position(|w| w.eq_ignore_ascii_case(qb))
+        {
+            return Some(100 + idx);
+        }
+        let mut score = 200usize;
+        let mut search_from = 0usize;
+        for &qbyte in qb {
+            let found = tb[search_from..]
+                .iter()
+                .position(|&b| b.to_ascii_lowercase() == qbyte)?;
+            score += found;
+            search_from += found + 1;
+        }
+        return Some(score + tb.len().saturating_sub(qb.len()));
+    }
+    let text_lower = text.to_lowercase();
+    if text_lower.starts_with(query_lower) {
         return Some(text_lower.len() - query_lower.len());
     }
-    if let Some(idx) = text_lower.find(&query_lower) {
+    if let Some(idx) = text_lower.find(query_lower) {
         return Some(100 + idx);
     }
     let mut score = 200usize;
@@ -86,7 +108,7 @@ pub(crate) fn filter_skills<'a>(
             ]
             .into_iter()
             .filter_map(|(candidate, weight)| {
-                score_fuzzy_match(candidate, &normalized).map(|s| s + weight)
+                score_fuzzy_match_lower(candidate, &normalized).map(|s| s + weight)
             })
             .min()?;
             Some((best, skill))
@@ -113,31 +135,32 @@ pub(crate) fn collect_workspace_files(workspace_dir: &Path, max_files: usize) ->
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut children: Vec<PathBuf> = entries
-            .filter_map(|entry| entry.ok().map(|e| e.path()))
+        let mut children: Vec<(PathBuf, std::fs::FileType)> = entries
+            .filter_map(|entry| {
+                let entry = entry.ok()?;
+                let ft = entry.file_type().ok()?;
+                Some((entry.path(), ft))
+            })
             .collect();
-        children.sort();
-        for path in children.into_iter().rev() {
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, ft) in children.into_iter().rev() {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
             if name.starts_with('.') || matches!(name, "target" | "node_modules" | "dist") {
                 continue;
             }
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
+            if ft.is_symlink() {
                 continue;
             }
             let rel = path.strip_prefix(workspace_dir).unwrap_or(&path);
-            let is_dir = meta.is_dir();
+            let is_dir = ft.is_dir();
             if ignore.is_ignored(rel, is_dir) {
                 continue;
             }
             if is_dir {
                 stack.push(path);
-            } else if meta.is_file() {
+            } else if ft.is_file() {
                 files.push(rel.to_string_lossy().replace('\\', "/"));
                 if files.len() >= max_files {
                     break;
@@ -168,11 +191,39 @@ pub const VIRTUAL_MENTIONS: &[VirtualMentionSpec] = &[
         desc_en: "Inject current unstaged + staged git diff",
     },
     VirtualMentionSpec {
+        token: "@staged",
+        label_zh: "@staged (仅已暂存 Git Diff)",
+        label_en: "@staged (Staged git diff only)",
+        desc_zh: "仅注入已暂存（git diff --cached）的准备提交变更",
+        desc_en: "Inject only staged changes ready for commit (git diff --cached)",
+    },
+    VirtualMentionSpec {
+        token: "@branch",
+        label_zh: "@branch (当前分支提交与状态)",
+        label_en: "@branch (Branch commits & sync)",
+        desc_zh: "注入当前分支名、upstream 同步状态与近期提交清单",
+        desc_en: "Inject active branch name, upstream status, and recent branch commits",
+    },
+    VirtualMentionSpec {
+        token: "@clipboard",
+        label_zh: "@clipboard (剪贴板内容·已脱敏)",
+        label_en: "@clipboard (Clipboard text, redacted)",
+        desc_zh: "读取系统剪贴板文本并自动经 DLP 脱敏后注入上下文",
+        desc_en: "Inject system clipboard text after DLP secret redaction",
+    },
+    VirtualMentionSpec {
         token: "@commit",
         label_zh: "@commit (最近提交记录)",
         label_en: "@commit (Recent commits)",
         desc_zh: "注入最近 8 条提交与 HEAD 变更详情",
         desc_en: "Inject recent commit history and HEAD patch summary",
+    },
+    VirtualMentionSpec {
+        token: "@commit:",
+        label_zh: "@commit:<ref> (指定提交详情)",
+        label_en: "@commit:<ref> (Specific commit patch)",
+        desc_zh: "注入指定 commit hash 或 ref 的 diff 与变更统计（如 @commit:HEAD~1）",
+        desc_en: "Inject diff & stats for a specific commit ref (e.g. @commit:HEAD~1)",
     },
     VirtualMentionSpec {
         token: "@pr",
@@ -182,11 +233,25 @@ pub const VIRTUAL_MENTIONS: &[VirtualMentionSpec] = &[
         desc_en: "Inject open PR title, checks, and review comments",
     },
     VirtualMentionSpec {
+        token: "@pr:",
+        label_zh: "@pr:<num> (指定 PR Diff 与评论)",
+        label_en: "@pr:<num> (Specific PR diff & comments)",
+        desc_zh: "注入指定编号 Pull Request 的详情、评论与 diff（如 @pr:42）",
+        desc_en: "Inject details, comments, and diff for a specific PR (e.g. @pr:42)",
+    },
+    VirtualMentionSpec {
         token: "@issue",
         label_zh: "@issue (仓库开放 Issue 列表)",
         label_en: "@issue (Open GitHub issues)",
         desc_zh: "注入近期 Open Issues 列表作为参考",
         desc_en: "Inject recent open issues summary",
+    },
+    VirtualMentionSpec {
+        token: "@issue:",
+        label_zh: "@issue:<num> (指定 Issue 详情)",
+        label_en: "@issue:<num> (Specific Issue details)",
+        desc_zh: "注入指定编号 Issue 的正文、标签与讨论评论（如 @issue:18）",
+        desc_en: "Inject body, labels, and comments for a specific Issue (e.g. @issue:18)",
     },
     VirtualMentionSpec {
         token: "@terminal",
@@ -223,6 +288,13 @@ pub const VIRTUAL_MENTIONS: &[VirtualMentionSpec] = &[
         desc_zh: "通过本地代理抓取并清洗指定 HTTP(S) 网页正文作为上下文",
         desc_en: "Fetch and clean an HTTP(S) web page into context (e.g. @url:https://...)",
     },
+    VirtualMentionSpec {
+        token: "@mcp:",
+        label_zh: "@mcp:<server>:<uri> (引用 MCP 资源)",
+        label_en: "@mcp:<server>:<uri> (Attach MCP resource)",
+        desc_zh: "读取已连接 MCP 服务器暴露的 Resource 正文注入对话上下文",
+        desc_en: "Attach resource contents from a connected MCP server",
+    },
 ];
 
 pub(crate) fn filter_virtual_mentions(query: &str) -> Vec<&'static VirtualMentionSpec> {
@@ -242,10 +314,9 @@ pub(crate) fn filter_virtual_mentions(query: &str) -> Vec<&'static VirtualMentio
 pub(crate) fn extract_virtual_mentions_from_prompt(prompt: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
     for spec in VIRTUAL_MENTIONS {
-        if prompt
-            .split_whitespace()
-            .any(|tok| tok == spec.token || tok.trim_end_matches([',', '.', ':', ';']) == spec.token)
-        {
+        if prompt.split_whitespace().any(|tok| {
+            tok == spec.token || tok.trim_end_matches([',', '.', ':', ';']) == spec.token
+        }) {
             found.push(spec.token);
         }
     }
@@ -264,6 +335,60 @@ pub(crate) fn extract_prefixed_mentions(prompt: &str, prefix: &str) -> Vec<Strin
         }
     }
     results
+}
+
+fn extract_targeted_u64_mentions(prompt: &str, prefix: &str) -> Vec<u64> {
+    let mut out = Vec::new();
+    for raw in extract_prefixed_mentions(prompt, prefix) {
+        let trimmed = raw
+            .trim()
+            .trim_start_matches('#')
+            .trim_end_matches([',', '.', ';', ':', ')']);
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(num) = trimmed.parse::<u64>() {
+            if num > 0 && !out.contains(&num) {
+                out.push(num);
+                if out.len() >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_targeted_pr_numbers(prompt: &str) -> Vec<u64> {
+    extract_targeted_u64_mentions(prompt, "@pr:")
+}
+
+pub(crate) fn extract_targeted_issue_numbers(prompt: &str) -> Vec<u64> {
+    extract_targeted_u64_mentions(prompt, "@issue:")
+}
+
+pub(crate) fn extract_targeted_commit_refs(prompt: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in extract_prefixed_mentions(prompt, "@commit:") {
+        let trimmed = raw.trim().trim_end_matches([',', '.', ';', ':', ')']);
+        if trimmed.is_empty() || trimmed.starts_with('-') {
+            continue;
+        }
+        let safe = trimmed.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'_' | b'-' | b'.' | b'/' | b'~' | b'^' | b'@' | b'{' | b'}'
+                )
+        });
+        if safe && !out.iter().any(|existing| existing == trimmed) {
+            out.push(trimmed.to_string());
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,9 +424,16 @@ fn parse_symbol_decl(trimmed: &str) -> Option<(&'static str, String)> {
         .into_iter()
         .find_map(|kw| s.strip_prefix(kw).map(|r| ("fn", r)))
         .or_else(|| {
-            ["struct ", "enum ", "trait ", "class ", "interface ", "type "]
-                .into_iter()
-                .find_map(|kw| s.strip_prefix(kw).map(|r| ("type", r)))
+            [
+                "struct ",
+                "enum ",
+                "trait ",
+                "class ",
+                "interface ",
+                "type ",
+            ]
+            .into_iter()
+            .find_map(|kw| s.strip_prefix(kw).map(|r| ("type", r)))
         })?;
     let name: String = rest
         .trim_start()
@@ -316,13 +448,17 @@ fn parse_symbol_decl(trimmed: &str) -> Option<(&'static str, String)> {
     }
 }
 
+fn is_symbol_source_file(rel_path: &str) -> bool {
+    let Some(ext) = Path::new(rel_path).extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    ["rs", "ts", "tsx", "js", "jsx", "py", "go"]
+        .iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
 fn scan_file_symbols(rel_path: &str, content: &str, out: &mut Vec<WorkspaceSymbol>, limit: usize) {
-    let ext = Path::new(rel_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !matches!(ext.as_str(), "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go") {
+    if !is_symbol_source_file(rel_path) {
         return;
     }
     for (idx, line) in content.lines().enumerate() {
@@ -341,25 +477,66 @@ fn scan_file_symbols(rel_path: &str, content: &str, out: &mut Vec<WorkspaceSymbo
     }
 }
 
-pub(crate) fn collect_workspace_symbols(workspace_dir: &Path, max_symbols: usize) -> Vec<WorkspaceSymbol> {
-    let files = collect_workspace_files(workspace_dir, 400);
+pub(crate) fn collect_workspace_symbols_from_files(
+    workspace_dir: &Path,
+    files: &[String],
+    max_symbols: usize,
+) -> Vec<WorkspaceSymbol> {
+    use std::io::Read;
+    const MAX_SYMBOL_FILE_BYTES: u64 = 256 * 1024;
     let mut symbols = Vec::new();
+    let mut read_buf = Vec::with_capacity(64 * 1024);
+    let mut probe = [0u8; 8192];
     for rel in files {
         if symbols.len() >= max_symbols {
             break;
         }
-        let full = workspace_dir.join(&rel);
-        let Ok(meta) = std::fs::metadata(&full) else {
-            continue;
-        };
-        if meta.len() > 256 * 1024 {
+        if !is_symbol_source_file(rel) {
             continue;
         }
-        if let Ok(text) = std::fs::read_to_string(&full) {
-            scan_file_symbols(&rel, &text, &mut symbols, max_symbols);
+        let full = workspace_dir.join(rel);
+        let Ok(mut file) = std::fs::File::open(&full) else {
+            continue;
+        };
+        let Ok(meta) = file.metadata() else {
+            continue;
+        };
+        if meta.len() > MAX_SYMBOL_FILE_BYTES {
+            continue;
+        }
+        let Ok(probe_n) = file.read(&mut probe) else {
+            continue;
+        };
+        if probe[..probe_n].contains(&0) {
+            continue;
+        }
+        read_buf.clear();
+        read_buf.extend_from_slice(&probe[..probe_n]);
+        if probe_n == probe.len() {
+            let remaining = MAX_SYMBOL_FILE_BYTES.saturating_sub(probe_n as u64);
+            if (&mut file)
+                .take(remaining + 1)
+                .read_to_end(&mut read_buf)
+                .is_err()
+                || read_buf.len() as u64 > MAX_SYMBOL_FILE_BYTES
+            {
+                continue;
+            }
+        }
+        if let Ok(text) = std::str::from_utf8(&read_buf) {
+            scan_file_symbols(rel, text, &mut symbols, max_symbols);
         }
     }
     symbols
+}
+
+#[cfg(test)]
+pub(crate) fn collect_workspace_symbols(
+    workspace_dir: &Path,
+    max_symbols: usize,
+) -> Vec<WorkspaceSymbol> {
+    let files = collect_workspace_files(workspace_dir, 400);
+    collect_workspace_symbols_from_files(workspace_dir, &files, max_symbols)
 }
 
 pub(crate) fn merge_lsp_symbols(
@@ -368,8 +545,12 @@ pub(crate) fn merge_lsp_symbols(
     query: &str,
 ) -> Vec<WorkspaceSymbol> {
     let q = query.trim().to_lowercase();
+    let mut seen: std::collections::HashSet<(String, String, usize)> = regex_syms
+        .iter()
+        .map(|r| (r.name.clone(), r.file_path.clone(), r.line))
+        .collect();
     for sym in lsp_syms {
-        if !q.is_empty() && !sym.name.to_lowercase().contains(&q) {
+        if !q.is_empty() && !crate::workbench::contains_ignore_case(&sym.name, &q) {
             continue;
         }
         let kind: &'static str = match sym.kind.as_str() {
@@ -377,15 +558,13 @@ pub(crate) fn merge_lsp_symbols(
             "struct" | "class" | "enum" | "interface" | "type_param" => "type",
             _ => "sym",
         };
-        let exists = regex_syms
-            .iter()
-            .any(|r| r.name == sym.name && r.file_path == sym.file && r.line == sym.line as usize);
-        if !exists {
+        let line = sym.line as usize;
+        if seen.insert((sym.name.clone(), sym.file.clone(), line)) {
             regex_syms.push(WorkspaceSymbol {
                 name: sym.name.clone(),
                 kind,
                 file_path: sym.file.clone(),
-                line: sym.line as usize,
+                line,
             });
         }
     }
@@ -400,7 +579,7 @@ pub(crate) fn filter_workspace_symbols<'a>(
     let mut scored: Vec<(usize, &'a WorkspaceSymbol)> = symbols
         .iter()
         .filter_map(|sym| {
-            let s = score_fuzzy_match(&sym.name, &q)?;
+            let s = score_fuzzy_match_lower(&sym.name, &q)?;
             Some((s, sym))
         })
         .collect();
@@ -413,21 +592,35 @@ pub(crate) fn resolve_symbol_mention_snippet(
     file_path: &str,
     line: usize,
 ) -> Option<String> {
+    use std::io::BufRead;
+    const MAX_SNIPPET_SCAN_BYTES: usize = 2 * 1024 * 1024;
     let rel = crate::review::workspace_relative_path(workspace_dir, file_path)?;
     let full = workspace_dir.join(&rel);
-    let text = std::fs::read_to_string(full).ok()?;
-    let all_lines: Vec<&str> = text.lines().collect();
-    if all_lines.is_empty() {
+    let file = std::fs::File::open(full).ok()?;
+    let mut reader = std::io::BufReader::new(file);
+    let start = line.saturating_sub(2);
+    let stop_after = line.saturating_add(18);
+    let mut snippet_lines: Vec<String> = Vec::new();
+    let mut line_buf = String::new();
+    let mut total_bytes = 0usize;
+    let mut idx = 0usize;
+    while idx < stop_after && total_bytes <= MAX_SNIPPET_SCAN_BYTES {
+        line_buf.clear();
+        let read_n = reader.read_line(&mut line_buf).ok()?;
+        if read_n == 0 {
+            break;
+        }
+        total_bytes = total_bytes.saturating_add(read_n);
+        if idx >= start {
+            let trimmed = line_buf.trim_end_matches('\n').trim_end_matches('\r');
+            snippet_lines.push(format!("{:>4} | {trimmed}", idx + 1));
+        }
+        idx += 1;
+    }
+    if snippet_lines.is_empty() {
         return None;
     }
-    let start = line.saturating_sub(2);
-    let end = (line + 18).min(all_lines.len());
-    let snippet = all_lines[start..end]
-        .iter()
-        .enumerate()
-        .map(|(offset, l)| format!("{:>4} | {l}", start + offset + 1))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let snippet = snippet_lines.join("\n");
     Some(format!("[Symbol context {rel}:L{line}]\n{snippet}"))
 }
 
@@ -440,8 +633,8 @@ pub(crate) fn filter_workspace_files<'a>(files: &'a [String], query: &str) -> Ve
         .iter()
         .filter_map(|path| {
             let basename = path.rsplit('/').next().unwrap_or(path.as_str());
-            let base_score = score_fuzzy_match(basename, &normalized);
-            let path_score = score_fuzzy_match(path, &normalized).map(|s| s + 50);
+            let base_score = score_fuzzy_match_lower(basename, &normalized);
+            let path_score = score_fuzzy_match_lower(path, &normalized).map(|s| s + 50);
             let best = match (base_score, path_score) {
                 (Some(a), Some(b)) => a.min(b),
                 (Some(a), None) => a,
@@ -550,13 +743,25 @@ mod tests {
 
     #[test]
     fn filters_and_extracts_virtual_context_mentions() {
-        assert_eq!(filter_virtual_mentions("").len(), 6);
+        assert!(VIRTUAL_MENTIONS.len() >= 13);
+        assert_eq!(filter_virtual_mentions("").len(), VIRTUAL_MENTIONS.len());
         let hits = filter_virtual_mentions("term");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].token, "@terminal");
-        let extracted =
-            extract_virtual_mentions_from_prompt("Look at @diff, @terminal and @docs please");
-        assert_eq!(extracted, vec!["@diff", "@terminal", "@docs"]);
+        let extracted = extract_virtual_mentions_from_prompt(
+            "Look at @diff, @staged, @branch, @clipboard, @terminal and @docs please",
+        );
+        assert_eq!(
+            extracted,
+            vec![
+                "@diff",
+                "@staged",
+                "@branch",
+                "@clipboard",
+                "@terminal",
+                "@docs"
+            ]
+        );
     }
 
     #[test]
@@ -570,8 +775,86 @@ mod tests {
         .unwrap();
         let syms = collect_workspace_symbols(dir.path(), 50);
         assert!(syms.iter().any(|s| s.name == "Runner" && s.kind == "type"));
-        assert!(syms.iter().any(|s| s.name == "dispatch_task" && s.kind == "fn"));
+        assert!(syms
+            .iter()
+            .any(|s| s.name == "dispatch_task" && s.kind == "fn"));
         let filtered = filter_workspace_symbols(&syms, "dispatch");
         assert_eq!(filtered[0].name, "dispatch_task");
+    }
+
+    #[test]
+    fn fuzzy_match_handles_ascii_and_unicode_and_merge_lsp_dedups() {
+        assert_eq!(score_fuzzy_match_lower("MainView.rs", "main"), Some(7));
+        assert_eq!(score_fuzzy_match_lower("中文组件", "组件"), Some(106));
+        assert_eq!(score_fuzzy_match_lower("alpha_beta", "zz"), None);
+
+        let existing = vec![WorkspaceSymbol {
+            name: "Runner".into(),
+            kind: "type",
+            file_path: "src/app.rs".into(),
+            line: 1,
+        }];
+        let lsp = vec![
+            pi_agent_core::lsp::LspSymbol {
+                name: "Runner".into(),
+                kind: "struct".into(),
+                file: "src/app.rs".into(),
+                line: 1,
+                col: 1,
+            },
+            pi_agent_core::lsp::LspSymbol {
+                name: "DispatchTask".into(),
+                kind: "fn".into(),
+                file: "src/app.rs".into(),
+                line: 2,
+                col: 1,
+            },
+        ];
+        let merged = merge_lsp_symbols(existing, &lsp, "");
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[1].name, "DispatchTask");
+    }
+
+    #[test]
+    fn targeted_pr_issue_commit_mentions_validate_and_block_flag_injection() {
+        let prompt = "Check @pr:42 and @pr:#42 and @pr:abc @issue:18 @issue:-1 @issue:0 @commit:HEAD~2 @commit:--exec=evil @commit:main..feat";
+        assert_eq!(extract_targeted_pr_numbers(prompt), vec![42]);
+        assert_eq!(extract_targeted_issue_numbers(prompt), vec![18]);
+        assert_eq!(
+            extract_targeted_commit_refs(prompt),
+            vec!["HEAD~2".to_string(), "main..feat".to_string()]
+        );
+    }
+
+    #[test]
+    fn symbol_collection_skips_non_code_and_snippet_streams_window() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(
+            dir.path().join("README.md"),
+            "pub fn fake_doc_symbol() {}\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("src/bin.rs"), b"pub fn bad()\0 {}\n").unwrap();
+        let mut src = String::from("// line 1\npub fn target_fn() {}\n// line 3\n");
+        for i in 4..=40 {
+            src.push_str(&format!("// line {i}\n"));
+        }
+        std::fs::write(dir.path().join("src/mod.rs"), &src).unwrap();
+
+        let files = vec![
+            "README.md".to_string(),
+            "src/bin.rs".to_string(),
+            "src/mod.rs".to_string(),
+        ];
+        let syms = collect_workspace_symbols_from_files(dir.path(), &files, 20);
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0].name, "target_fn");
+        assert_eq!(syms[0].line, 2);
+
+        let snippet = resolve_symbol_mention_snippet(dir.path(), "src/mod.rs", 2).unwrap();
+        assert!(snippet.contains("   1 | // line 1"));
+        assert!(snippet.contains("   2 | pub fn target_fn() {}"));
+        assert!(!snippet.contains("line 30"));
     }
 }

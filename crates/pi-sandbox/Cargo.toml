@@ -1,0 +1,30 @@
+[package]
+name = "pi-sandbox"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "OS sandbox, container/devcontainer runtime, SSH bridge, remote sandbox client, and process manager"
+
+[features]
+default = ["codex-harness", "pi-native"]
+codex-harness = ["pi-protocol/codex-harness", "pi-providers/codex-harness"]
+pi-native = ["pi-protocol/pi-native", "pi-providers/pi-native"]
+
+[dependencies]
+pi-protocol = { path = "../pi-protocol", default-features = false }
+pi-providers = { path = "../pi-providers", default-features = false }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

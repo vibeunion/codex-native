@@ -1,0 +1,428 @@
+use gpui_kit::component::input::InputState;
+use gpui_kit::component::select::SelectState;
+use gpui_kit::gpui::{Entity, FocusHandle, Pixels, Task, WindowHandle};
+use gpui_kit::{gpui, Image, ScrollHandle};
+use pi_app::{desktop_state, file_browser, fts_index, workspace_trust};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use crate::{
+    automation_ui, command_palette, floating_hud, installer, interactions, native_tray,
+    native_webview, panels, projects, settings, sub_views, voice_input, workbench,
+    workflow_timeline, ActivityEvent, MessageFeedback, PastedSnippetChip, PendingMcpElicitation,
+    PendingMcpSampling, PreviewInteractionMode, RightPanelTab, SidebarStatusFilter,
+    ThreadViewFilter,
+};
+
+pub(crate) type UserMsgHeightCache =
+    std::cell::RefCell<HashMap<(String, usize, i32, i32), Option<Pixels>>>;
+pub(crate) type AssistantSegmentCache = std::cell::RefCell<
+    HashMap<
+        String,
+        (
+            usize,
+            u64,
+            std::sync::Arc<workbench::CachedAssistantContent>,
+        ),
+    >,
+>;
+pub(crate) type CrossToolRulesCache =
+    std::cell::RefCell<Option<(PathBuf, std::time::Instant, String)>>;
+pub(crate) type TeamConfigExistsCache =
+    std::cell::RefCell<Option<(PathBuf, std::time::Instant, bool)>>;
+pub(crate) type InstallInfoCache =
+    std::cell::RefCell<Option<(std::time::Instant, Option<PathBuf>)>>;
+pub(crate) type ContextUsageCache = std::cell::RefCell<
+    Option<(
+        String,
+        usize,
+        usize,
+        String,
+        pi_agent_core::compact::ContextUsage,
+    )>,
+>;
+pub(crate) type ThreadFindCache =
+    std::cell::RefCell<Option<(String, String, usize, usize, Arc<Vec<String>>)>>;
+pub(crate) type ReviewSymbolsCache =
+    std::cell::RefCell<Option<(u64, std::sync::Arc<Vec<(String, usize)>>)>>;
+pub(crate) type ReviewSearchHitsCache = std::cell::RefCell<Option<(u64, String, usize)>>;
+pub(crate) type FileOutlineCache = std::cell::RefCell<
+    Option<(
+        String,
+        usize,
+        u64,
+        std::sync::Arc<Vec<file_browser::FileSymbolItem>>,
+    )>,
+>;
+pub(crate) type FileTestsCache = std::cell::RefCell<
+    Option<(
+        PathBuf,
+        String,
+        usize,
+        u64,
+        std::sync::Arc<Vec<file_browser::DetectedFileTest>>,
+    )>,
+>;
+pub(crate) type TabularFilterCache =
+    std::cell::RefCell<Option<(usize, usize, String, usize, std::sync::Arc<Vec<usize>>)>>;
+pub(crate) type ContextInstructionsCache = std::cell::RefCell<
+    Option<(
+        PathBuf,
+        u64,
+        std::time::Instant,
+        Vec<pi_agent_core::workspace_context::WorkspaceInstruction>,
+    )>,
+>;
+pub(crate) type ContextXrayCache =
+    std::cell::RefCell<Option<(u64, pi_agent_core::PromptContextBreakdown)>>;
+pub(crate) type ActivityUsageCache = std::cell::RefCell<
+    Option<(
+        u64,
+        settings::LocalUsage,
+        f64,
+        Vec<desktop_state::UsageBucketSummary>,
+        Vec<desktop_state::UsageBucketSummary>,
+        Vec<desktop_state::UsageBucketSummary>,
+    )>,
+>;
+pub(crate) type SidebarListCache = std::cell::RefCell<Option<(u64, usize, Arc<Vec<usize>>)>>;
+pub(crate) type UsageAnalyticsSummaryCache = std::cell::RefCell<
+    Option<(
+        usize,
+        u64,
+        Option<u64>,
+        u64,
+        Arc<pi_agent_core::usage_analytics::UsageAnalyticsSummary>,
+    )>,
+>;
+
+pub(crate) type TranscriptHitCache =
+    std::cell::RefCell<Option<(String, Vec<pi_agent_core::TranscriptSearchHit>)>>;
+pub(crate) type SearchMemoryCache =
+    std::cell::RefCell<Option<(String, u64, Vec<pi_agent_core::TranscriptSearchHit>)>>;
+pub(crate) type SearchMergedCache = std::cell::RefCell<
+    Option<(
+        String,
+        u64,
+        u64,
+        Arc<Vec<pi_agent_core::TranscriptSearchHit>>,
+    )>,
+>;
+pub(crate) type ThreadOutlineCache = std::cell::RefCell<
+    Option<(
+        String,
+        usize,
+        u64,
+        usize,
+        Arc<Vec<workbench::ThreadOutlineItem>>,
+    )>,
+>;
+pub(crate) type PtyFileRefsCache =
+    std::cell::RefCell<Option<(u64, u64, PathBuf, Arc<Vec<file_browser::ExtractedFileRef>>)>>;
+pub(crate) type TerminalSearchCache =
+    std::cell::RefCell<Option<(u64, u64, String, Arc<Vec<usize>>)>>;
+pub(crate) type MarketplaceViewCache = std::cell::RefCell<
+    Option<(
+        u64,
+        Arc<Vec<usize>>,
+        Arc<HashSet<String>>,
+        Arc<HashSet<String>>,
+        Arc<HashSet<String>>,
+    )>,
+>;
+pub(crate) type SubagentProfilesData = Arc<(
+    Vec<pi_agent_core::workspace_context::SubagentProfile>,
+    Vec<pi_agent_core::workspace_context::ProfileDiagnostic>,
+)>;
+
+pub(crate) struct CachedSubagentProfiles {
+    pub(crate) workspace: PathBuf,
+    pub(crate) dirs_sig: u64,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) version: u64,
+    pub(crate) data: Arc<(
+        Vec<pi_agent_core::workspace_context::SubagentProfile>,
+        Vec<pi_agent_core::workspace_context::ProfileDiagnostic>,
+    )>,
+}
+
+pub(crate) struct CachedGeneralContext {
+    pub(crate) workspace: PathBuf,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) labels: Vec<String>,
+    pub(crate) has_ignore: bool,
+}
+
+pub(crate) struct CachedWorkspaceTrust {
+    pub(crate) workspace: PathBuf,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) report: Arc<workspace_trust::WorkspaceTrustReport>,
+}
+
+pub(crate) struct CachedDiskSkills {
+    pub(crate) workspace: PathBuf,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) entries: Arc<Vec<pi_agent_core::skills::DiskSkillEntry>>,
+}
+
+pub(crate) struct CachedWorkspaceHooks {
+    pub(crate) workspace: PathBuf,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) hooks: Arc<Vec<pi_agent_core::HookConfig>>,
+}
+
+#[derive(Default)]
+pub(crate) struct RenderCaches {
+    pub(crate) tool_image_cache: std::cell::RefCell<HashMap<String, Arc<Image>>>,
+    pub(crate) search_fts_cache: TranscriptHitCache,
+    pub(crate) search_fts_ver: std::cell::Cell<u64>,
+    pub(crate) search_memory_cache: SearchMemoryCache,
+    pub(crate) search_merged_cache: SearchMergedCache,
+    pub(crate) user_msg_height_cache: UserMsgHeightCache,
+    pub(crate) assistant_segment_cache: AssistantSegmentCache,
+    pub(crate) review_symbols_cache: ReviewSymbolsCache,
+    pub(crate) review_search_hits_cache: ReviewSearchHitsCache,
+    pub(crate) file_outline_cache: FileOutlineCache,
+    pub(crate) file_tests_cache: FileTestsCache,
+    pub(crate) tabular_filter_cache: TabularFilterCache,
+    pub(crate) last_synced_theme: std::cell::Cell<Option<(bool, i32)>>,
+    pub(crate) context_usage_cache: ContextUsageCache,
+    pub(crate) thread_find_cache: ThreadFindCache,
+    pub(crate) thread_outline_cache: ThreadOutlineCache,
+    pub(crate) context_instructions_cache: ContextInstructionsCache,
+    pub(crate) context_xray_cache: ContextXrayCache,
+    pub(crate) activity_usage_cache: ActivityUsageCache,
+    pub(crate) transcript_window_cache:
+        std::cell::RefCell<Option<Arc<workbench::CachedTranscriptWindow>>>,
+    pub(crate) team_config_exists_cache: TeamConfigExistsCache,
+    pub(crate) install_info_cache: InstallInfoCache,
+    pub(crate) review_diff_cache: std::cell::RefCell<Option<panels::CachedReviewDiff>>,
+    pub(crate) review_flat_rows_cache: std::cell::RefCell<Option<panels::CachedFlatReviewRows>>,
+    pub(crate) review_all_files_cache:
+        std::cell::RefCell<Option<(u64, std::sync::Arc<Vec<panels::AllFilesDiffRow>>)>>,
+    pub(crate) sidebar_list_cache: SidebarListCache,
+    pub(crate) subagent_profiles_cache: std::cell::RefCell<Option<CachedSubagentProfiles>>,
+    pub(crate) general_context_cache: std::cell::RefCell<Option<CachedGeneralContext>>,
+    pub(crate) workspace_trust_cache: std::cell::RefCell<Option<CachedWorkspaceTrust>>,
+    pub(crate) disk_skills_cache: std::cell::RefCell<Option<CachedDiskSkills>>,
+    pub(crate) workspace_hooks_cache: std::cell::RefCell<Option<CachedWorkspaceHooks>>,
+    pub(crate) usage_analytics_summary_cache: UsageAnalyticsSummaryCache,
+    pub(crate) composer_popup_cache: std::cell::RefCell<Option<workbench::CachedComposerPopup>>,
+    pub(crate) approval_preview_cache: std::cell::RefCell<Option<workbench::CachedApprovalPreview>>,
+    pub(crate) palette_items_cache:
+        std::cell::RefCell<Option<(u64, Arc<Vec<command_palette::PaletteItem>>)>>,
+    pub(crate) terminal_search_cache: TerminalSearchCache,
+    pub(crate) pty_file_refs_cache: PtyFileRefsCache,
+    pub(crate) pty_file_refs_inflight: std::cell::Cell<Option<(u64, u64)>>,
+    pub(crate) file_preview_cache: std::cell::RefCell<Option<panels::CachedFilePreview>>,
+    pub(crate) file_tree_cache: std::cell::RefCell<Option<panels::CachedFileTree>>,
+    pub(crate) skills_untranslated_cache: std::cell::RefCell<Option<(u64, usize)>>,
+    pub(crate) marketplace_view_cache: MarketplaceViewCache,
+    pub(crate) cross_tool_rules_cache: CrossToolRulesCache,
+}
+
+pub(crate) struct SettingsUiState {
+    pub(crate) settings_general_language: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) settings_engine: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) settings_auth_provider: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) settings_appearance_theme: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) settings_footer_language: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) settings_footer_theme: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) settings_base_input: Entity<InputState>,
+    pub(crate) settings_key_input: Entity<InputState>,
+    pub(crate) settings_model_input: Entity<InputState>,
+    pub(crate) settings_font_input: Entity<InputState>,
+    pub(crate) show_settings: bool,
+    pub(crate) settings_section: settings::Section,
+    pub(crate) settings_expanded_cards: HashSet<&'static str>,
+    pub(crate) settings_saved: bool,
+    pub(crate) settings_error: String,
+    pub(crate) extensions_tab: usize,
+    pub(crate) usage_tab: usize,
+    pub(crate) channel_advanced_open: bool,
+    pub(crate) oauth_panel_open: bool,
+    pub(crate) codex_sync_drawer_open: bool,
+    pub(crate) subagent_form_open: bool,
+    pub(crate) custom_prompt_form_open: bool,
+    pub(crate) rule_form_open: bool,
+    pub(crate) hook_form_open: bool,
+    pub(crate) shortcut_editor_open: bool,
+    pub(crate) update_repo_editor_open: bool,
+}
+
+pub(crate) struct ProviderUiState {
+    pub(crate) provider_registry_store: pi_agent_core::provider_registry::ProviderRegistryStore,
+    pub(crate) provider_registry: pi_agent_core::provider_registry::ProviderRegistry,
+    pub(crate) provider_tab: settings::ProviderTab,
+    pub(crate) account_label_input: Entity<InputState>,
+    pub(crate) account_oauth_provider: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) channel_form_open: bool,
+    pub(crate) channel_editing_id: Option<String>,
+    pub(crate) channel_name_input: Entity<InputState>,
+    pub(crate) channel_base_input: Entity<InputState>,
+    pub(crate) channel_key_input: Entity<InputState>,
+    pub(crate) channel_models_input: Entity<InputState>,
+    pub(crate) channel_wire_api: pi_agent_core::provider_registry::WireApi,
+    pub(crate) channel_fetching_id: Option<String>,
+    pub(crate) model_search_input: Entity<InputState>,
+    pub(crate) model_filter_source: settings::ModelFilter,
+    pub(crate) custom_model_input: Entity<InputState>,
+    pub(crate) custom_model_target: Option<pi_agent_core::provider_registry::ModelSource>,
+}
+
+pub(crate) struct SidebarState {
+    pub(crate) sidebar_visible: bool,
+    pub(crate) search_open: bool,
+    pub(crate) search_input: Entity<InputState>,
+    pub(crate) task_filter: workbench::TaskFilter,
+    pub(crate) sidebar_status_filter: SidebarStatusFilter,
+    pub(crate) sidebar_tag_filter: Option<String>,
+    pub(crate) tag_editor_session_id: Option<String>,
+    pub(crate) tag_input: Entity<InputState>,
+    pub(crate) sidebar_batch_mode: bool,
+    pub(crate) sidebar_selected_ids: HashSet<String>,
+    pub(crate) show_archived_sessions: bool,
+    pub(crate) renaming_session_id: Option<String>,
+    pub(crate) rename_session_input: Entity<InputState>,
+    pub(crate) selected_nav: &'static str,
+}
+
+pub(crate) struct ProjectNavState {
+    pub(crate) project_menu: Entity<gpui_kit::component::list::ListState<projects::ProjectList>>,
+    pub(crate) project_menu_open: bool,
+    pub(crate) project_selecting: bool,
+    pub(crate) project_navigation_generation: u64,
+    pub(crate) project_error: String,
+    pub(crate) project_trigger_focus: FocusHandle,
+    pub(crate) project_selection: Option<Task<()>>,
+    pub(crate) project_tree_groups: Vec<projects::ProjectTreeGroup>,
+    pub(crate) collapsed_projects: HashSet<PathBuf>,
+}
+
+pub(crate) struct DraftState {
+    pub(crate) drafts: HashMap<String, String>,
+    pub(crate) draft_skills: HashMap<String, Vec<String>>,
+    pub(crate) draft_files: HashMap<String, Vec<String>>,
+    pub(crate) draft_images: HashMap<String, Vec<pi_agent_core::ImageAttachment>>,
+    pub(crate) draft_pasted_snippets: HashMap<String, Vec<PastedSnippetChip>>,
+    pub(crate) pasted_snippet_seq: u64,
+    pub(crate) expanded_pasted_snippet_id: Option<String>,
+}
+
+pub(crate) struct ActivityState {
+    pub(crate) activity_events: std::collections::VecDeque<ActivityEvent>,
+    pub(crate) activity_next_id: u64,
+    pub(crate) activity_unread: usize,
+    pub(crate) activity_drawer_open: bool,
+    pub(crate) activity_filter: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct SubViews {
+    pub(crate) composer_view: Option<Entity<sub_views::ComposerView>>,
+    pub(crate) terminal_view: Option<Entity<sub_views::TerminalDrawerView>>,
+    pub(crate) review_pane_view: Option<Entity<sub_views::ReviewPaneView>>,
+    pub(crate) sidebar_view: Option<Entity<sub_views::SidebarView>>,
+    pub(crate) transcript_view: Option<Entity<sub_views::TranscriptView>>,
+}
+
+pub(crate) struct ScrollUiState {
+    pub(crate) root_focus: FocusHandle,
+    pub(crate) transcript_focus: FocusHandle,
+    pub(crate) scroll_pinned: bool,
+    pub(crate) scroll_memory: HashMap<String, (gpui::ListState, bool)>,
+    pub(crate) transcript_list: gpui::ListState,
+    pub(crate) transcript_list_sync: std::cell::Cell<(u64, usize, usize, usize)>,
+    pub(crate) file_preview_scroll: gpui::UniformListScrollHandle,
+    pub(crate) review_diff_list: gpui::ListState,
+    pub(crate) review_diff_list_sig: std::cell::Cell<u64>,
+    pub(crate) review_all_files_list: gpui::ListState,
+    pub(crate) review_all_files_sig: std::cell::Cell<u64>,
+    pub(crate) sidebar_sessions_list: gpui::ListState,
+    pub(crate) sidebar_sessions_count: std::cell::Cell<usize>,
+    pub(crate) transcript_visible_limit: usize,
+    pub(crate) transcript_window_anchor: Option<usize>,
+    pub(crate) tool_output_scroll: std::cell::RefCell<HashMap<String, ScrollHandle>>,
+    pub(crate) reasoning_scroll_follow:
+        std::cell::RefCell<HashMap<String, std::rc::Rc<std::cell::Cell<bool>>>>,
+    pub(crate) workflow_scroll: std::cell::RefCell<HashMap<String, workflow_timeline::Viewport>>,
+    pub(crate) workflow_card_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    pub(crate) message_action_focus: std::cell::RefCell<HashMap<String, FocusHandle>>,
+    pub(crate) reasoning_summary_rolls:
+        std::cell::RefCell<HashMap<String, workbench::ReasoningSummaryRoll>>,
+    pub(crate) reasoning_roll_wake: std::cell::RefCell<Option<std::time::Instant>>,
+    pub(crate) greeting_refresh: std::cell::RefCell<Option<Task<()>>>,
+    pub(crate) copy_reset: std::cell::RefCell<Option<Task<()>>>,
+}
+
+pub(crate) struct OverlayUiState {
+    pub(crate) palette_open: bool,
+    pub(crate) palette_query: Entity<InputState>,
+    pub(crate) palette_selected: usize,
+    pub(crate) editing_message_id: Option<String>,
+    pub(crate) user_question_input: Entity<InputState>,
+    pub(crate) pending_mcp_elicitation: Option<PendingMcpElicitation>,
+    pub(crate) pending_mcp_sampling: Option<PendingMcpSampling>,
+    pub(crate) nav_back_stack: Vec<String>,
+    pub(crate) nav_forward_stack: Vec<String>,
+    pub(crate) right_panel_tab: RightPanelTab,
+    pub(crate) preview_mode: PreviewInteractionMode,
+}
+
+pub(crate) struct TranscriptUiState {
+    pub(crate) expanded_tools: HashSet<String>,
+    pub(crate) expanded_compaction_ids: HashSet<String>,
+    pub(crate) thread_view_filter: ThreadViewFilter,
+    pub(crate) copied_message: Option<String>,
+    pub(crate) message_feedback: HashMap<String, MessageFeedback>,
+}
+
+pub(crate) struct NativePlatformState {
+    pub(crate) voice_input: Arc<voice_input::VoiceInputController>,
+    pub(crate) voice_status: voice_input::VoiceStatus,
+    pub(crate) whisper_status: voice_input::WhisperBinaryStatus,
+    pub(crate) native_webview: Arc<native_webview::NativeWebViewController>,
+    pub(crate) native_tray: Arc<native_tray::NativeTrayController>,
+    pub(crate) native_helper_poller: Option<Task<()>>,
+    pub(crate) show_onboard_banner: bool,
+    pub(crate) show_powershell_upgrade_banner: bool,
+    pub(crate) show_quick_actions: bool,
+    pub(crate) powershell_info: installer::windows_tools::PowerShellInfo,
+    pub(crate) coreutils_status: installer::windows_tools::CoreutilsStatus,
+    pub(crate) floating_hud_window: Option<WindowHandle<floating_hud::FloatingHudView>>,
+    pub(crate) floating_hud_opening: bool,
+    pub(crate) floating_hud_state: Option<Arc<std::sync::Mutex<floating_hud::HudSnapshot>>>,
+    pub(crate) floating_hud_stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
+    pub(crate) _global_abort_hotkey: automation_ui::GlobalAbortHotkey,
+    pub(crate) active_automation_tool: Option<automation_ui::ActiveAutomationTool>,
+}
+
+pub(crate) struct WorkspaceIndexState {
+    pub(crate) workspace_files: Vec<String>,
+    pub(crate) workspace_files_loaded: bool,
+    pub(crate) workspace_files_loading: bool,
+    pub(crate) workspace_symbols: Vec<workbench::mentions::WorkspaceSymbol>,
+    pub(crate) last_workspace_fingerprint: u64,
+    pub(crate) dismissed_trust_workspaces: HashSet<String>,
+}
+
+pub(crate) struct PersistenceState {
+    pub(crate) _store: Arc<std::sync::Mutex<desktop_state::Store>>,
+    pub(crate) store_sessions_dir: PathBuf,
+    pub(crate) session_switch_generation: u64,
+    pub(crate) save_worker: desktop_state::SaveWorker,
+    pub(crate) fts_index: Option<Arc<fts_index::FtsIndex>>,
+    pub(crate) externalized_session_ids: HashSet<String>,
+    pub(crate) last_saved_session_sigs: HashMap<String, u64>,
+    pub(crate) last_saved_watermarks: HashMap<String, interactions::SavedSessionWatermark>,
+    pub(crate) removed_session_ids: HashSet<String>,
+    pub(crate) storage_error: String,
+    pub(crate) storage_read_failed: bool,
+    pub(crate) save_task: Option<Task<()>>,
+}

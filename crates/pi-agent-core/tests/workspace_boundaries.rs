@@ -1,4 +1,4 @@
-use pi_agent_core::tools::ToolRegistry;
+use pi_agent_core::tools::standard_tools;
 use serde_json::{json, Value};
 use tempfile::tempdir;
 
@@ -9,7 +9,7 @@ async fn file_tools_reject_absolute_and_relative_paths_outside_the_workspace() {
     std::fs::create_dir(&workspace).unwrap();
     let outside = parent.path().join("outside.csv");
     std::fs::write(&outside, "name,value\noriginal,1\n").unwrap();
-    let registry = ToolRegistry::with_standard_tools(&workspace);
+    let registry = standard_tools(&workspace);
 
     for path in [outside.to_str().unwrap(), "../outside.csv"] {
         for (tool, request) in [
@@ -54,7 +54,7 @@ async fn unavailable_workspaces_return_tool_errors_instead_of_panicking() {
     std::fs::write(&file_root, "not a directory").unwrap();
 
     for root in [parent.path().join("missing"), file_root] {
-        let registry = ToolRegistry::with_standard_tools(root);
+        let registry = standard_tools(root);
         for (tool, request) in [
             ("read_file", json!({"path": "sample.txt"})),
             (
@@ -85,9 +85,7 @@ async fn read_line_ranges_validate_types_and_preserve_valid_bounds() {
     let workspace = tempdir().unwrap();
     std::fs::write(workspace.path().join("sample.txt"), "one\ntwo\nthree\n").unwrap();
     std::fs::write(workspace.path().join("empty.txt"), "").unwrap();
-    let tool = ToolRegistry::with_standard_tools(workspace.path())
-        .get("read_file")
-        .unwrap();
+    let tool = standard_tools(workspace.path()).get("read_file").unwrap();
     for field in ["start_line", "end_line"] {
         for invalid in [json!(0), json!(-1), json!(1.5), json!("2"), Value::Null] {
             let mut request = json!({"path": "sample.txt"});
@@ -116,7 +114,7 @@ async fn read_line_ranges_validate_types_and_preserve_valid_bounds() {
 async fn search_limits_reject_invalid_input_instead_of_defaulting() {
     let workspace = tempdir().unwrap();
     std::fs::write(workspace.path().join("sample.txt"), "sample\nsample\n").unwrap();
-    let registry = ToolRegistry::with_standard_tools(workspace.path());
+    let registry = standard_tools(workspace.path());
     for name in ["grep", "find"] {
         let tool = registry.get(name).unwrap();
         for invalid in [
@@ -151,7 +149,7 @@ async fn symlinks_cannot_expose_files_outside_the_workspace() {
     let target = outside.path().join("outside.csv");
     std::fs::write(&target, "name,value\nsecret,1\n").unwrap();
     std::os::unix::fs::symlink(&target, workspace.path().join("linked.csv")).unwrap();
-    let registry = ToolRegistry::with_standard_tools(workspace.path());
+    let registry = standard_tools(workspace.path());
     for (tool, request) in [
         ("read_file", json!({"path": "linked.csv"})),
         (

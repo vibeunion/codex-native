@@ -1,0 +1,271 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, oneshot};
+
+use crate::agent::ToolApprovalRequest;
+use crate::mcp::{McpManager, McpToolApprovalMode};
+use crate::runtime::{
+    evaluate_tool_policy_with_rules, ApprovalRule, ApprovalRuleAction, ApprovalRuleSource,
+    PolicyProfile, ToolApprovalDecision, ToolPolicyVerdict,
+};
+use crate::sandbox::SandboxMode;
+use crate::types::ToolCall;
+
+use super::{ToolGateVerdict, TurnContext, TurnMiddleware};
+
+pub struct PolicyApprovalMiddleware;
+
+pub fn is_plan_mode_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file"
+            | "read_skill"
+            | "mcp_read_resource"
+            | "mcp_get_prompt"
+            | "search_codex_memory"
+            | "grep"
+            | "find"
+            | "find_files"
+            | "semantic_search"
+            | "lsp_definition"
+            | "lsp_references"
+            | "lsp_hover"
+            | "lsp_diagnostics"
+            | "calc"
+            | "todo"
+            | "web_search"
+            | "fetch_url"
+            | "ask_user_question"
+            | "mcp_search_tools"
+            | "render_nsh_ui"
+            | "delegate"
+            | "delegate_subagent"
+            | "delegate_agents"
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn authorize_tool_call_with(
+    tc: &ToolCall,
+    session_approved_keys: &mut HashSet<String>,
+    plan_mode: bool,
+    sandbox_mode: SandboxMode,
+    policy_profile: PolicyProfile,
+    desktop_control_enabled: bool,
+    enforce_dangerous_command_guard: bool,
+    approval_rules: &Arc<Mutex<Vec<ApprovalRule>>>,
+    mcp_manager: Option<&Arc<McpManager>>,
+    tool_approvals: Option<&mpsc::Sender<ToolApprovalRequest>>,
+) -> Result<()> {
+    if plan_mode && !is_plan_mode_readonly_tool(&tc.name) {
+        return Err(anyhow::anyhow!(
+            "Plan Mode 仅允许只读分析工具，已阻止 '{}'。 / Plan Mode (read-only) blocked mutating tool '{}'.",
+            tc.name,
+            tc.name
+        ));
+    }
+
+    if sandbox_mode == SandboxMode::ReadOnly {
+        let blocked_mutating = matches!(
+            tc.name.as_str(),
+            "write_file" | "edit_file" | "apply_patch" | "lsp_rename" | "generate_image"
+        ) || (tc.name == "desktop"
+            && crate::runtime::is_desktop_write_action(&tc.arguments))
+            || (tc.name == "browser"
+                && !matches!(
+                    tc.arguments.get("action").and_then(|v| v.as_str()),
+                    Some("snapshot" | "screenshot")
+                ));
+        if blocked_mutating {
+            return Err(anyhow::anyhow!(
+                "只读沙箱模式禁止 '{}'。 / Read-only sandbox forbids mutating tool '{}'.",
+                tc.name,
+                tc.name
+            ));
+        }
+    }
+
+    let rules_snapshot = approval_rules.lock().map(|g| g.clone()).unwrap_or_default();
+
+    let mut verdict = evaluate_tool_policy_with_rules(
+        policy_profile,
+        &tc.name,
+        &tc.arguments,
+        desktop_control_enabled,
+        sandbox_mode,
+        &rules_snapshot,
+    );
+
+    if tc.name.starts_with("mcp__") && !matches!(verdict, ToolPolicyVerdict::Deny { .. }) {
+        if let Some(mcp_mode) = mcp_manager.and_then(|mgr| mgr.tool_approval_mode(&tc.name)) {
+            let explicit_user_allow =
+                crate::runtime::match_approval_rule(&rules_snapshot, &tc.name, &tc.arguments)
+                    .is_some_and(|r| r.action == ApprovalRuleAction::Allow);
+            match mcp_mode {
+                McpToolApprovalMode::Deny => {
+                    verdict = ToolPolicyVerdict::Deny {
+                        reason: format!(
+                            "MCP tool '{}' blocked by server approval_mode=deny",
+                            tc.name
+                        ),
+                    };
+                }
+                McpToolApprovalMode::Approve
+                    if matches!(verdict, ToolPolicyVerdict::RequireApproval { .. }) =>
+                {
+                    verdict = ToolPolicyVerdict::Allow;
+                }
+                McpToolApprovalMode::Prompt
+                    if !explicit_user_allow
+                        && policy_profile != PolicyProfile::PiUnrestricted
+                        && matches!(verdict, ToolPolicyVerdict::Allow) =>
+                {
+                    verdict = ToolPolicyVerdict::RequireApproval {
+                        reason: format!(
+                            "执行需要审批的 MCP 工具 `{}` / Execute approval-gated MCP tool `{}`",
+                            tc.name, tc.name
+                        ),
+                        approval_key: format!("tool:{}", tc.name),
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut dangerous_finding = false;
+    if matches!(
+        tc.name.as_str(),
+        "bash" | "exec_command" | "execute" | "shell"
+    ) && enforce_dangerous_command_guard
+        && !matches!(verdict, ToolPolicyVerdict::Deny { .. })
+    {
+        if let Some(cmd) = tc.arguments.get("command").and_then(|v| v.as_str()) {
+            if let Some(finding) = crate::command_guard::analyze_command_safety(cmd) {
+                if matches!(
+                    finding.level,
+                    crate::command_guard::CommandRiskLevel::High
+                        | crate::command_guard::CommandRiskLevel::Critical
+                ) {
+                    dangerous_finding = true;
+                    verdict = ToolPolicyVerdict::RequireApproval {
+                        reason: format!(
+                            "[{} 安全拦截 / Guardrail] {} (`{}`)",
+                            finding.level.label(),
+                            finding.reason,
+                            finding.rule_id
+                        ),
+                        approval_key: format!("danger:{}:{}", finding.rule_id, tc.id),
+                    };
+                }
+            }
+        }
+    }
+
+    let Some(approvals_tx) = tool_approvals else {
+        if let ToolPolicyVerdict::Deny { reason } = verdict {
+            return Err(anyhow::anyhow!(reason));
+        }
+        if dangerous_finding {
+            if let ToolPolicyVerdict::RequireApproval { reason, .. } = verdict {
+                return Err(anyhow::anyhow!(reason));
+            }
+        }
+        return crate::runtime::check_tool_policy(policy_profile, &tc.name, &tc.arguments)
+            .map_err(|policy_error| anyhow::anyhow!(policy_error));
+    };
+
+    match verdict {
+        ToolPolicyVerdict::Allow => Ok(()),
+        ToolPolicyVerdict::Deny { reason } => Err(anyhow::anyhow!(reason)),
+        ToolPolicyVerdict::RequireApproval {
+            reason,
+            approval_key,
+        } => {
+            if session_approved_keys.contains(&approval_key) {
+                return Ok(());
+            }
+            let (decision_tx, decision_rx) = oneshot::channel();
+            approvals_tx
+                .send(ToolApprovalRequest {
+                    call: tc.clone(),
+                    reason,
+                    approval_key: approval_key.clone(),
+                    decision: decision_tx,
+                })
+                .await
+                .map_err(|_| anyhow::anyhow!("Tool approval channel closed"))?;
+            match decision_rx.await {
+                Ok(ToolApprovalDecision::AllowOnce) => Ok(()),
+                Ok(ToolApprovalDecision::AllowForSession) => {
+                    session_approved_keys.insert(approval_key);
+                    Ok(())
+                }
+                Ok(ToolApprovalDecision::AllowWithRule { pattern, scope }) => {
+                    let new_rule = ApprovalRule {
+                        id: format!(
+                            "rule-{:x}",
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos()
+                        ),
+                        tool: tc.name.clone(),
+                        pattern,
+                        action: ApprovalRuleAction::Allow,
+                        scope,
+                        enabled: true,
+                        source: ApprovalRuleSource::Local,
+                    };
+                    if let Ok(mut guard) = approval_rules.lock() {
+                        guard.push(new_rule);
+                    }
+                    Ok(())
+                }
+                Ok(ToolApprovalDecision::Deny { reason }) => {
+                    let suffix = reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|r| format!(": {r}"))
+                        .unwrap_or_default();
+                    Err(anyhow::anyhow!("Tool execution denied by user{suffix}"))
+                }
+                Err(_) => Err(anyhow::anyhow!("Tool approval cancelled")),
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl TurnMiddleware for PolicyApprovalMiddleware {
+    fn name(&self) -> &'static str {
+        "policy_approval"
+    }
+
+    async fn before_tool(
+        &self,
+        ctx: &mut TurnContext<'_>,
+        tc: &ToolCall,
+    ) -> Result<ToolGateVerdict> {
+        match authorize_tool_call_with(
+            tc,
+            &mut ctx.state.session_approved_keys,
+            ctx.config.plan_mode,
+            ctx.config.sandbox_config.mode,
+            ctx.config.policy_profile,
+            ctx.config.desktop_control_enabled,
+            ctx.config.enforce_dangerous_command_guard,
+            ctx.config.approval_rules,
+            ctx.config.mcp_manager,
+            ctx.config.tool_approvals,
+        )
+        .await
+        {
+            Ok(()) => Ok(ToolGateVerdict::Proceed),
+            Err(err) => Ok(ToolGateVerdict::Block(err)),
+        }
+    }
+}

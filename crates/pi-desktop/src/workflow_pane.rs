@@ -4,8 +4,8 @@ use crate::workflow_view::{
     chevron::{ChevronKind, WorkflowChevron},
     digest_focus_ring,
     entrance::{roll_delay, WorkflowEntrance},
-    role_badge, stage_marker, stage_roster, status_label, workflow_status_label, NodeSurface,
-    WorkflowScope,
+    role_badge, stage_marker, stage_roster, status_color, status_label, tally_item,
+    workflow_status_label, NodeSurface, WorkflowScope,
 };
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::prelude::FluentBuilder;
@@ -171,15 +171,6 @@ fn groups(stage: &Stage, indexes: &[usize]) -> Vec<(Status, Vec<usize>)> {
         .collect()
 }
 
-fn status_color(status: Status, c: &ThemeColors) -> Rgba {
-    match status {
-        Status::Completed => rgb(c.accent_green),
-        Status::Running => rgb(c.workflow_active),
-        Status::Failed => rgb(c.workflow_error),
-        Status::Waiting | Status::Interrupted => rgba(c.foreground_subtlest),
-    }
-}
-
 fn roll_frame() -> Div {
     div()
         .w_full()
@@ -201,69 +192,10 @@ fn roll_heading_frame(first: bool) -> Div {
         .pl(px(4.))
 }
 
-fn tally_item(status: Status, count: usize, c: &ThemeColors, language: Language) -> AnyElement {
-    let label = format!(
-        "{} {}",
-        count,
-        status_label(status, language == Language::Chinese)
-    );
-    div()
-        .id(format!("tally-{status:?}"))
-        .h_flex()
-        .items_center()
-        .flex_shrink_0()
-        .gap(px(3.))
-        .text_size(px(10.))
-        .text_color(status_color(status, c))
-        .tooltip(move |window, cx| tooltip::Tooltip::new(label.clone()).build(window, cx))
-        .child(
-            Icon::new(match status {
-                Status::Completed => Glyph::CircleCheck,
-                Status::Running => Glyph::LoaderCircle,
-                Status::Failed => Glyph::CircleX,
-                Status::Waiting => Glyph::Circle,
-                Status::Interrupted => Glyph::Square,
-            })
-            .size(px(10.)),
-        )
-        .child(div().font_medium().child(count.to_string()))
-        .into_any_element()
-}
-
-pub(super) fn roster_tally(
-    stage: &Stage,
-    indexes: &[usize],
-    c: &ThemeColors,
-    language: Language,
-) -> AnyElement {
-    div()
-        .h_flex()
-        .items_center()
-        .gap(px(10.))
-        .children(
-            [
-                Status::Completed,
-                Status::Running,
-                Status::Failed,
-                Status::Waiting,
-                Status::Interrupted,
-            ]
-            .into_iter()
-            .filter_map(|status| {
-                let count = indexes
-                    .iter()
-                    .filter(|&&i| stage.nodes[i].status == status)
-                    .count();
-                (count > 0).then(|| tally_item(status, count, c, language))
-            }),
-        )
-        .into_any_element()
-}
-
 impl PiDesktopApp {
     pub(super) fn workflow_pane_active(&self) -> bool {
-        !self.show_settings
-            && self.selected_nav == "chat"
+        !self.settings_ui.show_settings
+            && self.sidebar.selected_nav == "chat"
             && self
                 .workflow_pane
                 .as_ref()
@@ -331,16 +263,16 @@ impl PiDesktopApp {
             pane.landing.borrow_mut().request(id);
         }
         pane.focus.focus(window, cx);
-        self.review_visible = false;
-        self.selected_nav = "chat";
-        self.show_settings = false;
+        self.review_ui.review_visible = false;
+        self.sidebar.selected_nav = "chat";
+        self.settings_ui.show_settings = false;
         cx.notify();
     }
 
     pub(super) fn close_workflow_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pane) = self.workflow_pane.take() {
             pane.return_focus
-                .unwrap_or_else(|| self.root_focus.clone())
+                .unwrap_or_else(|| self.scroll_ui.root_focus.clone())
                 .focus(window, cx);
         }
         cx.notify();
@@ -1101,6 +1033,8 @@ mod tests {
                 diff_stat: None,
                 patch_preview: None,
                 test_summary: None,
+                model_id: None,
+                worker_id: None,
             });
         }
         let roster = stage_roster(&stage.nodes).unwrap();
@@ -1147,6 +1081,8 @@ mod tests {
                 diff_stat: None,
                 patch_preview: None,
                 test_summary: None,
+                model_id: None,
+                worker_id: None,
             });
         }
         assert_eq!(

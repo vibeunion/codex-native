@@ -20,27 +20,50 @@ pub fn encode_screenshot_bytes(raw: &[u8]) -> Result<ImageAttachment> {
     })
 }
 
+struct SnipDirGuard(std::path::PathBuf);
+
+impl Drop for SnipDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Captures an interactive desktop region screenshot and returns `Ok(None)` if the user cancelled.
 pub fn capture_region_screenshot() -> Result<Option<ImageAttachment>> {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let tmp_path = std::env::temp_dir().join(format!("codex_native_snip_{ts}.png"));
+    const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
+    let snip_dir = crate::desktop_state::state_root()
+        .join("snips")
+        .join(format!("snip-{}", crate::desktop_state::new_id()));
+    std::fs::create_dir_all(&snip_dir).context("Failed to create private screenshot directory")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&snip_dir, std::fs::Permissions::from_mode(0o700))
+            .context("Failed to restrict permissions on screenshot directory")?;
+    }
+    let _cleanup_guard = SnipDirGuard(snip_dir.clone());
+    let tmp_path = snip_dir.join("capture.png");
 
     #[cfg(target_os = "macos")]
     {
-        let status = std::process::Command::new("screencapture")
-            .args(["-i", "-x"])
-            .arg(&tmp_path)
-            .status()
-            .context("Failed to run macOS screencapture")?;
-        if !tmp_path.is_file() {
+        let mut cmd = std::process::Command::new("screencapture");
+        cmd.args(["-i", "-x"]).arg(&tmp_path);
+        let out = crate::file_browser::run_std_command_bounded(
+            &mut cmd,
+            "screencapture",
+            std::time::Duration::from_secs(120),
+            64 * 1024,
+        )
+        .context("Failed to run macOS screencapture")?;
+        if std::fs::symlink_metadata(&tmp_path)
+            .map(|m| m.file_type().is_symlink() || !m.is_file())
+            .unwrap_or(true)
+        {
             return Ok(None);
         }
-        let bytes = std::fs::read(&tmp_path).context("Failed to read captured screenshot")?;
-        let _ = std::fs::remove_file(&tmp_path);
-        if !status.success() || bytes.is_empty() {
+        let bytes = crate::execution::read_file_bytes_bounded(&tmp_path, MAX_SCREENSHOT_BYTES)
+            .context("Failed to read captured screenshot")?;
+        if !out.status.success() || bytes.is_empty() {
             return Ok(None);
         }
         Ok(Some(encode_screenshot_bytes(&bytes)?))
@@ -48,23 +71,35 @@ pub fn capture_region_screenshot() -> Result<Option<ImageAttachment>> {
 
     #[cfg(target_os = "linux")]
     {
-        let status = std::process::Command::new("gnome-screenshot")
-            .arg("-a")
-            .arg("-f")
-            .arg(&tmp_path)
-            .status()
-            .or_else(|_| {
-                std::process::Command::new("import")
-                    .arg(&tmp_path)
-                    .status()
-            })
-            .context("Failed to launch region screenshot utility (gnome-screenshot / import)")?;
-        if !tmp_path.is_file() {
+        let mut cmd = std::process::Command::new("gnome-screenshot");
+        cmd.arg("-a").arg("-f").arg(&tmp_path);
+        let out = match crate::file_browser::run_std_command_bounded(
+            &mut cmd,
+            "gnome-screenshot",
+            std::time::Duration::from_secs(120),
+            64 * 1024,
+        ) {
+            Ok(o) => o,
+            Err(_) => {
+                let mut import_cmd = std::process::Command::new("import");
+                import_cmd.arg(&tmp_path);
+                crate::file_browser::run_std_command_bounded(
+                    &mut import_cmd,
+                    "import",
+                    std::time::Duration::from_secs(120),
+                    64 * 1024,
+                )
+                .context("Failed to launch region screenshot utility (gnome-screenshot / import)")?
+            }
+        };
+        if std::fs::symlink_metadata(&tmp_path)
+            .map(|m| m.file_type().is_symlink() || !m.is_file())
+            .unwrap_or(true)
+        {
             return Ok(None);
         }
-        let bytes = std::fs::read(&tmp_path)?;
-        let _ = std::fs::remove_file(&tmp_path);
-        if !status.success() || bytes.is_empty() {
+        let bytes = crate::execution::read_file_bytes_bounded(&tmp_path, MAX_SCREENSHOT_BYTES)?;
+        if !out.status.success() || bytes.is_empty() {
             return Ok(None);
         }
         Ok(Some(encode_screenshot_bytes(&bytes)?))

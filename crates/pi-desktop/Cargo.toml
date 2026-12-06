@@ -8,8 +8,10 @@ description = "Codex Native configurable AI coding desktop interface"
 
 [features]
 default = ["codex-harness", "pi-native", "nsh-ui"]
-codex-harness = ["pi-agent-core/codex-harness"]
-pi-native = ["pi-agent-core/pi-native"]
+codex-harness = ["pi-app/codex-harness", "pi-agent-core/codex-harness", "pi-protocol/codex-harness"]
+pi-native = ["pi-app/pi-native", "pi-agent-core/pi-native", "pi-protocol/pi-native"]
+codex-only = ["codex-harness", "nsh-ui"]
+pi-only = ["pi-native", "nsh-ui"]
 nsh-ui = ["pi-agent-core/nsh-ui", "dep:nsh-platform-gpui", "dep:nsh-core"]
 
 [[bin]]
@@ -17,13 +19,14 @@ name = "codex-native"
 path = "src/main.rs"
 
 [dependencies]
+pi-app = { path = "../pi-app", default-features = false }
+pi-protocol = { path = "../pi-protocol", default-features = false }
 pi-agent-core = { path = "../pi-agent-core", default-features = false }
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 cpal = "0.18.2"
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-rusqlite = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

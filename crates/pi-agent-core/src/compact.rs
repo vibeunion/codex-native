@@ -92,12 +92,30 @@ pub struct ManualCompactReport {
     pub preserved_pinned: usize,
 }
 
-/// Non-destructively clones `messages` and drops multimodal images from older
-/// tool results beyond the most recent `keep_recent` image-bearing tool messages,
-/// preserving canonical session history for UI replay while bounding LLM vision tokens.
-pub fn prune_historical_tool_images(messages: &[Message], keep_recent: usize) -> Vec<Message> {
-    let mut cloned = messages.to_vec();
-    let image_indices: Vec<usize> = cloned
+/// Zero-allocation predicate checking whether `messages` has more tool image attachments
+/// than `keep_recent`.
+pub fn needs_historical_image_pruning(messages: &[Message], keep_recent: usize) -> bool {
+    let mut count = 0usize;
+    for msg in messages {
+        if msg.role == Role::Tool
+            && msg
+                .tool_result
+                .as_ref()
+                .is_some_and(|r| !r.images.is_empty())
+        {
+            count += 1;
+            if count > keep_recent {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Drops multimodal images from older tool results in `messages` beyond the most recent
+/// `keep_recent` image-bearing tool messages in place, bounding LLM vision tokens.
+pub fn prune_historical_tool_images_in_place(messages: &mut [Message], keep_recent: usize) {
+    let image_indices: Vec<usize> = messages
         .iter()
         .enumerate()
         .filter_map(|(idx, msg)| {
@@ -112,7 +130,7 @@ pub fn prune_historical_tool_images(messages: &[Message], keep_recent: usize) ->
 
     let keep_start = image_indices.len().saturating_sub(keep_recent);
     for &idx in &image_indices[..keep_start] {
-        let msg = &mut cloned[idx];
+        let msg = &mut messages[idx];
         let Some(result) = msg.tool_result.as_mut() else {
             continue;
         };
@@ -132,12 +150,113 @@ pub fn prune_historical_tool_images(messages: &[Message], keep_recent: usize) ->
             msg.content.push_str(&note);
         }
     }
+}
+
+/// Non-destructively clones `messages` and drops multimodal images from older
+/// tool results beyond the most recent `keep_recent` image-bearing tool messages,
+/// preserving canonical session history for UI replay while bounding LLM vision tokens.
+pub fn prune_historical_tool_images(messages: &[Message], keep_recent: usize) -> Vec<Message> {
+    let mut cloned = messages.to_vec();
+    prune_historical_tool_images_in_place(&mut cloned, keep_recent);
     cloned
+}
+
+/// Folds oversized historical tool outputs in place without calling an LLM,
+/// preserving pinned messages and the trailing `keep_recent_messages` turns.
+/// Returns `(pruned_message_count, total_chars_freed)`.
+pub fn prune_large_tool_outputs_in_place(
+    messages: &mut [Message],
+    keep_recent_messages: usize,
+    max_tool_chars: usize,
+) -> (usize, usize) {
+    let min_threshold = max_tool_chars.max(200);
+    let cutoff = messages.len().saturating_sub(keep_recent_messages);
+    let mut pruned = 0usize;
+    let mut chars_freed = 0usize;
+
+    for msg in &mut messages[..cutoff] {
+        if msg.pinned || msg.role != Role::Tool {
+            continue;
+        }
+        let Some(result) = msg.tool_result.as_mut() else {
+            continue;
+        };
+        let char_len = result.output.chars().count();
+        if char_len <= min_threshold {
+            continue;
+        }
+        let head_len = min_threshold / 2;
+        let tail_len = min_threshold / 4;
+        let omitted = char_len.saturating_sub(head_len + tail_len);
+        let head_end = result
+            .output
+            .char_indices()
+            .nth(head_len)
+            .map(|(idx, _)| idx)
+            .unwrap_or(result.output.len());
+        let tail_start = if tail_len == 0 {
+            result.output.len()
+        } else {
+            result
+                .output
+                .char_indices()
+                .rev()
+                .nth(tail_len - 1)
+                .map(|(idx, _)| idx)
+                .unwrap_or(0)
+        };
+        let compacted = format!(
+            "{}\n... [pruned {omitted} chars locally] ...\n{}",
+            &result.output[..head_end],
+            &result.output[tail_start..]
+        );
+        let after_len = compacted.chars().count();
+        chars_freed += char_len.saturating_sub(after_len);
+        result.output = compacted.clone();
+        if msg.content.chars().count() > min_threshold {
+            msg.content = compacted;
+        }
+        pruned += 1;
+    }
+
+    (pruned, chars_freed)
 }
 
 /// Deterministic character-based token estimate across message text, reasoning, and tool payloads.
 pub fn estimate_message_tokens(messages: &[Message]) -> usize {
     messages.iter().map(estimate_single_message_tokens).sum()
+}
+
+fn estimate_json_value_chars(val: &serde_json::Value) -> usize {
+    match val {
+        serde_json::Value::Null => 4,
+        serde_json::Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        serde_json::Value::Number(n) => {
+            if n.is_i64() || n.is_u64() {
+                8
+            } else {
+                12
+            }
+        }
+        serde_json::Value::String(s) => s.chars().count() + 2,
+        serde_json::Value::Array(arr) => {
+            2 + arr.iter().map(estimate_json_value_chars).sum::<usize>()
+                + arr.len().saturating_sub(1)
+        }
+        serde_json::Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.chars().count() + 3 + estimate_json_value_chars(v))
+                .sum::<usize>()
+                + map.len().saturating_sub(1)
+        }
+    }
 }
 
 fn estimate_single_message_tokens(message: &Message) -> usize {
@@ -148,7 +267,7 @@ fn estimate_single_message_tokens(message: &Message) -> usize {
     if let Some(calls) = &message.tool_calls {
         for call in calls {
             chars += call.name.chars().count();
-            chars += call.arguments.to_string().chars().count();
+            chars += estimate_json_value_chars(&call.arguments);
         }
     }
     if let Some(result) = &message.tool_result {
@@ -274,6 +393,22 @@ pub fn estimate_context_usage(messages: &[Message], model_id: &str) -> ContextUs
     }
 }
 
+pub fn should_auto_compact_with_tokens(
+    message_count: usize,
+    estimated_tokens: usize,
+    model_id: &str,
+    threshold_pct: u8,
+) -> bool {
+    if message_count < 4 || threshold_pct == 0 {
+        return false;
+    }
+    let pricing = model_pricing(model_id);
+    let pct = ((estimated_tokens as f64 / pricing.context_window.max(1) as f64) * 100.0)
+        .round()
+        .clamp(0.0, 100.0) as u8;
+    pct >= threshold_pct
+}
+
 pub fn should_auto_compact(messages: &[Message], model_id: &str, threshold_pct: u8) -> bool {
     if messages.len() < 4 || threshold_pct == 0 {
         return false;
@@ -355,7 +490,9 @@ pub fn microcompact_messages(
 
     let clear_end = candidate_indices.len() - keep_count;
     let mut backups = Vec::with_capacity(clear_end);
+    let mut tokens_saved = 0usize;
     for &index in &candidate_indices[..clear_end] {
+        let before_tok = estimate_single_message_tokens(&messages[index]);
         let message = &mut messages[index];
         let old_content =
             std::mem::replace(&mut message.content, CLEARED_TOOL_RESULT_MARKER.into());
@@ -372,11 +509,12 @@ pub fn microcompact_messages(
                 )
             })
             .unwrap_or((None, Vec::new()));
+        let after_tok = estimate_single_message_tokens(message);
+        tokens_saved += before_tok.saturating_sub(after_tok);
         backups.push((index, old_content, old_output, old_images));
     }
 
-    let post_tokens = estimate_message_tokens(messages);
-    let tokens_saved = pre_tokens.saturating_sub(post_tokens);
+    let post_tokens = pre_tokens.saturating_sub(tokens_saved);
     if tokens_saved < config.min_token_savings {
         for (index, old_content, old_output, old_images) in backups {
             let message = &mut messages[index];
@@ -404,6 +542,157 @@ pub fn microcompact_messages(
         cleared_count: clear_end,
         tokens_saved,
     }
+}
+
+fn align_fold_end_for_tool_pairs(
+    messages: &[Message],
+    leading_system: usize,
+    mut fold_end: usize,
+) -> usize {
+    loop {
+        if fold_end <= leading_system || fold_end >= messages.len() {
+            break;
+        }
+        let mut kept_call_ids: HashSet<&str> = HashSet::new();
+        for msg in &messages[fold_end..] {
+            for call in msg.tool_calls.iter().flatten() {
+                kept_call_ids.insert(call.id.as_str());
+            }
+        }
+        let mut orphan_call_id: Option<&str> = None;
+        for msg in &messages[fold_end..] {
+            if msg.role == Role::Tool {
+                if let Some(tr) = msg.tool_result.as_ref() {
+                    if !kept_call_ids.contains(tr.tool_call_id.as_str()) {
+                        orphan_call_id = Some(tr.tool_call_id.as_str());
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(missing_id) = orphan_call_id else {
+            break;
+        };
+        let owner_idx = (leading_system..fold_end).rev().find(|&idx| {
+            messages[idx]
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|c| c.id == missing_id)
+        });
+        match owner_idx {
+            Some(idx) => fold_end = idx,
+            None => break,
+        }
+    }
+    fold_end
+}
+
+fn collect_paired_pinned_messages(folded: &[Message]) -> Vec<Message> {
+    if folded.is_empty() || !folded.iter().any(|m| m.pinned) {
+        return Vec::new();
+    }
+    let mut keep: Vec<bool> = folded.iter().map(|m| m.pinned).collect();
+    let mut assistant_by_call_id: HashMap<&str, usize> = HashMap::new();
+    let mut tools_by_call_id: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, msg) in folded.iter().enumerate() {
+        for call in msg.tool_calls.iter().flatten() {
+            assistant_by_call_id.entry(call.id.as_str()).or_insert(idx);
+        }
+        if msg.role == Role::Tool {
+            if let Some(tr) = msg.tool_result.as_ref() {
+                tools_by_call_id
+                    .entry(tr.tool_call_id.as_str())
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+
+    loop {
+        let mut changed = false;
+        for idx in 0..folded.len() {
+            if !keep[idx] {
+                continue;
+            }
+            for call in folded[idx].tool_calls.iter().flatten() {
+                if let Some(tool_indices) = tools_by_call_id.get(call.id.as_str()) {
+                    for &t_idx in tool_indices {
+                        if !keep[t_idx] {
+                            keep[t_idx] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if folded[idx].role == Role::Tool {
+                if let Some(tr) = folded[idx].tool_result.as_ref() {
+                    if let Some(&asst_idx) = assistant_by_call_id.get(tr.tool_call_id.as_str()) {
+                        if !keep[asst_idx] {
+                            keep[asst_idx] = true;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let kept_asst_ids: HashSet<&str> = folded
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| keep[*i])
+        .flat_map(|(_, m)| m.tool_calls.iter().flatten().map(|c| c.id.as_str()))
+        .collect();
+    let kept_tool_ids: HashSet<&str> = folded
+        .iter()
+        .enumerate()
+        .filter(|(i, m)| keep[*i] && m.role == Role::Tool)
+        .filter_map(|(_, m)| m.tool_result.as_ref().map(|r| r.tool_call_id.as_str()))
+        .collect();
+
+    let mut out = Vec::new();
+    for (idx, msg) in folded.iter().enumerate() {
+        if !keep[idx] {
+            continue;
+        }
+        if msg.role == Role::Tool {
+            let valid = msg
+                .tool_result
+                .as_ref()
+                .is_some_and(|r| kept_asst_ids.contains(r.tool_call_id.as_str()));
+            if valid {
+                out.push(msg.clone());
+            }
+            continue;
+        }
+        if let Some(calls) = msg.tool_calls.as_ref() {
+            let mut cloned = msg.clone();
+            let filtered: Vec<crate::types::ToolCall> = calls
+                .iter()
+                .filter(|c| kept_tool_ids.contains(c.id.as_str()))
+                .cloned()
+                .collect();
+            cloned.tool_calls = (!filtered.is_empty()).then_some(filtered);
+            if cloned.tool_calls.is_none()
+                && !msg.pinned
+                && cloned.content.trim().is_empty()
+                && cloned
+                    .reasoning
+                    .as_deref()
+                    .is_none_or(|r| r.trim().is_empty())
+            {
+                continue;
+            }
+            out.push(cloned);
+            continue;
+        }
+        out.push(msg.clone());
+    }
+    out
 }
 
 /// Group non-system messages into user-initiated turns without splitting tool call/result pairs.
@@ -449,6 +738,7 @@ pub fn compact_conversation(
 
     // First clear verbose tool outputs from turns older than the most recent two turns.
     let mut cleared_tool_results = 0;
+    let mut current_tokens = pre_tokens;
     if turns.len() > 2 {
         let older_end = turns[turns.len() - 2].0;
         let recent_tool_count = messages[older_end..]
@@ -464,6 +754,7 @@ pub fn compact_conversation(
         let report = microcompact_messages(&mut messages[leading_system..], &micro_cfg);
         if report.reason == MicrocompactReason::Applied {
             cleared_tool_results = report.cleared_count;
+            current_tokens = pre_tokens.saturating_sub(report.tokens_saved);
         }
     }
 
@@ -477,6 +768,7 @@ pub fn compact_conversation(
     let mut compacted_turns = 0;
     let mut summary_text = None;
     let mut preserved_pinned = 0;
+    let mut cached_post_tokens = Some(current_tokens);
     if should_fold {
         let keep_turns = if turns.len() > options.keep_recent_turns.max(1) {
             options.keep_recent_turns.max(1)
@@ -485,42 +777,56 @@ pub fn compact_conversation(
         };
         let fold_count = turns.len().saturating_sub(keep_turns);
         if fold_count > 0 {
-            let fold_end = turns[fold_count].0;
-            let pinned_in_folded: Vec<Message> = messages[leading_system..fold_end]
+            let fold_end =
+                align_fold_end_for_tool_pairs(messages, leading_system, turns[fold_count].0);
+            let effective_fold_turns = turns
                 .iter()
-                .filter(|m| m.pinned)
-                .cloned()
-                .collect();
-            let summary = build_compacted_summary(
-                &turns[..fold_count],
-                messages,
-                options.instructions.as_deref(),
-                options.max_summary_chars,
-            );
-            let mut candidate = Vec::with_capacity(
-                leading_system
-                    + 1
-                    + pinned_in_folded.len()
-                    + (messages.len().saturating_sub(fold_end)),
-            );
-            candidate.extend_from_slice(&messages[..leading_system]);
-            candidate.push(Message::assistant(summary.clone()));
-            let pinned_count = pinned_in_folded.len();
-            candidate.extend(pinned_in_folded);
-            candidate.extend_from_slice(&messages[fold_end..]);
-
-            let current_tokens = estimate_message_tokens(messages);
-            let candidate_tokens = estimate_message_tokens(&candidate);
-            if candidate_tokens <= current_tokens {
-                *messages = candidate;
-                compacted_turns = fold_count;
-                summary_text = Some(summary);
-                preserved_pinned = pinned_count;
+                .take_while(|(start, _)| *start < fold_end)
+                .count();
+            if fold_end > leading_system && effective_fold_turns > 0 {
+                let pinned_in_folded =
+                    collect_paired_pinned_messages(&messages[leading_system..fold_end]);
+                let summary = build_compacted_summary(
+                    &turns[..effective_fold_turns],
+                    messages,
+                    options.instructions.as_deref(),
+                    options.max_summary_chars,
+                );
+                let summary_msg = Message::assistant(summary.clone());
+                let folded_tokens: usize = messages[leading_system..fold_end]
+                    .iter()
+                    .map(estimate_single_message_tokens)
+                    .sum();
+                let pinned_tokens: usize = pinned_in_folded
+                    .iter()
+                    .map(estimate_single_message_tokens)
+                    .sum();
+                let summary_tokens = estimate_single_message_tokens(&summary_msg);
+                let candidate_tokens =
+                    current_tokens.saturating_sub(folded_tokens) + summary_tokens + pinned_tokens;
+                if candidate_tokens <= current_tokens {
+                    let mut candidate = Vec::with_capacity(
+                        leading_system
+                            + 1
+                            + pinned_in_folded.len()
+                            + (messages.len().saturating_sub(fold_end)),
+                    );
+                    candidate.extend_from_slice(&messages[..leading_system]);
+                    candidate.push(summary_msg);
+                    let pinned_count = pinned_in_folded.iter().filter(|m| m.pinned).count();
+                    candidate.extend(pinned_in_folded);
+                    candidate.extend_from_slice(&messages[fold_end..]);
+                    *messages = candidate;
+                    compacted_turns = effective_fold_turns;
+                    summary_text = Some(summary);
+                    preserved_pinned = pinned_count;
+                    cached_post_tokens = Some(candidate_tokens);
+                }
             }
         }
     }
 
-    let post_tokens = estimate_message_tokens(messages);
+    let post_tokens = cached_post_tokens.unwrap_or_else(|| estimate_message_tokens(messages));
     ManualCompactReport {
         pre_messages,
         post_messages: messages.len(),
@@ -530,6 +836,185 @@ pub fn compact_conversation(
         cleared_tool_results,
         summary_text,
         preserved_pinned,
+    }
+}
+
+/// Attempts an LLM-powered 5-section semantic handoff compaction of folded turns,
+/// preserving pinned messages and the most recent turns. Falls back automatically to
+/// rule-based [`compact_conversation`] on network error, timeout, or empty summary.
+pub async fn compact_conversation_with_llm(
+    client: &crate::provider::LlmClient,
+    model_config: &crate::types::ModelConfig,
+    messages: &mut Vec<Message>,
+    options: &ManualCompactOptions,
+) -> ManualCompactReport {
+    let pre_messages = messages.len();
+    let pre_tokens = estimate_message_tokens(messages);
+    let leading_system = messages
+        .iter()
+        .take_while(|message| message.role == Role::System)
+        .count();
+    let turns = split_turn_ranges(messages, leading_system);
+    if turns.is_empty() {
+        return compact_conversation(messages, options);
+    }
+
+    let has_instructions = options
+        .instructions
+        .as_deref()
+        .is_some_and(|text| !text.trim().is_empty());
+    let should_fold =
+        turns.len() > options.keep_recent_turns.max(1) || (has_instructions && turns.len() >= 2);
+    if !should_fold {
+        return compact_conversation(messages, options);
+    }
+
+    let keep_turns = if turns.len() > options.keep_recent_turns.max(1) {
+        options.keep_recent_turns.max(1)
+    } else {
+        1
+    };
+    let raw_fold_count = turns.len().saturating_sub(keep_turns);
+    if raw_fold_count == 0 {
+        return compact_conversation(messages, options);
+    }
+
+    let fold_end = align_fold_end_for_tool_pairs(messages, leading_system, turns[raw_fold_count].0);
+    let fold_count = turns
+        .iter()
+        .take_while(|(start, _)| *start < fold_end)
+        .count();
+    if fold_end <= leading_system || fold_count == 0 {
+        return compact_conversation(messages, options);
+    }
+    let pinned_in_folded = collect_paired_pinned_messages(&messages[leading_system..fold_end]);
+
+    // Build a bounded transcript excerpt of earlier turns for the summarizer model.
+    let mut digest = String::new();
+    const MAX_DIGEST_CHARS: usize = 24_000;
+    for msg in &messages[leading_system..fold_end] {
+        if digest.len() >= MAX_DIGEST_CHARS {
+            break;
+        }
+        let role_tag = match msg.role {
+            Role::User => "USER",
+            Role::Assistant => "ASSISTANT",
+            Role::Tool => "TOOL",
+            Role::System => "SYSTEM",
+        };
+        let snippet = match msg.role {
+            Role::Tool => {
+                let name = msg
+                    .tool_result
+                    .as_ref()
+                    .map(|r| r.name.as_str())
+                    .unwrap_or("tool");
+                let err_tag = msg
+                    .tool_result
+                    .as_ref()
+                    .filter(|r| r.is_error)
+                    .map(|_| " ERROR")
+                    .unwrap_or("");
+                format!(
+                    "[{name}{err_tag}] {}",
+                    truncate_chars(msg.content.trim(), 280)
+                )
+            }
+            _ => truncate_chars(msg.content.trim(), 1200),
+        };
+        if !snippet.is_empty() {
+            digest.push_str(&format!("\n### {role_tag}\n{snippet}\n"));
+        }
+    }
+
+    let focus_clause = options
+        .instructions
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("\nSpecial focus instruction from user: {s}\n"))
+        .unwrap_or_default();
+
+    let prompt = format!(
+        "Summarize the following earlier conversation turns ({fold_count} turns) into a concise, \
+         high-signal engineering handoff so work can continue seamlessly without losing constraints.\n\
+         {focus_clause}\
+         Output ONLY Markdown using these 5 headings:\n\
+         ## Goal & Constraints\n\
+         ## Architecture & Decisions\n\
+         ## Files Modified & Verified\n\
+         ## Active Errors & Open Issues\n\
+         ## Next Steps\n\n\
+         Keep total output under {} characters.\n\n\
+         --- CONVERSATION HISTORY TO COMPACT ---\n{}",
+        options.max_summary_chars.max(2000),
+        digest
+    );
+
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let drain_task = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let llm_req = vec![
+        Message::system(
+            "You are a precise coding-session compactor. Preserve exact file paths, symbol names, test statuses, errors, and user constraints.",
+        ),
+        Message::user(prompt),
+    ];
+
+    let llm_result = tokio::time::timeout(
+        std::time::Duration::from_secs(25),
+        client.stream_chat(model_config, &llm_req, None, tx),
+    )
+    .await;
+    drain_task.abort();
+
+    let Ok(Ok(summary_msg)) = llm_result else {
+        return compact_conversation(messages, options);
+    };
+    let raw_summary = summary_msg.content.trim();
+    if raw_summary.len() < 40 {
+        return compact_conversation(messages, options);
+    }
+
+    let formatted_summary = format!(
+        "[Compacted history ({fold_count} earlier turns · LLM semantic summary)]\n{}",
+        truncate_chars(raw_summary, options.max_summary_chars.max(2000))
+    );
+    let summary_msg = Message::assistant(formatted_summary.clone());
+    let folded_tokens: usize = messages[leading_system..fold_end]
+        .iter()
+        .map(estimate_single_message_tokens)
+        .sum();
+    let pinned_tokens: usize = pinned_in_folded
+        .iter()
+        .map(estimate_single_message_tokens)
+        .sum();
+    let summary_tokens = estimate_single_message_tokens(&summary_msg);
+    let candidate_tokens =
+        pre_tokens.saturating_sub(folded_tokens) + summary_tokens + pinned_tokens;
+    if candidate_tokens >= pre_tokens {
+        return compact_conversation(messages, options);
+    }
+
+    let mut candidate = Vec::with_capacity(
+        leading_system + 1 + pinned_in_folded.len() + (messages.len().saturating_sub(fold_end)),
+    );
+    candidate.extend_from_slice(&messages[..leading_system]);
+    candidate.push(summary_msg);
+    let pinned_count = pinned_in_folded.iter().filter(|m| m.pinned).count();
+    candidate.extend(pinned_in_folded);
+    candidate.extend_from_slice(&messages[fold_end..]);
+
+    *messages = candidate;
+    let post_tokens = candidate_tokens;
+    ManualCompactReport {
+        pre_messages,
+        post_messages: messages.len(),
+        pre_tokens,
+        post_tokens,
+        compacted_turns: fold_count,
+        cleared_tool_results: 0,
+        summary_text: Some(formatted_summary),
+        preserved_pinned: pinned_count,
     }
 }
 
@@ -821,6 +1306,13 @@ mod tests {
             .contains(FOLDED_IMAGE_MARKER));
         assert_eq!(pruned[2].tool_result.as_ref().unwrap().images.len(), 1);
         assert_eq!(pruned[3].tool_result.as_ref().unwrap().images.len(), 1);
+
+        let mut inplace = messages;
+        prune_historical_tool_images_in_place(&mut inplace, 2);
+        assert_eq!(
+            serde_json::to_value(&inplace).unwrap(),
+            serde_json::to_value(&pruned).unwrap()
+        );
     }
 
     #[test]
@@ -845,8 +1337,138 @@ mod tests {
             Message::assistant("d".repeat(120_000)),
         ];
         assert!(should_auto_compact(&huge, "gpt-4o", 80));
+        assert!(should_auto_compact_with_tokens(
+            huge.len(),
+            estimate_message_tokens(&huge),
+            "gpt-4o",
+            80
+        ));
 
         register_model_context_windows(&[("test-catalog-model-xyz".to_string(), 272_000)]);
-        assert_eq!(model_pricing("test-catalog-model-xyz").context_window, 272_000);
+        assert_eq!(
+            model_pricing("test-catalog-model-xyz").context_window,
+            272_000
+        );
+
+        let big_out = "line\n".repeat(400);
+        let mut pinned_old = Message::tool_result("t0", "bash", big_out.clone(), false);
+        pinned_old.pinned = true;
+        let old_huge = Message::tool_result("t1", "bash", big_out.clone(), false);
+        let recent_huge = Message::tool_result("t2", "bash", big_out, false);
+        let mut hist = vec![pinned_old, old_huge, recent_huge];
+        let (count, freed) = prune_large_tool_outputs_in_place(&mut hist, 1, 300);
+        assert_eq!(count, 1);
+        assert!(freed > 1000);
+        assert!(hist[0].tool_result.as_ref().unwrap().output.len() > 1000);
+        assert!(hist[1]
+            .tool_result
+            .as_ref()
+            .unwrap()
+            .output
+            .contains("[pruned"));
+        assert!(hist[2].tool_result.as_ref().unwrap().output.len() > 1000);
+
+        let unicode_out = "前段中文🚀".repeat(50) + &"后段文字✨".repeat(50);
+        let mut unicode_hist = vec![
+            Message::tool_result("u1", "bash", unicode_out, false),
+            Message::tool_result("u2", "bash", "keep", false),
+        ];
+        let (u_count, _) = prune_large_tool_outputs_in_place(&mut unicode_hist, 1, 200);
+        assert_eq!(u_count, 1);
+        let pruned_text = &unicode_hist[0].tool_result.as_ref().unwrap().output;
+        assert!(pruned_text.starts_with("前段中文🚀"));
+        assert!(pruned_text.ends_with("后段文字✨"));
+    }
+
+    #[test]
+    fn estimate_json_value_chars_matches_serialized_scale_without_stringification() {
+        let payload = serde_json::json!({
+            "path": "/src/main.rs",
+            "overwrite": true,
+            "count": 42,
+            "items": ["alpha", null, false, {"k": "中文字符"}]
+        });
+        let direct = payload.to_string().chars().count();
+        let est = estimate_json_value_chars(&payload);
+        assert!((est as isize - direct as isize).abs() <= 16);
+
+        let mut msg = Message::assistant("");
+        msg.tool_calls = Some(vec![crate::types::ToolCall {
+            id: "call_1".into(),
+            name: "write_file".into(),
+            arguments: payload,
+        }]);
+        assert!(estimate_single_message_tokens(&msg) >= direct.div_ceil(4));
+    }
+
+    #[test]
+    fn compaction_preserves_pinned_tool_call_and_result_pairs_and_boundary() {
+        // 1. Pinning assistant(tool_calls) keeps its matching tool result
+        let mut asst1 = tool_call_msg("tc-1", "read_file", json!({"path": "a.rs"}));
+        asst1.pinned = true;
+        let res1 = Message::tool_result("tc-1", "read_file", "file body", false);
+        let mut msgs = vec![
+            Message::user("turn 1"),
+            asst1,
+            res1,
+            Message::user("turn 2"),
+            Message::assistant("ok 2"),
+            Message::user("turn 3"),
+            Message::assistant("ok 3"),
+        ];
+        compact_conversation(
+            &mut msgs,
+            &ManualCompactOptions {
+                keep_recent_turns: 1,
+                instructions: None,
+                max_summary_chars: 4000,
+            },
+        );
+        assert!(msgs
+            .iter()
+            .any(|m| m.tool_calls.iter().flatten().any(|c| c.id == "tc-1")));
+        assert!(msgs.iter().any(|m| m
+            .tool_result
+            .as_ref()
+            .is_some_and(|r| r.tool_call_id == "tc-1")));
+
+        // 2. Pinning Role::Tool result keeps its owning assistant(tool_calls)
+        let asst2 = tool_call_msg("tc-2", "grep", json!({"pattern": "foo"}));
+        let mut res2 = Message::tool_result("tc-2", "grep", "match", false);
+        res2.pinned = true;
+        let mut msgs2 = vec![
+            Message::user("turn 1"),
+            asst2,
+            res2,
+            Message::user("turn 2"),
+            Message::assistant("ok 2"),
+            Message::user("turn 3"),
+            Message::assistant("ok 3"),
+        ];
+        compact_conversation(
+            &mut msgs2,
+            &ManualCompactOptions {
+                keep_recent_turns: 1,
+                instructions: None,
+                max_summary_chars: 4000,
+            },
+        );
+        assert!(msgs2
+            .iter()
+            .any(|m| m.tool_calls.iter().flatten().any(|c| c.id == "tc-2")));
+        assert!(msgs2.iter().any(|m| m
+            .tool_result
+            .as_ref()
+            .is_some_and(|r| r.tool_call_id == "tc-2")));
+
+        // 3. Steer user message between assistant(tool_calls) and tool_result aligns fold_end safely
+        let msgs3 = vec![
+            Message::user("turn 1"),
+            tool_call_msg("tc-3", "bash", json!({"command": "ls"})),
+            Message::user("steer mid-tool"),
+            Message::tool_result("tc-3", "bash", "src\n", false),
+        ];
+        let aligned = align_fold_end_for_tool_pairs(&msgs3, 0, 2);
+        assert_eq!(aligned, 1);
     }
 }

@@ -1,0 +1,822 @@
+use super::*;
+
+/// Extracts changed symbol names and approximate hunk target line numbers from a unified diff.
+pub fn extract_diff_symbols(diff: &str) -> Vec<(String, usize)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for line in diff.lines() {
+        if let Some(after_at) = line.strip_prefix("@@ ") {
+            if let Some((_, rest)) = after_at.split_once(" @@") {
+                let target_line = after_at
+                    .split_whitespace()
+                    .find(|tok| tok.starts_with('+'))
+                    .and_then(|tok| tok.trim_start_matches('+').split(',').next())
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let sym = rest.trim();
+                if !sym.is_empty() && seen.insert(sym) {
+                    out.push((sym.chars().take(60).collect(), target_line));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Saves inline edits to a workspace-relative file safely (no path escape, no symlink traversal, no `.git` writes).
+pub async fn save_review_file_content(
+    workspace: &Path,
+    rel_path: &str,
+    content: &str,
+) -> Result<()> {
+    let target = crate::file_browser::resolve_safe_workspace_write_path(workspace, rel_path, true)?;
+    tokio::fs::write(&target, content).await?;
+    Ok(())
+}
+
+fn parse_diff_git_header_path(after: &str) -> String {
+    let trimmed = after.trim();
+    if let Some(idx) = trimmed.rfind(" \"b/") {
+        return trimmed[idx + 4..].trim_end_matches('"').to_string();
+    }
+    if let Some(idx) = trimmed.rfind(" b/") {
+        return trimmed[idx + 3..].to_string();
+    }
+    trimmed
+        .split_whitespace()
+        .last()
+        .map(|p| p.trim_matches('"'))
+        .map(|p| p.strip_prefix("b/").unwrap_or(p))
+        .unwrap_or("unknown")
+        .to_string()
+}
+
+/// Splits a multi-file unified PR diff into `(relative_path, per_file_diff)` segments.
+pub fn parse_pr_diff_files(raw_diff: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut current_path: Option<String> = None;
+    let mut current_buf = String::new();
+    for line in raw_diff.lines() {
+        if let Some(after) = line.strip_prefix("diff --git ") {
+            if let Some(prev) = current_path.take() {
+                out.push((prev, std::mem::take(&mut current_buf)));
+            }
+            current_path = Some(parse_diff_git_header_path(after));
+        } else if let Some(after_plus) = line.strip_prefix("+++ ") {
+            let clean = after_plus.trim().trim_matches('"');
+            if let Some(rel) = clean.strip_prefix("b/") {
+                if !rel.is_empty() {
+                    current_path = Some(rel.to_string());
+                }
+            }
+        }
+        current_buf.push_str(line);
+        current_buf.push('\n');
+    }
+    if let Some(prev) = current_path {
+        out.push((prev, current_buf));
+    }
+    out
+}
+
+pub async fn branch_diff_base(workspace: &Path) -> Option<String> {
+    let (branches, active) = branch_state(workspace).await;
+    for candidate in ["main", "master"] {
+        if candidate != active && branches.iter().any(|b| b == candidate) {
+            return Some(candidate.to_string());
+        }
+    }
+    None
+}
+
+pub async fn snapshot(
+    workspace: &Path,
+    mode: ReviewMode,
+    selected: Option<String>,
+) -> Result<ReviewSnapshot> {
+    snapshot_with_base(workspace, mode, selected, None).await
+}
+
+pub async fn snapshot_with_base(
+    workspace: &Path,
+    mode: ReviewMode,
+    selected: Option<String>,
+    custom_base_ref: Option<&str>,
+) -> Result<ReviewSnapshot> {
+    snapshot_with_options(workspace, mode, selected, custom_base_ref, false).await
+}
+
+pub async fn snapshot_with_options(
+    workspace: &Path,
+    mode: ReviewMode,
+    selected: Option<String>,
+    custom_base_ref: Option<&str>,
+    ignore_whitespace: bool,
+) -> Result<ReviewSnapshot> {
+    snapshot_with_options_and_context(
+        workspace,
+        mode,
+        selected,
+        custom_base_ref,
+        ignore_whitespace,
+        3,
+    )
+    .await
+}
+
+pub async fn snapshot_with_options_and_context(
+    workspace: &Path,
+    mode: ReviewMode,
+    selected: Option<String>,
+    custom_base_ref: Option<&str>,
+    ignore_whitespace: bool,
+    context_lines: usize,
+) -> Result<ReviewSnapshot> {
+    let branch_base = if mode == ReviewMode::Branch {
+        if let Some(custom) = custom_base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(custom.to_string())
+        } else {
+            branch_diff_base(workspace).await
+        }
+    } else {
+        None
+    };
+    let branch_range = branch_base.as_deref().map(|b| format!("{b}..HEAD"));
+    let args: Vec<&str> = match mode {
+        ReviewMode::Unstaged => vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+        ],
+        ReviewMode::Staged => vec![
+            "diff",
+            "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--name-only",
+            "-z",
+        ],
+        ReviewMode::Untracked => vec!["ls-files", "--others", "--exclude-standard", "-z"],
+        ReviewMode::Branch => {
+            if let Some(ref range) = branch_range {
+                vec![
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "-z",
+                    range.as_str(),
+                ]
+            } else {
+                vec![
+                    "diff",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--name-only",
+                    "-z",
+                    "HEAD~1..HEAD",
+                ]
+            }
+        }
+    };
+    let bytes = match git(workspace, &args).await {
+        Ok(b) => b,
+        Err(_) if mode == ReviewMode::Branch => Vec::new(),
+        Err(e) => return Err(e),
+    };
+    let files: Vec<_> = bytes
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .collect();
+    let selected = match selected {
+        Some(path) if files.contains(&path) => Some(path),
+        Some(_) => None,
+        None => files.first().cloned(),
+    };
+    let diff = if let Some(path) = &selected {
+        if mode == ReviewMode::Untracked {
+            let full = workspace.join(path);
+            match untracked_preview(workspace, &full).await {
+                Ok(text) => text,
+                Err(error) => format!("Preview unavailable: {error}"),
+            }
+        } else {
+            let u_flag = format!("-U{}", context_lines.clamp(1, 50));
+            let mut args = vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                u_flag.as_str(),
+            ];
+            if ignore_whitespace {
+                args.push("-w");
+            }
+            if mode == ReviewMode::Staged {
+                args.push("--cached");
+            } else if mode == ReviewMode::Branch {
+                args.push(branch_range.as_deref().unwrap_or("HEAD~1..HEAD"));
+            }
+            args.extend(["--", path]);
+            let output = git_output(workspace, &args, PREVIEW_LIMIT + 1).await?;
+            if output.contains_nul {
+                BINARY_PREVIEW.into()
+            } else {
+                preview(output.bytes)
+            }
+        }
+    } else {
+        String::new()
+    };
+    let conflicts = list_conflicted_files(workspace).await;
+    let mut conflict_hunks = std::collections::HashMap::with_capacity(conflicts.len());
+    for cpath in &conflicts {
+        let full_path = workspace.join(cpath);
+        if let Ok(meta) = tokio::fs::metadata(&full_path).await {
+            if meta.len() <= 512 * 1024 {
+                if let Ok(raw) = tokio::fs::read_to_string(&full_path).await {
+                    conflict_hunks.insert(cpath.clone(), parse_conflict_hunks(&raw));
+                }
+            }
+        }
+    }
+    Ok(ReviewSnapshot {
+        files,
+        conflicts,
+        conflict_hunks,
+        selected,
+        diff,
+    })
+}
+pub fn count_diff_search_matches(diff: &str, query: &str) -> usize {
+    let q = query.trim();
+    if q.is_empty() {
+        return 0;
+    }
+    diff.lines()
+        .filter(|line| pi_protocol::util::contains_ignore_case(line, q))
+        .count()
+}
+
+async fn untracked_preview(workspace: &Path, full: &Path) -> Result<String> {
+    let canonical = tokio::fs::canonicalize(full)
+        .await
+        .context("file cannot be read")?;
+    let root = tokio::fs::canonicalize(workspace)
+        .await
+        .context("workspace cannot be read")?;
+    if !canonical.starts_with(root) {
+        bail!("file resolves outside this workspace");
+    }
+    let metadata = tokio::fs::metadata(&canonical)
+        .await
+        .context("file metadata unavailable")?;
+    if !metadata.is_file() || metadata.len() > PREVIEW_LIMIT as u64 {
+        bail!("not a regular file or larger than 1 MiB");
+    }
+    let file = tokio::fs::File::open(canonical)
+        .await
+        .context("file cannot be read")?;
+    read_file_preview(file).await
+}
+
+pub(super) async fn read_file_preview(file: tokio::fs::File) -> Result<String> {
+    let mut bytes = Vec::new();
+    file.take(PREVIEW_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .context("file cannot be read")?;
+    Ok(preview(bytes))
+}
+
+fn parse_hunk_start(range: &str) -> Option<usize> {
+    let trimmed = range.trim().trim_start_matches(['-', '+']);
+    let start_str = trimmed.split(',').next()?;
+    start_str.parse::<usize>().ok()
+}
+
+pub fn parse_unified_diff(raw: &str) -> Vec<DiffHunk> {
+    let mut hunks = Vec::new();
+    let mut current: Option<DiffHunk> = None;
+    let mut old_line = 0usize;
+    let mut new_line = 0usize;
+
+    for line in raw.lines() {
+        if line.starts_with("@@") {
+            if let Some(prev) = current.take() {
+                hunks.push(prev);
+            }
+            let after_at = line.trim_start_matches("@@").trim();
+            let mut parts = after_at.split_whitespace();
+            if let (Some(old_part), Some(new_part)) = (parts.next(), parts.next()) {
+                old_line = parse_hunk_start(old_part).unwrap_or(1);
+                new_line = parse_hunk_start(new_part).unwrap_or(1);
+            } else {
+                old_line = 1;
+                new_line = 1;
+            }
+            current = Some(DiffHunk {
+                header: line.to_string(),
+                lines: Vec::new(),
+            });
+            continue;
+        }
+
+        let Some(active) = current.as_mut() else {
+            continue;
+        };
+        if let Some(rest) = line.strip_prefix('+') {
+            active.lines.push(DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(new_line),
+                text: rest.to_string(),
+                no_newline_after: false,
+            });
+            new_line += 1;
+        } else if let Some(rest) = line.strip_prefix('-') {
+            active.lines.push(DiffLine {
+                kind: DiffLineKind::Removed,
+                old_line: Some(old_line),
+                new_line: None,
+                text: rest.to_string(),
+                no_newline_after: false,
+            });
+            old_line += 1;
+        } else if let Some(rest) = line.strip_prefix(' ') {
+            active.lines.push(DiffLine {
+                kind: DiffLineKind::Context,
+                old_line: Some(old_line),
+                new_line: Some(new_line),
+                text: rest.to_string(),
+                no_newline_after: false,
+            });
+            old_line += 1;
+            new_line += 1;
+        } else if line.starts_with("\\ No newline") {
+            if let Some(last) = active.lines.last_mut() {
+                last.no_newline_after = true;
+            }
+        }
+    }
+    if let Some(last) = current {
+        hunks.push(last);
+    }
+    hunks
+}
+
+pub fn build_hunk_patch(file_path: &str, hunk: &DiffHunk) -> String {
+    let clean = file_path.trim_start_matches("./");
+    let mut patch = format!(
+        "diff --git a/{clean} b/{clean}\n--- a/{clean}\n+++ b/{clean}\n{}\n",
+        hunk.header
+    );
+    for line in &hunk.lines {
+        let prefix = match line.kind {
+            DiffLineKind::Context => ' ',
+            DiffLineKind::Added => '+',
+            DiffLineKind::Removed => '-',
+        };
+        patch.push(prefix);
+        patch.push_str(&line.text);
+        patch.push('\n');
+        if line.no_newline_after {
+            patch.push_str("\\ No newline at end of file\n");
+        }
+    }
+    patch
+}
+
+/// Builds an exact unified patch applying or reverting only `selected_line_indices` inside `hunk`.
+pub fn build_line_patch(
+    file_path: &str,
+    hunk: &DiffHunk,
+    selected_line_indices: &[usize],
+    reverse: bool,
+) -> Option<String> {
+    let selected: std::collections::HashSet<usize> =
+        selected_line_indices.iter().copied().collect();
+    if selected.is_empty() {
+        return None;
+    }
+    let clean = file_path.trim_start_matches("./");
+    let after_at = hunk.header.trim_start_matches("@@").trim();
+    let mut parts = after_at.split_whitespace();
+    let old_start = parts.next().and_then(parse_hunk_start).unwrap_or(1);
+    let new_start = parts.next().and_then(parse_hunk_start).unwrap_or(1);
+
+    let mut body_lines = Vec::new();
+    let mut old_count = 0usize;
+    let mut new_count = 0usize;
+    let mut has_change = false;
+
+    for (idx, line) in hunk.lines.iter().enumerate() {
+        let is_selected = selected.contains(&idx);
+        match line.kind {
+            DiffLineKind::Context => {
+                old_count += 1;
+                new_count += 1;
+                body_lines.push(format!(" {}", line.text));
+            }
+            DiffLineKind::Added => {
+                if !reverse {
+                    if is_selected {
+                        new_count += 1;
+                        has_change = true;
+                        body_lines.push(format!("+{}", line.text));
+                    }
+                } else {
+                    old_count += 1;
+                    if is_selected {
+                        has_change = true;
+                        body_lines.push(format!("-{}", line.text));
+                    } else {
+                        new_count += 1;
+                        body_lines.push(format!(" {}", line.text));
+                    }
+                }
+            }
+            DiffLineKind::Removed => {
+                if !reverse {
+                    old_count += 1;
+                    if is_selected {
+                        has_change = true;
+                        body_lines.push(format!("-{}", line.text));
+                    } else {
+                        new_count += 1;
+                        body_lines.push(format!(" {}", line.text));
+                    }
+                } else if is_selected {
+                    new_count += 1;
+                    has_change = true;
+                    body_lines.push(format!("+{}", line.text));
+                }
+            }
+        }
+    }
+
+    if !has_change {
+        return None;
+    }
+    Some(format!(
+        "diff --git a/{clean} b/{clean}\n--- a/{clean}\n+++ b/{clean}\n@@ -{old_start},{old_count} +{new_start},{new_count} @@\n{}\n",
+        body_lines.join("\n")
+    ))
+}
+
+pub fn build_split_rows(hunk: &DiffHunk) -> Vec<SplitDiffRow> {
+    let mut rows = Vec::new();
+    let mut idx = 0usize;
+    let lines = &hunk.lines;
+    while idx < lines.len() {
+        match lines[idx].kind {
+            DiffLineKind::Context => {
+                rows.push(SplitDiffRow {
+                    left: Some(lines[idx].clone()),
+                    right: Some(lines[idx].clone()),
+                });
+                idx += 1;
+            }
+            DiffLineKind::Removed => {
+                let mut removed = Vec::new();
+                while idx < lines.len() && lines[idx].kind == DiffLineKind::Removed {
+                    removed.push(lines[idx].clone());
+                    idx += 1;
+                }
+                let mut added = Vec::new();
+                while idx < lines.len() && lines[idx].kind == DiffLineKind::Added {
+                    added.push(lines[idx].clone());
+                    idx += 1;
+                }
+                let pair_len = removed.len().max(added.len());
+                for p in 0..pair_len {
+                    rows.push(SplitDiffRow {
+                        left: removed.get(p).cloned(),
+                        right: added.get(p).cloned(),
+                    });
+                }
+            }
+            DiffLineKind::Added => {
+                rows.push(SplitDiffRow {
+                    left: None,
+                    right: Some(lines[idx].clone()),
+                });
+                idx += 1;
+            }
+        }
+    }
+    rows
+}
+
+pub async fn apply_hunk_patch(
+    workspace: &Path,
+    patch: &str,
+    cached: bool,
+    reverse: bool,
+) -> Result<()> {
+    let mut args = vec!["apply", "--whitespace=nowarn"];
+    if cached {
+        args.push("--cached");
+    }
+    if reverse {
+        args.push("-R");
+    }
+    args.push("-");
+
+    let mut cmd = Command::new("git");
+    cmd.args(&args)
+        .current_dir(workspace)
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    let (status, _, stderr) = run_command_bounded(
+        &mut cmd,
+        Some(patch.as_bytes()),
+        git_timeout(),
+        64 * 1024,
+        GIT_STDERR_LIMIT,
+        "Git apply timed out",
+    )
+    .await
+    .context("Git could not be started")?;
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr.bytes).trim().to_string();
+        bail!("git apply failed: {err}");
+    }
+    Ok(())
+}
+
+pub async fn export_workspace_patch(
+    workspace: &Path,
+    mode: ReviewMode,
+    custom_base_ref: Option<&str>,
+) -> Result<String> {
+    let range;
+    let args: Vec<&str> = match mode {
+        ReviewMode::Staged => vec!["diff", "--cached", "--no-color", "--no-ext-diff"],
+        ReviewMode::Branch => {
+            let base =
+                if let Some(custom) = custom_base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+                    anyhow::ensure!(is_safe_git_ref(custom), "Invalid base git ref");
+                    Some(custom.to_string())
+                } else {
+                    branch_diff_base(workspace).await
+                };
+            range = base
+                .map(|b| format!("{b}..HEAD"))
+                .unwrap_or_else(|| "HEAD~1..HEAD".to_string());
+            vec!["diff", "--no-color", "--no-ext-diff", range.as_str()]
+        }
+        _ => vec!["diff", "--no-color", "--no-ext-diff"],
+    };
+    let bytes = git(workspace, &args).await?;
+    Ok(String::from_utf8_lossy(&bytes).to_string())
+}
+
+pub async fn apply_raw_patch(workspace: &Path, patch_text: &str) -> Result<String> {
+    if patch_text.trim().is_empty() {
+        bail!("Patch content is empty");
+    }
+    apply_hunk_patch(workspace, patch_text, false, false).await?;
+    Ok("Patch applied to working tree".to_string())
+}
+
+pub async fn export_unified_patch(
+    workspace: &Path,
+    staged_only: bool,
+    dest: &Path,
+) -> Result<usize> {
+    let args: &[&str] = if staged_only {
+        &["diff", "--cached"]
+    } else {
+        &["diff", "HEAD"]
+    };
+    let out = match git(workspace, args).await {
+        Ok(bytes) if !bytes.is_empty() => bytes,
+        _ => git(workspace, &["diff"]).await?,
+    };
+    if out.is_empty() {
+        bail!("No local diff changes to export");
+    }
+    if let Some(parent) = dest.parent().filter(|p| !p.as_os_str().is_empty()) {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    tokio::fs::write(dest, &out)
+        .await
+        .with_context(|| format!("Failed to write patch file {}", dest.display()))?;
+    Ok(out.len())
+}
+
+pub async fn check_and_apply_patch(
+    workspace: &Path,
+    patch_path: &Path,
+    check_only: bool,
+) -> Result<String> {
+    anyhow::ensure!(
+        patch_path.is_file(),
+        "Patch file not found: {}",
+        patch_path.display()
+    );
+    let path_str = patch_path.to_string_lossy().into_owned();
+    let check_out = git(workspace, &["apply", "--check", "--stat", "--", &path_str]).await?;
+    let stat = String::from_utf8_lossy(&check_out).trim().to_string();
+    if check_only {
+        return Ok(if stat.is_empty() {
+            format!(
+                "Patch {} passed git apply --check cleanly.",
+                patch_path.display()
+            )
+        } else {
+            format!("Patch check OK:\n{stat}")
+        });
+    }
+    git(workspace, &["apply", "--", &path_str]).await?;
+    Ok(if stat.is_empty() {
+        format!("Applied patch {}", patch_path.display())
+    } else {
+        format!("Applied patch:\n{stat}")
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffWordSpan {
+    pub text: String,
+    pub changed: bool,
+}
+
+fn tokenize_diff_words(line: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start = None;
+    let mut is_word_token = false;
+    for (idx, ch) in line.char_indices() {
+        let w = ch.is_alphanumeric() || ch == '_';
+        match start {
+            None => {
+                start = Some(idx);
+                is_word_token = w;
+            }
+            Some(s) if w != is_word_token || (!w && !ch.is_whitespace()) => {
+                tokens.push(&line[s..idx]);
+                start = Some(idx);
+                is_word_token = w;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&line[s..]);
+    }
+    tokens
+}
+
+fn word_diff_middle_range(
+    base: &str,
+    tokens: &[&str],
+    prefix: usize,
+    suffix: usize,
+) -> Option<std::ops::Range<usize>> {
+    let mid_end = tokens.len().saturating_sub(suffix);
+    if prefix >= mid_end {
+        return None;
+    }
+    let base_ptr = base.as_ptr() as usize;
+    let start = tokens[prefix].as_ptr() as usize - base_ptr;
+    let last = tokens[mid_end - 1];
+    let end = (last.as_ptr() as usize - base_ptr) + last.len();
+    (end > start).then_some(start..end)
+}
+
+/// Computes zero-allocation changed byte ranges between an old and new line pair.
+pub fn compute_word_diff_ranges(
+    old_line: &str,
+    new_line: &str,
+) -> (
+    Option<std::ops::Range<usize>>,
+    Option<std::ops::Range<usize>>,
+) {
+    let a = tokenize_diff_words(old_line);
+    let b = tokenize_diff_words(new_line);
+    let mut prefix = 0usize;
+    while prefix < a.len() && prefix < b.len() && a[prefix] == b[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while suffix + prefix < a.len()
+        && suffix + prefix < b.len()
+        && a[a.len() - 1 - suffix] == b[b.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    (
+        word_diff_middle_range(old_line, &a, prefix, suffix),
+        word_diff_middle_range(new_line, &b, prefix, suffix),
+    )
+}
+
+fn spans_from_range(
+    line: &str,
+    changed_range: Option<std::ops::Range<usize>>,
+) -> Vec<DiffWordSpan> {
+    let Some(range) = changed_range else {
+        return if line.is_empty() {
+            Vec::new()
+        } else {
+            vec![DiffWordSpan {
+                text: line.to_string(),
+                changed: false,
+            }]
+        };
+    };
+    let mut out = Vec::with_capacity(3);
+    if range.start > 0 {
+        out.push(DiffWordSpan {
+            text: line[..range.start].to_string(),
+            changed: false,
+        });
+    }
+    if range.end > range.start {
+        out.push(DiffWordSpan {
+            text: line[range.start..range.end].to_string(),
+            changed: true,
+        });
+    }
+    if range.end < line.len() {
+        out.push(DiffWordSpan {
+            text: line[range.end..].to_string(),
+            changed: false,
+        });
+    }
+    out
+}
+
+/// Computes word-level inline diff spans between an old and new line pair.
+pub fn compute_word_diff_pair(
+    old_line: &str,
+    new_line: &str,
+) -> (Vec<DiffWordSpan>, Vec<DiffWordSpan>) {
+    let (old_range, new_range) = compute_word_diff_ranges(old_line, new_line);
+    (
+        spans_from_range(old_line, old_range),
+        spans_from_range(new_line, new_range),
+    )
+}
+
+pub fn is_previewable_image_path(path: &str) -> bool {
+    let lower = path.trim().to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+pub async fn load_git_head_image_bytes(workspace: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+    let spec = format!("HEAD:{rel_path}");
+    let mut child = tokio::process::Command::new("git")
+        .args(["show", &spec])
+        .current_dir(workspace)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let fut = async move {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = stdout.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > MAX_IMAGE_BYTES {
+                return None;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        let status = child.wait().await.ok()?;
+        if !status.success() || out.is_empty() {
+            return None;
+        }
+        Some(out)
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), fut)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn load_working_image_bytes(workspace: &Path, rel_path: &str) -> Option<Vec<u8>> {
+    let root = tokio::fs::canonicalize(workspace).await.ok()?;
+    let target = tokio::fs::canonicalize(root.join(rel_path)).await.ok()?;
+    if !target.starts_with(&root) {
+        return None;
+    }
+    let meta = tokio::fs::metadata(&target).await.ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    tokio::fs::read(&target).await.ok()
+}

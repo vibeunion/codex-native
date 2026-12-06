@@ -57,12 +57,14 @@ The desktop build enables both runtimes by default:
 cargo build -p pi-desktop
 ```
 
-For a single-runtime build, disable defaults and select one feature:
+For a full single-runtime build (including `nsh-ui` interactive components and the matching JSON-RPC / IDE harness binary: `pi-harness` for `pi-only`, `codex-harness` for `codex-only`), disable defaults and select one bundle feature:
 
 ```bash
-cargo build -p pi-desktop --no-default-features --features codex-harness
-cargo build -p pi-desktop --no-default-features --features pi-native
+cargo build -p pi-desktop --no-default-features --features codex-only
+cargo build -p pi-desktop --no-default-features --features pi-only
 ```
+
+For slim builds without `nsh-ui`, use `--no-default-features --features codex-harness` or `--no-default-features --features pi-native`.
 
 When only one runtime is compiled, the Settings page removes the runtime
 selector and persisted sessions/preferences are normalized to that runtime.
@@ -73,24 +75,22 @@ selector and persisted sessions/preferences are normalized to that runtime.
 
 ```text
 .
-├── Cargo.toml                  # Cargo workspace definition
+├── Cargo.toml                  # 14-crate Cargo workspace definition (0 cyclic dependencies)
 ├── crates/
-│   ├── pi-agent-core/          # Core agent runtime, tools & skills (headless)
-│   │   ├── src/
-│   │   │   ├── agent.rs        # Autonomous agent turn loop & event streaming
-│   │   │   ├── bin/
-│   │   │   │   ├── office_cli.rs # Standalone office-cli binary
-│   │   │   │   └── calc_cli.rs   # Standalone calc-cli binary
-│   │   │   ├── provider.rs     # Streaming LLM client
-│   │   │   ├── session.rs      # Session state & persistence
-│   │   │   ├── skills/         # Native skills registry & system prompt injection
-│   │   │   ├── tools/          # Native tools: bash, fs, search, office, calc
-│   │   │   └── types.rs        # Message, ToolCall, AgentEvent, ModelConfig
-│   │   └── tests/              # End-to-end tool & skill integration tests
-│   └── pi-desktop/             # Native desktop GUI application
-│       └── src/
-│           ├── i18n.rs         # Bilingual text (ZH/EN) & skill categories
-│           └── main.rs         # Native desktop window, chat interface & skills dashboard
+│   ├── pi-protocol/            # Layer 0: Domain types, session/workflow DTOs, tool trait, JSON Schema & path utils
+│   ├── pi-providers/           # Layer 1: Streaming LLM wire providers, OAuth/JWT auth, keychain & provider registry
+│   ├── pi-sandbox/             # Layer 1: OS/container/remote sandbox, command & network guards, SSH bridge & processes
+│   ├── pi-mcp/                 # Layer 1: MCP client & OAuth integration
+│   ├── pi-tools/               # Layer 2: Builtin tools (fs, bash, search, browser/CDP, desktop, office, calc, web), LSP & skills
+│   ├── pi-policy/              # Layer 3: Policy evaluation, Codex rules, hooks, DLP redaction, audit log & output spool
+│   ├── pi-integrations/        # Layer 4: Worktrees, Codex/Claude/Cursor import, plugins, automations, marketplace, rewind & sync
+│   ├── pi-agent-core/          # Layer 5: Autonomous agent turn loop, TurnMiddleware, compaction, delegation & SessionRuntime
+│   ├── pi-workspace/           # Layer 5: Workspace file browser, Git diff/review engine, AI code review & GitHub DevOps
+│   ├── pi-app/                 # Layer 6: UI-free application service, SQLite state/session store, FTS search, i18n & failover
+│   ├── pi-harness/             # Layer 6: JSON-RPC app-server harnesses (codex-harness, pi-harness), MCP stdio server & headless
+│   ├── pi-cli/                 # Layer 7: CLI & harness binaries (codex-cli, codex-exec, codex-harness, pi-harness, office-cli, calc-cli)
+│   ├── pi-desktop/             # Layer 7: Native GPUI desktop application (workbench, panels, settings, interactions, workflow UI)
+│   └── codex-sandbox-daemon/   # Layer 7: Standalone remote sandbox HTTP daemon
 └── .github/workflows/
     └── build.yml               # Multi-platform CI pipeline (macOS + Windows)
 ```
@@ -108,6 +108,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ### Run Tests
 ```bash
 cargo test --workspace
+cargo test --locked -p pi-protocol --test architecture_guardrails -- --nocapture
 ```
 
 ### Run Desktop App
@@ -164,7 +165,7 @@ Codex Native 在 Windows 上提供了标准的 **Inno Setup 6 图形化安装向
 
 本地也可以直接使用 Inno Setup 6 编译安装包（需先准备 `dist\windows\` 目录）：
 ```powershell
-iscc /DAppVersion=0.2.0 /DSourceDir=dist\windows /DOutputDir=dist scripts\installer.iss
+iscc /DAppVersion=0.3.0 /DSourceDir=dist\windows /DOutputDir=dist scripts\installer.iss
 ```
 
 ### 2. 命令行 / 便携运行（单文件或压缩包）

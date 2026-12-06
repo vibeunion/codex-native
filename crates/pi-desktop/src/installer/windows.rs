@@ -119,24 +119,24 @@ pub(super) fn create_windows_shortcut(
     working_dir: &Path,
     description: &str,
 ) -> Result<()> {
-    let target_str = target_exe.to_string_lossy().replace('\'', "''");
-    let shortcut_str = shortcut_path.to_string_lossy().replace('\'', "''");
-    let working_dir_str = working_dir.to_string_lossy().replace('\'', "''");
-
-    let script = format!(
-        "$WshShell = New-Object -ComObject WScript.Shell; \
-         $Shortcut = $WshShell.CreateShortcut('{shortcut}'); \
-         $Shortcut.TargetPath = '{target}'; \
-         $Shortcut.WorkingDirectory = '{workdir}'; \
-         $Shortcut.Description = '{desc}'; \
-         $Shortcut.Save()",
-        shortcut = shortcut_str,
-        target = target_str,
-        workdir = working_dir_str,
-        desc = description.replace('\'', "''")
-    );
-
-    run_powershell(&script, None).map(|_| ())
+    let script = "\
+        $WshShell = New-Object -ComObject WScript.Shell; \
+        $Shortcut = $WshShell.CreateShortcut($env:CN_SHORTCUT_PATH); \
+        $Shortcut.TargetPath = $env:CN_SHORTCUT_TARGET; \
+        $Shortcut.WorkingDirectory = $env:CN_SHORTCUT_WORKDIR; \
+        $Shortcut.Description = $env:CN_SHORTCUT_DESC; \
+        $Shortcut.Save()";
+    run_powershell_with_env(
+        script,
+        None,
+        &[
+            ("CN_SHORTCUT_PATH", shortcut_path.as_os_str()),
+            ("CN_SHORTCUT_TARGET", target_exe.as_os_str()),
+            ("CN_SHORTCUT_WORKDIR", working_dir.as_os_str()),
+            ("CN_SHORTCUT_DESC", std::ffi::OsStr::new(description)),
+        ],
+    )
+    .map(|_| ())
 }
 
 pub(super) fn add_to_windows_path(dir: &Path) -> Result<()> {
@@ -201,10 +201,15 @@ pub(super) fn register_windows_uninstall(info: &InstallInfo) -> Result<()> {
     ];
 
     for (name, reg_type, value) in entries {
-        let output = hidden_command("reg")
-            .args(["add", &key, "/v", name, "/t", reg_type, "/d", value, "/f"])
-            .output()
-            .with_context(|| format!("写入卸载注册表值失败: {}", name))?;
+        let mut command = hidden_command("reg");
+        command.args(["add", &key, "/v", name, "/t", reg_type, "/d", value, "/f"]);
+        let output = crate::file_browser::run_std_command_bounded(
+            &mut command,
+            "reg add",
+            std::time::Duration::from_secs(30),
+            64 * 1024,
+        )
+        .with_context(|| format!("写入卸载注册表值失败: {}", name))?;
         if !output.status.success() {
             let err = String::from_utf8_lossy(&output.stderr);
             let out = String::from_utf8_lossy(&output.stdout);
@@ -228,11 +233,17 @@ if ([Microsoft.Win32.Registry]::CurrentUser.GetSubKeyNames() -contains 'Software
     [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKeyTree($path, $false)
 }
 "#;
-    let output = hidden_command("powershell")
+    let mut command = hidden_command("powershell");
+    command
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("$ErrorActionPreference = 'Stop'; {script}"))
-        .env("CODEX_NATIVE_APP_NAME", app_name)
-        .output()?;
+        .env("CODEX_NATIVE_APP_NAME", app_name);
+    let output = crate::file_browser::run_std_command_bounded(
+        &mut command,
+        "powershell uninstall",
+        std::time::Duration::from_secs(30),
+        64 * 1024,
+    )?;
     if !output.status.success() {
         anyhow::bail!(
             "Uninstall registry removal failed ({}): {}",
@@ -259,7 +270,13 @@ pub(super) fn register_windows_agentconfig_protocol(executable: &Path) -> Result
         } else {
             command.args(["/v", name]);
         }
-        let output = command.args(["/t", "REG_SZ", "/d", value, "/f"]).output()?;
+        command.args(["/t", "REG_SZ", "/d", value, "/f"]);
+        let output = crate::file_browser::run_std_command_bounded(
+            &mut command,
+            "reg add protocol",
+            std::time::Duration::from_secs(30),
+            64 * 1024,
+        )?;
         if !output.status.success() {
             anyhow::bail!(
                 "AgentConfig protocol registration failed ({}): {}",
@@ -282,11 +299,17 @@ if ($null -ne $key) {
     }
 }
 "#;
-    let output = hidden_command("powershell")
+    let mut command = hidden_command("powershell");
+    command
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!("$ErrorActionPreference = 'Stop'; {script}"))
-        .env("CODEX_NATIVE_PROTOCOL_EXE", executable)
-        .output()?;
+        .env("CODEX_NATIVE_PROTOCOL_EXE", executable);
+    let output = crate::file_browser::run_std_command_bounded(
+        &mut command,
+        "powershell remove protocol",
+        std::time::Duration::from_secs(30),
+        64 * 1024,
+    )?;
     if !output.status.success() {
         anyhow::bail!("AgentConfig protocol removal failed ({})", output.status);
     }
@@ -300,11 +323,17 @@ pub(super) fn setup_bundled_coreutils(install_dir: &Path) -> Result<()> {
         return Ok(());
     }
     let program = coreutils_exe.to_string_lossy().into_owned();
-    let output = hidden_command(&program)
+    let mut command = hidden_command(&program);
+    command
         .args(["coreutils-manager", "refresh"])
-        .current_dir(&coreutils_dir)
-        .output()
-        .with_context(|| format!("无法初始化 Coreutils: {}", coreutils_exe.display()))?;
+        .current_dir(&coreutils_dir);
+    let output = crate::file_browser::run_std_command_bounded(
+        &mut command,
+        "coreutils-manager refresh",
+        std::time::Duration::from_secs(30),
+        64 * 1024,
+    )
+    .with_context(|| format!("无法初始化 Coreutils: {}", coreutils_exe.display()))?;
     if !output.status.success() {
         anyhow::bail!(
             "Coreutils hardlink setup failed ({}): {} {}",
@@ -352,6 +381,14 @@ pub(super) fn schedule_self_delete(dir: &Path, executable_name: &str) -> Result<
 }
 
 fn run_powershell(script: &str, dir: Option<&Path>) -> Result<String> {
+    run_powershell_with_env(script, dir, &[])
+}
+
+fn run_powershell_with_env(
+    script: &str,
+    dir: Option<&Path>,
+    envs: &[(&str, &std::ffi::OsStr)],
+) -> Result<String> {
     let guarded = format!(
         "$ErrorActionPreference = 'Stop'; try {{ {script} }} catch {{ [Console]::Error.WriteLine($_.Exception.Message); exit 1 }}"
     );
@@ -360,7 +397,16 @@ fn run_powershell(script: &str, dir: Option<&Path>) -> Result<String> {
     if let Some(dir) = dir {
         command.env("CODEX_NATIVE_INSTALL_DIR", dir);
     }
-    let output = command.output().context("无法启动 Windows 集成命令")?;
+    for (k, v) in envs {
+        command.env(k, v);
+    }
+    let output = crate::file_browser::run_std_command_bounded(
+        &mut command,
+        "powershell",
+        std::time::Duration::from_secs(30),
+        256 * 1024,
+    )
+    .context("无法启动 Windows 集成命令")?;
     if !output.status.success() {
         anyhow::bail!(
             "Windows integration failed ({}): {}",

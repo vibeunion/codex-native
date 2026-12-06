@@ -1,0 +1,39 @@
+//! Pure-Rust Model Context Protocol (MCP) stdio, HTTP & SSE client and tool/resource/prompt proxy registry.
+
+#[cfg(not(any(feature = "codex-harness", feature = "pi-native")))]
+compile_error!("Enable at least one runtime feature: codex-harness or pi-native");
+
+pub mod catalog;
+pub mod discovery;
+pub mod manager;
+pub mod oauth;
+pub mod protocol;
+pub mod slash;
+pub mod tools;
+pub mod transport;
+
+#[cfg(test)]
+mod tests;
+
+pub use catalog::{
+    builtin_catalog, fetch_github_mcp_registry, localized_mcp_category_label,
+    parse_github_mcp_search_json, McpCatalogEntry,
+};
+pub use discovery::{
+    discover_all_mcp_servers, discover_codex_mcp_servers, is_private_codex_host_mcp,
+    parse_codex_mcp_toml, parse_codex_mcp_toml_with_report, parse_mcp_json, McpDiscoveryResult,
+};
+pub use manager::McpManager;
+pub use oauth::McpOAuthConfig;
+pub use protocol::{
+    builtin_presets, parse_jsonrpc_http_or_sse_body, McpChangeNotification, McpClientCallbacks,
+    McpElicitationRequest, McpElicitationResponse, McpListChangedKind, McpPromptArgument,
+    McpPromptDescriptor, McpPromptMessage, McpResourceContent, McpResourceDescriptor,
+    McpSamplingMessage, McpSamplingRequest, McpSamplingResponse, McpServerConfig, McpServerStatus,
+    McpToolApprovalMode, McpToolDescriptor, McpTransport,
+};
+pub use slash::{parse_mcp_slash_invocation, McpSlashInvocation};
+pub use tools::{
+    sanitize_mcp_tool_name, McpDeferredStats, McpToolProxy, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
+};
+pub use transport::{McpClientHandle, McpHttpClient, McpSseClient, McpStdioClient};

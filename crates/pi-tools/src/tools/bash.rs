@@ -1,0 +1,389 @@
+use anyhow::{bail, Result};
+use async_trait::async_trait;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::time::timeout;
+
+use super::Tool;
+
+#[cfg(unix)]
+struct ProcessGroup {
+    id: u32,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        // The child creates its own group; cancellation must also stop its descendants.
+        if self.armed && self.id > 0 {
+            unsafe {
+                libc::kill(-(self.id as i32), libc::SIGKILL);
+            }
+        }
+    }
+}
+
+pub struct BashTool {
+    workspace_dir: PathBuf,
+    sandbox: pi_sandbox::sandbox::SandboxConfig,
+    env_policy: pi_providers::codex_config::CodexShellEnvPolicy,
+}
+
+impl BashTool {
+    pub fn new(workspace_dir: PathBuf) -> Self {
+        Self {
+            workspace_dir,
+            sandbox: pi_sandbox::sandbox::SandboxConfig::default(),
+            env_policy: pi_providers::codex_config::CodexShellEnvPolicy::default(),
+        }
+    }
+
+    pub fn with_sandbox(
+        workspace_dir: PathBuf,
+        sandbox: pi_sandbox::sandbox::SandboxConfig,
+    ) -> Self {
+        Self::with_sandbox_and_policy(
+            workspace_dir,
+            sandbox,
+            pi_providers::codex_config::CodexShellEnvPolicy::default(),
+        )
+    }
+
+    pub fn with_sandbox_and_env(
+        workspace_dir: PathBuf,
+        sandbox: pi_sandbox::sandbox::SandboxConfig,
+        extra_env: HashMap<String, String>,
+    ) -> Self {
+        Self::with_sandbox_and_policy(
+            workspace_dir,
+            sandbox,
+            pi_providers::codex_config::CodexShellEnvPolicy {
+                set: extra_env,
+                ..Default::default()
+            },
+        )
+    }
+
+    pub fn with_sandbox_and_policy(
+        workspace_dir: PathBuf,
+        sandbox: pi_sandbox::sandbox::SandboxConfig,
+        env_policy: pi_providers::codex_config::CodexShellEnvPolicy,
+    ) -> Self {
+        Self {
+            workspace_dir,
+            sandbox,
+            env_policy,
+        }
+    }
+
+    async fn run_command_inner(
+        &self,
+        arguments: Value,
+        stream_tx: Option<tokio::sync::mpsc::Sender<String>>,
+    ) -> Result<String> {
+        let command_str = arguments
+            .get("command")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| anyhow::anyhow!("Missing required 'command' argument"))?;
+
+        let timeout_secs = arguments
+            .get("timeout_secs")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60)
+            .clamp(1, 600);
+
+        let proxy_guard = if self.sandbox.allow_network
+            && !self.sandbox.allowed_domains.is_empty()
+            && self.sandbox.mode != pi_sandbox::sandbox::SandboxMode::FullAccess
+        {
+            Some(
+                pi_sandbox::network_guard::DomainFilterProxy::start(
+                    self.sandbox.allowed_domains.clone(),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let mut cmd = pi_sandbox::sandbox::build_sandboxed_shell_command_with_proxy(
+            &self.workspace_dir,
+            command_str,
+            self.sandbox.clone(),
+            proxy_guard.as_ref().map(|p| p.port()),
+        );
+        pi_sandbox::sandbox::apply_env_policy_preserving_sandbox(&mut cmd, &self.env_policy);
+        if let Some(proxy) = &proxy_guard {
+            let proxy_url = proxy.proxy_url();
+            cmd.env("HTTP_PROXY", &proxy_url)
+                .env("HTTPS_PROXY", &proxy_url)
+                .env("ALL_PROXY", &proxy_url)
+                .env("http_proxy", &proxy_url)
+                .env("https_proxy", &proxy_url)
+                .env("NO_PROXY", "localhost,127.0.0.1")
+                .env("no_proxy", "localhost,127.0.0.1");
+        }
+        cmd.kill_on_drop(true)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd.spawn()?;
+        let _proxy_keepalive = proxy_guard;
+        #[cfg(unix)]
+        let mut group = ProcessGroup {
+            id: child.id().unwrap_or(0),
+            armed: true,
+        };
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let tx_out = stream_tx.clone();
+        let tx_err = stream_tx;
+
+        async fn read_stream<R: tokio::io::AsyncRead + Unpin>(
+            mut pipe: Option<R>,
+            tx: Option<tokio::sync::mpsc::Sender<String>>,
+            is_err: bool,
+        ) -> Vec<u8> {
+            const MAX_BASH_STREAM_BYTES: usize = 4 * 1024 * 1024;
+            let mut buf = Vec::new();
+            let mut truncated = false;
+            let Some(ref mut reader) = pipe else {
+                return buf;
+            };
+            let mut chunk = [0u8; 4096];
+            loop {
+                match reader.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if buf.len() < MAX_BASH_STREAM_BYTES {
+                            let keep = n.min(MAX_BASH_STREAM_BYTES - buf.len());
+                            buf.extend_from_slice(&chunk[..keep]);
+                            if keep < n {
+                                truncated = true;
+                            }
+                        } else {
+                            truncated = true;
+                        }
+                        if let Some(ref sender) = tx {
+                            let text = String::from_utf8_lossy(&chunk[..n]);
+                            if !text.is_empty() {
+                                let formatted = if is_err {
+                                    format!("[stderr] {text}")
+                                } else {
+                                    text.into_owned()
+                                };
+                                let _ = sender.try_send(formatted);
+                            }
+                        }
+                    }
+                }
+            }
+            if truncated {
+                buf.extend_from_slice(b"\n...[output truncated at 4 MiB]");
+            }
+            buf
+        }
+
+        let run_future = async {
+            let (status, stdout_bytes, stderr_bytes) = tokio::join!(
+                child.wait(),
+                read_stream(stdout_pipe, tx_out, false),
+                read_stream(stderr_pipe, tx_err, true),
+            );
+            Ok::<_, std::io::Error>((status?, stdout_bytes, stderr_bytes))
+        };
+
+        let (status, stdout_bytes, stderr_bytes) =
+            match timeout(Duration::from_secs(timeout_secs), run_future).await {
+                Ok(res) => {
+                    #[cfg(unix)]
+                    {
+                        group.armed = false;
+                    }
+                    res?
+                }
+                Err(_) => bail!("Command timed out after {} seconds", timeout_secs),
+            };
+
+        let stdout = String::from_utf8_lossy(&stdout_bytes);
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+
+        let mut res = String::new();
+        if !stdout.is_empty() {
+            res.push_str(&stdout);
+        }
+        if !stderr.is_empty() {
+            if !res.is_empty() {
+                res.push('\n');
+            }
+            res.push_str("[stderr]: ");
+            res.push_str(&stderr);
+        }
+
+        if !status.success() {
+            let code = status.code().unwrap_or(-1);
+            bail!("{}\n[process exited with code {}]", res, code);
+        }
+
+        if res.trim().is_empty() {
+            Ok("(command completed with no output)".to_string())
+        } else {
+            Ok(res)
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for BashTool {
+    fn name(&self) -> &str {
+        "bash"
+    }
+
+    fn description(&self) -> &str {
+        "Run a shell command inside the workspace directory. Output stdout and stderr will be returned."
+    }
+
+    fn parameters_schema(&self) -> Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": {
+                "command": {
+                    "type": "string",
+                    "description": "The exact shell command line string to execute"
+                },
+                "timeout_secs": {
+                    "type": "integer",
+                    "description": "Optional timeout in seconds (default 60)",
+                    "default": 60
+                }
+            },
+            "required": ["command"]
+        })
+    }
+
+    async fn execute(&self, arguments: Value) -> Result<String> {
+        self.run_command_inner(arguments, None).await
+    }
+
+    async fn execute_streaming(
+        &self,
+        arguments: Value,
+        stream_tx: Option<tokio::sync::mpsc::Sender<String>>,
+    ) -> Result<super::ToolExecutionOutput> {
+        let text = self.run_command_inner(arguments, stream_tx).await?;
+        Ok(super::ToolExecutionOutput::text(text))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn nonzero_exit_is_a_tool_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = BashTool::new(directory.path().into());
+        let error = tool
+            .execute(serde_json::json!({"command":"printf failure >&2; exit 7"}))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("failure"));
+        assert!(error.to_string().contains("code 7"));
+    }
+
+    #[tokio::test]
+    async fn extra_env_is_injected_into_bash_execution() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut extra = HashMap::new();
+        extra.insert("CODEX_TEST_ENV_VAR".into(), "hello_env_policy".into());
+        let tool = BashTool::with_sandbox_and_env(
+            directory.path().into(),
+            pi_sandbox::sandbox::SandboxConfig {
+                mode: pi_sandbox::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            },
+            extra,
+        );
+        let out = tool
+            .execute(serde_json::json!({"command": "printf '%s' \"$CODEX_TEST_ENV_VAR\""}))
+            .await
+            .unwrap();
+        assert_eq!(out, "hello_env_policy");
+    }
+
+    #[tokio::test]
+    async fn env_policy_inherit_none_and_exclude_strip_parent_env() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = BashTool::with_sandbox_and_policy(
+            directory.path().into(),
+            pi_sandbox::sandbox::SandboxConfig {
+                mode: pi_sandbox::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            },
+            pi_providers::codex_config::CodexShellEnvPolicy {
+                inherit: Some("none".into()),
+                set: HashMap::from([("CODEX_ONLY_SET".into(), "kept".into())]),
+                include_only: Vec::new(),
+                exclude: Vec::new(),
+            },
+        );
+        let out = tool
+            .execute(serde_json::json!({
+                "command": "printf '%s|%s' \"${HOME:-}\" \"$CODEX_ONLY_SET\""
+            }))
+            .await
+            .unwrap();
+        assert_eq!(out, "|kept");
+
+        let exclude_tool = BashTool::with_sandbox_and_policy(
+            directory.path().into(),
+            pi_sandbox::sandbox::SandboxConfig {
+                mode: pi_sandbox::sandbox::SandboxMode::FullAccess,
+                allow_network: true,
+                ..Default::default()
+            },
+            pi_providers::codex_config::CodexShellEnvPolicy {
+                inherit: Some("all".into()),
+                set: HashMap::new(),
+                include_only: Vec::new(),
+                exclude: vec!["HOME".into()],
+            },
+        );
+        let out_excl = exclude_tool
+            .execute(serde_json::json!({"command": "printf '%s' \"${HOME:-unset}\""}))
+            .await
+            .unwrap();
+        assert_eq!(out_excl, "unset");
+    }
+
+    #[tokio::test]
+    async fn cancelling_kills_descendants_before_their_next_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = BashTool::new(directory.path().into());
+        let worker = tokio::spawn(async move {
+            tool.execute(
+                serde_json::json!({"command":"(touch ready; sleep 1; touch escaped) & wait"}),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !directory.path().join("ready").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        assert!(!directory.path().join("escaped").exists());
+    }
+}

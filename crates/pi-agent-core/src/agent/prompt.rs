@@ -1,0 +1,379 @@
+use super::PiAgent;
+use crate::runtime::PolicyProfile;
+use crate::skills::SkillRegistry;
+use crate::types::{Message, Role};
+use crate::AppIdentity;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+pub(super) type AttachmentCacheKey = (String, usize, usize, usize);
+
+impl PiAgent {
+    pub fn plan_mode_instruction() -> &'static str {
+        "[PLAN MODE ACTIVE]: You are currently in read-only Plan Mode. \
+        Analyze the codebase and requirements using read-only tools only (`read_file`, `grep`, `find`, `calc`, `todo`, `ask_user_question`). \
+        If key requirements or design choices are ambiguous, call `ask_user_question` to present concise options before finalizing. \
+        Do NOT attempt to edit/write files or run mutating commands. \
+        Respond with a clear, structured implementation plan (goals, affected files, step-by-step changes, and verification steps) so the user can approve and execute it."
+    }
+
+    pub fn default_system_prompt(&self) -> String {
+        let identity = AppIdentity::from_environment();
+        let skills_appendix = if self.include_skills_in_prompt {
+            self.skills
+                .build_system_prompt_appendix_filtered(&self.disabled_skills)
+        } else {
+            String::new()
+        };
+        let discovered_instrs = crate::workspace_context::discover_instructions_for_paths(
+            &self.workspace_dir,
+            crate::workspace_context::user_home_dir().as_deref(),
+            &self.active_context_paths,
+        );
+        let filtered_instrs: Vec<_> = discovered_instrs
+            .into_iter()
+            .filter(|i| !self.disabled_instruction_labels.contains(&i.label))
+            .collect();
+        let workspace_instructions =
+            crate::workspace_context::format_instructions_appendix(&filtered_instrs);
+        let multi_root_appendix =
+            crate::multi_root::format_multi_root_context_block(&self.additional_workspaces);
+        let memory_appendix = self
+            .codex_memory_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|summary| {
+                format!(
+                    "\n## Codex Long-Term Memory Summary (use `search_codex_memory` for details):\n{}\n",
+                    summary
+                )
+            })
+            .unwrap_or_default();
+        let local_memory_block = self
+            .local_memory_appendix
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("\n{s}\n"))
+            .unwrap_or_default();
+        let mut personality_block = String::new();
+        if let Some(instr) = self.personality.system_instruction() {
+            personality_block.push_str(&format!("\n## Style Preference\n{instr}\n"));
+        }
+        if let Some(custom_note) = self
+            .custom_personality_note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            personality_block.push_str(&format!("Custom note: {custom_note}\n"));
+        }
+        let profile_rules = match self.policy_profile {
+            PolicyProfile::CodexStrict => {
+                "9. Follow structured turn/tool/approval semantics. Never hide a tool action from the host.\n\
+                 10. Treat the workspace and approval policy supplied by the host as authoritative."
+            }
+            PolicyProfile::PiBalanced => {
+                "9. Prefer direct progress while keeping destructive actions visible and reviewable."
+            }
+            PolicyProfile::PiUnrestricted => {
+                "9. The user has selected a permissive native profile; still report every tool action and error."
+            }
+        };
+        let ui_rule = if cfg!(feature = "nsh-ui") {
+            "11. For rich interactive interfaces requiring local state, live form validation, filters, calculators, or interactive charts, call the `render_nsh_ui` tool with NSH TSX (if it returns a validation error, fix it and retry). Keep simple static cards/metrics in ```json-ui."
+        } else {
+            "11. For rich interactive interfaces, approval cards, metrics, charts, or HTML artifacts, output structured ```json-ui code blocks (or <agent-embed>). The desktop host renders them with native GPU acceleration."
+        };
+        #[cfg(feature = "nsh-ui")]
+        let nsh_guide = format!("\n\n{}", crate::tools::nsh_ui::NSH_UI_GUIDE_PROMPT);
+        #[cfg(not(feature = "nsh-ui"))]
+        let nsh_guide = String::new();
+        format!(
+            "You are {} ({}), a high-performance, autonomous native AI coding and office assistant.\n\
+            Current workspace directory: {}\n\n\
+            You have access to native tools for inspecting files, editing code, searching patterns, executing shell commands, high-performance office table/document processing (`office`), scientific computing (`calc`), CDP browser automation (`browser`), and native macOS/Windows desktop & application automation (`desktop`).\n\
+            Rules:\n\
+            1. Analyze the context before editing. Use read_file to inspect target files.\n\
+            2. When modifying files, prefer `edit_file` for surgical single-file edits, `apply_patch` for atomic multi-file structured diffs, or `write_file` for new files.\n\
+            3. Run shell commands using bash when necessary to build, test, or verify your changes.\n\
+            4. For table queries, CSV/TSV processing, Markdown tables, docx extraction, slide generation, and reports, use the native `office` tool.\n\
+            5. For mathematical expressions, statistical analysis, linear regression, matrix operations, loan PMT, CAGR, unit conversions, and dates, use the native `calc` tool.\n\
+            6. For browser tasks, prefer `browser` (`open` -> `navigate`/`snapshot` -> `click`/`type`) using compact `[e1]` element refs; pass `annotate=true` to `screenshot` when visual Set-of-Mark grounding is needed.\n\
+            7. For desktop apps, inspect `list_windows` and `ui_tree` (returns compact `[u1]` IDs) and prefer `click` with `node_id=\"u1\"`, or use `screenshot` with `annotate=true` before falling back to raw coordinates.\n\
+            8. Use `todo` to track multi-step plans when executing complex tasks.\n\
+            9. Keep responses concise, accurate, and focused on the solution.\n\
+            10. Proceed step-by-step until the task is completely finished.\n\
+            {}\n\
+            {}\n\
+            {}{}{}{}{}{}{}",
+            identity.agent_name,
+            identity.brand_name,
+            self.workspace_dir.display(),
+            ui_rule,
+            profile_rules,
+            skills_appendix,
+            workspace_instructions,
+            multi_root_appendix,
+            memory_appendix,
+            local_memory_block,
+            personality_block,
+            nsh_guide
+        )
+    }
+
+    pub(super) fn has_expandable_attachments(messages: &[Message]) -> bool {
+        messages.iter().any(|m| {
+            m.role == Role::User
+                && (m.skills.as_ref().is_some_and(|s| !s.is_empty())
+                    || m.files.as_ref().is_some_and(|f| !f.is_empty()))
+        })
+    }
+
+    pub(super) async fn expand_attachments(
+        &self,
+        messages: &[Message],
+        expanded_attachment_cache: &mut HashMap<AttachmentCacheKey, String>,
+    ) -> Vec<Message> {
+        let mut missing_expansions: Vec<(AttachmentCacheKey, Message)> = Vec::new();
+        for msg in messages.iter() {
+            if msg.role == Role::User
+                && (msg.skills.as_ref().is_some_and(|s| !s.is_empty())
+                    || msg.files.as_ref().is_some_and(|f| !f.is_empty()))
+            {
+                let key = (
+                    msg.id.clone(),
+                    msg.content.len(),
+                    msg.skills.as_ref().map_or(0, Vec::len),
+                    msg.files.as_ref().map_or(0, Vec::len),
+                );
+                if !expanded_attachment_cache.contains_key(&key) {
+                    missing_expansions.push((key, msg.clone()));
+                }
+            }
+        }
+        if !missing_expansions.is_empty() {
+            let needs_skills = missing_expansions
+                .iter()
+                .any(|(_, m)| m.skills.as_ref().is_some_and(|s| !s.is_empty()));
+            let skills_bg = if needs_skills {
+                self.skills.clone()
+            } else {
+                SkillRegistry::default()
+            };
+            let ws_bg = self.workspace_dir.clone();
+            let resolved = tokio::task::spawn_blocking(move || {
+                let mut canon = None;
+                let mut out = Vec::with_capacity(missing_expansions.len());
+                for (key, msg) in missing_expansions {
+                    if let Some(content) =
+                        expand_user_message_content(&skills_bg, &ws_bg, &mut canon, &msg)
+                    {
+                        out.push((key, content));
+                    }
+                }
+                out
+            })
+            .await
+            .unwrap_or_default();
+            for (key, content) in resolved {
+                expanded_attachment_cache.insert(key, content);
+            }
+        }
+        let mut out = if expanded_attachment_cache.is_empty() {
+            messages.to_vec()
+        } else {
+            messages
+                .iter()
+                .map(|msg| {
+                    let mut cloned = msg.clone();
+                    if cloned.role == Role::User
+                        && (cloned.skills.as_ref().is_some_and(|s| !s.is_empty())
+                            || cloned.files.as_ref().is_some_and(|f| !f.is_empty()))
+                    {
+                        let key = (
+                            cloned.id.clone(),
+                            cloned.content.len(),
+                            cloned.skills.as_ref().map_or(0, Vec::len),
+                            cloned.files.as_ref().map_or(0, Vec::len),
+                        );
+                        if let Some(expanded) = expanded_attachment_cache.get(&key) {
+                            cloned.content = expanded.clone();
+                        }
+                    }
+                    cloned
+                })
+                .collect()
+        };
+        if self.plan_mode {
+            Self::inject_plan_mode_instruction(&mut out);
+        }
+        out
+    }
+
+    pub(super) fn inject_plan_mode_instruction(llm_messages: &mut [Message]) {
+        if let Some(sys) = llm_messages.iter_mut().find(|m| m.role == Role::System) {
+            if !sys.content.contains("[PLAN MODE ACTIVE]") {
+                sys.content
+                    .push_str(&format!("\n\n{}", Self::plan_mode_instruction()));
+            }
+        }
+    }
+
+    /// Expands attached skill IDs and referenced workspace files on user messages
+    /// into full instructions/context for LLM requests without mutating the canonical
+    /// persisted message history.
+    pub fn expand_messages_with_skills(&self, messages: &[Message]) -> Vec<Message> {
+        let needs_expansion = messages.iter().any(|m| {
+            m.role == Role::User
+                && (m.skills.as_ref().is_some_and(|s| !s.is_empty())
+                    || m.files.as_ref().is_some_and(|f| !f.is_empty()))
+        });
+        if !needs_expansion {
+            return messages.to_vec();
+        }
+        let mut canonical_ws: Option<Option<PathBuf>> = None;
+        messages
+            .iter()
+            .map(|msg| {
+                let mut cloned = msg.clone();
+                if let Some(expanded) = expand_user_message_content(
+                    &self.skills,
+                    &self.workspace_dir,
+                    &mut canonical_ws,
+                    &cloned,
+                ) {
+                    cloned.content = expanded;
+                }
+                cloned
+            })
+            .collect()
+    }
+}
+
+fn expand_user_message_content(
+    skills: &SkillRegistry,
+    workspace_dir: &std::path::Path,
+    canonical_ws: &mut Option<Option<PathBuf>>,
+    msg: &Message,
+) -> Option<String> {
+    const MAX_FILE_BYTES: usize = 24 * 1024;
+    if msg.role != Role::User {
+        return None;
+    }
+    let skill_ids = msg.skills.as_ref().filter(|s| !s.is_empty());
+    let file_paths = msg.files.as_ref().filter(|f| !f.is_empty());
+    if skill_ids.is_none() && file_paths.is_none() {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    if let Some(skill_ids) = skill_ids {
+        let snippets: Vec<String> = skill_ids
+            .iter()
+            .map(|id| match skills.get(id) {
+                Some(skill) if skill.source_path.is_some() => skill
+                    .load_full_markdown()
+                    .unwrap_or_else(|| skill.system_prompt_snippet.clone()),
+                Some(skill) => skill.system_prompt_snippet.clone(),
+                None => format!("- Skill: {id}"),
+            })
+            .collect();
+        sections.push(format!(
+            "[Active Skills — prioritize following these skill instructions for this request:]\n{}",
+            snippets.join("\n\n")
+        ));
+    }
+
+    if let Some(file_paths) = file_paths {
+        let canonical_ws_ref = canonical_ws
+            .get_or_insert_with(|| std::fs::canonicalize(workspace_dir).ok())
+            .as_deref();
+        let file_blocks: Vec<String> = file_paths
+            .iter()
+            .map(|rel_path| {
+                let body = read_workspace_file_snippet(
+                    canonical_ws_ref,
+                    workspace_dir,
+                    rel_path,
+                    MAX_FILE_BYTES,
+                );
+                format!("### File: {rel_path}\n```\n{body}\n```")
+            })
+            .collect();
+        sections.push(format!(
+            "[Referenced Workspace Files:]\n{}",
+            file_blocks.join("\n\n")
+        ));
+    }
+
+    if sections.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "{}\n\n---\nUser Request:\n{}",
+            sections.join("\n\n"),
+            msg.content
+        ))
+    }
+}
+
+pub(super) fn read_workspace_file_snippet(
+    canonical_ws: Option<&std::path::Path>,
+    workspace_dir: &std::path::Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> String {
+    use std::io::Read;
+
+    let rel = std::path::Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return "[path outside workspace rejected]".into();
+    }
+    let Some(ws_root) = canonical_ws else {
+        return "[workspace directory unavailable]".into();
+    };
+    let candidate = workspace_dir.join(rel);
+    let Ok(canonical_target) = std::fs::canonicalize(&candidate) else {
+        return "[file not found or unreadable — use read_file if needed]".into();
+    };
+    if !canonical_target.starts_with(ws_root) {
+        return "[path outside workspace rejected]".into();
+    }
+    let Ok(file) = std::fs::File::open(&canonical_target) else {
+        return "[binary or unreadable file — use read_file if needed]".into();
+    };
+    let mut bytes = Vec::with_capacity(max_bytes.min(4096));
+    if file
+        .take((max_bytes.saturating_add(1)) as u64)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return "[binary or unreadable file — use read_file if needed]".into();
+    }
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..]
+    };
+    match std::str::from_utf8(slice) {
+        Ok(text) => {
+            if truncated {
+                format!("{text}\n[... truncated to 24 KiB — use read_file for remaining content]")
+            } else {
+                text.to_string()
+            }
+        }
+        Err(err) if truncated && err.valid_up_to() > 0 => {
+            let valid = std::str::from_utf8(&slice[..err.valid_up_to()]).unwrap_or("");
+            format!("{valid}\n[... truncated to 24 KiB — use read_file for remaining content]")
+        }
+        Err(_) => "[binary or unreadable file — use read_file if needed]".into(),
+    }
+}

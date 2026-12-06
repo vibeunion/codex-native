@@ -1,0 +1,726 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::process::Command;
+use std::time::Duration;
+
+/// Built-in GitHub proxy mirror prefixes used as automatic fallbacks when
+/// direct access to `github.com` / `raw.githubusercontent.com` is blocked or times out.
+pub const DEFAULT_GH_PROXY_MIRRORS: &[&str] = &[
+    "https://gh-proxy.com/",
+    "https://ghfast.top/",
+    "https://ghproxy.net/",
+];
+
+pub fn is_github_web_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://github.com/")
+        || trimmed.starts_with("http://github.com/")
+        || trimmed.starts_with("https://raw.githubusercontent.com/")
+}
+
+fn prefix_github_url(prefix: &str, raw_url: &str) -> String {
+    let trimmed = raw_url.trim();
+    let p = prefix.trim();
+    if p.is_empty() || !is_github_web_url(trimmed) || trimmed.starts_with(p) {
+        return trimmed.to_string();
+    }
+    if p.ends_with('/') {
+        format!("{p}{trimmed}")
+    } else {
+        format!("{p}/{trimmed}")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub http_proxy: String,
+    pub https_proxy: String,
+    pub all_proxy: String,
+    pub no_proxy: String,
+    /// Optional GitHub REST API base URL override (e.g. `https://gh-api.example.com`).
+    pub github_api_proxy: String,
+    /// Optional GitHub clone/download accelerator prefix (e.g. `https://gh-proxy.com/`).
+    pub gh_clone_proxy: String,
+    /// Opt-in flag to allow built-in third-party `DEFAULT_GH_PROXY_MIRRORS` fallbacks.
+    #[serde(default)]
+    pub enable_builtin_gh_mirrors: bool,
+}
+
+impl ProxyConfig {
+    pub fn is_empty(&self) -> bool {
+        self.http_proxy.trim().is_empty()
+            && self.https_proxy.trim().is_empty()
+            && self.all_proxy.trim().is_empty()
+            && self.no_proxy.trim().is_empty()
+            && self.github_api_proxy.trim().is_empty()
+            && self.gh_clone_proxy.trim().is_empty()
+            && !self.enable_builtin_gh_mirrors
+    }
+
+    pub fn github_api_base(&self) -> String {
+        let custom = self.github_api_proxy.trim().trim_end_matches('/');
+        if custom.is_empty() {
+            "https://api.github.com".to_string()
+        } else {
+            custom.to_string()
+        }
+    }
+
+    pub fn rewrite_github_url(&self, raw_url: &str) -> String {
+        prefix_github_url(&self.gh_clone_proxy, raw_url)
+    }
+
+    /// Return ordered unique candidate URLs for fetching a GitHub resource:
+    /// user-configured `gh_clone_proxy` (if set) -> direct URL -> opt-in built-in `gh-proxy` mirrors.
+    /// Non-GitHub URLs are returned as a single unchanged entry.
+    pub fn github_url_candidates(&self, raw_url: &str) -> Vec<String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        if !is_github_web_url(trimmed) {
+            return vec![trimmed.to_string()];
+        }
+        let mut out = Vec::with_capacity(2 + DEFAULT_GH_PROXY_MIRRORS.len());
+        let mut push_unique = |candidate: String| {
+            if !candidate.is_empty() && !out.iter().any(|existing| existing == &candidate) {
+                out.push(candidate);
+            }
+        };
+
+        if !self.gh_clone_proxy.trim().is_empty() {
+            push_unique(prefix_github_url(&self.gh_clone_proxy, trimmed));
+        }
+        push_unique(trimmed.to_string());
+        if self.enable_builtin_gh_mirrors {
+            for mirror in DEFAULT_GH_PROXY_MIRRORS {
+                push_unique(prefix_github_url(mirror, trimmed));
+            }
+        }
+        out
+    }
+
+    pub fn apply_to_command(&self, cmd: &mut Command) {
+        if !self.http_proxy.trim().is_empty() {
+            let v = self.http_proxy.trim();
+            cmd.env("HTTP_PROXY", v).env("http_proxy", v);
+        }
+        if !self.https_proxy.trim().is_empty() {
+            let v = self.https_proxy.trim();
+            cmd.env("HTTPS_PROXY", v).env("https_proxy", v);
+        }
+        if !self.all_proxy.trim().is_empty() {
+            let v = self.all_proxy.trim();
+            cmd.env("ALL_PROXY", v).env("all_proxy", v);
+        }
+        if !self.no_proxy.trim().is_empty() {
+            let v = self.no_proxy.trim();
+            cmd.env("NO_PROXY", v).env("no_proxy", v);
+        }
+        if !self.github_api_proxy.trim().is_empty() {
+            if let Ok(parsed) = reqwest::Url::parse(self.github_api_proxy.trim()) {
+                if let Some(host) = parsed.host_str() {
+                    cmd.env("GH_HOST", host);
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ClientPoolKey {
+    http_proxy: String,
+    https_proxy: String,
+    all_proxy: String,
+    no_proxy: String,
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+}
+
+static CLIENT_POOL: std::sync::OnceLock<
+    std::sync::RwLock<std::collections::HashMap<ClientPoolKey, reqwest::Client>>,
+> = std::sync::OnceLock::new();
+
+const MAX_CLIENT_POOL_SIZE: usize = 16;
+
+/// Returns a cached process-wide default HTTP client with connection pooling and HTTP/2 keep-alive.
+pub fn default_http_client(
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+) -> Result<reqwest::Client> {
+    ProxyConfig::default()
+        .build_reqwest_client_with_connect_timeout(timeout_secs, connect_timeout_secs)
+}
+
+fn apply_proxy_settings(
+    mut builder: reqwest::ClientBuilder,
+    http_proxy: &str,
+    https_proxy: &str,
+    all_proxy: &str,
+    no_proxy_str: &str,
+) -> Result<reqwest::ClientBuilder> {
+    let no_proxy = (!no_proxy_str.is_empty())
+        .then(|| reqwest::NoProxy::from_string(no_proxy_str))
+        .flatten();
+
+    let attach_proxy = |mut p: reqwest::Proxy| -> reqwest::Proxy {
+        if let Some(np) = no_proxy.clone() {
+            p = p.no_proxy(Some(np));
+        }
+        p
+    };
+
+    let is_http_scheme = |u: &str| u.starts_with("http://") || u.starts_with("https://");
+
+    let validate_proxy_url = |u: &str, kind: &str| -> Result<()> {
+        if !is_http_scheme(u) {
+            bail!(
+                "Unsupported {kind} proxy scheme in '{u}': only http:// and https:// proxies are supported in this build"
+            );
+        }
+        Ok(())
+    };
+
+    if !http_proxy.is_empty() {
+        validate_proxy_url(http_proxy, "HTTP")?;
+        let p = reqwest::Proxy::http(http_proxy).context("Invalid HTTP proxy URL")?;
+        builder = builder.proxy(attach_proxy(p));
+    }
+    if !https_proxy.is_empty() {
+        validate_proxy_url(https_proxy, "HTTPS")?;
+        let p = reqwest::Proxy::https(https_proxy).context("Invalid HTTPS proxy URL")?;
+        builder = builder.proxy(attach_proxy(p));
+    }
+    if http_proxy.is_empty() && https_proxy.is_empty() && !all_proxy.is_empty() {
+        validate_proxy_url(all_proxy, "ALL")?;
+        let p = reqwest::Proxy::all(all_proxy).context("Invalid ALL proxy URL")?;
+        builder = builder.proxy(attach_proxy(p));
+    }
+    Ok(builder)
+}
+
+impl ProxyConfig {
+    pub fn build_reqwest_client(&self, timeout_secs: u64) -> Result<reqwest::Client> {
+        self.build_reqwest_client_with_connect_timeout(timeout_secs, 10)
+    }
+
+    pub fn build_reqwest_client_with_connect_timeout(
+        &self,
+        timeout_secs: u64,
+        connect_timeout_secs: u64,
+    ) -> Result<reqwest::Client> {
+        let norm_timeout = timeout_secs.max(5);
+        let norm_connect = connect_timeout_secs.max(3);
+        let key = ClientPoolKey {
+            http_proxy: self.http_proxy.trim().to_string(),
+            https_proxy: self.https_proxy.trim().to_string(),
+            all_proxy: self.all_proxy.trim().to_string(),
+            no_proxy: self.no_proxy.trim().to_string(),
+            timeout_secs: norm_timeout,
+            connect_timeout_secs: norm_connect,
+        };
+        let pool =
+            CLIENT_POOL.get_or_init(|| std::sync::RwLock::new(std::collections::HashMap::new()));
+        if let Ok(guard) = pool.read() {
+            if let Some(client) = guard.get(&key) {
+                return Ok(client.clone());
+            }
+        }
+
+        let builder = reqwest::Client::builder()
+            .timeout(Duration::from_secs(norm_timeout))
+            .connect_timeout(Duration::from_secs(norm_connect))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30))
+            .user_agent("codex-native/0.2");
+        let builder = apply_proxy_settings(
+            builder,
+            &key.http_proxy,
+            &key.https_proxy,
+            &key.all_proxy,
+            &key.no_proxy,
+        )?;
+
+        let client = builder.build().context("Failed to build HTTP client")?;
+        if let Ok(mut guard) = pool.write() {
+            if guard.len() >= MAX_CLIENT_POOL_SIZE {
+                guard.clear();
+            }
+            guard.insert(key, client.clone());
+        }
+        Ok(client)
+    }
+}
+
+fn is_forbidden_v4(ip: Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || octets[0] == 0
+        || (octets[0] == 100 && (octets[1] & 0b1100_0000) == 64)
+        || (octets[0] == 198 && matches!(octets[1], 18 | 19))
+        || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
+        || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
+        || (octets[0] == 203 && octets[1] == 0 && octets[2] == 113)
+        || octets[0] >= 240
+}
+
+fn is_forbidden_v6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_forbidden_v4(v4);
+    }
+    let seg = ip.segments();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (seg[0] & 0xfe00) == 0xfc00
+        || (seg[0] & 0xffc0) == 0xfe80
+        || (seg[0] & 0xffc0) == 0xfec0
+        || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+}
+
+pub fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4),
+        IpAddr::V6(v6) => is_forbidden_v6(v6),
+    }
+}
+
+/// Validates that a URL uses public http(s) without embedded credentials,
+/// local/internal hostnames, or forbidden/private/IPv4-mapped IPv6 literals.
+pub fn validate_public_http_url(raw: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw.trim()).context("Invalid URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        bail!("Only HTTP and HTTPS URLs are permitted");
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("URL credentials are not allowed");
+    }
+    let Some(host) = parsed.host_str() else {
+        bail!("URL host is missing");
+    };
+    let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized == "localhost"
+        || normalized == "metadata.google.internal"
+        || normalized.ends_with(".localhost")
+        || normalized.ends_with(".local")
+        || normalized.ends_with(".internal")
+    {
+        bail!("Local or internal hosts are blocked");
+    }
+    if let Ok(ip) = normalized.trim_matches(['[', ']']).parse::<IpAddr>() {
+        if is_forbidden_ip(ip) {
+            bail!("Private or loopback IP addresses are blocked");
+        }
+    }
+    Ok(parsed)
+}
+
+/// Fetches a public HTTP(S) URL with async DNS resolution verification,
+/// IP pinning (`resolve_to_addrs`) to prevent DNS rebinding, and per-hop redirect validation.
+pub async fn fetch_public_url_guarded(
+    raw_url: &str,
+    proxy: Option<&ProxyConfig>,
+    timeout_secs: u64,
+    connect_timeout_secs: u64,
+) -> Result<(reqwest::Url, reqwest::Response)> {
+    const MAX_REDIRECTS: usize = 5;
+    let proxy_cfg = proxy.cloned().unwrap_or_default();
+    let http_proxy = proxy_cfg.http_proxy.trim().to_string();
+    let https_proxy = proxy_cfg.https_proxy.trim().to_string();
+    let all_proxy = proxy_cfg.all_proxy.trim().to_string();
+    let no_proxy = proxy_cfg.no_proxy.trim().to_string();
+    let has_transport_proxy =
+        !http_proxy.is_empty() || !https_proxy.is_empty() || !all_proxy.is_empty();
+
+    let norm_timeout = timeout_secs.max(5);
+    let norm_connect = connect_timeout_secs.max(3);
+    let mut current_raw = raw_url.trim().to_string();
+
+    for hop in 0..=MAX_REDIRECTS {
+        let validated = validate_public_http_url(&current_raw)?;
+        let mut builder = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(norm_timeout))
+            .connect_timeout(Duration::from_secs(norm_connect))
+            .user_agent("codex-native/0.2");
+        builder = apply_proxy_settings(builder, &http_proxy, &https_proxy, &all_proxy, &no_proxy)?;
+
+        if !has_transport_proxy {
+            let host_bare = validated
+                .host_str()
+                .context("URL host is missing")?
+                .trim_matches(['[', ']'])
+                .trim_end_matches('.');
+            let port = validated
+                .port_or_known_default()
+                .context("Unknown URL port")?;
+            if host_bare.parse::<IpAddr>().is_err() {
+                let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host_bare, port))
+                    .await
+                    .with_context(|| format!("Failed to resolve host '{host_bare}'"))?
+                    .collect();
+                anyhow::ensure!(
+                    !addrs.is_empty(),
+                    "DNS lookup returned no addresses for '{host_bare}'"
+                );
+                for addr in &addrs {
+                    anyhow::ensure!(
+                        !is_forbidden_ip(addr.ip()),
+                        "Blocked DNS resolution to private or loopback IP ({}) for '{}'",
+                        addr.ip(),
+                        host_bare
+                    );
+                }
+                builder = builder.resolve_to_addrs(host_bare, &addrs);
+            }
+        }
+
+        let client = builder
+            .build()
+            .context("Failed to build guarded HTTP client")?;
+        let resp = client.get(validated.clone()).send().await?;
+        if resp.status().is_redirection() {
+            if hop == MAX_REDIRECTS {
+                bail!("Too many HTTP redirects (> {MAX_REDIRECTS})");
+            }
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .context("HTTP redirect response missing Location header")?;
+            let next_url = validated
+                .join(loc.trim())
+                .context("Invalid HTTP redirect Location URL")?;
+            current_raw = next_url.to_string();
+            continue;
+        }
+        return Ok((validated, resp));
+    }
+    bail!("Too many HTTP redirects")
+}
+
+pub async fn read_response_text_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String> {
+    if let Some(len) = resp.content_length() {
+        anyhow::ensure!(
+            len <= max_bytes as u64,
+            "HTTP response body ({len} bytes) exceeds {max_bytes}-byte limit"
+        );
+    }
+    let cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map(|n| n.min(max_bytes))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(cap);
+    while let Some(chunk) = resp.chunk().await? {
+        anyhow::ensure!(
+            buf.len().saturating_add(chunk.len()) <= max_bytes,
+            "HTTP response body exceeds {max_bytes}-byte limit"
+        );
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(match String::from_utf8(buf) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
+}
+
+pub struct StagedDownload {
+    temp_path: std::path::PathBuf,
+    pub bytes_written: u64,
+    pub sha256_hex: String,
+    committed: bool,
+}
+
+impl StagedDownload {
+    pub async fn commit(mut self, dest_path: &std::path::Path) -> Result<std::path::PathBuf> {
+        tokio::fs::rename(&self.temp_path, dest_path)
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to finalize downloaded file {} -> {}",
+                    self.temp_path.display(),
+                    dest_path.display()
+                )
+            })?;
+        self.committed = true;
+        Ok(dest_path.to_path_buf())
+    }
+}
+
+impl Drop for StagedDownload {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+static STAGED_DOWNLOAD_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn sanitize_part_stem(stem: &str) -> String {
+    let clean: String = stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "download".to_string()
+    } else {
+        clean
+    }
+}
+
+pub async fn stream_response_to_staged_file(
+    mut resp: reqwest::Response,
+    dest_dir: &std::path::Path,
+    file_stem: &str,
+    min_bytes: u64,
+    max_bytes: u64,
+) -> Result<StagedDownload> {
+    use sha2::{Digest, Sha256};
+    use tokio::io::AsyncWriteExt;
+
+    if let Some(len) = resp.content_length() {
+        anyhow::ensure!(
+            len <= max_bytes,
+            "Download size ({len} bytes) exceeds {max_bytes}-byte limit"
+        );
+    }
+    tokio::fs::create_dir_all(dest_dir).await?;
+    let seq = STAGED_DOWNLOAD_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let part_name = format!(
+        ".{}.{}-{}.part",
+        sanitize_part_stem(file_stem),
+        std::process::id(),
+        seq
+    );
+    let temp_path = dest_dir.join(part_name);
+    let mut staged = StagedDownload {
+        temp_path,
+        bytes_written: 0,
+        sha256_hex: String::new(),
+        committed: false,
+    };
+
+    let file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staged.temp_path)
+        .await?;
+    let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+
+    while let Some(chunk) = resp.chunk().await? {
+        let next = staged
+            .bytes_written
+            .checked_add(chunk.len() as u64)
+            .ok_or_else(|| anyhow::anyhow!("Download byte count overflow"))?;
+        anyhow::ensure!(
+            next <= max_bytes,
+            "Download exceeded maximum allowed size of {max_bytes} bytes"
+        );
+        hasher.update(&chunk);
+        writer.write_all(&chunk).await?;
+        staged.bytes_written = next;
+    }
+    writer.flush().await?;
+    let file = writer.into_inner();
+    file.sync_all().await?;
+    drop(file);
+
+    anyhow::ensure!(
+        staged.bytes_written >= min_bytes,
+        "Downloaded file looks truncated ({} bytes < {min_bytes} minimum)",
+        staged.bytes_written
+    );
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    staged.sha256_hex = hex;
+    Ok(staged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rewrites_github_urls_and_normalizes_api_base() {
+        let mut cfg = ProxyConfig::default();
+        assert_eq!(cfg.github_api_base(), "https://api.github.com");
+        assert_eq!(
+            cfg.rewrite_github_url("https://github.com/org/repo.git"),
+            "https://github.com/org/repo.git"
+        );
+
+        cfg.gh_clone_proxy = "https://gh-proxy.com/".into();
+        cfg.github_api_proxy = "https://gh-api.example.com/".into();
+        assert_eq!(cfg.github_api_base(), "https://gh-api.example.com");
+        assert_eq!(
+            cfg.rewrite_github_url("https://github.com/org/repo.git"),
+            "https://gh-proxy.com/https://github.com/org/repo.git"
+        );
+        assert_eq!(
+            cfg.rewrite_github_url("https://gitlab.com/org/repo.git"),
+            "https://gitlab.com/org/repo.git"
+        );
+    }
+
+    #[test]
+    fn builds_reqwest_client_with_http_and_socks_proxies() {
+        let cfg = ProxyConfig {
+            http_proxy: "http://127.0.0.1:7890".into(),
+            https_proxy: "http://127.0.0.1:7890".into(),
+            all_proxy: "socks5://127.0.0.1:1080".into(),
+            no_proxy: "localhost,127.0.0.1".into(),
+            ..Default::default()
+        };
+        assert!(cfg.build_reqwest_client(15).is_ok());
+
+        let mut cmd = Command::new("echo");
+        cfg.apply_to_command(&mut cmd);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs
+            .iter()
+            .any(|(k, v)| *k == "HTTPS_PROXY" && *v == Some("http://127.0.0.1:7890".as_ref())));
+        assert!(envs
+            .iter()
+            .any(|(k, v)| *k == "ALL_PROXY" && *v == Some("socks5://127.0.0.1:1080".as_ref())));
+    }
+
+    #[test]
+    fn builds_ordered_github_candidates_with_opt_in_gh_proxy_fallbacks() {
+        let empty = ProxyConfig::default();
+        let default_candidates = empty
+            .github_url_candidates("https://raw.githubusercontent.com/a/b/main/marketplace.json");
+        assert_eq!(
+            default_candidates,
+            vec!["https://raw.githubusercontent.com/a/b/main/marketplace.json"]
+        );
+
+        let opted_in = ProxyConfig {
+            gh_clone_proxy: "https://gh-proxy.com".into(),
+            enable_builtin_gh_mirrors: true,
+            ..Default::default()
+        };
+        let custom_candidates = opted_in.github_url_candidates("https://github.com/org/repo.git");
+        assert_eq!(
+            custom_candidates[0],
+            "https://gh-proxy.com/https://github.com/org/repo.git"
+        );
+        assert_eq!(custom_candidates[1], "https://github.com/org/repo.git");
+        assert!(custom_candidates
+            .contains(&"https://ghfast.top/https://github.com/org/repo.git".into()));
+
+        assert_eq!(
+            opted_in.github_url_candidates("git@github.com:org/repo.git"),
+            vec!["git@github.com:org/repo.git"]
+        );
+    }
+
+    #[test]
+    fn validate_public_http_url_blocks_ipv4_mapped_and_trailing_dot_bypass() {
+        assert!(validate_public_http_url("http://[::ffff:127.0.0.1]/").is_err());
+        assert!(validate_public_http_url("http://[::ffff:169.254.169.254]/latest").is_err());
+        assert!(validate_public_http_url("http://localhost./").is_err());
+        assert!(validate_public_http_url("http://metadata.google.internal./").is_err());
+        assert!(validate_public_http_url("https://doc.rust-lang.org/std/").is_ok());
+    }
+
+    #[test]
+    fn reuses_cached_clients_per_proxy_and_timeout_key() {
+        let a = default_http_client(15, 10).unwrap();
+        let b = default_http_client(15, 10).unwrap();
+        drop((a, b));
+        let cfg = ProxyConfig {
+            http_proxy: "http://127.0.0.1:7890".into(),
+            ..Default::default()
+        };
+        assert!(cfg.build_reqwest_client_with_connect_timeout(20, 5).is_ok());
+        assert!(cfg.build_reqwest_client_with_connect_timeout(20, 5).is_ok());
+    }
+
+    async fn serve_single_http_response(body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/payload")
+    }
+
+    #[tokio::test]
+    async fn bounded_text_read_and_staged_download_enforce_limits_and_cleanup() {
+        let client = default_http_client(10, 5).unwrap();
+
+        let ok_url = serve_single_http_response(b"hello world".to_vec()).await;
+        let resp = client.get(&ok_url).send().await.unwrap();
+        assert_eq!(
+            read_response_text_bounded(resp, 64).await.unwrap(),
+            "hello world"
+        );
+
+        let big_url = serve_single_http_response(vec![b'x'; 128]).await;
+        let resp = client.get(&big_url).send().await.unwrap();
+        assert!(read_response_text_bounded(resp, 32).await.is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let stage_url = serve_single_http_response(b"abc".to_vec()).await;
+        let resp = client.get(&stage_url).send().await.unwrap();
+        let staged = stream_response_to_staged_file(resp, dir.path(), "model.bin", 1, 1024)
+            .await
+            .unwrap();
+        assert_eq!(staged.bytes_written, 3);
+        assert_eq!(
+            staged.sha256_hex,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let dest = dir.path().join("model.bin");
+        staged.commit(&dest).await.unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"abc");
+
+        // Uncommitted staged download removes its `.part` file on drop.
+        let drop_url = serve_single_http_response(b"discard-me".to_vec()).await;
+        let resp = client.get(&drop_url).send().await.unwrap();
+        let uncommitted = stream_response_to_staged_file(resp, dir.path(), "temp.bin", 1, 1024)
+            .await
+            .unwrap();
+        let temp_path = uncommitted.temp_path.clone();
+        assert!(temp_path.exists());
+        drop(uncommitted);
+        assert!(!temp_path.exists());
+    }
+}

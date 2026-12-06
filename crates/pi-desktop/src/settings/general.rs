@@ -1,0 +1,2395 @@
+use super::*;
+
+impl PiDesktopApp {
+    pub(super) fn general_settings(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let context_summary = {
+            let (mut parts, has_ignore) = self.cached_general_context_summary(cx);
+            if has_ignore {
+                parts.push(".zcodeignore".into());
+            }
+            if parts.is_empty() {
+                self.tr(
+                    "未检测到（可运行 /init 生成）",
+                    "None (run /init to create)",
+                )
+                .to_string()
+            } else {
+                parts.join(", ")
+            }
+        };
+        let general_card = card(c)
+            .child(setting_row(
+                self.tr("界面语言", "Interface language"),
+                self.tr(
+                    "选择应用 UI 的显示语言。",
+                    "Choose the display language for the app UI.",
+                ),
+                SettingsSelect::new(
+                    "settings-general-language",
+                    settings_select(
+                        Select::new(&self.settings_ui.settings_general_language),
+                        self.ui_text(14.),
+                        c,
+                    )
+                    .w_full()
+                    .focus_ring(false)
+                    .accessibility_label(self.tr("界面语言", "Interface language")),
+                    c,
+                    self.preferences.reduced_motion,
+                )
+                .w_full()
+                .into_any_element(),
+                // The reference default row retains its 192px column below sm.
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("系统桌面通知", "Desktop notifications"),
+                self.tr(
+                    "后台任务完成或等待工具审批时发送系统通知。",
+                    "Send OS notifications when a task completes or requests approval.",
+                ),
+                SettingsSwitch::new(
+                    "desktop-notifications",
+                    self.preferences.desktop_notifications_enabled,
+                    self.preferences.reduced_motion,
+                    self.tr("系统桌面通知", "Desktop notifications").into(),
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.preferences.desktop_notifications_enabled = *checked;
+                        this.persist_active_session();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("原生联网搜索", "Built-in Web Search"),
+                self.tr(
+                    "在 OpenAI Responses 请求中启用内置网页搜索。",
+                    "Attach built-in web search on supported Responses requests.",
+                ),
+                SettingsSwitch::new(
+                    "web-search-enabled",
+                    self.preferences.web_search_enabled,
+                    self.preferences.reduced_motion,
+                    self.tr("原生联网搜索", "Built-in Web Search").into(),
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.preferences.web_search_enabled = *checked;
+                        this.persist_active_session();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("上下文超 80% 自动压缩", "Auto-compact context at 80%"),
+                self.tr(
+                    "当上下文估计用量达到模型窗口 80% 时自动折叠旧轮次。",
+                    "Automatically compact older turns when estimated context reaches 80%.",
+                ),
+                SettingsSwitch::new(
+                    "auto-compact-enabled",
+                    self.preferences.auto_compact_enabled,
+                    self.preferences.reduced_motion,
+                    self.tr("自动压缩上下文", "Auto-compact context").into(),
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.preferences.auto_compact_enabled = *checked;
+                        this.persist_active_session();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("工作区上下文", "Workspace context"),
+                self.tr(
+                    "自动发现根目录 AGENTS.md / CLAUDE.md 指令与 .zcodeignore 搜索忽略规则。",
+                    "Auto-discovers AGENTS.md / CLAUDE.md instructions and .zcodeignore search rules.",
+                ),
+                div()
+                    .text_size(self.ui_text(13.))
+                    .text_color(rgba(c.foreground_subtle))
+                    .truncate()
+                    .child(context_summary)
+                    .into_any_element(),
+                false,
+                c,
+            ))
+            .when(cfg!(target_os = "windows"), |view| {
+                let installed_dir = {
+                    let mut cache = self.caches.install_info_cache.borrow_mut();
+                    let now = std::time::Instant::now();
+                    if let Some((ts, dir_opt)) = cache.as_ref() {
+                        if now.duration_since(*ts) < std::time::Duration::from_secs(10) {
+                            dir_opt.clone()
+                        } else {
+                            let placeholder = dir_opt.clone();
+                            *cache = Some((now, placeholder.clone()));
+                            drop(cache);
+                            cx.spawn(async move |this, cx| {
+                                let res = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        installer::InstallInfo::new()
+                                            .ok()
+                                            .filter(|info| info.executable_path.exists())
+                                            .map(|info| info.install_dir)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |this, cx| {
+                                    let mut cache = this.caches.install_info_cache.borrow_mut();
+                                    let changed = cache
+                                        .as_ref()
+                                        .is_none_or(|(_, prev)| prev != &res);
+                                    *cache = Some((std::time::Instant::now(), res));
+                                    if changed {
+                                        cx.notify();
+                                    }
+                                });
+                            })
+                            .detach();
+                            placeholder
+                        }
+                    } else {
+                        *cache = Some((now, None));
+                        drop(cache);
+                        cx.spawn(async move |this, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    installer::InstallInfo::new()
+                                        .ok()
+                                        .filter(|info| info.executable_path.exists())
+                                        .map(|info| info.install_dir)
+                                })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                let mut cache = this.caches.install_info_cache.borrow_mut();
+                                let changed = cache
+                                    .as_ref()
+                                    .is_none_or(|(_, prev)| prev != &res);
+                                *cache = Some((std::time::Instant::now(), res));
+                                if changed {
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                        None
+                    }
+                };
+                let install_desc = match installed_dir {
+                    Some(dir) => format!(
+                        "{}: {}",
+                        self.tr("已安装至", "Installed at"),
+                        dir.display()
+                    ),
+                    None => self
+                        .tr(
+                            "当前以便携模式运行，可通过安装程序或下方按钮修复快捷方式与 PATH。",
+                            "Running in portable mode. Repair shortcuts and PATH integration below.",
+                        )
+                        .to_string(),
+                };
+                view.child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("Windows 安装与系统集成", "Windows installation"),
+                        install_desc,
+                        SettingsCommand::new(
+                            "install",
+                            settings_secondary_button(
+                                "install",
+                                self.tr("安装或修复快捷方式", "Install or repair shortcuts"),
+                                Glyph::Download,
+                                self.ui_text(14.),
+                            )
+                            .on_click(cx.listener(|_this, _, _, cx| {
+                                let task = cx
+                                    .background_executor()
+                                    .spawn(async move { installer::install(true) });
+                                cx.spawn(async move |this, cx| {
+                                    let result = task.await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        match result {
+                                            Ok(()) => {
+                                                this.settings_ui.settings_error.clear();
+                                                this.native_ui.coreutils_status = installer::InstallInfo::new()
+                                                    .ok()
+                                                    .map(|info| {
+                                                        installer::windows_tools::detect_coreutils_status(
+                                                            &info.install_dir,
+                                                        )
+                                                    })
+                                                    .unwrap_or(
+                                                        installer::windows_tools::CoreutilsStatus::NotInstalled,
+                                                    );
+                                                this.status_message = this
+                                                    .tr(
+                                                        "Windows 安装与快捷方式已修复",
+                                                        "Windows installation and shortcuts repaired",
+                                                    )
+                                                    .to_string();
+                                            }
+                                            Err(error) => {
+                                                this.settings_ui.settings_error = error.to_string();
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                            CommandKind::Neutral,
+                            c,
+                            self.preferences.reduced_motion,
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        "Coreutils (microsoft/coreutils)",
+                        self.native_ui.coreutils_status.status_summary(self.language),
+                        SettingsCommand::new(
+                            "open-coreutils-repo",
+                            settings_secondary_button(
+                                "open-coreutils-repo",
+                                self.tr("项目主页", "Repository"),
+                                Glyph::ExternalLink,
+                                self.ui_text(14.),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(err) = crate::open_external::open_external_url(
+                                    installer::windows_tools::COREUTILS_REPO_URL,
+                                ) {
+                                    this.settings_ui.settings_error = err.to_string();
+                                    cx.notify();
+                                }
+                            })),
+                            CommandKind::Neutral,
+                            c,
+                            self.preferences.reduced_motion,
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        "PowerShell",
+                        self.native_ui.powershell_info.status_summary(self.language),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .when(self.native_ui.powershell_info.needs_upgrade_notice(), |controls| {
+                                let upgrade_cmd = self.native_ui.powershell_info.upgrade_command();
+                                controls.child(SettingsCommand::new(
+                                    "settings-copy-pwsh-upgrade",
+                                    settings_secondary_button(
+                                        "settings-copy-pwsh-upgrade",
+                                        self.tr("复制升级命令", "Copy upgrade cmd"),
+                                        Glyph::Copy,
+                                        self.ui_text(14.),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            upgrade_cmd.to_string(),
+                                        ));
+                                        window.push_notification(
+                                            Notification::new()
+                                                .id::<SettingsPowerShellCopyNotice>()
+                                                .message(this.tr(
+                                                    "已复制 PowerShell 升级命令",
+                                                    "PowerShell upgrade command copied",
+                                                )),
+                                            cx,
+                                        );
+                                    })),
+                                    CommandKind::Neutral,
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))
+                            })
+                            .child(SettingsCommand::new(
+                                "settings-open-pwsh-download",
+                                settings_secondary_button(
+                                    "settings-open-pwsh-download",
+                                    if self.native_ui.powershell_info.needs_upgrade_notice() {
+                                        self.tr("升级 PowerShell 7", "Get PowerShell 7")
+                                    } else {
+                                        self.tr("下载页", "Releases")
+                                    },
+                                    Glyph::ExternalLink,
+                                    self.ui_text(14.),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Err(err) = crate::open_external::open_external_url(
+                                        installer::windows_tools::PWSH_DOWNLOAD_URL,
+                                    ) {
+                                        this.settings_ui.settings_error = err.to_string();
+                                        cx.notify();
+                                    }
+                                })),
+                                CommandKind::Neutral,
+                                c,
+                                self.preferences.reduced_motion,
+                            ))
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+            });
+        let security_card = card(c)
+            .child(setting_row(
+                self.tr("OS 级执行沙箱", "OS Execution Sandbox"),
+                self.tr(
+                    "通过 macOS Seatbelt / Linux Bubblewrap 限制 shell 命令的文件写入边界。",
+                    "Enforce OS-level write boundaries (macOS Seatbelt / Linux Bubblewrap) on shell commands.",
+                ),
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(pi_agent_core::SandboxMode::ALL.into_iter().map(|mode| {
+                        let lbl = if self.language == Language::Chinese {
+                            mode.label_zh()
+                        } else {
+                            mode.label_en()
+                        };
+                        let active = self.preferences.sandbox_mode == mode;
+                        Button::new(format!("settings-sandbox-{mode:?}"))
+                            .ghost()
+                            .small()
+                            .selected(active)
+                            .child(lbl)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sandbox_mode(mode, cx);
+                            }))
+                    }))
+                    .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("沙箱允许联网", "Sandbox network access"),
+                self.tr(
+                    "关闭后将在沙箱内禁用外网连接（只读/工作区可写模式生效）。",
+                    "Disable outbound network access inside Read-Only / Workspace-Write sandboxes.",
+                ),
+                SettingsSwitch::new(
+                    "sandbox-allow-network",
+                    self.preferences.sandbox_allow_network,
+                    self.preferences.reduced_motion,
+                    self.tr("沙箱允许联网", "Sandbox network access").into(),
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.set_sandbox_allow_network(*checked, cx);
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .when(self.preferences.sandbox_allow_network, |col| {
+                col.child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("沙箱出站域名白名单", "Sandbox domain allowlist"),
+                        self.tr(
+                            "留空允许全部联网；填写后通过本地代理拦截非白名单域名（如 github.com, *.npmjs.org）。",
+                            "Leave empty to allow all domains, or enter comma-separated allowlist rules enforced via local filter proxy.",
+                        ),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .w(px(280.))
+                            .when_some(self.policy_hooks.inputs.as_ref(), |row, ph_inputs| {
+                                row.child(div().flex_1().child(Input::new(&ph_inputs.sandbox_domains_input)))
+                            })
+                            .child(
+                                Button::new("apply-sandbox-domains")
+                                    .ghost()
+                                    .small()
+                                    .child(self.tr("应用", "Apply"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_sandbox_allowed_domains(cx);
+                                    })),
+                            )
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+            })
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("沙箱执行后端", "Sandbox Backend"),
+                self.tr(
+                    "选择本地 OS 隔离（Seatbelt/bwrap/Landlock）或零守护进程一次性容器（docker/podman run --rm）。",
+                    "Choose local OS enforcement or daemonless ephemeral container isolation (docker/podman --rm).",
+                ),
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(pi_agent_core::SandboxBackend::ALL.into_iter().map(|backend| {
+                        let lbl = if self.language == Language::Chinese {
+                            backend.label_zh()
+                        } else {
+                            backend.label_en()
+                        };
+                        let active = self.preferences.sandbox_backend == backend;
+                        Button::new(format!("settings-sb-backend-{backend:?}"))
+                            .ghost()
+                            .small()
+                            .selected(active)
+                            .child(lbl)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.set_sandbox_backend(backend, cx);
+                            }))
+                    }))
+                    .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child({
+                let sb_cfg = self.effective_sandbox_config();
+                let degraded = pi_agent_core::is_sandbox_degraded(sb_cfg.clone());
+                let summary = pi_agent_core::sandbox_status_summary(
+                    sb_cfg,
+                    self.language == Language::Chinese,
+                );
+                setting_row(
+                    self.tr("当前隔离后端状态", "Active Enforcement Backend"),
+                    self.tr(
+                        "展示当前操作系统实际生效的沙箱机制与降级检测状态。",
+                        "Live OS-level sandbox enforcement and degradation status.",
+                    ),
+                    div()
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(rgba(if degraded {
+                            c.destructive_surface
+                        } else {
+                            c.card_user_bg
+                        }))
+                        .text_size(self.ui_text(12.))
+                        .text_color(rgb(if degraded {
+                            c.workflow_error
+                        } else {
+                            c.accent_green
+                        }))
+                        .child(summary)
+                        .into_any_element(),
+                    false,
+                    c,
+                )
+            });
+        let overrides_card = card(c)
+            .child(
+                div()
+                    .px_4()
+                    .py_3()
+                    .v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(self.ui_text(14.))
+                            .font_semibold()
+                            .text_color(rgb(c.text_primary))
+                            .child(format!(
+                                "{} · {}",
+                                self.tr("当前项目覆写", "Project Overrides"),
+                                self.workspace_name()
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(self.ui_text(12.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(self.tr(
+                                "仅对当前仓库生效；选「继承全局」将回退到默认设置。",
+                                "Scoped only to this workspace repository; choose Inherit to use global defaults.",
+                            )),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("项目默认思考深度", "Project reasoning effort"),
+                self.tr("覆写当前项目的 Reasoning Effort。", "Override reasoning effort for this project."),
+                {
+                    let app = cx.entity().downgrade();
+                    let is_zh = self.language == Language::Chinese;
+                    let current = self.project_overrides.reasoning_effort;
+                    let lbl = match current {
+                        None => self.tr("继承全局", "Inherit").to_string(),
+                        Some(e) => if is_zh { e.label_zh() } else { e.label_en() }.to_string(),
+                    };
+                    Button::new("proj-override-effort")
+                        .ghost()
+                        .small()
+                        .child(lbl)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let app_inherit = app.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(if is_zh { "继承全局" } else { "Inherit" })
+                                    .checked(current.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        let _ = app_inherit.update(cx, |this, cx| {
+                                            this.project_overrides.reasoning_effort = None;
+                                            this.persist_active_session();
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                            for effort in pi_agent_core::ReasoningEffort::ALL {
+                                let app = app.clone();
+                                let elbl = if is_zh { effort.label_zh() } else { effort.label_en() };
+                                menu = menu.item(
+                                    PopupMenuItem::new(elbl)
+                                        .checked(current == Some(effort))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = app.update(cx, |this, cx| {
+                                                this.project_overrides.reasoning_effort = Some(effort);
+                                                this.persist_active_session();
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element()
+                },
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("项目默认沙箱模式", "Project sandbox mode"),
+                self.tr("覆写当前项目的 OS 沙箱级别。", "Override sandbox mode for this project."),
+                {
+                    let app = cx.entity().downgrade();
+                    let is_zh = self.language == Language::Chinese;
+                    let current = self.project_overrides.sandbox_mode;
+                    let lbl = match current {
+                        None => self.tr("继承全局", "Inherit").to_string(),
+                        Some(m) => if is_zh { m.label_zh() } else { m.label_en() }.to_string(),
+                    };
+                    Button::new("proj-override-sandbox")
+                        .ghost()
+                        .small()
+                        .child(lbl)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let app_inherit = app.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(if is_zh { "继承全局" } else { "Inherit" })
+                                    .checked(current.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        let _ = app_inherit.update(cx, |this, cx| {
+                                            this.project_overrides.sandbox_mode = None;
+                                            this.persist_active_session();
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                            for mode in pi_agent_core::SandboxMode::ALL {
+                                let app = app.clone();
+                                let mlbl = if is_zh { mode.label_zh() } else { mode.label_en() };
+                                menu = menu.item(
+                                    PopupMenuItem::new(mlbl)
+                                        .checked(current == Some(mode))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = app.update(cx, |this, cx| {
+                                                this.project_overrides.sandbox_mode = Some(mode);
+                                                this.persist_active_session();
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element()
+                },
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("项目专属模型", "Project pinned model"),
+                self.tr("覆写当前项目的默认模型 Key/ID。", "Override model key/ID for this project."),
+                {
+                    let app = cx.entity().downgrade();
+                    let is_zh = self.language == Language::Chinese;
+                    let current = self.project_overrides.model.clone();
+                    let enabled = self.provider_ui.provider_registry.enabled_models();
+                    let models: Vec<(String, String)> = enabled
+                        .into_iter()
+                        .map(|m| (m.key.clone(), m.display_name.clone()))
+                        .collect();
+                    let lbl = current
+                        .clone()
+                        .unwrap_or_else(|| self.tr("继承全局", "Inherit").to_string());
+                    Button::new("proj-override-model")
+                        .ghost()
+                        .small()
+                        .child(lbl)
+                        .dropdown_menu(move |mut menu, _, _| {
+                            let app_inherit = app.clone();
+                            menu = menu.item(
+                                PopupMenuItem::new(if is_zh { "继承全局" } else { "Inherit" })
+                                    .checked(current.is_none())
+                                    .on_click(move |_, _, cx| {
+                                        let _ = app_inherit.update(cx, |this, cx| {
+                                            this.project_overrides.model = None;
+                                            this.persist_active_session();
+                                            cx.notify();
+                                        });
+                                    }),
+                            );
+                            for (key, display) in &models {
+                                let k = key.clone();
+                                let app = app.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(display.clone())
+                                        .checked(current.as_deref() == Some(k.as_str()))
+                                        .on_click(move |_, _, cx| {
+                                            let k = k.clone();
+                                            let _ = app.update(cx, |this, cx| {
+                                                this.project_overrides.model = Some(k);
+                                                this.persist_active_session();
+                                                cx.notify();
+                                            });
+                                        }),
+                                );
+                            }
+                            menu
+                        })
+                        .into_any_element()
+                },
+                false,
+                c,
+            ));
+        div()
+            .v_flex()
+            .gap(px(16.))
+            .child(general_card)
+            .child(security_card)
+            .child(self.permissions_settings_card(c, cx))
+            .child(overrides_card)
+            .into_any_element()
+    }
+
+    pub(super) fn advanced_and_sync_settings(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let font_size = self.ui_text(14.);
+        let small_size = self.ui_text(12.);
+        let is_zh = self.language == Language::Chinese;
+
+        let proxy_active = !self.preferences.proxy.is_empty();
+        let sync_active = self.preferences.gist_sync.enabled;
+        let bundle_count = self.agentconfig.agentconfig_configurations.len();
+        let sync_expanded = self.agentconfig.agentconfig_pending_preview.is_some()
+            || self
+                .settings_ui
+                .settings_expanded_cards
+                .contains("advanced-sync");
+        let remote_active = self.preferences.direct_remote.enabled
+            || self
+                .preferences
+                .installed_plugins
+                .iter()
+                .any(|p| p.id == pi_agent_core::REMOTE_SANDBOX_PLUGIN_ID && p.enabled);
+        let docs_pins_count =
+            self.sync_remote.cached_docs.len() + self.project_overrides.pinned_files.len();
+        let tts_active = self.preferences.tts_on_completion;
+        let has_update = self
+            .sync_remote
+            .update_info
+            .as_ref()
+            .is_some_and(|i| i.has_update);
+        let current_ver = env!("CARGO_PKG_VERSION");
+
+        div()
+            .v_flex()
+            .gap(px(12.))
+            .child(
+                div()
+                    .text_size(small_size)
+                    .text_color(rgba(c.foreground_subtle))
+                    .child(self.tr(
+                        "低频系统配置、云端同步与远程环境已折叠收纳，点击任意卡片展开修改。",
+                        "Infrequent network, sync, remote, and system tools are collapsed below. Click any card to configure.",
+                    )),
+            )
+            .child(collapsible_card(
+                "advanced-proxy",
+                self.tr("网络与 GitHub 代理", "Network & GitHub Proxy"),
+                self.tr(
+                    "HTTP/HTTPS/SOCKS5 代理、GitHub 克隆加速与 API 反代。",
+                    "HTTP/SOCKS5 proxy, gh-proxy clone mirror & GitHub API proxy.",
+                ),
+                Some((
+                    if proxy_active {
+                        self.tr("已生效", "Active").into()
+                    } else {
+                        self.tr("未配置", "Off").into()
+                    },
+                    proxy_active,
+                )),
+                self.settings_ui.settings_expanded_cards.contains("advanced-proxy"),
+                cx.listener(|this, _, _, cx| this.toggle_settings_card("advanced-proxy", cx)),
+                || self.proxy_settings_card(c, cx),
+                font_size,
+                small_size,
+                c,
+            ))
+            .child(collapsible_card(
+                "advanced-sync",
+                self.tr("配置包与云同步", "Config Bundles & Cloud Sync"),
+                self.tr(
+                    "GitHub Gist 跨设备加密同步，以及配置包导入、分享与备份。",
+                    "Encrypted GitHub Gist session sync, plus config bundle import, sharing & backup.",
+                ),
+                Some((
+                    if sync_active {
+                        self.tr("Gist 同步已开", "Gist Sync On").into()
+                    } else if bundle_count > 0 {
+                        if is_zh {
+                            format!("{bundle_count} 个配置源").into()
+                        } else {
+                            format!("{bundle_count} bundles").into()
+                        }
+                    } else {
+                        self.tr("未启用", "Off").into()
+                    },
+                    sync_active || bundle_count > 0,
+                )),
+                sync_expanded,
+                cx.listener(|this, _, _, cx| this.toggle_settings_card("advanced-sync", cx)),
+                || {
+                    div()
+                        .v_flex()
+                        .gap(px(16.))
+                        .child(self.gist_sync_settings_card(c, cx))
+                        .child(self.agentconfig_settings(c, cx))
+                        .into_any_element()
+                },
+                font_size,
+                small_size,
+                c,
+            ))
+            .child(collapsible_card(
+                "advanced-remote",
+                self.tr("远程执行环境 (SSH / 容器沙箱)", "Remote Execution (SSH / Docker / Sandbox)"),
+                self.tr(
+                    "SSH / DevContainer 轻量化直连，以及自托管远程容器沙箱扩展。",
+                    "Direct SSH / docker exec bridge and optional self-hosted remote sandbox plugin.",
+                ),
+                Some((
+                    if remote_active {
+                        self.tr("已启用", "Active").into()
+                    } else {
+                        self.tr("本地模式", "Local").into()
+                    },
+                    remote_active,
+                )),
+                self.settings_ui.settings_expanded_cards.contains("advanced-remote"),
+                cx.listener(|this, _, _, cx| this.toggle_settings_card("advanced-remote", cx)),
+                || {
+                    div()
+                        .v_flex()
+                        .gap(px(16.))
+                        .child(self.direct_remote_bridge_card(c, cx))
+                        .child(self.optional_plugins_and_remote_sandbox_card(c, cx))
+                        .into_any_element()
+                },
+                font_size,
+                small_size,
+                c,
+            ))
+            .child(collapsible_card(
+                "advanced-browser-docs",
+                self.tr("浏览器会话桥接与文档缓存", "Browser Bridge & Local Docs"),
+                self.tr(
+                    "Chrome CDP 已登录状态复用、@docs 技术文档抓取与工作区固定文件。",
+                    "Chrome CDP session bridge, local @docs cache & pinned workspace context files.",
+                ),
+                (docs_pins_count > 0).then(|| {
+                    (
+                        if is_zh {
+                            format!("{docs_pins_count} 项已缓存")
+                        } else {
+                            format!("{docs_pins_count} items")
+                        }
+                        .into(),
+                        true,
+                    )
+                }),
+                self.settings_ui.settings_expanded_cards.contains("advanced-browser-docs"),
+                cx.listener(|this, _, _, cx| this.toggle_settings_card("advanced-browser-docs", cx)),
+                || {
+                    div()
+                        .v_flex()
+                        .gap(px(16.))
+                        .child(self.chrome_cdp_bridge_card(c, cx))
+                        .child(self.doc_cache_and_pins_card(c, cx))
+                        .into_any_element()
+                },
+                font_size,
+                small_size,
+                c,
+            ))
+            .child(collapsible_card(
+                "advanced-voice",
+                self.tr("语音输入与完成播报", "Voice Input & TTS"),
+                self.tr(
+                    "本地 Whisper 离线语音识别模型与任务完成语音播报。",
+                    "Local Whisper GGML speech-to-text models and OS completion TTS.",
+                ),
+                Some((
+                    if tts_active {
+                        self.tr("播报已开", "TTS On").into()
+                    } else {
+                        self.tr("按需使用", "Manual").into()
+                    },
+                    tts_active,
+                )),
+                self.settings_ui.settings_expanded_cards.contains("advanced-voice"),
+                cx.listener(|this, _, _, cx| this.toggle_settings_card("advanced-voice", cx)),
+                || self.voice_and_tts_card(c, cx),
+                font_size,
+                small_size,
+                c,
+            ))
+            .child(collapsible_card(
+                "advanced-system",
+                self.tr("多仓库协同、更新与运行引擎", "Multi-Root, App Updates & Engine"),
+                self.tr(
+                    "关联多个 Git 仓库、检查新版本以及切换底层运行时引擎。",
+                    "Link multiple Git repositories, check app updates & switch agent engine.",
+                ),
+                Some((
+                    if has_update {
+                        self.tr("有新版本", "Update available").into()
+                    } else {
+                        format!("v{current_ver}").into()
+                    },
+                    has_update,
+                )),
+                self.settings_ui.settings_expanded_cards.contains("advanced-system"),
+                cx.listener(|this, _, _, cx| this.toggle_settings_card("advanced-system", cx)),
+                || {
+                    div()
+                        .v_flex()
+                        .gap(px(16.))
+                        .when(engine_switch_available(), |col| {
+                            col.child(card(c).child(setting_row(
+                                self.tr("运行引擎", "Agent engine"),
+                                self.tr(
+                                    "内置纯 Rust Codex 兼容引擎（无需安装 Codex Desktop 或 Codex CLI）；Pi 自由模式提供更开放的工具和策略。",
+                                    "Built-in pure Rust Codex-compatible engine (no Codex Desktop or CLI required); Pi mode exposes a more open runtime.",
+                                ),
+                                SettingsSelect::new(
+                                    "settings-engine",
+                                    settings_select(
+                                        Select::new(&self.settings_ui.settings_engine),
+                                        self.ui_text(14.),
+                                        c,
+                                    )
+                                    .w_full()
+                                    .focus_ring(false)
+                                    .accessibility_label(self.tr("运行引擎", "Agent engine")),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                )
+                                .w_full()
+                                .into_any_element(),
+                                false,
+                                c,
+                            )))
+                        })
+                        .child(self.app_updates_card(c, cx))
+                        .child(self.multi_root_workspaces_card(c, cx))
+                        .into_any_element()
+                },
+                font_size,
+                small_size,
+                c,
+            ))
+            .into_any_element()
+    }
+
+    fn multi_root_workspaces_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.sync_remote.multi_root_busy;
+        let extra = self.project_overrides.additional_workspaces.clone();
+        card(c)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(14.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "多仓库协同工作区 (Multi-Root)",
+                                        "Coordinated Multi-Root Workspaces",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "为当前工作区关联多个本地 Git 仓库，自动注入分支状态至 Agent 上下文并支持右侧一键批量提交。",
+                                        "Link extra local Git repositories to inject branch/dirty status into Agent context and batch-commit.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("mr-settings-refresh")
+                            .secondary()
+                            .small()
+                            .disabled(busy)
+                            .child(self.tr("刷新状态", "Refresh"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_multi_root_statuses(cx);
+                            })),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .v_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(px(8.))
+                            .when_some(self.sync_remote.inputs.as_ref(), |row, sr_inputs| {
+                                row.child(div().flex_1().child(Input::new(&sr_inputs.extra_repo_input)))
+                            })
+                            .child(
+                                Button::new("mr-add-btn")
+                                    .primary()
+                                    .small()
+                                    .child(self.tr("添加关联仓库", "Link Repo"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_additional_workspace_from_input(window, cx);
+                                    })),
+                            ),
+                    )
+                    .children(extra.into_iter().map(|path| {
+                        let status = self
+                            .sync_remote.multi_root_statuses
+                            .iter()
+                            .find(|s| s.root.to_string_lossy() == path.as_str());
+                        let subtitle = match status {
+                            Some(st) => format!(
+                                "{} · [{}] · {} changed",
+                                st.name,
+                                st.branch,
+                                st.changed_files.len()
+                            ),
+                            None => path.clone(),
+                        };
+                        let rm_path = path.clone();
+                        div()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba(c.settings_border))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .v_flex()
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(c.text_primary))
+                                            .truncate()
+                                            .child(subtitle),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .truncate()
+                                            .child(path),
+                                    ),
+                            )
+                            .child(
+                                Button::new(format!("mr-rm-{rm_path}"))
+                                    .ghost()
+                                    .small()
+                                    .child(self.tr("移除", "Remove"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_additional_workspace(&rm_path, cx);
+                                    })),
+                            )
+                    }))
+                    .when(!self.sync_remote.multi_root_notice.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(self.sync_remote.multi_root_notice.clone()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn app_updates_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let current_ver = env!("CARGO_PKG_VERSION");
+        let checking = self.sync_remote.update_checking;
+        let downloading = self.sync_remote.update_downloading;
+        let auto_check = self.preferences.auto_check_updates;
+        let has_update = self
+            .sync_remote
+            .update_info
+            .as_ref()
+            .is_some_and(|i| i.has_update);
+        let release_url = self
+            .sync_remote
+            .update_info
+            .as_ref()
+            .map(|i| i.release_url.clone())
+            .unwrap_or_default();
+        let asset_name = self
+            .sync_remote
+            .update_info
+            .as_ref()
+            .and_then(|i| i.matched_asset.as_ref().map(|a| a.name.clone()));
+
+        card(c)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(14.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(format!(
+                                        "{} (v{current_ver})",
+                                        self.tr("应用更新 (GitHub Releases)", "App Updates (GitHub Releases)")
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "通过 GitHub Releases API 检查新版本并自动匹配当前平台安装包（经由代理/gh-proxy 加速下载 + SHA-256 校验）。",
+                                        "Check GitHub Releases API and download platform installer via Proxy/gh-proxy with SHA-256 check.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        SettingsSwitch::new(
+                            "update-auto-toggle",
+                            auto_check,
+                            self.preferences.reduced_motion,
+                            self.tr("自动检查更新", "Auto check updates").into(),
+                            cx.listener(|this, _, _, cx| {
+                                this.toggle_auto_check_updates(cx);
+                            }),
+                        ),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .v_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .gap(px(8.))
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("update-repo-toggle")
+                                    .ghost()
+                                    .small()
+                                    .child(if self.settings_ui.update_repo_editor_open {
+                                        self.tr("收起发布仓库 ▾", "Hide Custom Repo ▾")
+                                    } else {
+                                        self.tr("自定义发布仓库 ▸", "Custom Repo ▸")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_ui.update_repo_editor_open = !this.settings_ui.update_repo_editor_open;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("update-check-btn")
+                                    .primary()
+                                    .small()
+                                    .disabled(checking)
+                                    .child(self.tr("立即检查更新", "Check Updates"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.check_for_updates_now(cx);
+                                    })),
+                            ),
+                    )
+                    .when(self.settings_ui.update_repo_editor_open, |col| {
+                        let Some(sr_inputs) = self.sync_remote.inputs.as_ref() else {
+                            return col;
+                        };
+                        col.child(
+                            div()
+                                .h_flex()
+                                .gap(px(8.))
+                                .items_end()
+                                .child(
+                                    div().flex_1().child(labeled_input(
+                                        self.tr("GitHub 发布仓库 (owner/repo)", "GitHub Release Repo (owner/repo)"),
+                                        &sr_inputs.update_repo_input,
+                                        self.ui_text(14.),
+                                        self.ui_text(12.),
+                                        c,
+                                        self.preferences.reduced_motion,
+                                    )),
+                                )
+                                .child(
+                                    Button::new("update-save-repo-btn")
+                                        .secondary()
+                                        .small()
+                                        .h(px(32.))
+                                        .child(self.tr("保存仓库", "Save Repo"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_update_repo(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(has_update, |col| {
+                        col.child(
+                            div()
+                                .h_flex()
+                                .gap(px(8.))
+                                .items_center()
+                                .child(
+                                    Button::new("update-download-btn")
+                                        .primary()
+                                        .small()
+                                        .disabled(downloading)
+                                        .child(match &asset_name {
+                                            Some(name) => format!(
+                                                "{} ({name})",
+                                                self.tr("下载安装包", "Download")
+                                            ),
+                                            None => self.tr("前往发布页", "Open Release").into(),
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.download_available_update(cx);
+                                        })),
+                                )
+                                .when(!release_url.is_empty(), |r| {
+                                    let url_open = release_url.clone();
+                                    r.child(
+                                        Button::new("update-open-url")
+                                            .ghost()
+                                            .small()
+                                            .child(self.tr("查看 Release Notes", "Release Notes"))
+                                            .on_click(move |_, _, _| {
+                                                let _ = crate::open_external::open_external_url(
+                                                    &url_open,
+                                                );
+                                            }),
+                                    )
+                                }),
+                        )
+                    })
+                    .when_some(self.sync_remote.update_downloaded_path.clone(), |col, _| {
+                        col.child(
+                            Button::new("update-open-installer")
+                                .secondary()
+                                .small()
+                                .child(self.tr("打开已下载安装包", "Open Downloaded Installer"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_downloaded_update(cx);
+                                })),
+                        )
+                    })
+                    .when(!self.sync_remote.update_notice.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(self.sync_remote.update_notice.clone()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn proxy_settings_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let configured = !self.preferences.proxy.is_empty();
+        card(c)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(14.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr("网络与 GitHub 代理", "Network & GitHub Proxy")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "统一注入 gh CLI、技能/插件 GitHub 克隆、API 反代与 Gist 同步连接。",
+                                        "Applies HTTP/SOCKS5, gh-proxy clone mirror & GitHub API proxy to CLI, downloads & Gist sync.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(px(6.))
+                            .when(configured, |r| {
+                                r.child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(11.))
+                                        .text_color(rgb(c.accent_green))
+                                        .child(self.tr("已生效", "Active")),
+                                )
+                            })
+                            .child(
+                                Button::new("proxy-clear-btn")
+                                    .ghost()
+                                    .small()
+                                    .child(self.tr("清空", "Clear"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.clear_proxy_settings(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .v_flex()
+                    .gap(px(8.))
+                    .when_some(self.sync_remote.inputs.as_ref(), |col, sr_inputs| {
+                        col.child(
+                            div()
+                                .h_flex()
+                                .gap(px(8.))
+                                .child(div().flex_1().child(labeled_input(
+                                    "HTTP Proxy",
+                                    &sr_inputs.proxy_http_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                )))
+                                .child(div().flex_1().child(labeled_input(
+                                    "HTTPS Proxy",
+                                    &sr_inputs.proxy_https_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap(px(8.))
+                                .child(div().flex_1().child(labeled_input(
+                                    "ALL / SOCKS5 Proxy",
+                                    &sr_inputs.proxy_all_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                )))
+                                .child(div().flex_1().child(labeled_input(
+                                    self.tr("GitHub 克隆加速", "GitHub Clone Mirror"),
+                                    &sr_inputs.proxy_gh_clone_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap(px(8.))
+                                .items_end()
+                                .child(div().flex_1().child(labeled_input(
+                                    self.tr("GitHub API 反代", "GitHub API Proxy"),
+                                    &sr_inputs.proxy_gh_api_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                )))
+                                .child(
+                                    Button::new("proxy-save-btn")
+                                        .primary()
+                                        .small()
+                                        .h(px(32.))
+                                        .child(self.tr("保存代理配置", "Save Proxy"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_proxy_settings(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .when(!self.sync_remote.proxy_notice.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(self.sync_remote.proxy_notice.clone()),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn gist_sync_settings_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let enabled = self.preferences.gist_sync.enabled;
+        let auto_sync = self.preferences.gist_sync.auto_sync;
+        let busy = self.sync_remote.gist_sync_busy;
+        let last_sync = self
+            .preferences
+            .gist_sync
+            .last_synced_at
+            .map(|ts| format!("Last sync: {ts}"))
+            .unwrap_or_default();
+        card(c)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(14.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "GitHub Gist 跨设备加密同步",
+                                        "Private GitHub Gist Session Sync",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "使用 PBKDF2 + AES-256-GCM 端到端加密后同步至自有私有 Gist（口令不上传 GitHub）。",
+                                        "End-to-end encrypted (PBKDF2 + AES-256-GCM) session sync to your private GitHub Gist.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(12.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(self.tr("自动", "Auto")),
+                                    )
+                                    .child(SettingsSwitch::new(
+                                        "gist-auto-toggle",
+                                        auto_sync,
+                                        self.preferences.reduced_motion,
+                                        self.tr("自动轮询同步", "Auto Gist sync").into(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_gist_auto_sync(cx);
+                                        }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(12.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(self.tr("启用", "Enable")),
+                                    )
+                                    .child(SettingsSwitch::new(
+                                        "gist-enable-toggle",
+                                        enabled,
+                                        self.preferences.reduced_motion,
+                                        self.tr("启用 Gist 同步", "Enable Gist sync").into(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_gist_sync_enabled(cx);
+                                        }),
+                                    )),
+                            ),
+                    ),
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .v_flex()
+                    .gap(px(8.))
+                    .when_some(self.sync_remote.inputs.as_ref(), |col, sr_inputs| {
+                        col.child(
+                            div()
+                                .h_flex()
+                                .gap(px(8.))
+                                .child(div().flex_1().child(labeled_input(
+                                    "Gist ID",
+                                    &sr_inputs.gist_id_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                )))
+                                .child(div().flex_1().child(labeled_input(
+                                    self.tr("加密口令", "Encryption Passphrase"),
+                                    &sr_inputs.gist_passphrase_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap(px(8.))
+                                .items_end()
+                                .child(div().flex_1().child(labeled_input(
+                                    "GitHub Token",
+                                    &sr_inputs.gist_token_input,
+                                    self.ui_text(14.),
+                                    self.ui_text(12.),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                )))
+                                .child(
+                                    Button::new("gist-save-btn")
+                                        .secondary()
+                                        .small()
+                                        .h(px(32.))
+                                        .child(self.tr("保存配置", "Save"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.save_gist_sync_settings(cx);
+                                        })),
+                                ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("gist-push-btn")
+                                    .primary()
+                                    .small()
+                                    .h(px(32.))
+                                    .disabled(busy)
+                                    .child(self.tr("立即上传", "Push Now"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gist_sync_push_now(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("gist-pull-btn")
+                                    .secondary()
+                                    .small()
+                                    .h(px(32.))
+                                    .disabled(busy)
+                                    .child(self.tr("立即拉取", "Pull Now"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gist_sync_pull_now(cx);
+                                    })),
+                            ),
+                    )
+                    .when(!self.sync_remote.gist_sync_status.is_empty() || !last_sync.is_empty(), |col| {
+                        let status_line = if !self.sync_remote.gist_sync_status.is_empty() {
+                            self.sync_remote.gist_sync_status.clone()
+                        } else {
+                            last_sync
+                        };
+                        col.child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(status_line),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn settings_footer(&self, c: &ThemeColors) -> AnyElement {
+        let current_ver = env!("CARGO_PKG_VERSION");
+        div()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(rgba(c.settings_border))
+            .px(px(16.))
+            .py(px(12.))
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(self.ui_text(12.))
+                    .text_color(rgba(c.foreground_subtle))
+                    .child(format!("Codex Native v{current_ver}")),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(c.accent_green))
+                    .child(self.tr("自动保存", "Auto-save")),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn codex_import_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let font_size = self.ui_text(14.);
+        let small_text = self.ui_text(12.);
+        let busy = self.codex_import.codex_import_scanning
+            || self.codex_import.codex_import_running
+            || self.is_executing;
+        let selected_count = self.codex_import.codex_import_selected_projects.len();
+        let primary = cx.theme().primary;
+
+        let toggle_chip = |id: &'static str, active: bool, label: &'static str| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .h(px(26.))
+                .px(px(8.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(if active {
+                    primary
+                } else {
+                    rgba(c.settings_border).into()
+                })
+                .bg(if active {
+                    rgba(c.selected)
+                } else {
+                    rgba(0x00000000)
+                })
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(small_text)
+                        .text_color(rgb(c.text_primary))
+                        .when(active, |row| {
+                            row.child(Icon::new(Glyph::Check).size(px(12.)).flex_shrink_0())
+                        })
+                        .child(label),
+                )
+        };
+
+        let mut panel = card(c)
+            .p(px(16.))
+            .gap(px(12.))
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(font_size)
+                            .font_medium()
+                            .text_color(rgb(c.text_primary))
+                            .child(self.tr(
+                                "从本机 Codex 导入项目与会话",
+                                "Import projects & sessions from local Codex",
+                            )),
+                    )
+                    .child(
+                        settings_caption(
+                            self.tr(
+                                "导入采用本地托管拷贝，写入 Codex Native 自有目录；导入完成后可直接卸载 Codex Desktop 并清理 ~/.codex/ 而不丢数据。",
+                                "Imports are copied into Codex Native's self-managed local storage; after migration you can safely uninstall Codex Desktop and delete ~/.codex/ without losing data.",
+                            ),
+                            font_size,
+                            c,
+                        )
+                        .line_height(relative(1.5)),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        settings_secondary_button(
+                            "codex-scan-default",
+                            if self.codex_import.codex_import_scanning {
+                                self.tr("扫描中...", "Scanning...")
+                            } else {
+                                self.tr("扫描 ~/.codex", "Scan ~/.codex")
+                            },
+                            Glyph::RefreshCw,
+                            font_size,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.scan_codex_home(None, window, cx);
+                        })),
+                    )
+                    .child(
+                        settings_secondary_button(
+                            "codex-pick-dir",
+                            self.tr("选择目录...", "Choose folder..."),
+                            Glyph::Folder,
+                            font_size,
+                        )
+                        .disabled(busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.pick_codex_home_dir(window, cx);
+                        })),
+                    ),
+            );
+
+        if let Some(ref discovery) = self.codex_import.codex_import_discovery {
+            let include_archived = self.codex_import.codex_import_include_archived;
+            let mut list = div()
+                .id("codex-import-project-list")
+                .v_flex()
+                .w_full()
+                .max_h(px(260.))
+                .overflow_y_scroll()
+                .gap(px(4.))
+                .p(px(4.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(c.settings_border));
+
+            if discovery.projects.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(8.))
+                        .py(px(10.))
+                        .text_size(small_text)
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(self.tr(
+                            "未发现任何 Codex 项目。",
+                            "No Codex projects found in this directory.",
+                        )),
+                );
+            } else {
+                for (idx, project) in discovery.projects.iter().enumerate() {
+                    let is_selected = self
+                        .codex_import
+                        .codex_import_selected_projects
+                        .contains(&project.root_path);
+                    let root_path = project.root_path.clone();
+                    let count_label = if include_archived && project.archived_session_count > 0 {
+                        match self.language {
+                            Language::Chinese => format!(
+                                "{} 活跃 · {} 归档",
+                                project.active_session_count, project.archived_session_count
+                            ),
+                            Language::English => format!(
+                                "{} active · {} archived",
+                                project.active_session_count, project.archived_session_count
+                            ),
+                        }
+                    } else {
+                        match self.language {
+                            Language::Chinese => format!("{} 条会话", project.active_session_count),
+                            Language::English => {
+                                format!("{} sessions", project.active_session_count)
+                            }
+                        }
+                    };
+                    let relocated_to = self
+                        .codex_import
+                        .codex_import_relocations
+                        .get(&project.root_path)
+                        .cloned();
+                    let relocate_root = project.root_path.clone();
+                    let status_badge = if let Some(ref target) = relocated_to {
+                        Some((
+                            match self.language {
+                                Language::Chinese => format!("已重定位 → {}", target.display()),
+                                Language::English => format!("Relocated → {}", target.display()),
+                            },
+                            rgb(c.accent_green),
+                        ))
+                    } else if !project.exists_on_disk {
+                        Some((
+                            self.tr("离线归档", "Offline archive").to_string(),
+                            rgba(c.foreground_subtle),
+                        ))
+                    } else {
+                        None
+                    };
+
+                    list = list.child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new(("codex-proj", idx))
+                                    .ghost()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h_auto()
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_codex_import_project(root_path.clone(), cx);
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .min_w_0()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .size(px(16.))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(if is_selected {
+                                                        primary
+                                                    } else {
+                                                        rgba(c.settings_border).into()
+                                                    })
+                                                    .bg(if is_selected {
+                                                        primary
+                                                    } else {
+                                                        rgba(0x00000000).into()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(is_selected, |box_el| {
+                                                        box_el.child(
+                                                            Icon::new(Glyph::Check)
+                                                                .size(px(12.))
+                                                                .text_color(rgb(0xffffff)),
+                                                        )
+                                                    }),
+                                            )
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(font_size)
+                                                            .text_color(rgb(c.text_primary))
+                                                            .truncate()
+                                                            .child(project.name.clone()),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(small_text)
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .truncate()
+                                                            .child(
+                                                                project
+                                                                    .root_path
+                                                                    .display()
+                                                                    .to_string(),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .when_some(status_badge, |row, (tag, color)| {
+                                                        row.child(
+                                                            div()
+                                                                .max_w(px(180.))
+                                                                .truncate()
+                                                                .text_size(small_text)
+                                                                .text_color(color)
+                                                                .child(tag),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .text_size(small_text)
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .child(count_label),
+                                                    ),
+                                            ),
+                                    ),
+                            )
+                            .when(!project.exists_on_disk, |row| {
+                                row.child(
+                                    settings_secondary_button(
+                                        ("codex-proj-relocate", idx),
+                                        self.tr("重新定位", "Relocate"),
+                                        Glyph::Folder,
+                                        small_text,
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.relocate_codex_import_project(
+                                                relocate_root.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            let import_label = if self.codex_import.codex_import_running {
+                self.tr("正在导入...", "Importing...")
+            } else {
+                self.tr("导入所选项目", "Import selected")
+            };
+
+            panel = panel
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    toggle_chip(
+                                        "codex-toggle-archived",
+                                        self.codex_import.codex_import_include_archived,
+                                        self.tr("包含已归档会话", "Include archived"),
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.codex_import.codex_import_include_archived =
+                                                !this.codex_import.codex_import_include_archived;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    toggle_chip(
+                                        "codex-toggle-update",
+                                        self.codex_import.codex_import_update_existing,
+                                        self.tr("更新较新会话", "Update newer"),
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.codex_import.codex_import_update_existing =
+                                                !this.codex_import.codex_import_update_existing;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    toggle_chip(
+                                        "codex-toggle-exec",
+                                        self.codex_import.codex_import_include_exec,
+                                        self.tr("包含 codex exec 记录", "Include codex exec"),
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.codex_import.codex_import_include_exec =
+                                                !this.codex_import.codex_import_include_exec;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    toggle_chip(
+                                        "codex-toggle-full-migration",
+                                        self.codex_import.codex_import_full_migration,
+                                        self.tr(
+                                            "完整独立迁移（插件/Rules/记忆/Skills/Prompts/环境）",
+                                            "Full standalone migration (Plugins/Rules/Memories/Skills/Prompts/Env)",
+                                        ),
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.codex_import.codex_import_full_migration =
+                                                !this.codex_import.codex_import_full_migration;
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    settings_secondary_button(
+                                        "codex-select-all",
+                                        self.tr("全选", "Select all"),
+                                        Glyph::Check,
+                                        small_text,
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.select_all_codex_import_projects(cx);
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    settings_secondary_button(
+                                        "codex-select-clear",
+                                        self.tr("清空", "Clear"),
+                                        Glyph::X,
+                                        small_text,
+                                    )
+                                    .disabled(busy)
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.clear_codex_import_projects(cx);
+                                        },
+                                    )),
+                                ),
+                        ),
+                )
+                .child(list)
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("codex-import-confirm")
+                                .primary()
+                                .small()
+                                .h(px(30.))
+                                .px(px(12.))
+                                .rounded(px(8.))
+                                .disabled(busy || selected_count == 0)
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .text_size(font_size)
+                                        .child(Icon::new(Glyph::Download).size(px(14.)))
+                                        .child(format!("{import_label} ({selected_count})")),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.run_codex_bulk_import(window, cx);
+                                })),
+                        )
+                        .child(
+                            settings_secondary_button(
+                                "codex-import-close",
+                                self.tr("收起", "Close"),
+                                Glyph::X,
+                                font_size,
+                            )
+                            .disabled(self.codex_import.codex_import_running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.close_codex_import_preview(cx);
+                            })),
+                        ),
+                );
+        }
+
+        if !self.codex_import.codex_import_status.is_empty() {
+            panel = panel.child(
+                settings_caption(self.codex_import.codex_import_status.clone(), font_size, c)
+                    .line_height(relative(1.5)),
+            );
+        }
+        if !self.codex_import.codex_import_error.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_size(small_text)
+                    .line_height(relative(1.5))
+                    .text_color(cx.theme().danger)
+                    .child(self.codex_import.codex_import_error.clone()),
+            );
+        }
+
+        panel = panel.child(
+            div()
+                .v_flex()
+                .gap_2()
+                .p_3()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(c.card_border))
+                .bg(rgb(c.card_bg))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(self.ui_text(13.))
+                                .font_semibold()
+                                .text_color(rgb(c.text_primary))
+                                .child(self.tr(
+                                    "会话 JSON 导入恢复与当前线程克隆",
+                                    "Import Exported Session JSON & Clone Active Thread",
+                                )),
+                        )
+                        .child(
+                            Button::new("clone-active-thread-btn")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("克隆当前线程", "Clone Active Thread"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.duplicate_active_session_action(window, cx);
+                                })),
+                        ),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.aux_ui.session_import_path_input)),
+                        )
+                        .child(
+                            Button::new("import-session-json-btn")
+                                .secondary()
+                                .small()
+                                .child(self.tr("导入 JSON", "Import JSON"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_session_json_from_path_action(window, cx);
+                                })),
+                        ),
+                )
+                .when(!self.aux_ui.session_import_notice.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted_foreground))
+                            .child(self.aux_ui.session_import_notice.clone()),
+                    )
+                }),
+        );
+
+        panel = panel.child(
+            card(c)
+                .child(
+                    div()
+                        .text_size(self.ui_text(13.))
+                        .font_semibold()
+                        .text_color(rgb(c.text_primary))
+                        .child(self.tr(
+                            "安全配置包导出 / 导入（不含 API Key 与敏感凭证）",
+                            "Export / Import Safe Settings Bundle (Secret-Free)",
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(c.muted_foreground))
+                        .child(self.tr(
+                            "仅包含界面偏好、快捷键、审批规则与自动化任务，自动剔除所有密钥与代理密码。",
+                            "Includes UI prefs, keybindings, approval rules & automations with all secrets stripped.",
+                        )),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().flex_1().child(Input::new(&self.aux_ui.settings_bundle_path_input)))
+                        .child(
+                            Button::new("export-safe-bundle-btn")
+                                .secondary()
+                                .small()
+                                .child(self.tr("导出配置包", "Export Bundle"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_settings_bundle_action(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("import-safe-bundle-btn")
+                                .ghost()
+                                .small()
+                                .child(self.tr("导入配置包", "Import Bundle"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_settings_bundle_action(cx);
+                                })),
+                        ),
+                )
+                .when(!self.aux_ui.settings_bundle_notice.is_empty(), |box_el| {
+                    box_el.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(c.muted_foreground))
+                            .child(self.aux_ui.settings_bundle_notice.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(rgba(c.card_border))
+                        .v_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(self.ui_text(13.))
+                                .font_medium()
+                                .child(self.tr(
+                                    "全量会话离线归档 / 增量恢复（自动跳过重复会话 ID）",
+                                    "All-Sessions Offline Archive / Incremental Restore",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().flex_1().child(Input::new(&self.aux_ui.session_archive_path_input)))
+                                .child(
+                                    Button::new("export-all-sessions-archive-btn")
+                                        .secondary()
+                                        .small()
+                                        .child(self.tr("导出全部会话", "Export All"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.export_all_sessions_archive_action(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("import-all-sessions-archive-btn")
+                                        .ghost()
+                                        .small()
+                                        .child(self.tr("增量恢复", "Import Archive"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.import_sessions_archive_action(cx);
+                                        })),
+                                ),
+                        )
+                        .when(!self.aux_ui.session_archive_notice.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(c.muted_foreground))
+                                    .child(self.aux_ui.session_archive_notice.clone()),
+                            )
+                        }),
+                ),
+        );
+
+        panel.into_any_element()
+    }
+
+    pub(super) fn appearance_settings(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .v_flex()
+            .gap(px(12.))
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(self.ui_text(14.) + px(2.))
+                            .font_semibold()
+                            .child(self.tr("界面", "Interface")),
+                    )
+                    .child(
+                        div()
+                            .text_size(self.ui_text(14.))
+                            .line_height(px(24.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(self.tr(
+                                "调整主题和界面文字大小。图标、间距和固定的工作流尺寸保持不变。",
+                                "Adjust the theme and interface text size. Icons, spacing, and fixed workflow geometry stay unchanged.",
+                            )),
+                    ),
+            )
+            .child(
+                card(c)
+                    .child(setting_row(
+                        self.tr("主题", "Theme"),
+                        self.tr(
+                            "选择明亮、暗黑或跟随系统主题",
+                            "Choose light, dark, or system theme",
+                        ),
+                        SettingsSelect::new(
+                            "settings-appearance-theme",
+                            settings_select(
+                                Select::new(&self.settings_ui.settings_appearance_theme),
+                                self.ui_text(14.),
+                                c,
+                            )
+                            .w_full()
+                            .focus_ring(false)
+                            .accessibility_label(self.tr("主题", "Theme")),
+                            c,
+                            self.preferences.reduced_motion,
+                        )
+                        .w_full()
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("界面字号", "Interface text size"),
+                        self.tr(
+                            "12–20 px，默认 14。按 Enter 或离开输入框后生效。",
+                            "12–20 px. The default is 14. Apply with Enter or by leaving the field.",
+                        ),
+                        interface_font_frame()
+                            .child(
+                                SettingsField::new(
+                                    &self.settings_ui.settings_font_input,
+                                    interface_font_input(
+                                        Input::new(&self.settings_ui.settings_font_input),
+                                        self.ui_text(14.),
+                                        c,
+                                    )
+                                    .aria_label(self.tr("界面字号", "Interface text size")),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ),
+                            )
+                            .child(interface_font_unit(self.ui_text(14.), c))
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("减少动态效果", "Reduce motion"),
+                        self.tr(
+                            "减少界面过渡和流式输出动画",
+                            "Reduce transitions and streaming motion",
+                        ),
+                        SettingsSwitch::new(
+                            "reduced-motion",
+                            self.preferences.reduced_motion,
+                            self.preferences.reduced_motion,
+                            self.tr("减少动态效果", "Reduce motion").into(),
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.preferences.reduced_motion = *checked;
+                                this.settings_ui.settings_saved = true;
+                                this.persist_active_session();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    )),
+            )
+            .into_any_element()
+    }
+}

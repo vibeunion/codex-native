@@ -24,12 +24,14 @@ The default desktop build includes both runtime features:
 cargo build -p pi-desktop
 ```
 
-Single-runtime builds are available for smaller or policy-specific packages:
+Single-runtime builds with full desktop interactive UI (`nsh-ui`) and the matching Rust JSON-RPC / IDE bridge (`pi-harness` for `pi-only`, `codex-harness` for `codex-only`) are available via bundle features:
 
 ```bash
-cargo build -p pi-desktop --no-default-features --features codex-harness
-cargo build -p pi-desktop --no-default-features --features pi-native
+cargo build -p pi-desktop --no-default-features --features codex-only
+cargo build -p pi-desktop --no-default-features --features pi-only
 ```
+
+Slim builds without `nsh-ui` remain available via `--no-default-features --features codex-harness` or `--no-default-features --features pi-native`.
 
 With only one feature enabled, the desktop hides the runtime selector,
 normalizes restored/imported sessions to the compiled runtime, and rejects
@@ -37,10 +39,11 @@ Harness forks targeting a runtime that was not compiled.
 
 ## Harness
 
-Build and run the stdio server:
+Default builds ship both `codex-harness` (`CodexHarnessServer`, `codex_compatible` default) and `pi-harness` (`PiHarnessServer`, `pi_native` default with `session/*` aliases and `tools/list`). Single-engine builds ship the matching harness binary:
 
 ```bash
-cargo run -p pi-agent-core --bin codex-harness
+cargo run -p pi-cli --bin codex-harness
+cargo run -p pi-cli --bin pi-harness --no-default-features --features pi-only
 ```
 
 The server accepts newline-delimited JSON-RPC requests:

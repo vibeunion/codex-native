@@ -1,0 +1,24 @@
+#[cfg(not(any(feature = "codex-harness", feature = "pi-native")))]
+compile_error!("Enable at least one runtime feature: codex-harness or pi-native");
+
+pub mod command_guard;
+pub mod container_runtime;
+pub mod devcontainer;
+pub mod network_guard;
+pub mod process_manager;
+pub mod remote_sandbox;
+pub mod sandbox;
+pub mod ssh_bridge;
+
+pub use command_guard::{analyze_command_safety, CommandRiskFinding, CommandRiskLevel};
+pub use network_guard::{domain_matches_allowlist, DomainFilterProxy};
+pub use process_manager::{ExecCommandOutput, ProcessManager, ProcessSnapshot};
+pub use remote_sandbox::{
+    builtin_plugin_catalog, register_remote_sandbox_tools, InstalledPluginState, PluginCatalogItem,
+    RemoteSandboxClient, RemoteSandboxConfig, REMOTE_SANDBOX_PLUGIN_ID,
+};
+pub use sandbox::{
+    detect_sandbox_enforcement, is_sandbox_degraded, sandbox_status_summary, SandboxBackend,
+    SandboxConfig, SandboxEnforcement, SandboxMode,
+};
+pub use ssh_bridge::{register_direct_remote_tools, DirectRemoteConfig, DirectRemoteMode};

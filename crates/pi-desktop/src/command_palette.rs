@@ -18,6 +18,17 @@ pub enum PaletteAction {
     OpenInNewWindow,
     SetSandbox(pi_agent_core::SandboxMode),
     SetReasoning(pi_agent_core::ReasoningEffort),
+    ToggleFastMode,
+    RunDoctor,
+    ShowShortcuts,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    DuplicateThread,
+    OpenAdvancedGitTools,
+    OpenMoreGitHubTools,
+    OpenEngineeringTools,
+    ToggleMoreFileTools,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,6 +37,9 @@ pub enum PaletteItemKind {
     Model { key: String },
     Branch { name: String },
     Thread { root: PathBuf, session_id: String },
+    SlashCommand { cmd: String },
+    Prompt { name: String },
+    Skill { id: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,25 +51,64 @@ pub struct PaletteItem {
     pub kind: PaletteItemKind,
 }
 
-fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
-    if query.is_empty() {
+fn find_ascii_case_insensitive(haystack: &str, needle_lower_ascii: &str) -> Option<usize> {
+    let n_bytes = needle_lower_ascii.as_bytes();
+    if n_bytes.is_empty() {
         return Some(0);
     }
+    let h_bytes = haystack.as_bytes();
+    if h_bytes.len() < n_bytes.len() {
+        return None;
+    }
+    let first_lower = n_bytes[0];
+    let first_upper = first_lower.to_ascii_uppercase();
+    for i in 0..=h_bytes.len() - n_bytes.len() {
+        let b = h_bytes[i];
+        if (b == first_lower || b == first_upper)
+            && h_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes)
+            && haystack.is_char_boundary(i)
+        {
+            return Some(i);
+        }
+    }
+    None
+}
+
+fn fuzzy_score_lower(haystack: &str, q_lower: &str) -> Option<i32> {
+    if q_lower.is_empty() {
+        return Some(0);
+    }
+    if q_lower.is_ascii() && haystack.is_ascii() {
+        if haystack.len() == q_lower.len() && haystack.eq_ignore_ascii_case(q_lower) {
+            return Some(100);
+        }
+        if let Some(pos) = find_ascii_case_insensitive(haystack, q_lower) {
+            return Some(if pos == 0 { 80 } else { 60 });
+        }
+        let mut qi = q_lower.bytes();
+        let mut current = qi.next()?;
+        for hb in haystack.bytes() {
+            if hb.to_ascii_lowercase() == current {
+                match qi.next() {
+                    Some(next) => current = next,
+                    None => return Some(30),
+                }
+            }
+        }
+        return None;
+    }
+
     let h = haystack.to_lowercase();
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Some(0);
-    }
-    if h == q {
+    if h == q_lower {
         return Some(100);
     }
-    if h.starts_with(&q) {
+    if h.starts_with(q_lower) {
         return Some(80);
     }
-    if h.contains(&q) {
+    if h.contains(q_lower) {
         return Some(60);
     }
-    let mut qi = q.chars();
+    let mut qi = q_lower.chars();
     let mut current = qi.next()?;
     for hc in h.chars() {
         if hc == current {
@@ -68,16 +121,51 @@ fn fuzzy_score(haystack: &str, query: &str) -> Option<i32> {
     None
 }
 
+fn best_fuzzy_score_lower(fields: &[&str], q_lower: &str) -> Option<i32> {
+    if q_lower.is_empty() {
+        return Some(0);
+    }
+    let mut best: Option<i32> = None;
+    for &field in fields {
+        if field.is_empty() {
+            continue;
+        }
+        if let Some(score) = fuzzy_score_lower(field, q_lower) {
+            best = Some(best.map_or(score, |prev| prev.max(score)));
+        }
+    }
+    if best.is_some() || !q_lower.contains(' ') {
+        return best;
+    }
+    let joined = fields
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    fuzzy_score_lower(&joined, q_lower)
+}
+
 fn first_matching_snippet(session: &Session, query_lower: &str) -> Option<String> {
+    if query_lower.is_empty() {
+        return None;
+    }
+    let ascii_query = query_lower.is_ascii();
     for msg in session.messages.iter().rev() {
-        let lower = msg.content.to_lowercase();
-        if let Some(pos) = lower.find(query_lower) {
-            let start_byte = msg
-                .content
-                .char_indices()
-                .map(|(i, _)| i)
-                .rfind(|&i| i <= pos.saturating_sub(24))
-                .unwrap_or(0);
+        let match_pos = if ascii_query {
+            find_ascii_case_insensitive(&msg.content, query_lower)
+        } else {
+            let lower = msg.content.to_lowercase();
+            lower.find(query_lower).and_then(|byte_idx| {
+                let char_offset = lower[..byte_idx].chars().count();
+                msg.content.char_indices().nth(char_offset).map(|(i, _)| i)
+            })
+        };
+        if let Some(pos) = match_pos {
+            let mut start_byte = pos.saturating_sub(24);
+            while start_byte > 0 && !msg.content.is_char_boundary(start_byte) {
+                start_byte -= 1;
+            }
             let excerpt: String = msg.content[start_byte..].chars().take(72).collect();
             return Some(excerpt.replace(['\n', '\r'], " "));
         }
@@ -125,7 +213,11 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
         },
         PaletteItem {
             id: "act-compact".into(),
-            title: tr("压缩当前对话上下文 (/compact)", "Compact Context (/compact)").into(),
+            title: tr(
+                "压缩当前对话上下文 (/compact)",
+                "Compact Context (/compact)",
+            )
+            .into(),
             subtitle: tr("释放上下文窗口并降低费用", "Free context window tokens").into(),
             badge: tr("会话", "Session").into(),
             kind: PaletteItemKind::Action(PaletteAction::CompactSession),
@@ -133,30 +225,76 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
         PaletteItem {
             id: "act-popout-diff".into(),
             title: tr("弹出独立 Diff 审查窗口", "Pop out Diff Window").into(),
-            subtitle: tr("适合双屏对比代码修改", "Open workspace diff in a separate window").into(),
+            subtitle: tr(
+                "适合双屏对比代码修改",
+                "Open workspace diff in a separate window",
+            )
+            .into(),
             badge: tr("窗口", "Window").into(),
             kind: PaletteItemKind::Action(PaletteAction::PopoutDiff),
         },
         PaletteItem {
             id: "act-popout-thread".into(),
             title: tr("弹出独立对话记录窗口", "Pop out Thread Transcript").into(),
-            subtitle: tr("在新窗口独立查看当前会话", "View active thread in a standalone window").into(),
+            subtitle: tr(
+                "在新窗口独立查看当前会话",
+                "View active thread in a standalone window",
+            )
+            .into(),
             badge: tr("窗口", "Window").into(),
             kind: PaletteItemKind::Action(PaletteAction::PopoutThread),
         },
         PaletteItem {
             id: "act-ide".into(),
-            title: tr("在访达 / IDE 中打开当前目录", "Reveal / Open Workspace Externally").into(),
-            subtitle: tr("支持 Cursor / VS Code / Zed / Finder", "Cursor / VS Code / Zed / Finder").into(),
+            title: tr(
+                "在访达 / IDE 中打开当前目录",
+                "Reveal / Open Workspace Externally",
+            )
+            .into(),
+            subtitle: tr(
+                "支持 Cursor / VS Code / Zed / Finder",
+                "Cursor / VS Code / Zed / Finder",
+            )
+            .into(),
             badge: tr("外部", "External").into(),
             kind: PaletteItemKind::Action(PaletteAction::OpenInIde),
         },
         PaletteItem {
             id: "act-new-window".into(),
             title: tr("在新窗口打开当前工作区", "Open Workspace in New Window").into(),
-            subtitle: tr("启动独立多窗口实例 (--new-window)", "Launch independent desktop window (--new-window)").into(),
+            subtitle: tr(
+                "启动独立多窗口实例 (--new-window)",
+                "Launch independent desktop window (--new-window)",
+            )
+            .into(),
             badge: tr("窗口", "Window").into(),
             kind: PaletteItemKind::Action(PaletteAction::OpenInNewWindow),
+        },
+        PaletteItem {
+            id: "act-fast-mode".into(),
+            title: tr(
+                "切换 Fast Mode (优先级加速通道)",
+                "Cycle Fast Mode (service_tier)",
+            )
+            .into(),
+            subtitle: "/fast · Auto / Fast (priority) / Flex".into(),
+            badge: tr("速度", "Speed").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ToggleFastMode),
+        },
+        PaletteItem {
+            id: "act-doctor".into(),
+            title: tr(
+                "运行环境健康体检 (/doctor)",
+                "Run Environment Doctor (/doctor)",
+            )
+            .into(),
+            subtitle: tr(
+                "检查 Sandbox / Git / gh / 凭据 / 缓存体积",
+                "Inspect Sandbox, Git, gh, Keychain & cache health",
+            )
+            .into(),
+            badge: tr("诊断", "Doctor").into(),
+            kind: PaletteItemKind::Action(PaletteAction::RunDoctor),
         },
         PaletteItem {
             id: "act-settings".into(),
@@ -165,10 +303,101 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
             badge: tr("系统", "App").into(),
             kind: PaletteItemKind::Action(PaletteAction::OpenSettings),
         },
+        PaletteItem {
+            id: "act-shortcuts".into(),
+            title: tr("快捷键速查表", "Keyboard Shortcuts Cheat Sheet").into(),
+            subtitle: "⌘/".into(),
+            badge: tr("帮助", "Help").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ShowShortcuts),
+        },
+        PaletteItem {
+            id: "act-zoom-in".into(),
+            title: tr("放大界面字号 (Zoom In)", "Zoom In UI Font").into(),
+            subtitle: "⌘=".into(),
+            badge: tr("视图", "View").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ZoomIn),
+        },
+        PaletteItem {
+            id: "act-zoom-out".into(),
+            title: tr("缩小界面字号 (Zoom Out)", "Zoom Out UI Font").into(),
+            subtitle: "⌘-".into(),
+            badge: tr("视图", "View").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ZoomOut),
+        },
+        PaletteItem {
+            id: "act-zoom-reset".into(),
+            title: tr("重置默认字号 (Zoom Reset)", "Reset UI Font Size").into(),
+            subtitle: "⌘0".into(),
+            badge: tr("视图", "View").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ZoomReset),
+        },
+        PaletteItem {
+            id: "act-duplicate-thread".into(),
+            title: tr("克隆当前对话线程", "Clone Current Thread").into(),
+            subtitle: tr(
+                "复制当前会话消息并打开独立副本",
+                "Duplicate current session into a new thread",
+            )
+            .into(),
+            badge: tr("线程", "Thread").into(),
+            kind: PaletteItemKind::Action(PaletteAction::DuplicateThread),
+        },
+        PaletteItem {
+            id: "act-advanced-git-tools".into(),
+            title: tr("打开高级 Git 工具", "Open Advanced Git Tools").into(),
+            subtitle: tr(
+                "Bisect、Compare、身份签名、大文件体检、Tags/Remotes",
+                "Bisect, Compare, Identity, Bloat Scan, Tags & Remotes",
+            )
+            .into(),
+            badge: "Git".into(),
+            kind: PaletteItemKind::Action(PaletteAction::OpenAdvancedGitTools),
+        },
+        PaletteItem {
+            id: "act-more-github-tools".into(),
+            title: tr("打开更多 GitHub 工具", "Open More GitHub Tools").into(),
+            subtitle: tr(
+                "Releases、安全告警、全局检索、Deployments、Rulesets、Insights",
+                "Releases, Security Alerts, Search, Deployments, Rulesets, Insights",
+            )
+            .into(),
+            badge: "GitHub".into(),
+            kind: PaletteItemKind::Action(PaletteAction::OpenMoreGitHubTools),
+        },
+        PaletteItem {
+            id: "act-engineering-tools".into(),
+            title: tr(
+                "打开工程工具 (质量/Flaky/Tasks)",
+                "Open Engineering Tools (Checks/Flaky/Tasks)",
+            )
+            .into(),
+            subtitle: tr(
+                "工作区质量检查、Flaky 复现与任务自动发现",
+                "Quality checks, Flaky Repeat Runner, and Workspace Tasks",
+            )
+            .into(),
+            badge: tr("工程", "Tools").into(),
+            kind: PaletteItemKind::Action(PaletteAction::OpenEngineeringTools),
+        },
+        PaletteItem {
+            id: "act-toggle-more-file-tools".into(),
+            title: tr("切换文件高级工具栏", "Toggle More File Tools").into(),
+            subtitle: tr(
+                "双文件对比、剪贴板 Diff、Hex/SHA-256 与重命名/.gitignore",
+                "Diff Base/Clipboard, Hex/SHA-256, Rename & .gitignore tools",
+            )
+            .into(),
+            badge: tr("文件", "Files").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ToggleMoreFileTools),
+        },
     ];
 
     for mode in pi_agent_core::SandboxMode::ALL {
-        let lbl = if is_zh { mode.label_zh() } else { mode.label_en() };
+        let lbl = if is_zh {
+            mode.label_zh()
+        } else {
+            mode.label_en()
+        };
         items.push(PaletteItem {
             id: format!("act-sandbox-{mode:?}"),
             title: format!("{} {lbl}", tr("切换沙箱:", "Sandbox:")),
@@ -179,7 +408,11 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
     }
 
     for effort in pi_agent_core::ReasoningEffort::ALL {
-        let lbl = if is_zh { effort.label_zh() } else { effort.label_en() };
+        let lbl = if is_zh {
+            effort.label_zh()
+        } else {
+            effort.label_en()
+        };
         items.push(PaletteItem {
             id: format!("act-effort-{effort:?}"),
             title: format!("{} {lbl}", tr("思考深度:", "Reasoning Effort:")),
@@ -192,6 +425,7 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
     items
 }
 
+#[cfg(test)]
 pub fn search_palette_items(
     query: &str,
     is_zh: bool,
@@ -200,19 +434,48 @@ pub fn search_palette_items(
     project_groups: &[projects::ProjectTreeGroup],
     loaded_sessions: &HashMap<PathBuf, Vec<&Session>>,
 ) -> Vec<PaletteItem> {
+    search_palette_items_extended(
+        query,
+        is_zh,
+        models,
+        branches,
+        project_groups,
+        loaded_sessions,
+        &[],
+        &[],
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn search_palette_items_extended(
+    query: &str,
+    is_zh: bool,
+    models: &[(String, String)],
+    branches: &[String],
+    project_groups: &[projects::ProjectTreeGroup],
+    loaded_sessions: &HashMap<PathBuf, Vec<&Session>>,
+    slash_commands: &[crate::workbench::slash_commands::SlashCommandSpec],
+    custom_prompts: &[pi_agent_core::CustomPromptTemplate],
+    skills: &[pi_agent_core::Skill],
+) -> Vec<PaletteItem> {
     let q = query.trim();
     let q_lower = q.to_lowercase();
     let mut scored: Vec<(i32, PaletteItem)> = Vec::new();
 
     for item in builtin_palette_actions(is_zh) {
-        let score = fuzzy_score(&format!("{} {}", item.title, item.subtitle), q);
+        let score = if item.subtitle.is_empty() {
+            fuzzy_score_lower(&item.title, &q_lower)
+        } else {
+            best_fuzzy_score_lower(&[&item.title, &item.subtitle], &q_lower)
+        };
         if let Some(s) = score {
             scored.push((s + 10, item));
         }
     }
 
     for (key, label) in models {
-        if let Some(s) = fuzzy_score(label, q) {
+        if let Some(s) = fuzzy_score_lower(label, &q_lower) {
             scored.push((
                 s + 5,
                 PaletteItem {
@@ -227,7 +490,7 @@ pub fn search_palette_items(
     }
 
     for branch in branches {
-        if let Some(s) = fuzzy_score(branch, q) {
+        if let Some(s) = fuzzy_score_lower(branch, &q_lower) {
             scored.push((
                 s,
                 PaletteItem {
@@ -250,8 +513,8 @@ pub fn search_palette_items(
                 if session.messages.is_empty() || session.archived {
                     continue;
                 }
-                let title_score = fuzzy_score(&session.title, q);
-                let snippet = if q_lower.len() >= 2 {
+                let title_score = fuzzy_score_lower(&session.title, &q_lower);
+                let snippet = if title_score.is_none() && q_lower.len() >= 2 {
                     first_matching_snippet(session, &q_lower)
                 } else {
                     None
@@ -281,7 +544,7 @@ pub fn search_palette_items(
                 if thread.archived {
                     continue;
                 }
-                if let Some(s) = fuzzy_score(&format!("{} {}", thread.title, group.name), q) {
+                if let Some(s) = best_fuzzy_score_lower(&[&thread.title, &group.name], &q_lower) {
                     scored.push((
                         s,
                         PaletteItem {
@@ -300,8 +563,127 @@ pub fn search_palette_items(
         }
     }
 
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title)));
-    scored.into_iter().take(24).map(|(_, item)| item).collect()
+    // Slash commands (/cmd), custom prompts, and skills ($skill)
+    let slash_q = q_lower.strip_prefix('/').unwrap_or(&q_lower);
+    for spec in slash_commands {
+        let summary = if is_zh {
+            spec.summary_zh
+        } else {
+            spec.summary_en
+        };
+        let alias_best = spec
+            .aliases
+            .iter()
+            .filter_map(|al| {
+                fuzzy_score_lower(al, &q_lower).or_else(|| {
+                    (!slash_q.is_empty())
+                        .then(|| fuzzy_score_lower(al.trim_start_matches('/'), slash_q))
+                        .flatten()
+                })
+            })
+            .max();
+        let slash_hit = if q_lower.starts_with('/') {
+            if slash_q.is_empty() {
+                Some(0)
+            } else {
+                fuzzy_score_lower(spec.name, slash_q)
+            }
+        } else {
+            None
+        };
+        let hit = best_fuzzy_score_lower(&[spec.name, summary], &q_lower)
+            .into_iter()
+            .chain(alias_best)
+            .chain(slash_hit)
+            .max();
+        if let Some(s) = hit {
+            let bonus = if q_lower.starts_with('/') { 18 } else { 4 };
+            scored.push((
+                s + bonus,
+                PaletteItem {
+                    id: format!("pal-slash-{}", spec.name),
+                    title: format!("/{}", spec.name),
+                    subtitle: format!("{} · {}", spec.usage, summary),
+                    badge: if is_zh { "命令" } else { "Slash" }.into(),
+                    kind: PaletteItemKind::SlashCommand {
+                        cmd: spec.name.to_string(),
+                    },
+                },
+            ));
+        }
+    }
+
+    for tmpl in custom_prompts {
+        let desc = tmpl.localized_description(is_zh);
+        if let Some(s) = best_fuzzy_score_lower(&[&tmpl.name, desc], &q_lower) {
+            scored.push((
+                s + 6,
+                PaletteItem {
+                    id: format!("pal-prompt-{}", tmpl.name),
+                    title: format!("Prompt: {}", tmpl.name),
+                    subtitle: if desc.is_empty() {
+                        tmpl.path.display().to_string()
+                    } else {
+                        desc.to_string()
+                    },
+                    badge: if is_zh { "模板" } else { "Prompt" }.into(),
+                    kind: PaletteItemKind::Prompt {
+                        name: tmpl.name.clone(),
+                    },
+                },
+            ));
+        }
+    }
+
+    let skill_q = q_lower.strip_prefix('$').unwrap_or(&q_lower);
+    for skill in skills {
+        let display_name = if is_zh {
+            &skill.name
+        } else if !skill.name_en.trim().is_empty() {
+            &skill.name_en
+        } else {
+            &skill.name
+        };
+        let desc = if is_zh {
+            &skill.description
+        } else if !skill.description_en.trim().is_empty() {
+            &skill.description_en
+        } else {
+            &skill.description
+        };
+        let hit = best_fuzzy_score_lower(&[&skill.id, &skill.name, &skill.name_en, desc], &q_lower)
+            .or_else(|| {
+                q_lower
+                    .starts_with('$')
+                    .then(|| fuzzy_score_lower(&skill.id, skill_q))
+                    .flatten()
+            });
+        if let Some(s) = hit {
+            let bonus = if q_lower.starts_with('$') { 18 } else { 4 };
+            scored.push((
+                s + bonus,
+                PaletteItem {
+                    id: format!("pal-skill-{}", skill.id),
+                    title: format!("${} · {}", skill.id, display_name),
+                    subtitle: desc.clone(),
+                    badge: if is_zh { "技能" } else { "Skill" }.into(),
+                    kind: PaletteItemKind::Skill {
+                        id: skill.id.clone(),
+                    },
+                },
+            ));
+        }
+    }
+
+    let cmp_scored = |a: &(i32, PaletteItem), b: &(i32, PaletteItem)| {
+        b.0.cmp(&a.0).then_with(|| a.1.title.cmp(&b.1.title))
+    };
+    if scored.len() > 24 {
+        scored.select_nth_unstable_by(24, cmp_scored);
+        scored.truncate(24);
+    }
+    scored.sort_by(cmp_scored);
+    scored.into_iter().map(|(_, item)| item).collect()
 }
 
 #[cfg(test)]
@@ -325,14 +707,7 @@ mod tests {
             threads: Vec::new(),
         }];
 
-        let hits = search_palette_items(
-            "postgres",
-            false,
-            &[],
-            &[],
-            &groups,
-            &map,
-        );
+        let hits = search_palette_items("postgres", false, &[], &[], &groups, &map);
         assert!(hits.iter().any(|h| matches!(
             &h.kind,
             PaletteItemKind::Thread { root, session_id } if root == &root_a && session_id == "s1"
@@ -343,5 +718,103 @@ mod tests {
             h.kind,
             PaletteItemKind::Action(PaletteAction::TogglePlanMode)
         )));
+    }
+
+    #[test]
+    fn ascii_case_insensitive_search_and_subsequence_scoring_work() {
+        assert_eq!(
+            find_ascii_case_insensitive("Fix Postgres Timeout", "postgres"),
+            Some(4)
+        );
+        assert_eq!(
+            find_ascii_case_insensitive("中文 POSTGRES", "postgres"),
+            Some(7)
+        );
+        assert_eq!(fuzzy_score_lower("New Task", "new task"), Some(100));
+        assert_eq!(fuzzy_score_lower("New Task", "ntk"), Some(30));
+        assert_eq!(fuzzy_score_lower("测试会话", "会话"), Some(60));
+    }
+
+    #[test]
+    fn command_palette_matches_slash_commands_prompts_and_skills() {
+        let groups = Vec::new();
+        let map = HashMap::new();
+        let prompts = vec![pi_agent_core::CustomPromptTemplate {
+            name: "audit-sql".into(),
+            description: "Audit SQL migrations".into(),
+            description_zh: "审计 SQL 迁移".into(),
+            description_en: "Audit SQL migrations".into(),
+            body: "Check SQL indexes carefully".into(),
+            source: pi_agent_core::workspace_context::ProfileSource::User,
+            path: PathBuf::from("/tmp/audit-sql.md"),
+        }];
+        let reg = pi_agent_core::SkillRegistry::with_builtin_skills();
+        let skills = reg.all().to_vec();
+
+        let slash_hits = search_palette_items_extended(
+            "/compact",
+            false,
+            &[],
+            &[],
+            &groups,
+            &map,
+            crate::workbench::slash_commands::BUILTIN_SLASH_COMMANDS,
+            &prompts,
+            &skills,
+        );
+        assert!(slash_hits.iter().any(|h| matches!(
+            &h.kind,
+            PaletteItemKind::SlashCommand { cmd } if cmd == "compact"
+        )));
+
+        let prompt_hits = search_palette_items_extended(
+            "audit-sql",
+            false,
+            &[],
+            &[],
+            &groups,
+            &map,
+            crate::workbench::slash_commands::BUILTIN_SLASH_COMMANDS,
+            &prompts,
+            &skills,
+        );
+        assert!(prompt_hits.iter().any(|h| matches!(
+            &h.kind,
+            PaletteItemKind::Prompt { name } if name == "audit-sql"
+        )));
+
+        if let Some(first_skill) = skills.first() {
+            let skill_hits = search_palette_items_extended(
+                &format!("${}", first_skill.id),
+                false,
+                &[],
+                &[],
+                &groups,
+                &map,
+                crate::workbench::slash_commands::BUILTIN_SLASH_COMMANDS,
+                &prompts,
+                &skills,
+            );
+            assert!(skill_hits.iter().any(|h| matches!(
+                &h.kind,
+                PaletteItemKind::Skill { id } if id == &first_skill.id
+            )));
+        }
+    }
+
+    #[test]
+    fn non_ascii_snippet_handles_unicode_expansion_and_partial_top_24() {
+        let mut s = Session::new("s-uni", "Other");
+        // Turkish capital 'İ' expands in byte length when lowercased ("i\u{307}").
+        s.messages.push(pi_agent_core::Message::user(
+            "İİİİ prefix before 中文关键词 suffix",
+        ));
+        let excerpt = first_matching_snippet(&s, "中文").expect("unicode snippet");
+        assert!(excerpt.contains("中文关键词"), "got: {excerpt:?}");
+
+        let branches: Vec<String> = (0..40).map(|i| format!("feat/item-{i:02}")).collect();
+        let hits = search_palette_items("feat/item", false, &[], &branches, &[], &HashMap::new());
+        assert_eq!(hits.len(), 24);
+        assert_eq!(hits[0].title, "Checkout: feat/item-00");
     }
 }

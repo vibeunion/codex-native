@@ -9,6 +9,7 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -23,14 +24,29 @@ pub enum TrayMenuEvent {
 }
 
 struct ActiveTray {
-    stdin: ChildStdin,
-    _child: Child,
+    stdin: Option<ChildStdin>,
+    child: Child,
+}
+
+impl Drop for ActiveTray {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for NativeTrayController {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 #[derive(Default)]
 pub struct NativeTrayController {
     active: Mutex<Option<ActiveTray>>,
     events_rx: Mutex<Option<Receiver<TrayMenuEvent>>>,
+    event_seq: Arc<AtomicU64>,
 }
 
 impl NativeTrayController {
@@ -40,6 +56,10 @@ impl NativeTrayController {
 
     pub fn is_running(&self) -> bool {
         self.active.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn event_seq(&self) -> u64 {
+        self.event_seq.load(Ordering::Acquire)
     }
 
     pub fn drain_events(&self) -> Vec<TrayMenuEvent> {
@@ -69,7 +89,9 @@ impl NativeTrayController {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
-                    .with_context(|| format!("Failed to launch macOS tray helper {}", bin.display()))?
+                    .with_context(|| {
+                        format!("Failed to launch macOS tray helper {}", bin.display())
+                    })?
             }
             #[cfg(target_os = "linux")]
             {
@@ -80,7 +102,9 @@ impl NativeTrayController {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
-                    .with_context(|| format!("Failed to launch Linux tray helper {}", script.display()))?
+                    .with_context(|| {
+                        format!("Failed to launch Linux tray helper {}", script.display())
+                    })?
             }
             #[cfg(target_os = "windows")]
             {
@@ -92,7 +116,9 @@ impl NativeTrayController {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
-                    .with_context(|| format!("Failed to launch Windows tray helper {}", script.display()))?
+                    .with_context(|| {
+                        format!("Failed to launch Windows tray helper {}", script.display())
+                    })?
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
@@ -102,6 +128,7 @@ impl NativeTrayController {
         let stdin = child.stdin.take().context("Tray helper stdin missing")?;
         let stdout = child.stdout.take().context("Tray helper stdout missing")?;
         let (tx, rx): (Sender<TrayMenuEvent>, Receiver<TrayMenuEvent>) = mpsc::channel();
+        let event_seq = Arc::clone(&self.event_seq);
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -110,14 +137,16 @@ impl NativeTrayController {
                     continue;
                 }
                 if let Ok(ev) = serde_json::from_str::<TrayMenuEvent>(trimmed) {
-                    let _ = tx.send(ev);
+                    if tx.send(ev).is_ok() {
+                        event_seq.fetch_add(1, Ordering::Release);
+                    }
                 }
             }
         });
-        *self.events_rx.lock().unwrap() = Some(rx);
-        *self.active.lock().unwrap() = Some(ActiveTray {
-            stdin,
-            _child: child,
+        *self.events_rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveTray {
+            stdin: Some(stdin),
+            child,
         });
         Ok(())
     }
@@ -136,48 +165,88 @@ impl NativeTrayController {
                 "pending_approvals": pending_approvals,
             })
         );
-        if tray.stdin.write_all(line.as_bytes()).is_err() || tray.stdin.flush().is_err() {
+        let write_ok = tray
+            .stdin
+            .as_mut()
+            .is_some_and(|s| s.write_all(line.as_bytes()).is_ok() && s.flush().is_ok());
+        if !write_ok {
             *guard = None;
         }
     }
 
     pub fn stop(&self) {
         if let Ok(mut guard) = self.active.lock() {
-            if let Some(mut tray) = guard.take() {
-                let _ = tray._child.kill();
-            }
+            drop(guard.take());
         }
     }
 }
 
 #[cfg(target_os = "macos")]
 fn ensure_macos_tray_helper() -> Result<PathBuf> {
+    static COMPILE_LOCK: Mutex<()> = Mutex::new(());
     let dir = pi_agent_core::default_managed_data_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("codex-native"))
+        .context("Managed data directory unavailable for tray helper")?
         .join("helpers");
     std::fs::create_dir_all(&dir)?;
-    let bin_path = dir.join("codex-tray-v1");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let hash = MACOS_TRAY_SWIFT
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    let target_name = format!("codex-tray-{hash:016x}");
+    let bin_path = dir.join(&target_name);
     if bin_path.is_file() {
         return Ok(bin_path);
     }
-    let swift_path = dir.join("codex-tray-v1.swift");
+    let _compile_guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if bin_path.is_file() {
+        return Ok(bin_path);
+    }
+    let swift_path = dir.join(format!("{target_name}.swift"));
+    let tmp_bin = dir.join(format!("{target_name}.{}.tmp", std::process::id()));
     std::fs::write(&swift_path, MACOS_TRAY_SWIFT)?;
-    let out = Command::new("swiftc")
-        .args([
-            "-O",
-            "-framework",
-            "Cocoa",
-            swift_path.to_str().unwrap_or_default(),
-            "-o",
-            bin_path.to_str().unwrap_or_default(),
-        ])
-        .output()
-        .context("Failed to invoke swiftc for macOS NSStatusBar tray helper")?;
+    let mut cmd = Command::new("swiftc");
+    cmd.args([
+        "-O",
+        "-framework",
+        "Cocoa",
+        swift_path.to_str().unwrap_or_default(),
+        "-o",
+        tmp_bin.to_str().unwrap_or_default(),
+    ]);
+    let out = crate::file_browser::run_std_command_bounded(
+        &mut cmd,
+        "swiftc",
+        std::time::Duration::from_secs(60),
+        256 * 1024,
+    )
+    .context("Failed to invoke swiftc for macOS NSStatusBar tray helper")?;
     if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_bin);
         bail!(
             "swiftc failed compiling tray helper: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
+    }
+    if let Err(err) = std::fs::rename(&tmp_bin, &bin_path) {
+        let _ = std::fs::remove_file(&tmp_bin);
+        return Err(err.into());
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("codex-tray-")
+                    && name != target_name
+                    && name != format!("{target_name}.swift")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
     Ok(bin_path)
 }
@@ -251,8 +320,14 @@ app.run()
 
 #[cfg(target_os = "linux")]
 fn ensure_linux_tray_helper() -> Result<PathBuf> {
-    let dir = pi_agent_core::default_managed_data_dir().join("helpers");
+    let dir = pi_agent_core::default_managed_data_dir()
+        .context("Managed data directory unavailable for tray helper")?
+        .join("helpers");
     std::fs::create_dir_all(&dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
     let script_path = dir.join("codex-tray-v1.py");
     std::fs::write(&script_path, LINUX_TRAY_PY)?;
     Ok(script_path)
@@ -332,7 +407,9 @@ Gtk.main()
 
 #[cfg(target_os = "windows")]
 fn ensure_windows_tray_helper() -> Result<PathBuf> {
-    let dir = pi_agent_core::default_managed_data_dir().join("helpers");
+    let dir = pi_agent_core::default_managed_data_dir()
+        .context("Managed data directory unavailable for tray helper")?
+        .join("helpers");
     std::fs::create_dir_all(&dir)?;
     let script_path = dir.join("codex-tray-v1.ps1");
     std::fs::write(&script_path, WINDOWS_TRAY_PS1)?;

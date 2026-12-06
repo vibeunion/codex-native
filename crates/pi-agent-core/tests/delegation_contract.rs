@@ -42,16 +42,17 @@ impl Server {
         let closed = Arc::new(AtomicUsize::new(0));
         let seen = requests.clone();
         let disconnected = closed.clone();
-        // Both worker HTTP requests must arrive before either can complete.
+        // Both initial worker HTTP requests must arrive before either can complete.
         // A sequential executor times out instead of passing this contract.
         let barrier = Arc::new(Barrier::new(2));
+        let initial_workers = Arc::new(AtomicUsize::new(0));
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
             loop {
                 tokio::select! {
                     result = listener.accept() => {
                         let (socket, _) = result.unwrap();
-                        connections.spawn(handle(socket, scenario, seen.clone(), disconnected.clone(), barrier.clone()));
+                        connections.spawn(handle(socket, scenario, seen.clone(), disconnected.clone(), barrier.clone(), initial_workers.clone()));
                     }
                     Some(result) = connections.join_next() => { result.unwrap(); }
                 }
@@ -99,6 +100,7 @@ async fn handle(
     requests: Arc<Mutex<Vec<Value>>>,
     closed: Arc<AtomicUsize>,
     barrier: Arc<Barrier>,
+    initial_workers: Arc<AtomicUsize>,
 ) {
     let request = read_request(&mut socket).await;
     requests.lock().unwrap().push(request.clone());
@@ -113,7 +115,9 @@ async fn handle(
         .any(|message| message["role"] == "user" && message["content"] == "inspect alpha");
     let delta = if specialist {
         if last["role"] == "user" {
-            barrier.wait().await;
+            if initial_workers.fetch_add(1, Ordering::SeqCst) < 2 {
+                barrier.wait().await;
+            }
             if is_worker_a && matches!(scenario, Scenario::SlowHeaders | Scenario::Heartbeats) {
                 if scenario == Scenario::Heartbeats {
                     socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n").await.unwrap();
@@ -139,7 +143,10 @@ async fn handle(
                 return;
             }
             if scenario == Scenario::Failure && is_worker_a {
-                socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                socket
+                    .write_all(b"HTTP/1.1 500 Internal Server Error\r\nRetry-After-Ms: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await
+                    .unwrap();
                 return;
             }
             if scenario == Scenario::DeniedTools {

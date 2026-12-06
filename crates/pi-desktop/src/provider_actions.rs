@@ -7,7 +7,8 @@ use pi_agent_core::provider_registry::{
 impl PiDesktopApp {
     pub(crate) fn has_active_model_credential(&self) -> bool {
         let creds = CredentialStore::new(CredentialStore::default_path());
-        self.provider_registry
+        self.provider_ui
+            .provider_registry
             .has_any_credential(&creds, &self.api_key)
     }
 
@@ -19,6 +20,7 @@ impl PiDesktopApp {
         let creds = CredentialStore::new(CredentialStore::default_path());
         let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
         if let Some(target) = self
+            .provider_ui
             .provider_registry
             .resolve_active_target(&creds, env_fallback)
         {
@@ -29,18 +31,27 @@ impl PiDesktopApp {
             if let Some(token) = target.bearer_token.filter(|t| !t.trim().is_empty()) {
                 self.api_key = token;
             }
-            self.settings_base_input.update(cx, |input, cx| {
-                input.set_value(self.api_base.clone(), window, cx);
-            });
-            self.settings_model_input.update(cx, |input, cx| {
-                input.set_value(self.model_identifier.clone(), window, cx);
-            });
+            self.settings_ui
+                .settings_base_input
+                .update(cx, |input, cx| {
+                    input.set_value(self.api_base.clone(), window, cx);
+                });
+            self.settings_ui
+                .settings_model_input
+                .update(cx, |input, cx| {
+                    input.set_value(self.model_identifier.clone(), window, cx);
+                });
         }
     }
 
     pub(crate) fn save_provider_registry(&mut self) {
-        if let Err(err) = self.provider_registry_store.save(&self.provider_registry) {
-            self.settings_error = format!("{}: {err:#}", self.tr("保存配置失败", "Save failed"));
+        if let Err(err) = self
+            .provider_ui
+            .provider_registry_store
+            .save(&self.provider_ui.provider_registry)
+        {
+            self.settings_ui.settings_error =
+                format!("{}: {err:#}", self.tr("保存配置失败", "Save failed"));
         }
     }
 
@@ -53,7 +64,11 @@ impl PiDesktopApp {
         if self.is_executing {
             return;
         }
-        if self.provider_registry.set_active_model_by_key(key) {
+        if self
+            .provider_ui
+            .provider_registry
+            .set_active_model_by_key(key)
+        {
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             self.persist_active_session();
@@ -72,6 +87,7 @@ impl PiDesktopApp {
             return;
         }
         if self
+            .provider_ui
             .provider_registry
             .ensure_and_activate_catalog_model(slug, display_name)
             .is_some()
@@ -81,11 +97,13 @@ impl PiDesktopApp {
         } else {
             self.model_identifier = slug.to_string();
             self.preferences.model = slug.to_string();
-            self.settings_saved = false;
+            self.settings_ui.settings_saved = false;
             let model_owned = slug.to_string();
-            self.settings_model_input.update(cx, |input, cx| {
-                input.set_value(model_owned, window, cx);
-            });
+            self.settings_ui
+                .settings_model_input
+                .update(cx, |input, cx| {
+                    input.set_value(model_owned, window, cx);
+                });
         }
         self.persist_active_session();
         cx.notify();
@@ -93,6 +111,7 @@ impl PiDesktopApp {
 
     pub(crate) fn selected_oauth_provider_for_add(&self, cx: &App) -> Option<AuthProvider> {
         let idx = self
+            .provider_ui
             .account_oauth_provider
             .read(cx)
             .selected_index(cx)
@@ -114,7 +133,11 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider_registry.toggle_account(account_id, enabled) {
+        if self
+            .provider_ui
+            .provider_registry
+            .toggle_account(account_id, enabled)
+        {
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             cx.notify();
@@ -127,7 +150,11 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider_registry.set_default_account(account_id) {
+        if self
+            .provider_ui
+            .provider_registry
+            .set_default_account(account_id)
+        {
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             cx.notify();
@@ -140,7 +167,11 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider_registry.remove_account(account_id) {
+        if self
+            .provider_ui
+            .provider_registry
+            .remove_account(account_id)
+        {
             let store = CredentialStore::new(CredentialStore::default_path());
             let _ = store.remove_account_token(account_id);
             self.save_provider_registry();
@@ -149,11 +180,7 @@ impl PiDesktopApp {
         }
     }
 
-    pub(crate) fn import_codex_auth_files(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn import_codex_auth_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -185,7 +212,7 @@ impl PiDesktopApp {
                             .file_stem()
                             .and_then(|s| s.to_str())
                             .map(str::to_string);
-                        match std::fs::read_to_string(&path) {
+                        match crate::execution::read_file_utf8_bounded(&path, 1024 * 1024) {
                             Ok(raw) => match parse_codex_auth_json(&raw) {
                                 Ok(parsed) => out.push(Ok((file_label, parsed))),
                                 Err(err) => out.push(Err(format!("{}: {err}", path.display()))),
@@ -205,7 +232,7 @@ impl PiDesktopApp {
                     match item {
                         Ok((file_label, parsed)) => {
                             if parsed.access_token.is_some() {
-                                match this.provider_registry.upsert_codex_account(
+                                match this.provider_ui.provider_registry.upsert_codex_account(
                                     &parsed,
                                     file_label.as_deref(),
                                     &creds,
@@ -215,7 +242,7 @@ impl PiDesktopApp {
                                     Err(err) => errors.push(err.to_string()),
                                 }
                             } else if let Some(key) = parsed.api_key {
-                                let ch_id = this.provider_registry.add_channel(
+                                let ch_id = this.provider_ui.provider_registry.add_channel(
                                     ChannelProfile {
                                         id: String::new(),
                                         name: file_label.unwrap_or_else(|| "Codex Key".into()),
@@ -251,7 +278,7 @@ impl PiDesktopApp {
                 this.save_provider_registry();
                 this.sync_active_target_to_fields(window, cx);
                 if added > 0 || updated > 0 {
-                    this.show_onboard_banner = false;
+                    this.native_ui.show_onboard_banner = false;
                     this.status_message = match this.language {
                         Language::Chinese => {
                             format!("已导入账号：新增 {added} 个，更新 {updated} 个")
@@ -262,9 +289,9 @@ impl PiDesktopApp {
                     };
                 }
                 if !errors.is_empty() {
-                    this.settings_error = errors.join(" | ");
+                    this.settings_ui.settings_error = errors.join(" | ");
                 } else {
-                    this.settings_error.clear();
+                    this.settings_ui.settings_error.clear();
                 }
                 cx.notify();
             });
@@ -278,63 +305,82 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let Some(codex_dir) = pi_agent_core::codex_config::default_codex_dir() else {
-            self.settings_error = self
+            self.settings_ui.settings_error = self
                 .tr("未找到 ~/.codex 目录。", "Could not locate ~/.codex.")
                 .into();
             cx.notify();
             return;
         };
         let auth_path = codex_dir.join("auth.json");
-        let Ok(raw) = std::fs::read_to_string(&auth_path) else {
-            self.settings_error = self
-                .tr(
-                    "未找到 ~/.codex/auth.json。",
-                    "Could not read ~/.codex/auth.json.",
-                )
-                .into();
-            cx.notify();
-            return;
-        };
-        let parsed = match parse_codex_auth_json(&raw) {
-            Ok(p) => p,
-            Err(err) => {
-                self.settings_error = format!("{err:#}");
-                cx.notify();
-                return;
-            }
-        };
-        if parsed.access_token.is_none() {
-            self.settings_error = self
-                .tr(
-                    "~/.codex/auth.json 中未包含 OAuth access_token，请尝试使用渠道导入。",
-                    "~/.codex/auth.json does not contain an OAuth access_token; try importing channels instead.",
-                )
-                .into();
-            cx.notify();
-            return;
-        }
-        let creds = CredentialStore::new(CredentialStore::default_path());
-        match self
-            .provider_registry
-            .upsert_codex_account(&parsed, None, &creds)
-        {
-            Ok((_, is_new)) => {
-                self.save_provider_registry();
-                self.sync_active_target_to_fields(window, cx);
-                self.show_onboard_banner = false;
-                self.settings_error.clear();
-                self.status_message = if is_new {
-                    self.tr("已从 ~/.codex/auth.json 添加账号", "Added account from ~/.codex/auth.json")
-                } else {
-                    self.tr("已更新 ~/.codex/auth.json 账号", "Updated account from ~/.codex/auth.json")
+        cx.spawn_in(window, async move |this, cx| {
+            let parsed_res = cx
+                .background_executor()
+                .spawn(async move {
+                    let raw = crate::execution::read_file_utf8_bounded(&auth_path, 1024 * 1024)
+                        .map_err(|_| None)?;
+                    parse_codex_auth_json(&raw).map_err(|err| Some(format!("{err:#}")))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let parsed = match parsed_res {
+                    Ok(p) => p,
+                    Err(None) => {
+                        this.settings_ui.settings_error = this
+                            .tr(
+                                "未找到 ~/.codex/auth.json。",
+                                "Could not read ~/.codex/auth.json.",
+                            )
+                            .into();
+                        cx.notify();
+                        return;
+                    }
+                    Err(Some(err_msg)) => {
+                        this.settings_ui.settings_error = err_msg;
+                        cx.notify();
+                        return;
+                    }
+                };
+                if parsed.access_token.is_none() {
+                    this.settings_ui.settings_error = this
+                        .tr(
+                            "~/.codex/auth.json 中未包含 OAuth access_token，请尝试使用渠道导入。",
+                            "~/.codex/auth.json does not contain an OAuth access_token; try importing channels instead.",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
                 }
-                .into();
-            }
-            Err(err) => {
-                self.settings_error = format!("{err:#}");
-            }
-        }
-        cx.notify();
+                let creds = CredentialStore::new(CredentialStore::default_path());
+                match this
+                    .provider_ui.provider_registry
+                    .upsert_codex_account(&parsed, None, &creds)
+                {
+                    Ok((_, is_new)) => {
+                        this.save_provider_registry();
+                        this.sync_active_target_to_fields(window, cx);
+                        this.native_ui.show_onboard_banner = false;
+                        this.settings_ui.settings_error.clear();
+                        this.status_message = if is_new {
+                            this.tr(
+                                "已从 ~/.codex/auth.json 添加账号",
+                                "Added account from ~/.codex/auth.json",
+                            )
+                        } else {
+                            this.tr(
+                                "已更新 ~/.codex/auth.json 账号",
+                                "Updated account from ~/.codex/auth.json",
+                            )
+                        }
+                        .into();
+                    }
+                    Err(err) => {
+                        this.settings_ui.settings_error = format!("{err:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn open_new_channel_form(
@@ -343,38 +389,44 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.channel_form_open = true;
-        self.channel_editing_id = None;
-        self.channel_advanced_open = preset.is_none();
-        self.oauth_panel_open = false;
-        self.settings_error.clear();
+        self.provider_ui.channel_form_open = true;
+        self.provider_ui.channel_editing_id = None;
+        self.settings_ui.channel_advanced_open = preset.is_none();
+        self.settings_ui.oauth_panel_open = false;
+        self.settings_ui.settings_error.clear();
         if let Some(preset) = preset {
-            self.channel_name_input.update(cx, |input, cx| {
+            self.provider_ui.channel_name_input.update(cx, |input, cx| {
                 input.set_value(preset.name, window, cx);
             });
-            self.channel_base_input.update(cx, |input, cx| {
+            self.provider_ui.channel_base_input.update(cx, |input, cx| {
                 input.set_value(preset.base_url, window, cx);
             });
-            self.channel_wire_api = preset.wire_api;
+            self.provider_ui.channel_wire_api = preset.wire_api;
             let models_csv = preset
                 .default_models
                 .iter()
                 .map(|(_, id)| *id)
                 .collect::<Vec<_>>()
                 .join(", ");
-            self.channel_models_input.update(cx, |input, cx| {
-                input.set_value(models_csv, window, cx);
-            });
+            self.provider_ui
+                .channel_models_input
+                .update(cx, |input, cx| {
+                    input.set_value(models_csv, window, cx);
+                });
         } else {
-            self.channel_name_input
+            self.provider_ui
+                .channel_name_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.channel_base_input
+            self.provider_ui
+                .channel_base_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.channel_models_input
+            self.provider_ui
+                .channel_models_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.channel_wire_api = WireApi::ChatCompletions;
+            self.provider_ui.channel_wire_api = WireApi::ChatCompletions;
         }
-        self.channel_key_input
+        self.provider_ui
+            .channel_key_input
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
     }
@@ -386,6 +438,7 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let Some(channel) = self
+            .provider_ui
             .provider_registry
             .channels
             .iter()
@@ -394,38 +447,52 @@ impl PiDesktopApp {
         else {
             return;
         };
-        self.channel_form_open = true;
-        self.channel_editing_id = Some(channel.id);
-        self.channel_advanced_open = true;
-        self.oauth_panel_open = false;
-        self.channel_wire_api = channel.wire_api;
-        self.channel_name_input.update(cx, |input, cx| {
+        self.provider_ui.channel_form_open = true;
+        self.provider_ui.channel_editing_id = Some(channel.id);
+        self.settings_ui.channel_advanced_open = true;
+        self.settings_ui.oauth_panel_open = false;
+        self.provider_ui.channel_wire_api = channel.wire_api;
+        self.provider_ui.channel_name_input.update(cx, |input, cx| {
             input.set_value(channel.name, window, cx);
         });
-        self.channel_base_input.update(cx, |input, cx| {
+        self.provider_ui.channel_base_input.update(cx, |input, cx| {
             input.set_value(channel.base_url, window, cx);
         });
-        self.channel_key_input
+        self.provider_ui
+            .channel_key_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.channel_models_input
+        self.provider_ui
+            .channel_models_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.settings_error.clear();
+        self.settings_ui.settings_error.clear();
         cx.notify();
     }
 
     pub(crate) fn save_channel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.channel_name_input.read(cx).value().trim().to_string();
-        let base_url = normalize_base_url(&self.channel_base_input.read(cx).value());
+        let name = self
+            .provider_ui
+            .channel_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let base_url = normalize_base_url(&self.provider_ui.channel_base_input.read(cx).value());
         let api_key = self
+            .provider_ui
             .channel_key_input
             .read(cx)
             .unmask_value()
             .trim()
             .to_string();
-        let models_raw = self.channel_models_input.read(cx).value().to_string();
+        let models_raw = self
+            .provider_ui
+            .channel_models_input
+            .read(cx)
+            .value()
+            .to_string();
 
         if name.is_empty() || !desktop_state::validate_endpoint(&base_url) {
-            self.settings_error = self
+            self.settings_ui.settings_error = self
                 .tr(
                     "请输入渠道名称与有效的 HTTP(S) Base URL。",
                     "Enter a channel name and a valid HTTP(S) Base URL.",
@@ -436,12 +503,12 @@ impl PiDesktopApp {
         }
 
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let channel_id = if let Some(editing_id) = self.channel_editing_id.clone() {
-            self.provider_registry.update_channel(
+        let channel_id = if let Some(editing_id) = self.provider_ui.channel_editing_id.clone() {
+            self.provider_ui.provider_registry.update_channel(
                 &editing_id,
                 name,
                 base_url.clone(),
-                self.channel_wire_api,
+                self.provider_ui.channel_wire_api,
             );
             editing_id
         } else {
@@ -455,12 +522,12 @@ impl PiDesktopApp {
                 .iter()
                 .map(|(a, b)| (a.as_str(), b.as_str()))
                 .collect();
-            self.provider_registry.add_channel(
+            self.provider_ui.provider_registry.add_channel(
                 ChannelProfile {
                     id: String::new(),
                     name,
                     base_url: base_url.clone(),
-                    wire_api: self.channel_wire_api,
+                    wire_api: self.provider_ui.channel_wire_api,
                     enabled: true,
                     source: ChannelSource::Manual,
                     created_at: desktop_state::now(),
@@ -477,11 +544,11 @@ impl PiDesktopApp {
                     api_base: Some(base_url),
                 },
             ) {
-                self.settings_error = format!("{err:#}");
+                self.settings_ui.settings_error = format!("{err:#}");
                 cx.notify();
                 return;
             }
-            self.show_onboard_banner = false;
+            self.native_ui.show_onboard_banner = false;
         }
 
         let extra_models: Vec<String> = models_raw
@@ -490,8 +557,8 @@ impl PiDesktopApp {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        if !extra_models.is_empty() && self.channel_editing_id.is_some() {
-            self.provider_registry.merge_fetched_models(
+        if !extra_models.is_empty() && self.provider_ui.channel_editing_id.is_some() {
+            self.provider_ui.provider_registry.merge_fetched_models(
                 ModelSource::Channel {
                     channel_id: channel_id.clone(),
                 },
@@ -500,12 +567,13 @@ impl PiDesktopApp {
             );
         }
 
-        let is_new_channel = self.channel_editing_id.is_none();
+        let is_new_channel = self.provider_ui.channel_editing_id.is_none();
         if is_new_channel
-            && (self.provider_registry.active_model().is_none() || !self.has_active_model_credential())
+            && (self.provider_ui.provider_registry.active_model().is_none()
+                || !self.has_active_model_credential())
         {
             if let Some(first_key) = self
-                .provider_registry
+                .provider_ui.provider_registry
                 .models
                 .iter()
                 .find(|m| {
@@ -514,21 +582,22 @@ impl PiDesktopApp {
                 })
                 .map(|m| m.key.clone())
             {
-                let _ = self.provider_registry.set_active_model_by_key(&first_key);
+                let _ = self.provider_ui.provider_registry.set_active_model_by_key(&first_key);
             }
         }
-        if self.custom_model_target.is_none() {
-            self.custom_model_target = Some(ModelSource::Channel { channel_id });
+        if self.provider_ui.custom_model_target.is_none() {
+            self.provider_ui.custom_model_target = Some(ModelSource::Channel { channel_id });
         }
         self.save_provider_registry();
         self.sync_active_target_to_fields(window, cx);
         self.persist_active_session();
-        self.channel_form_open = false;
-        self.channel_editing_id = None;
-        self.channel_advanced_open = false;
-        self.channel_key_input
+        self.provider_ui.channel_form_open = false;
+        self.provider_ui.channel_editing_id = None;
+        self.settings_ui.channel_advanced_open = false;
+        self.provider_ui
+            .channel_key_input
             .update(cx, |input, cx| input.set_value("", window, cx));
-        self.settings_error.clear();
+        self.settings_ui.settings_error.clear();
         self.status_message = self.tr("渠道已保存", "Channel saved").into();
         cx.notify();
     }
@@ -540,7 +609,11 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider_registry.toggle_channel(channel_id, enabled) {
+        if self
+            .provider_ui
+            .provider_registry
+            .toggle_channel(channel_id, enabled)
+        {
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             cx.notify();
@@ -553,7 +626,11 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider_registry.remove_channel(channel_id) {
+        if self
+            .provider_ui
+            .provider_registry
+            .remove_channel(channel_id)
+        {
             let creds = CredentialStore::new(CredentialStore::default_path());
             let _ = creds.remove_channel_key(channel_id);
             self.save_provider_registry();
@@ -568,10 +645,11 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.channel_fetching_id.is_some() {
+        if self.provider_ui.channel_fetching_id.is_some() {
             return;
         }
         let Some(channel) = self
+            .provider_ui
             .provider_registry
             .channels
             .iter()
@@ -586,8 +664,8 @@ impl PiDesktopApp {
             .ok()
             .flatten()
             .map(|k| k.api_key);
-        self.channel_fetching_id = Some(channel_id.clone());
-        self.settings_error.clear();
+        self.provider_ui.channel_fetching_id = Some(channel_id.clone());
+        self.settings_ui.settings_error.clear();
         cx.notify();
 
         let worker = self.runtime.spawn(async move {
@@ -598,11 +676,11 @@ impl PiDesktopApp {
         cx.spawn_in(window, async move |this, cx| {
             let result = worker.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.channel_fetching_id = None;
+                this.provider_ui.channel_fetching_id = None;
                 match result {
                     Ok(Ok(models)) => {
                         let total = models.len();
-                        let added = this.provider_registry.merge_fetched_models(
+                        let added = this.provider_ui.provider_registry.merge_fetched_models(
                             ModelSource::Channel {
                                 channel_id: channel_id.clone(),
                             },
@@ -621,13 +699,13 @@ impl PiDesktopApp {
                         };
                     }
                     Ok(Err(err)) => {
-                        this.settings_error = format!(
+                        this.settings_ui.settings_error = format!(
                             "{}: {err:#}",
                             this.tr("拉取模型列表失败", "Failed to fetch models")
                         );
                     }
                     Err(err) => {
-                        this.settings_error = format!("Model fetch task failed: {err}");
+                        this.settings_ui.settings_error = format!("Model fetch task failed: {err}");
                     }
                 }
                 cx.notify();
@@ -643,7 +721,11 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider_registry.set_model_enabled(key, enabled) {
+        if self
+            .provider_ui
+            .provider_registry
+            .set_model_enabled(key, enabled)
+        {
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             cx.notify();
@@ -658,6 +740,7 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         if self
+            .provider_ui
             .provider_registry
             .set_models_enabled_by_keys(&keys, enabled)
             > 0
@@ -668,20 +751,24 @@ impl PiDesktopApp {
         }
     }
 
-    pub(crate) fn add_custom_managed_model(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let model_id = self.custom_model_input.read(cx).value().trim().to_string();
+    pub(crate) fn add_custom_managed_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model_id = self
+            .provider_ui
+            .custom_model_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
         if model_id.is_empty() {
             return;
         }
         let target = self
+            .provider_ui
             .custom_model_target
             .clone()
             .or_else(|| {
-                self.provider_registry
+                self.provider_ui
+                    .provider_registry
                     .channels
                     .first()
                     .map(|c| ModelSource::Channel {
@@ -689,7 +776,8 @@ impl PiDesktopApp {
                     })
             })
             .or_else(|| {
-                self.provider_registry
+                self.provider_ui
+                    .provider_registry
                     .accounts
                     .first()
                     .map(|a| ModelSource::ProviderPool {
@@ -697,7 +785,7 @@ impl PiDesktopApp {
                     })
             });
         let Some(source) = target else {
-            self.settings_error = self
+            self.settings_ui.settings_error = self
                 .tr(
                     "请先添加一个账户或渠道，再添加模型。",
                     "Add an account or channel before adding custom models.",
@@ -707,15 +795,19 @@ impl PiDesktopApp {
             return;
         };
         if let Some(key) = self
+            .provider_ui
             .provider_registry
             .add_custom_model(source, &model_id, None)
         {
-            self.provider_registry.set_active_model_by_key(&key);
+            self.provider_ui
+                .provider_registry
+                .set_active_model_by_key(&key);
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
-            self.custom_model_input
+            self.provider_ui
+                .custom_model_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
-            self.settings_error.clear();
+            self.settings_ui.settings_error.clear();
             cx.notify();
         }
     }
@@ -727,7 +819,7 @@ impl PiDesktopApp {
     ) {
         let discovered = pi_agent_core::auth::discover_external_cli_credentials();
         if discovered.is_empty() {
-            self.local_llm_notice = self
+            self.codex_eco.local_llm_notice = self
                 .tr(
                     "未检测到 ANTHROPIC/GEMINI/AZURE/BEDROCK 环境变量或 ~/.claude / ~/.gemini 本地凭证。",
                     "No local Anthropic/Gemini/Azure/Bedrock env vars or ~/.claude / ~/.gemini credentials found.",
@@ -749,6 +841,7 @@ impl PiDesktopApp {
                 .clone()
                 .unwrap_or_else(|| default_url.to_string());
             let existing = self
+                .provider_ui
                 .provider_registry
                 .channels
                 .iter()
@@ -759,7 +852,7 @@ impl PiDesktopApp {
             } else {
                 let model_refs =
                     pi_agent_core::provider_registry::default_models_for_provider(cred.provider);
-                self.provider_registry.add_channel(
+                self.provider_ui.provider_registry.add_channel(
                     ChannelProfile {
                         id: String::new(),
                         name: cred.label.clone(),
@@ -784,7 +877,7 @@ impl PiDesktopApp {
         }
         self.save_provider_registry();
         self.sync_active_target_to_fields(window, cx);
-        self.local_llm_notice = if self.language == Language::Chinese {
+        self.codex_eco.local_llm_notice = if self.language == Language::Chinese {
             format!("已发现并导入 {imported} 个本地 CLI/环境变量提供商渠道")
         } else {
             format!("Discovered & imported {imported} local CLI/env provider channel(s)")
@@ -798,7 +891,7 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.provider_registry.remove_model(key) {
+        if self.provider_ui.provider_registry.remove_model(key) {
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             cx.notify();
@@ -827,7 +920,7 @@ impl PiDesktopApp {
         incoming: Vec<pi_agent_core::Session>,
         policy: codex_import::ConflictPolicy,
     ) -> codex_import::MergeStats {
-        if self.storage_read_failed || incoming.is_empty() {
+        if self.persistence.storage_read_failed || incoming.is_empty() {
             return codex_import::MergeStats::default();
         }
         let stats =
@@ -839,10 +932,8 @@ impl PiDesktopApp {
                 }
             }
             for s in self.session_history.values() {
-                self.session_summaries.insert(
-                    s.id.clone(),
-                    desktop_state::SessionSummary::from_session(s),
-                );
+                self.session_summaries
+                    .insert(s.id.clone(), desktop_state::SessionSummary::from_session(s));
             }
             let mut restored: Vec<&desktop_state::SessionSummary> =
                 self.session_summaries.values().collect();
@@ -868,7 +959,7 @@ impl PiDesktopApp {
         let workspace = self.workspace_dir.clone();
         let alias_roots = self.codex_workspace_alias_roots();
         let existing_ids = self.existing_codex_session_ids();
-        let auto_sync = self.provider_registry.auto_sync_codex_sessions;
+        let auto_sync = self.provider_ui.provider_registry.auto_sync_codex_sessions;
 
         cx.spawn_in(window, async move |this, cx| {
             let outcome = cx
@@ -916,9 +1007,9 @@ impl PiDesktopApp {
             };
 
             let _ = this.update_in(cx, |this, _, cx| {
-                this.codex_last_fingerprint = fp;
-                this.codex_candidate_homes = summary.candidate_homes;
-                this.codex_workspace_unimported = summary.workspace_unimported_active;
+                this.codex_eco.codex_last_fingerprint = fp;
+                this.codex_eco.codex_candidate_homes = summary.candidate_homes;
+                this.codex_eco.codex_workspace_unimported = summary.workspace_unimported_active;
 
                 let mut selected = HashSet::new();
                 let mut auto_registry_entries: Vec<(
@@ -927,7 +1018,10 @@ impl PiDesktopApp {
                     Option<String>,
                     bool,
                 )> = Vec::new();
-                let workspace_parent = this.workspace_dir.parent().map(std::path::Path::to_path_buf);
+                let workspace_parent = this
+                    .workspace_dir
+                    .parent()
+                    .map(std::path::Path::to_path_buf);
                 for project in &summary.discovery.projects {
                     if project.active_session_count == 0 && project.archived_session_count == 0 {
                         continue;
@@ -956,9 +1050,9 @@ impl PiDesktopApp {
                         }
                     }
                 }
-                if this.codex_import_discovery.is_none() {
-                    this.codex_import_selected_projects = selected;
-                    this.codex_import_status = match this.language {
+                if this.codex_import.codex_import_discovery.is_none() {
+                    this.codex_import.codex_import_selected_projects = selected;
+                    this.codex_import.codex_import_status = match this.language {
                         Language::Chinese => format!(
                             "在 {} 中发现 {} 个项目、{} 条活跃会话。",
                             summary.codex_home.display(),
@@ -972,7 +1066,7 @@ impl PiDesktopApp {
                             summary.codex_home.display()
                         ),
                     };
-                    this.codex_import_discovery = Some(summary.discovery);
+                    this.codex_import.codex_import_discovery = Some(summary.discovery);
                 }
                 if !auto_registry_entries.is_empty() {
                     cx.emit(projects::ProjectEvent::SyncRoots(auto_registry_entries));
@@ -983,9 +1077,10 @@ impl PiDesktopApp {
                         imported.current_workspace_sessions,
                         codex_import::ConflictPolicy::UpdateIfNewer,
                     );
-                    this.codex_last_sync_at = Some(desktop_state::now());
+                    this.codex_eco.codex_last_sync_at = Some(desktop_state::now());
                     if stats.imported > 0 || stats.updated > 0 {
-                        this.codex_workspace_unimported = this
+                        this.codex_eco.codex_workspace_unimported = this
+                            .codex_eco
                             .codex_workspace_unimported
                             .saturating_sub(stats.imported);
                         this.status_message = match this.language {
@@ -1015,20 +1110,20 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.codex_import_running || self.is_executing {
+        if self.codex_import.codex_import_running || self.is_executing {
             return;
         }
         let current_workspace = self.workspace_dir.clone();
         let alias_roots = self.codex_workspace_alias_roots();
         let existing_ids = self.existing_codex_session_ids();
         let options = pi_agent_core::codex_import::CodexImportOptions {
-            include_archived: self.codex_import_include_archived,
+            include_archived: self.codex_import.codex_import_include_archived,
             include_subagents: false,
-            include_exec: self.codex_import_include_exec,
+            include_exec: self.codex_import.codex_import_include_exec,
             max_sessions_per_project: None,
             keep_raw_events: false,
         };
-        self.codex_import_running = true;
+        self.codex_import.codex_import_running = true;
         cx.notify();
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1061,18 +1156,18 @@ impl PiDesktopApp {
                 })
                 .await;
             let _ = this.update_in(cx, |this, _, cx| {
-                this.codex_import_running = false;
+                this.codex_import.codex_import_running = false;
                 if let Some((fp, summary, outcome)) = result {
-                    this.codex_last_fingerprint = fp;
-                    this.codex_candidate_homes = summary.candidate_homes;
-                    this.codex_import_discovery = Some(summary.discovery);
+                    this.codex_eco.codex_last_fingerprint = fp;
+                    this.codex_eco.codex_candidate_homes = summary.candidate_homes;
+                    this.codex_import.codex_import_discovery = Some(summary.discovery);
                     let stats = this.apply_codex_workspace_sync_sessions(
                         outcome.current_workspace_sessions,
                         codex_import::ConflictPolicy::UpdateIfNewer,
                     );
-                    this.codex_last_sync_at = Some(desktop_state::now());
-                    this.codex_workspace_unimported = 0;
-                    this.codex_auto_sync_dismissed = true;
+                    this.codex_eco.codex_last_sync_at = Some(desktop_state::now());
+                    this.codex_eco.codex_workspace_unimported = 0;
+                    this.codex_eco.codex_auto_sync_dismissed = true;
                     this.status_message = match this.language {
                         Language::Chinese => format!(
                             "当前项目已同步：新增 {} 条，更新 {} 条，跳过 {} 条。",
@@ -1085,7 +1180,10 @@ impl PiDesktopApp {
                     };
                 } else {
                     this.status_message = this
-                        .tr("未发现可用的 ~/.codex 数据目录", "No ~/.codex directory found")
+                        .tr(
+                            "未发现可用的 ~/.codex 数据目录",
+                            "No ~/.codex directory found",
+                        )
                         .into();
                 }
                 cx.notify();
@@ -1095,7 +1193,7 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn suggested_codex_workspace_aliases(&self) -> Vec<(PathBuf, usize)> {
-        let Some(discovery) = self.codex_import_discovery.as_ref() else {
+        let Some(discovery) = self.codex_import.codex_import_discovery.as_ref() else {
             return Vec::new();
         };
         let current_key = pi_agent_core::codex_import::normalize_project_key(&self.workspace_dir);
@@ -1152,10 +1250,15 @@ impl PiDesktopApp {
         let mut added = false;
         for alias_root in alias_roots {
             let key = pi_agent_core::codex_import::normalize_project_key(&alias_root);
-            let already_bound = self.project_overrides.codex_source_roots.iter().any(|existing| {
-                pi_agent_core::codex_import::normalize_project_key(std::path::Path::new(existing))
-                    == key
-            });
+            let already_bound = self
+                .project_overrides
+                .codex_source_roots
+                .iter()
+                .any(|existing| {
+                    pi_agent_core::codex_import::normalize_project_key(std::path::Path::new(
+                        existing,
+                    )) == key
+                });
             if !already_bound {
                 self.project_overrides
                     .codex_source_roots
@@ -1182,10 +1285,12 @@ impl PiDesktopApp {
         let target_key =
             pi_agent_core::codex_import::normalize_project_key(std::path::Path::new(alias_root));
         let before = self.project_overrides.codex_source_roots.len();
-        self.project_overrides.codex_source_roots.retain(|existing| {
-            pi_agent_core::codex_import::normalize_project_key(std::path::Path::new(existing))
-                != target_key
-        });
+        self.project_overrides
+            .codex_source_roots
+            .retain(|existing| {
+                pi_agent_core::codex_import::normalize_project_key(std::path::Path::new(existing))
+                    != target_key
+            });
         if self.project_overrides.codex_source_roots.len() != before {
             self.persist_active_session();
             cx.notify();
@@ -1197,7 +1302,7 @@ impl PiDesktopApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
-        self._codex_sync_watcher = Some(cx.spawn_in(window, async move |this, cx| {
+        self.codex_eco._codex_sync_watcher = Some(cx.spawn_in(window, async move |this, cx| {
             let mut tick: u32 = 0;
             loop {
                 cx.background_executor()
@@ -1218,10 +1323,10 @@ impl PiDesktopApp {
                 }
 
                 let snapshot = match this.read_with(cx, |this, _| {
-                    if !this.provider_registry.auto_sync_codex_sessions
-                        || this.codex_import_running
+                    if !this.provider_ui.provider_registry.auto_sync_codex_sessions
+                        || this.codex_import.codex_import_running
                         || this.is_executing
-                        || this.storage_read_failed
+                        || this.persistence.storage_read_failed
                     {
                         return None;
                     }
@@ -1229,8 +1334,9 @@ impl PiDesktopApp {
                         this.workspace_dir.clone(),
                         this.codex_workspace_alias_roots(),
                         this.existing_codex_session_ids(),
-                        this.codex_last_fingerprint,
-                        this.codex_import_discovery
+                        this.codex_eco.codex_last_fingerprint,
+                        this.codex_import
+                            .codex_import_discovery
                             .as_ref()
                             .map(|d| d.codex_home.clone()),
                     ))
@@ -1261,8 +1367,9 @@ impl PiDesktopApp {
                                 &alias_roots,
                                 &existing_ids,
                             )?;
-                        let actual_fp =
-                            pi_agent_core::codex_import::codex_home_fingerprint(&summary.codex_home);
+                        let actual_fp = pi_agent_core::codex_import::codex_home_fingerprint(
+                            &summary.codex_home,
+                        );
                         let outcome = if summary.workspace_total_active > 0 {
                             let mut selected = HashSet::new();
                             selected.insert(workspace.clone());
@@ -1298,20 +1405,25 @@ impl PiDesktopApp {
                 };
                 if this
                     .update_in(cx, |this, _, cx| {
-                        if this.codex_import_running || this.is_executing || this.storage_read_failed {
+                        if this.codex_import.codex_import_running
+                            || this.is_executing
+                            || this.persistence.storage_read_failed
+                        {
                             return;
                         }
-                        this.codex_last_fingerprint = fp;
-                        this.codex_candidate_homes = summary.candidate_homes;
-                        this.codex_import_discovery = Some(summary.discovery);
-                        this.codex_workspace_unimported = summary.workspace_unimported_active;
+                        this.codex_eco.codex_last_fingerprint = fp;
+                        this.codex_eco.codex_candidate_homes = summary.candidate_homes;
+                        this.codex_import.codex_import_discovery = Some(summary.discovery);
+                        this.codex_eco.codex_workspace_unimported =
+                            summary.workspace_unimported_active;
                         if let Some(imported) = outcome {
                             let stats = this.apply_codex_workspace_sync_sessions(
                                 imported.current_workspace_sessions,
                                 codex_import::ConflictPolicy::UpdateIfNewer,
                             );
-                            this.codex_last_sync_at = Some(desktop_state::now());
-                            this.codex_workspace_unimported = this
+                            this.codex_eco.codex_last_sync_at = Some(desktop_state::now());
+                            this.codex_eco.codex_workspace_unimported = this
+                                .codex_eco
                                 .codex_workspace_unimported
                                 .saturating_sub(stats.imported);
                             if stats.imported > 0 || stats.updated > 0 {

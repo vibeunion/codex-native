@@ -7,10 +7,12 @@ license.workspace = true
 description = "Self-hosted remote sandbox container daemon for Codex Native"
 
 [dependencies]
+pi-protocol = { path = "../pi-protocol" }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
+rand = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 regex = { workspace = true }

@@ -1,0 +1,1130 @@
+use super::*;
+
+impl PiDesktopApp {
+    pub fn open_html_preview(&self, content: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let is_dark = self.theme_preference == ThemePreference::Dark;
+        let colors = if is_dark {
+            ThemeColors::dark()
+        } else {
+            ThemeColors::light()
+        };
+        let owned_content = content.to_string();
+        cx.spawn_in(window, async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { open_html_artifact(&owned_content, is_dark, &colors) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match res {
+                Ok(_) => window.remove_notification::<HtmlPreviewNotice>(cx),
+                Err(error) => window.push_notification(
+                    Notification::error(format!(
+                        "{}: {error}",
+                        this.tr("产物打开失败", "Could not open artifact")
+                    ))
+                    .id::<HtmlPreviewNotice>()
+                    .autohide(false),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub fn handle_generative_ui_action(
+        &mut self,
+        action: &crate::generative_ui::UiAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // 1. If copy_text is present, copy directly to system clipboard
+        if let Some(text) = &action.copy_text {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
+            self.status_message = format!("已复制【{}】到剪贴板", action.label);
+            cx.notify();
+            return;
+        }
+
+        // 2. If url is present, open in default browser
+        if let Some(url) = &action.url {
+            if let Err(error) = crate::open_external::open_external_url(url) {
+                self.run_error = Some(error.to_string());
+                self.status_message = self.tr("链接打开失败", "Could not open link").into();
+                cx.notify();
+            }
+            return;
+        }
+
+        // 3. Artifact sidebar or web window actions
+        if let Some(payload) = &action.payload {
+            if let Some(act) = payload.get("action").and_then(|v| v.as_str()) {
+                if act == "open_sidebar" {
+                    let id = payload
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&action.id);
+                    let title = payload
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(&action.label);
+                    let kind = payload
+                        .get("kind")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("code");
+                    let content = payload
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    self.artifact_pane = Some(crate::ArtifactPaneState {
+                        id: id.to_string(),
+                        title: title.to_string(),
+                        kind: kind.to_string(),
+                        content: content.to_string(),
+                    });
+                    self.artifact_visible = true;
+                    self.status_message = format!("已在侧边栏打开产物【{}】", title);
+                    cx.notify();
+                    return;
+                } else if act == "open_web_window" {
+                    let content = payload
+                        .get("content")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    self.open_html_preview(content, window, cx);
+                    return;
+                } else if act == "mermaid_export_svg" {
+                    let raw_id = payload
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("diagram");
+                    let svg = payload
+                        .get("svg")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !svg.is_empty() {
+                        let safe_id: String = raw_id
+                            .chars()
+                            .map(|c| {
+                                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                    c
+                                } else {
+                                    '_'
+                                }
+                            })
+                            .collect();
+                        let dir = self.active_workspace_dir().join(".codex").join("diagrams");
+                        let target = dir.join(format!("{safe_id}.svg"));
+                        cx.spawn(async move |this, cx| {
+                            let res = cx
+                                .background_executor()
+                                .spawn(async move {
+                                    std::fs::create_dir_all(&dir)
+                                        .and_then(|_| std::fs::write(&target, &svg))
+                                        .map(|()| target)
+                                })
+                                .await;
+                            let _ = this.update(cx, |this, cx| {
+                                match res {
+                                    Ok(target) => {
+                                        this.status_message =
+                                            format!("Exported SVG: {}", target.display());
+                                    }
+                                    Err(err) => {
+                                        this.run_error = Some(format!("SVG export failed: {err}"));
+                                    }
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 3. Prompt dispatch to Agent
+        let prompt = if let Some(p) = &action.prompt {
+            p.clone()
+        } else if let Some(payload) = &action.payload {
+            format!("已执行操作【{}】(参数: {})", action.label, payload)
+        } else {
+            format!("已执行操作【{}】(ID: {})", action.label, action.id)
+        };
+
+        self.input_state.update(cx, |input, cx| {
+            input.set_value(prompt, window, cx);
+        });
+        self.trigger_send(window, cx);
+    }
+
+    #[cfg(feature = "nsh-ui")]
+    pub fn start_nsh_submission_poller(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self._nsh_submission_poll = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut last_seq = pi_agent_core::tools::nsh_ui::submission_seq();
+            let mut idle_ticks: u32 = 0;
+            loop {
+                let wait_ms = if idle_ticks >= 25 { 1000 } else { 120 };
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(wait_ms))
+                    .await;
+                let cur_seq = pi_agent_core::tools::nsh_ui::submission_seq();
+                if cur_seq == last_seq {
+                    idle_ticks = idle_ticks.saturating_add(1);
+                    continue;
+                }
+                idle_ticks = 0;
+                last_seq = cur_seq;
+                let submissions = pi_agent_core::tools::nsh_ui::drain_submissions();
+                if submissions.is_empty() {
+                    continue;
+                }
+                if this
+                    .update_in(cx, |this, _window, cx| {
+                        for sub in submissions {
+                            this.handle_nsh_ui_submission(sub, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    #[cfg(feature = "nsh-ui")]
+    pub fn handle_nsh_ui_submission(
+        &mut self,
+        submission: pi_agent_core::tools::nsh_ui::NshAgentSubmission,
+        cx: &mut Context<Self>,
+    ) {
+        let prompt = format!(
+            "[NSH UI 操作回调] action={} payload={}",
+            submission.action_id, submission.payload_json
+        );
+        if self.is_session_executing(&self.session.id) {
+            self.task_states
+                .entry(self.session.id.clone())
+                .or_default()
+                .enqueue(prompt);
+            self.status_message = format!("已排队 NSH UI 回调【{}】", submission.action_id);
+            self.persist_active_session();
+            cx.notify();
+            return;
+        }
+        self.status_message = format!("已派发 NSH UI 回调【{}】", submission.action_id);
+        self.submit_prompt(prompt, cx);
+    }
+
+    pub fn compact_active_session(&mut self, instructions: Option<String>, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        let routed = self
+            .preferences
+            .model_routing
+            .compact_model
+            .trim()
+            .to_string();
+        let target = if !routed.is_empty() {
+            self.resolve_routed_model_target(&routed)
+                .or_else(|| self.resolve_basic_model_config())
+        } else {
+            self.resolve_basic_model_config()
+        };
+        let options = pi_agent_core::compact::ManualCompactOptions {
+            instructions,
+            ..Default::default()
+        };
+
+        if let Some((cfg, headers)) = target {
+            let mut msgs_snapshot = self.session.messages.clone();
+            let target_session_id = self.session.id.clone();
+            let client = pi_agent_core::LlmClient::new()
+                .with_extra_headers(headers)
+                .with_reasoning_effort(self.effective_reasoning_effort());
+            self.status_message = self
+                .tr(
+                    "正在使用模型生成语义上下文压缩摘要...",
+                    "Compacting context semantically via LLM...",
+                )
+                .into();
+            let routed_label = if routed.is_empty() {
+                cfg.model.clone()
+            } else {
+                routed
+            };
+            let task = self.runtime.spawn(async move {
+                let report = pi_agent_core::compact::compact_conversation_with_llm(
+                    &client,
+                    &cfg,
+                    &mut msgs_snapshot,
+                    &options,
+                )
+                .await;
+                (msgs_snapshot, report)
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok((compacted_msgs, report)) = task.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.session.id == target_session_id && !this.is_executing {
+                            this.session.messages = compacted_msgs;
+                            this.tokens_used = report.post_tokens;
+                            let mut status = if report.compacted_turns == 0
+                                && report.cleared_tool_results == 0
+                            {
+                                this.tr(
+                                    "上下文已足够精简，无需压缩。",
+                                    "Context is already compact; no changes made.",
+                                )
+                                .to_string()
+                            } else if this.language == Language::Chinese {
+                                format!(
+                                    "已压缩上下文：{} → {} tokens（折叠 {} 轮）",
+                                    report.pre_tokens, report.post_tokens, report.compacted_turns
+                                )
+                            } else {
+                                format!(
+                                    "Compacted context: {} → {} tokens ({} turns folded)",
+                                    report.pre_tokens, report.post_tokens, report.compacted_turns
+                                )
+                            };
+                            if !routed_label.is_empty() {
+                                status.push_str(&format!(" · model: {routed_label}"));
+                            }
+                            this.status_message = status;
+                            this.capture_task_state();
+                            this.persist_active_session();
+                            cx.notify();
+                        }
+                    });
+                }
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+
+        let report =
+            pi_agent_core::compact::compact_conversation(&mut self.session.messages, &options);
+        self.tokens_used = report.post_tokens;
+        let status = if report.compacted_turns == 0 && report.cleared_tool_results == 0 {
+            self.tr(
+                "上下文已足够精简，无需压缩。",
+                "Context is already compact; no changes made.",
+            )
+            .to_string()
+        } else if self.language == Language::Chinese {
+            format!(
+                "已压缩上下文：{} → {} tokens（折叠 {} 轮，清理 {} 条工具输出）",
+                report.pre_tokens,
+                report.post_tokens,
+                report.compacted_turns,
+                report.cleared_tool_results
+            )
+        } else {
+            format!(
+                "Compacted context: {} → {} tokens ({} turns folded, {} tool outputs cleared)",
+                report.pre_tokens,
+                report.post_tokens,
+                report.compacted_turns,
+                report.cleared_tool_results
+            )
+        };
+        self.status_message = status;
+        self.capture_task_state();
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub fn trigger_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut prompt = self.input_state.read(cx).value().to_string();
+        if prompt.trim().is_empty()
+            && self.active_draft_images().is_empty()
+            && self.active_draft_pasted_snippets().is_empty()
+        {
+            return;
+        }
+        self.input_state
+            .update(cx, |input, cx| input.clean(window, cx));
+        self.draft_state.drafts.remove(&self.session.id);
+
+        let snippets = self
+            .draft_state
+            .draft_pasted_snippets
+            .remove(&self.session.id)
+            .unwrap_or_default();
+        self.draft_state.expanded_pasted_snippet_id = None;
+        if !snippets.is_empty() {
+            let block = crate::ui_primitives::format_pasted_snippets_block(&snippets);
+            if prompt.trim().is_empty() {
+                prompt = block;
+            } else {
+                prompt = format!("{}\n\n{}", prompt.trim_end(), block);
+            }
+        }
+
+        let trimmed_prompt = prompt.trim();
+        if !trimmed_prompt.is_empty()
+            && self
+                .preferences
+                .prompt_history
+                .last()
+                .is_none_or(|last| last != trimmed_prompt)
+        {
+            self.preferences
+                .prompt_history
+                .push(trimmed_prompt.to_string());
+            if self.preferences.prompt_history.len() > 100 {
+                let excess = self.preferences.prompt_history.len() - 100;
+                self.preferences.prompt_history.drain(..excess);
+            }
+        }
+        self.skill_prompt.prompt_history_cursor = None;
+        self.skill_prompt.prompt_history_stashed_draft.clear();
+
+        if trimmed_prompt == "/side" || trimmed_prompt.starts_with("/side ") {
+            let question = trimmed_prompt
+                .strip_prefix("/side")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            self.aux_ui.side_chat_open = true;
+            if !question.is_empty() {
+                self.aux_ui
+                    .side_chat_input
+                    .update(cx, |i, cx| i.set_value(question, window, cx));
+            }
+            cx.notify();
+            return;
+        }
+        if trimmed_prompt == "/personality" || trimmed_prompt.starts_with("/personality ") {
+            let arg = trimmed_prompt
+                .strip_prefix("/personality")
+                .unwrap_or("")
+                .trim();
+            if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+                let is_zh = self.language == Language::Chinese;
+                let opts = pi_agent_core::AgentPersonality::ALL
+                    .into_iter()
+                    .map(|p| {
+                        let mark = if p == self.preferences.personality {
+                            "✓ "
+                        } else {
+                            ""
+                        };
+                        let label = if is_zh { p.label_zh() } else { p.label_en() };
+                        format!("- {mark}`{}` ({label})", p.label_en().to_lowercase())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let cur = if is_zh {
+                    self.preferences.personality.label_zh()
+                } else {
+                    self.preferences.personality.label_en()
+                };
+                self.session.messages.push(Message::assistant(format!(
+                    "**Personality**: {cur}\n\n{opts}\n\nUse `/personality <pragmatic|friendly|concise|detailed|none>`."
+                )));
+                self.persist_active_session();
+            } else if let Some(next) = pi_agent_core::AgentPersonality::from_str_loose(arg) {
+                self.set_personality(next, cx);
+                let label = if self.language == Language::Chinese {
+                    next.label_zh()
+                } else {
+                    next.label_en()
+                };
+                self.status_message = format!("Personality: {label}");
+            } else {
+                self.run_error = Some(format!(
+                    "Unknown personality `{arg}` (choose pragmatic, friendly, concise, detailed, none)"
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        if trimmed_prompt == "/memory" || trimmed_prompt == "/memory distill" {
+            self.distill_active_session_memories(cx);
+            return;
+        }
+        if let Some(rest) = trimmed_prompt.strip_prefix("/mcp:") {
+            let (cmd_part, args_part) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if let Some((srv_id, prompt_name)) = cmd_part.split_once(':') {
+                let server_id = srv_id.trim().to_string();
+                let prompt_name = prompt_name.trim().to_string();
+                let extra_args = args_part.trim().to_string();
+                let mgr = self.mcp_manager.clone();
+                let worker = self.runtime.spawn(async move {
+                    let mut arg_map = std::collections::HashMap::new();
+                    if !extra_args.is_empty() {
+                        arg_map.insert("input".to_string(), extra_args);
+                    }
+                    mgr.get_prompt(&server_id, &prompt_name, arg_map).await
+                });
+                cx.spawn(async move |this, cx| {
+                    let res = worker.await;
+                    let _ = this.update(cx, |this, cx| {
+                        match res {
+                            Ok(Ok((_desc, msgs))) => {
+                                let expanded = msgs
+                                    .into_iter()
+                                    .map(|m| format!("[{}] {}", m.role, m.text))
+                                    .collect::<Vec<_>>()
+                                    .join("\n\n");
+                                if !expanded.trim().is_empty() {
+                                    this.submit_prompt(expanded, cx);
+                                }
+                            }
+                            Ok(Err(err)) => this.run_error = Some(err.to_string()),
+                            Err(err) => this.run_error = Some(err.to_string()),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+
+        if let Some(cmd) = crate::workbench::parse_slash_command(&prompt) {
+            match cmd {
+                crate::workbench::SlashCommand::Compact => {
+                    self.compact_active_session(None, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::CompactWithInstructions { instructions } => {
+                    self.compact_active_session(Some(instructions), cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::Help { topic } => {
+                    let help_text = crate::workbench::format_slash_help(
+                        topic.as_deref(),
+                        self.language == Language::Chinese,
+                    );
+                    self.session.messages.push(Message::assistant(help_text));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::NewSession => {
+                    self.new_conversation(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::ForkSession => {
+                    self.fork_active_conversation(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::SwitchMode { mode } => {
+                    match mode.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
+                        None => {
+                            let label = crate::workbench::policy_mode_label(
+                                self.preferences.policy_profile,
+                                self.language == Language::Chinese,
+                            );
+                            self.status_message = if self.language == Language::Chinese {
+                                format!("当前策略：{label}（可选 strict / balanced / yolo）")
+                            } else {
+                                format!(
+                                    "Current policy: {label} (options: strict / balanced / yolo)"
+                                )
+                            };
+                        }
+                        Some("strict" | "codex" | "confirm") => {
+                            self.set_policy_profile(pi_agent_core::PolicyProfile::CodexStrict, cx);
+                        }
+                        Some("balanced" | "edit" | "auto") => {
+                            self.set_policy_profile(pi_agent_core::PolicyProfile::PiBalanced, cx);
+                        }
+                        Some("yolo" | "unrestricted") => {
+                            self.set_policy_profile(
+                                pi_agent_core::PolicyProfile::PiUnrestricted,
+                                cx,
+                            );
+                        }
+                        Some(other) => {
+                            self.run_error = Some(if self.language == Language::Chinese {
+                                format!("未知策略 `{other}`，可选 strict / balanced / yolo")
+                            } else {
+                                format!("Unknown mode `{other}`; choose strict, balanced, or yolo")
+                            });
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::SwitchModel { model } => {
+                    match model.as_deref().map(str::trim) {
+                        None | Some("") | Some("list") => {
+                            let enabled = self.provider_ui.provider_registry.enabled_models();
+                            let list = if enabled.is_empty() {
+                                MODELS
+                                    .iter()
+                                    .map(|(name, id)| format!("- `{id}` ({name})"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            } else {
+                                enabled
+                                    .iter()
+                                    .map(|m| {
+                                        let src = self
+                                            .provider_ui
+                                            .provider_registry
+                                            .source_label(&m.source);
+                                        format!("- `{}` ({} · {src})", m.model_id, m.display_name)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            };
+                            let msg = if self.language == Language::Chinese {
+                                format!(
+                                    "当前模型：`{}`\n\n已开启模型：\n{list}",
+                                    self.model_identifier
+                                )
+                            } else {
+                                format!(
+                                    "Current model: `{}`\n\nEnabled models:\n{list}",
+                                    self.model_identifier
+                                )
+                            };
+                            self.session.messages.push(Message::assistant(msg));
+                            self.persist_active_session();
+                        }
+                        Some(query) => {
+                            let q_lower = query.to_ascii_lowercase();
+                            let matched_key = self
+                                .provider_ui
+                                .provider_registry
+                                .enabled_models()
+                                .into_iter()
+                                .find(|m| {
+                                    m.key == query
+                                        || m.model_id.eq_ignore_ascii_case(query)
+                                        || m.display_name.eq_ignore_ascii_case(query)
+                                })
+                                .or_else(|| {
+                                    self.provider_ui
+                                        .provider_registry
+                                        .enabled_models()
+                                        .into_iter()
+                                        .find(|m| {
+                                            m.model_id.to_ascii_lowercase().contains(&q_lower)
+                                                || m.display_name
+                                                    .to_ascii_lowercase()
+                                                    .contains(&q_lower)
+                                        })
+                                })
+                                .map(|m| m.key.clone());
+
+                            if let Some(key) = matched_key {
+                                self.select_managed_model(&key, window, cx);
+                                self.status_message = if self.language == Language::Chinese {
+                                    format!("已切换模型：{}", self.model_identifier)
+                                } else {
+                                    format!("Switched model: {}", self.model_identifier)
+                                };
+                            } else {
+                                let matched_id = MODELS
+                                    .iter()
+                                    .find(|(_, id)| id.eq_ignore_ascii_case(query))
+                                    .or_else(|| {
+                                        MODELS.iter().find(|(name, id)| {
+                                            name.to_ascii_lowercase().contains(&q_lower)
+                                                || id.to_ascii_lowercase().contains(&q_lower)
+                                        })
+                                    })
+                                    .map(|(_, id)| (*id).to_string())
+                                    .unwrap_or_else(|| query.to_string());
+                                self.model_identifier = matched_id.clone();
+                                self.preferences.model = matched_id.clone();
+                                self.settings_ui.settings_saved = false;
+                                self.settings_ui
+                                    .settings_model_input
+                                    .update(cx, |input, cx| {
+                                        input.set_value(matched_id.clone(), window, cx);
+                                    });
+                                self.persist_active_session();
+                                self.status_message = if self.language == Language::Chinese {
+                                    format!("已切换模型：{matched_id}")
+                                } else {
+                                    format!("Switched model: {matched_id}")
+                                };
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::ToggleReview => {
+                    self.toggle_review(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::RunAiReview => {
+                    self.run_structured_ai_review(cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::ImportExternal => {
+                    self.import_claude_code_and_cursor_action(cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::TogglePlanMode { enabled } => {
+                    let next = enabled.unwrap_or_else(|| !self.is_plan_mode_active());
+                    self.set_plan_mode(next, cx);
+                    self.status_message = if next {
+                        self.tr(
+                            "已进入只读计划模式 (/plan)",
+                            "Plan Mode enabled (read-only)",
+                        )
+                    } else {
+                        self.tr("已退出计划模式", "Plan Mode disabled")
+                    }
+                    .into();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::Worktree { action } => {
+                    match action
+                        .as_deref()
+                        .map(|s| s.trim().to_lowercase())
+                        .as_deref()
+                    {
+                        Some("apply") => self.apply_active_worktree(cx),
+                        Some("clean") | Some("remove") => self.cleanup_active_worktree(cx),
+                        Some("handoff") | Some("move") => {
+                            self.handoff_active_session_to_worktree(true, cx)
+                        }
+                        Some("handoff --keep") | Some("handoff keep") => {
+                            self.handoff_active_session_to_worktree(false, cx)
+                        }
+                        _ => self.new_worktree_conversation(window, cx),
+                    }
+                    return;
+                }
+                crate::workbench::SlashCommand::Bisect { args } => {
+                    let mut parts = args.trim().splitn(2, char::is_whitespace);
+                    let good_ref = parts.next().unwrap_or("");
+                    let test_cmd = parts.next().unwrap_or("");
+                    let prompt = crate::review::build_ai_bisect_prompt(good_ref, test_cmd);
+                    self.submit_prompt(prompt, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenSettings { section } => {
+                    self.settings_ui.show_settings = true;
+                    if let Some(key) = section {
+                        self.settings_ui.settings_section =
+                            crate::ui_primitives::section_from_key(Some(&key));
+                    }
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::InitWorkspace { notes } => {
+                    let init_prompt = match notes {
+                        Some(extra) => format!(
+                            "Inspect this workspace repository and create or update the root AGENTS.md file (edit existing AGENTS.md carefully rather than blindly overwriting). Additional guidance: {extra}"
+                        ),
+                        None => "Inspect this workspace repository and create or update the root AGENTS.md file (edit existing AGENTS.md carefully rather than blindly overwriting) documenting key commands, architecture, and verification rules.".into(),
+                    };
+                    self.submit_prompt(init_prompt, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::RewindLatest => {
+                    let turn_id = self.task_states.get(&self.session.id).and_then(|state| {
+                        self.session
+                            .messages
+                            .iter()
+                            .rev()
+                            .filter(|m| m.role == pi_agent_core::Role::User)
+                            .find(|m| state.can_rewind_turn(&m.id))
+                            .map(|m| m.id.clone())
+                    });
+                    if let Some(id) = turn_id {
+                        self.rewind_turn_files(&id, cx);
+                    } else {
+                        self.run_error = Some(
+                            self.tr(
+                                "当前会话没有可撤销的文件变更快照。",
+                                "No rewindable file snapshot found in this conversation.",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    }
+                    return;
+                }
+                crate::workbench::SlashCommand::SendGoal { objective } => {
+                    self.task_states
+                        .entry(self.session.id.clone())
+                        .or_default()
+                        .set_goal(objective.clone());
+                    let skills = self
+                        .draft_state
+                        .draft_skills
+                        .remove(&self.session.id)
+                        .unwrap_or_default();
+                    let files = self
+                        .draft_state
+                        .draft_files
+                        .remove(&self.session.id)
+                        .unwrap_or_default();
+                    let images = self
+                        .draft_state
+                        .draft_images
+                        .remove(&self.session.id)
+                        .unwrap_or_default();
+                    self.submit_prompt_with_attachments(objective, skills, files, images, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::ResumeGoal => {
+                    let objective = self.task_states.get_mut(&self.session.id).and_then(|s| {
+                        if s.resume_goal() {
+                            s.goal.as_ref().map(|g| g.objective.clone())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(obj) = objective {
+                        self.submit_prompt(obj, cx);
+                    } else {
+                        self.run_error = Some(
+                            self.tr(
+                                "当前没有可恢复的目标，请先使用 /goal 设定目标。",
+                                "No goal to resume. Set a goal first using /goal.",
+                            )
+                            .into(),
+                        );
+                        cx.notify();
+                    }
+                    return;
+                }
+                crate::workbench::SlashCommand::ClearGoal => {
+                    self.task_states
+                        .entry(self.session.id.clone())
+                        .or_default()
+                        .clear_goal();
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::EmptyGoal => {
+                    self.run_error = Some(
+                        self.tr(
+                            "请输入目标内容，例如: /goal 实现用户登录",
+                            "Please provide a goal objective, e.g.: /goal implement user login",
+                        )
+                        .into(),
+                    );
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::ShowStatus => {
+                    let sb_cfg = self.effective_sandbox_config();
+                    let sb_summary = pi_agent_core::sandbox_status_summary(
+                        sb_cfg.clone(),
+                        self.language == Language::Chinese,
+                    );
+                    let xray = self.compute_context_xray_breakdown(cx);
+                    let mcp_list = self.mcp_manager.server_summaries();
+                    let mcp_connected = mcp_list.iter().filter(|s| s.3).count();
+                    let branch = if self.review.active_branch.trim().is_empty() {
+                        "HEAD".to_string()
+                    } else {
+                        self.review.active_branch.clone()
+                    };
+                    let domains_str = if sb_cfg.allowed_domains.is_empty() {
+                        "*".to_string()
+                    } else {
+                        sb_cfg.allowed_domains.join(", ")
+                    };
+                    let summary = format!(
+                        "**Session Status**\n\
+                         - Model: `{}` (Auth: `{:?}`)\n\
+                         - Sandbox: `{}` (Mode: `{}`, Net: `{}`, Domains: `{}`)\n\
+                         - Workspace: `{}` (Branch: `{}`)\n\
+                         - MCP Connected: {}/{}\n\
+                         - Context X-Ray: ~{} tok (System {}, History {}, Tools {})",
+                        self.effective_model_id(),
+                        self.preferences.auth_provider,
+                        sb_summary,
+                        sb_cfg.mode.as_str(),
+                        sb_cfg.allow_network,
+                        domains_str,
+                        self.active_workspace_dir().display(),
+                        branch,
+                        mcp_connected,
+                        mcp_list.len(),
+                        xray.total_tokens,
+                        xray.system_tokens,
+                        xray.history_tokens,
+                        xray.tools_tokens,
+                    );
+                    self.session.messages.push(Message::assistant(summary));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::ExportSession { format } => {
+                    let fmt = format
+                        .as_deref()
+                        .map(|f| f.trim().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    if fmt == "json" {
+                        self.export_active_session_json(cx);
+                    } else if fmt == "html" || fmt == "htm" {
+                        self.export_active_session_html(cx);
+                    } else {
+                        self.export_active_session_markdown(cx);
+                    }
+                    self.session
+                        .messages
+                        .push(Message::assistant(self.aux_ui.export_notice.clone()));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::McpStatus => {
+                    let servers = self.mcp_manager.server_summaries();
+                    let deferred = self.mcp_manager.deferred_stats_preview(
+                        self.preferences
+                            .mcp_deferred_loading
+                            .then_some(pi_agent_core::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
+                    );
+                    let mut lines = Vec::new();
+                    if servers.is_empty() {
+                        lines.push("- No MCP servers configured/connected.".to_string());
+                    } else {
+                        for (id, name, tool_cnt, connected) in servers {
+                            lines.push(format!(
+                                "- **{}** (`{}`): {} · {} tool(s)",
+                                name,
+                                id,
+                                if connected {
+                                    "connected"
+                                } else {
+                                    "disconnected"
+                                },
+                                tool_cnt
+                            ));
+                        }
+                    }
+                    if deferred.deferred_tools > 0 {
+                        lines.push(format!(
+                            "\nDeferred discovery active (`mcp_search_tools`): {} tool(s) deferred (~{} tokens saved).",
+                            deferred.deferred_tools, deferred.estimated_tokens_saved
+                        ));
+                    }
+                    self.session.messages.push(Message::assistant(format!(
+                        "**MCP Servers Status**\n{}",
+                        lines.join("\n")
+                    )));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::CleanWorktrees => {
+                    self.prune_stale_worktrees_action(cx);
+                    self.session.messages.push(Message::assistant(
+                        self.tr(
+                            "正在后台清理已合并或超过 7 天未更新的 Git Worktree...",
+                            "Pruning merged and stale (7d+) Git worktrees in the background...",
+                        )
+                        .to_string(),
+                    ));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::SwitchProfile { name } => {
+                    self.refresh_codex_profiles();
+                    if let Some(target_name) = name {
+                        self.apply_codex_profile(&target_name, window, cx);
+                    } else if self.codex_eco.codex_profiles.is_empty() {
+                        self.session.messages.push(Message::assistant(
+                            self.tr(
+                                "当前 `~/.codex/config.toml` 中未定义 `[profiles.<name>]`。",
+                                "No `[profiles.<name>]` entries found in `~/.codex/config.toml`.",
+                            )
+                            .to_string(),
+                        ));
+                    } else {
+                        let lines: Vec<String> = self
+                            .codex_eco
+                            .codex_profiles
+                            .iter()
+                            .map(|p| {
+                                let mark = if self.codex_eco.active_codex_profile.as_deref()
+                                    == Some(p.name.as_str())
+                                {
+                                    "*(active)* "
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    "- {mark}`/profile {}` — model: `{}`, reasoning: `{}`",
+                                    p.name,
+                                    p.model.as_deref().unwrap_or("default"),
+                                    p.reasoning_effort.as_deref().unwrap_or("default")
+                                )
+                            })
+                            .collect();
+                        self.session.messages.push(Message::assistant(format!(
+                            "**Codex Named Profiles**\n{}",
+                            lines.join("\n")
+                        )));
+                    }
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::SwitchFast { mode } => {
+                    if let Some(target_mode) = mode {
+                        self.set_service_tier_mode(&target_mode, cx);
+                    } else {
+                        self.cycle_service_tier(cx);
+                    }
+                    let tier_name = if self.preferences.service_tier.is_empty() {
+                        "auto"
+                    } else {
+                        self.preferences.service_tier.as_str()
+                    };
+                    self.session.messages.push(Message::assistant(format!(
+                        "{} `{tier_name}`",
+                        self.tr("当前推理通道 (`service_tier`)：", "Active service tier:")
+                    )));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::RunDoctor => {
+                    self.run_doctor_command(true, cx);
+                    return;
+                }
+            }
+        } else if let Some(rest_cmd) = prompt.trim_start().strip_prefix('/') {
+            let (name_tok, args) = rest_cmd
+                .split_once(char::is_whitespace)
+                .unwrap_or((rest_cmd, ""));
+            if let Some(tmpl) = self
+                .skill_prompt
+                .custom_prompts
+                .iter()
+                .find(|p| p.name.eq_ignore_ascii_case(name_tok.trim()))
+            {
+                prompt = pi_agent_core::custom_prompts::expand_prompt_template(&tmpl.body, args);
+            }
+        }
+
+        if self.is_session_executing(&self.session.id) {
+            self.task_states
+                .entry(self.session.id.clone())
+                .or_default()
+                .enqueue(prompt);
+            self.persist_active_session();
+            cx.notify();
+            return;
+        }
+        let skills = self
+            .draft_state
+            .draft_skills
+            .remove(&self.session.id)
+            .unwrap_or_default();
+        let files = self
+            .draft_state
+            .draft_files
+            .remove(&self.session.id)
+            .unwrap_or_default();
+        let images = self
+            .draft_state
+            .draft_images
+            .remove(&self.session.id)
+            .unwrap_or_default();
+
+        if prompt.trim_start().starts_with("/mcp:") {
+            let all_prompts = self.mcp_manager.all_prompts();
+            let raw_cmd = prompt
+                .trim_start()
+                .strip_prefix("/mcp:")
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or("");
+            let declared_args = raw_cmd
+                .split_once(':')
+                .and_then(|(srv, pname)| {
+                    all_prompts
+                        .iter()
+                        .find(|(sid, sname, desc)| {
+                            (sid == srv || sname == srv) && desc.name == pname
+                        })
+                        .map(|(_, _, desc)| desc.arguments.clone())
+                })
+                .unwrap_or_default();
+            if let Some(inv) =
+                pi_agent_core::mcp::parse_mcp_slash_invocation(&prompt, &declared_args)
+            {
+                let mgr = self.mcp_manager.clone();
+                let worker = self.runtime.spawn(async move {
+                    let (desc, msgs) = mgr
+                        .get_prompt(&inv.server, &inv.prompt_name, inv.arguments)
+                        .await?;
+                    let mut parts = Vec::new();
+                    if let Some(d) = desc.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        parts.push(format!("[MCP Prompt Description: {d}]"));
+                    }
+                    for m in msgs {
+                        if !m.text.trim().is_empty() {
+                            parts.push(m.text);
+                        }
+                    }
+                    if !inv.trailing_text.is_empty() {
+                        parts.push(inv.trailing_text);
+                    }
+                    let expanded = parts.join("\n\n");
+                    Ok::<String, anyhow::Error>(expand_mcp_resource_refs(&mgr, expanded).await)
+                });
+                cx.spawn(async move |this, cx| {
+                    let outcome = worker.await;
+                    let _ = this.update(cx, |this, cx| match outcome {
+                        Ok(Ok(enriched)) => {
+                            this.submit_prompt_with_attachments(
+                                enriched, skills, files, images, cx,
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            this.run_error = Some(format!(
+                                "{}: {err:#}",
+                                this.tr("MCP Prompt 调用失败", "MCP Prompt failed")
+                            ));
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            this.run_error = Some(format!("MCP Prompt task error: {err}"));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+                return;
+            }
+        }
+
+        if prompt.contains("@mcp:") {
+            let mgr = self.mcp_manager.clone();
+            let base_prompt = prompt;
+            let worker = self
+                .runtime
+                .spawn(async move { expand_mcp_resource_refs(&mgr, base_prompt).await });
+            cx.spawn(async move |this, cx| {
+                if let Ok(enriched) = worker.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.submit_prompt_with_attachments(enriched, skills, files, images, cx);
+                    });
+                }
+            })
+            .detach();
+            return;
+        }
+        if self.aux_ui.best_of_n > 1 && self.overlay_ui.editing_message_id.is_none() {
+            self.launch_best_of_n_arena(prompt, cx);
+            return;
+        }
+        self.submit_prompt_with_attachments(prompt, skills, files, images, cx);
+    }
+}

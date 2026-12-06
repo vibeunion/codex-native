@@ -249,26 +249,26 @@ impl PiDesktopApp {
     fn project_intent(&self) -> ProjectIntent {
         ProjectIntent {
             session_id: self.session.id.clone(),
-            navigation_generation: self.project_navigation_generation,
+            navigation_generation: self.project_nav.project_navigation_generation,
             run_generation: self.run_generation,
         }
     }
 
     pub(super) fn project_menu(&self, trigger: Button, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
-        let list = self.project_menu.clone();
+        let list = self.project_nav.project_menu.clone();
         let footer_owner = weak.clone();
         let import_owner = weak.clone();
         let footer_label = self.tr("打开文件夹...", "Open Folder...");
         let import_label = self.tr("从 Codex 导入...", "Import from Codex...");
         let placeholder = self.tr("搜索项目...", "Search projects...");
-        let error = self.project_error.clone();
-        let busy = self.project_selecting || self.any_session_executing();
-        let import_disabled = busy || self.codex_import_running;
+        let error = self.project_nav.project_error.clone();
+        let busy = self.project_nav.project_selecting || self.any_session_executing();
+        let import_disabled = busy || self.codex_import.codex_import_running;
         let empty_label = self.tr("未找到项目", "No matching projects");
         let current_label = self.tr("当前项目", "Current project");
         let font_size = self.ui_text(14.);
-        self.project_menu.update(cx, |list, _| {
+        self.project_nav.project_menu.update(cx, |list, _| {
             list.delegate_mut().empty_label = empty_label;
             list.delegate_mut().current_label = current_label;
         });
@@ -277,13 +277,13 @@ impl PiDesktopApp {
             .w(px(288.))
             .anchor(Anchor::BottomLeft)
             .offset(px(4.))
-            .open(self.project_menu_open)
-            .track_focus(&self.project_menu.focus_handle(cx))
+            .open(self.project_nav.project_menu_open)
+            .track_focus(&self.project_nav.project_menu.focus_handle(cx))
             .on_open_change(move |open, window, cx| {
                 let _ = weak.update(cx, |this, cx| {
-                    this.project_menu_open = *open;
+                    this.project_nav.project_menu_open = *open;
                     if *open {
-                        this.project_menu.update(cx, |list, cx| {
+                        this.project_nav.project_menu.update(cx, |list, cx| {
                             list.set_query("", window, cx);
                             list.focus(window, cx);
                         });
@@ -293,7 +293,7 @@ impl PiDesktopApp {
             })
             .trigger(
                 trigger
-                    .track_focus(&self.project_trigger_focus)
+                    .track_focus(&self.project_nav.project_trigger_focus)
                     .disabled(busy),
             )
             .content(move |_, _, cx| {
@@ -383,8 +383,8 @@ impl PiDesktopApp {
     }
 
     fn project_failure(&mut self, message: String, cx: &mut Context<Self>) {
-        self.project_error = message;
-        self.project_menu_open = true;
+        self.project_nav.project_error = message;
+        self.project_nav.project_menu_open = true;
         cx.notify();
     }
 
@@ -394,15 +394,16 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.project_selecting {
+        if self.project_nav.project_selecting {
             return;
         }
         if !can_leave(
             false,
-            self.agentconfig_fetching,
-            self.codex_import_running,
-            self.agentconfig_pending_raw.is_some() || self.agentconfig_pending_preview.is_some(),
-            self.storage_read_failed,
+            self.agentconfig.agentconfig_fetching,
+            self.codex_import.codex_import_running,
+            self.agentconfig.agentconfig_pending_raw.is_some()
+                || self.agentconfig.agentconfig_pending_preview.is_some(),
+            self.persistence.storage_read_failed,
         ) {
             self.project_failure(
                 self.tr(
@@ -414,11 +415,17 @@ impl PiDesktopApp {
             );
             return;
         }
-        self.project_error.clear();
-        self.project_menu_open = false;
-        self.project_selecting = true;
+        self.project_nav.project_error.clear();
+        self.project_nav.project_menu_open = false;
+        self.project_nav.project_selecting = true;
         let intent = self.project_intent();
-        let roots = self.project_menu.read(cx).delegate().roots.clone();
+        let roots = self
+            .project_nav
+            .project_menu
+            .read(cx)
+            .delegate()
+            .roots
+            .clone();
         let picker = path.is_none().then(|| {
             cx.prompt_for_paths(PathPromptOptions {
                 files: false,
@@ -427,7 +434,7 @@ impl PiDesktopApp {
                 prompt: Some(self.tr("打开项目文件夹", "Open project folder").into()),
             })
         });
-        self.project_selection = Some(cx.spawn_in(window, async move |this, cx| {
+        self.project_nav.project_selection = Some(cx.spawn_in(window, async move |this, cx| {
             let result: anyhow::Result<Option<PathBuf>> = async {
                 let path = match picker {
                     Some(receiver) => receiver.await??.and_then(|paths| paths.into_iter().next()),
@@ -440,7 +447,7 @@ impl PiDesktopApp {
             }
             .await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.project_selecting = false;
+                this.project_nav.project_selecting = false;
                 if !selection_is_current(&intent, &this.project_intent(), false) {
                     cx.notify();
                     return;
@@ -449,7 +456,7 @@ impl PiDesktopApp {
                     Ok(Some(path)) => {
                         cx.emit(ProjectEvent::Switch(ProjectRequest { path, intent }))
                     }
-                    Ok(None) => this.project_trigger_focus.focus(window, cx),
+                    Ok(None) => this.project_nav.project_trigger_focus.focus(window, cx),
                     Err(_) => this.project_failure(
                         this.tr(
                             "无法打开文件夹，请检查路径和访问权限。",
@@ -468,10 +475,11 @@ impl PiDesktopApp {
     fn save_before_project_switch(&mut self, cx: &mut Context<Self>) -> bool {
         if !can_leave(
             false,
-            self.agentconfig_fetching,
-            self.codex_import_running,
-            self.agentconfig_pending_raw.is_some() || self.agentconfig_pending_preview.is_some(),
-            self.storage_read_failed,
+            self.agentconfig.agentconfig_fetching,
+            self.codex_import.codex_import_running,
+            self.agentconfig.agentconfig_pending_raw.is_some()
+                || self.agentconfig.agentconfig_pending_preview.is_some(),
+            self.persistence.storage_read_failed,
         ) {
             self.project_failure(
                 self.tr(
@@ -483,29 +491,62 @@ impl PiDesktopApp {
             );
             return false;
         }
-        self.drafts.insert(
+        self.draft_state.drafts.insert(
             self.session.id.clone(),
             self.input_state.read(cx).value().to_string(),
         );
         self.persist_active_session_sync();
-        if !can_switch_cached_project(self.storage_read_failed, &self.storage_error) {
-            self.project_failure(self.storage_error.clone(), cx);
+        if !can_switch_cached_project(
+            self.persistence.storage_read_failed,
+            &self.persistence.storage_error,
+        ) {
+            self.project_failure(self.persistence.storage_error.clone(), cx);
             return false;
         }
         true
     }
 }
 
+const MAX_CACHED_WORKSPACES: usize = 4;
+
+fn select_workspace_eviction_candidates(
+    lru: &std::collections::VecDeque<PathBuf>,
+    active: &Path,
+    is_busy: impl Fn(&Path) -> bool,
+    max_cached: usize,
+) -> Vec<PathBuf> {
+    let total = lru.len();
+    if total <= max_cached {
+        return Vec::new();
+    }
+    let mut excess = total - max_cached;
+    let mut evict = Vec::new();
+    for path in lru {
+        if excess == 0 {
+            break;
+        }
+        if path == active || is_busy(path) {
+            continue;
+        }
+        evict.push(path.clone());
+        excess -= 1;
+    }
+    evict
+}
+
 /// The window and deep-link receiver outlive cached workspace entities so background runs stay alive across project switches.
 pub(super) struct DesktopShell {
     current: Entity<PiDesktopApp>,
     workspaces: HashMap<PathBuf, Entity<PiDesktopApp>>,
+    workspace_lru: std::collections::VecDeque<PathBuf>,
     subscriptions: HashMap<PathBuf, Subscription>,
     roots: Vec<PathBuf>,
     registry_store: desktop_state::ProjectRegistryStore,
     registry: desktop_state::ProjectRegistry,
     runtime_keys: HashMap<PathBuf, String>,
-    project_tree_cache: HashMap<PathBuf, (Option<std::time::SystemTime>, Vec<ProjectThreadItem>)>,
+    project_tree_cache:
+        HashMap<PathBuf, (bool, Option<std::time::SystemTime>, Vec<ProjectThreadItem>)>,
+    tree_refresh_in_flight: bool,
 }
 
 fn filter_visible_roots(registry: &desktop_state::ProjectRegistry, current: &Path) -> Vec<PathBuf> {
@@ -521,9 +562,7 @@ fn filter_visible_roots(registry: &desktop_state::ProjectRegistry, current: &Pat
 }
 
 #[cfg(test)]
-fn build_threads_from_sessions(
-    sessions: Vec<(&Session, bool, bool)>,
-) -> Vec<ProjectThreadItem> {
+fn build_threads_from_sessions(sessions: Vec<(&Session, bool, bool)>) -> Vec<ProjectThreadItem> {
     let mut items: Vec<ProjectThreadItem> = sessions
         .into_iter()
         .filter(|(s, running, _)| *running || !s.messages.is_empty())
@@ -580,6 +619,8 @@ impl DesktopShell {
         let stored_current = registry.upsert(current_dir.clone(), None, None, desktop_state::now());
         let _ = registry_store.save(&registry);
         let roots = filter_visible_roots(&registry, &stored_current);
+        let mut workspace_lru = std::collections::VecDeque::new();
+        workspace_lru.push_back(current_dir.clone());
         let mut workspaces = HashMap::new();
         workspaces.insert(current_dir.clone(), current.clone());
         let mut subscriptions = HashMap::new();
@@ -590,18 +631,20 @@ impl DesktopShell {
         let mut shell = Self {
             current,
             workspaces,
+            workspace_lru,
             subscriptions,
             roots,
             registry_store,
             registry,
             runtime_keys: HashMap::new(),
             project_tree_cache: HashMap::new(),
+            tree_refresh_in_flight: false,
         };
         shell.sync_current_project_metadata(cx);
         shell
     }
 
-    fn rebuild_project_tree(&mut self, cx: &App) -> Vec<ProjectTreeGroup> {
+    fn build_project_tree_groups(&self, cx: &App) -> Vec<ProjectTreeGroup> {
         let active_dir = self.current.read(cx).workspace_dir.clone();
         let mut groups = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
@@ -611,8 +654,7 @@ impl DesktopShell {
                 .map(str::to_string)
                 .unwrap_or_else(|| project_name(root));
             let is_active = *root == active_dir;
-            let exists_on_disk = root.is_dir();
-            let threads = if let Some(entity) = self.workspaces.get(root) {
+            let (exists_on_disk, threads) = if let Some(entity) = self.workspaces.get(root) {
                 let app = entity.read(cx);
                 let mut items: Vec<ProjectThreadItem> = app
                     .session_summaries
@@ -649,31 +691,11 @@ impl DesktopShell {
                         .cmp(&a.pinned)
                         .then_with(|| b.updated_at.cmp(&a.updated_at))
                 });
-                items
+                (true, items)
+            } else if let Some((exists, _, cached_threads)) = self.project_tree_cache.get(root) {
+                (*exists, cached_threads.clone())
             } else {
-                let store = desktop_state::Store::for_workspace(root);
-                let mtime = std::fs::metadata(store.path())
-                    .and_then(|m| m.modified())
-                    .ok();
-                if let Some((cached_mtime, cached_threads)) = self.project_tree_cache.get(root) {
-                    if *cached_mtime == mtime && mtime.is_some() {
-                        cached_threads.clone()
-                    } else if let Ok(summaries) = store.load_session_summaries() {
-                        let built = build_threads_from_summaries(summaries);
-                        self.project_tree_cache
-                            .insert(root.clone(), (mtime, built.clone()));
-                        built
-                    } else {
-                        Vec::new()
-                    }
-                } else if let Ok(summaries) = store.load_session_summaries() {
-                    let built = build_threads_from_summaries(summaries);
-                    self.project_tree_cache
-                        .insert(root.clone(), (mtime, built.clone()));
-                    built
-                } else {
-                    Vec::new()
-                }
+                (true, Vec::new())
             };
             groups.push(ProjectTreeGroup {
                 root: root.clone(),
@@ -686,18 +708,89 @@ impl DesktopShell {
         groups
     }
 
-    fn sync_current_project_metadata(&mut self, cx: &mut Context<Self>) {
-        let tree = self.rebuild_project_tree(cx);
+    fn apply_project_tree_groups(&self, tree: Vec<ProjectTreeGroup>, cx: &mut Context<Self>) {
         let roots = self.roots.clone();
         self.current.update(cx, |app, cx| {
             let current_dir = app.workspace_dir.clone();
-            app.project_tree_groups = tree;
-            app.project_menu.update(cx, |list, cx| {
+            app.project_nav.project_tree_groups = tree;
+            app.project_nav.project_menu.update(cx, |list, cx| {
                 *list.delegate_mut() = ProjectList::new(roots, current_dir);
                 cx.notify();
             });
             cx.notify();
         });
+    }
+
+    fn schedule_background_tree_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.tree_refresh_in_flight {
+            return;
+        }
+        type CachedTreeMeta = (bool, Option<std::time::SystemTime>);
+        let pending: Vec<(PathBuf, Option<CachedTreeMeta>)> = self
+            .roots
+            .iter()
+            .filter(|root| !self.workspaces.contains_key(*root))
+            .map(|root| {
+                let prev = self
+                    .project_tree_cache
+                    .get(root)
+                    .map(|(exists, mtime, _)| (*exists, *mtime));
+                (root.clone(), prev)
+            })
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        self.tree_refresh_in_flight = true;
+        cx.spawn(async move |this, cx| {
+            let updates = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::new();
+                    for (root, prev) in pending {
+                        let exists = root.is_dir();
+                        let store = desktop_state::Store::for_workspace(&root);
+                        let mtime = std::fs::metadata(store.path())
+                            .and_then(|m| m.modified())
+                            .ok();
+                        let needs_reload = match prev {
+                            None => true,
+                            Some((prev_exists, prev_mtime)) => {
+                                prev_exists != exists || prev_mtime != mtime
+                            }
+                        };
+                        if needs_reload {
+                            let threads = store
+                                .load_session_summaries()
+                                .map(build_threads_from_summaries)
+                                .unwrap_or_default();
+                            out.push((root, exists, mtime, threads));
+                        }
+                    }
+                    out
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.tree_refresh_in_flight = false;
+                if updates.is_empty() {
+                    return;
+                }
+                for (root, exists, mtime, threads) in updates {
+                    this.project_tree_cache
+                        .insert(root, (exists, mtime, threads));
+                }
+                let tree = this.build_project_tree_groups(cx);
+                this.apply_project_tree_groups(tree, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn sync_current_project_metadata(&mut self, cx: &mut Context<Self>) {
+        let tree = self.build_project_tree_groups(cx);
+        self.apply_project_tree_groups(tree, cx);
+        self.schedule_background_tree_refresh(cx);
     }
 
     fn on_project_event(
@@ -771,7 +864,8 @@ impl DesktopShell {
             return None;
         }
         let current_dir = self.current.read(cx).workspace_dir.clone();
-        self.workspaces.insert(current_dir.clone(), self.current.clone());
+        self.workspaces
+            .insert(current_dir.clone(), self.current.clone());
         let source_key = self.current.read(cx).api_key.clone();
         self.runtime_keys.insert(current_dir, source_key);
 
@@ -782,20 +876,20 @@ impl DesktopShell {
             let created = cx.new(|cx| {
                 PiDesktopApp::for_workspace(target_path.clone(), true, runtime_key, window, cx)
             });
-            if created.read(cx).storage_read_failed {
-                let error = created.read(cx).storage_error.clone();
+            if created.read(cx).persistence.storage_read_failed {
+                let error = created.read(cx).persistence.storage_error.clone();
                 self.current.update(cx, |app, cx| {
                     app.project_failure(error, cx);
-                    app.project_trigger_focus.focus(window, cx);
+                    app.project_nav.project_trigger_focus.focus(window, cx);
                 });
                 return None;
             }
             created.update(cx, |app, _| app.persist_active_session_sync());
-            if !created.read(cx).storage_error.is_empty() {
-                let error = created.read(cx).storage_error.clone();
+            if !created.read(cx).persistence.storage_error.is_empty() {
+                let error = created.read(cx).persistence.storage_error.clone();
                 self.current.update(cx, |app, cx| {
                     app.project_failure(error, cx);
-                    app.project_trigger_focus.focus(window, cx);
+                    app.project_nav.project_trigger_focus.focus(window, cx);
                 });
                 return None;
             }
@@ -811,6 +905,24 @@ impl DesktopShell {
             .upsert(target_path.clone(), None, None, desktop_state::now());
         let _ = self.registry_store.save(&self.registry);
         self.roots = filter_visible_roots(&self.registry, &target_path);
+        self.workspace_lru.retain(|p| p != &target_path);
+        self.workspace_lru.push_back(target_path.clone());
+        let evict_paths = select_workspace_eviction_candidates(
+            &self.workspace_lru,
+            &target_path,
+            |path| {
+                self.workspaces.get(path).is_some_and(|entity| {
+                    let app = entity.read(cx);
+                    app.is_executing || !app.active_runs.is_empty()
+                })
+            },
+            MAX_CACHED_WORKSPACES,
+        );
+        for evict in evict_paths {
+            self.workspaces.remove(&evict);
+            self.subscriptions.remove(&evict);
+            self.workspace_lru.retain(|p| p != &evict);
+        }
         self.current = next.clone();
         self.sync_current_project_metadata(cx);
         Some(next)
@@ -824,7 +936,11 @@ impl DesktopShell {
         cx: &mut Context<Self>,
     ) {
         if source != &self.current
-            || !selection_is_current(&request.intent, &self.current.read(cx).project_intent(), false)
+            || !selection_is_current(
+                &request.intent,
+                &self.current.read(cx).project_intent(),
+                false,
+            )
         {
             return;
         }
@@ -903,14 +1019,18 @@ impl DesktopShell {
                 &ide_ctx,
             );
             self.current.update(cx, |app, cx| {
-                app.ide_context = Some(ide_ctx);
-                app.ide_context_attached = true;
+                app.codex_eco.ide_context = Some(ide_ctx);
+                app.codex_eco.ide_context_attached = true;
                 cx.notify();
             });
         }
         window.activate_window();
         cx.activate(true);
-        if let Some(tid) = payload.thread_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if let Some(tid) = payload
+            .thread_id
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
             self.current.update(cx, |app, cx| {
                 if app.conversations.iter().any(|c| c.id == tid) {
                     app.activate_conversation(tid, window, cx);
@@ -924,9 +1044,24 @@ impl DesktopShell {
         {
             let target_section = crate::settings::section_from_key(Some(section));
             self.current.update(cx, |app, cx| {
-                app.show_settings = true;
-                app.settings_section = target_section;
+                app.settings_ui.show_settings = true;
+                app.settings_ui.settings_section = target_section;
                 cx.notify();
+            });
+        }
+        if let Some(file_path) = payload.file_path.filter(|p| !p.trim().is_empty()) {
+            let file_line = payload.file_line;
+            self.current.update(cx, |app, cx| {
+                app.open_file_preview_with_line(file_path, file_line, cx);
+            });
+        }
+        if let Some(pr_num) = payload.pr_number {
+            self.current.update(cx, |app, cx| {
+                app.overlay_ui.right_panel_tab = RightPanelTab::GitHub;
+                app.review_ui.review_visible = true;
+                app.status_message = format!("Opening PR #{pr_num}...");
+                app.refresh_github_panel(cx);
+                app.load_pr_diff_into_review(pr_num, cx);
             });
         }
         if let Some(prompt) = payload.prompt.filter(|p| !p.trim().is_empty()) {
@@ -1106,5 +1241,29 @@ mod tests {
         assert!(items[0].pinned);
         assert!(items[0].running);
         assert_eq!(items[1].id, "normal-new");
+    }
+
+    #[test]
+    fn lru_workspace_eviction_skips_active_and_busy_workspaces() {
+        let mut lru = std::collections::VecDeque::from([
+            PathBuf::from("/ws/a"),
+            PathBuf::from("/ws/b"),
+            PathBuf::from("/ws/c"),
+            PathBuf::from("/ws/d"),
+            PathBuf::from("/ws/e"),
+            PathBuf::from("/ws/f"),
+        ]);
+        let evict = super::select_workspace_eviction_candidates(
+            &lru,
+            Path::new("/ws/f"),
+            |p| p == Path::new("/ws/a"),
+            4,
+        );
+        // /ws/a is busy so skip it and pick /ws/b and /ws/c
+        assert_eq!(evict, vec![PathBuf::from("/ws/b"), PathBuf::from("/ws/c")]);
+        for p in &evict {
+            lru.retain(|item| item != p);
+        }
+        assert_eq!(lru.len(), 4);
     }
 }
