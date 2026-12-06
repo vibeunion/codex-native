@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -772,6 +772,7 @@ impl PtyTab {
 
         #[cfg(unix)]
         {
+            use anyhow::Context as _;
             use std::io::Read;
             use std::os::unix::io::FromRawFd;
             use std::os::unix::process::CommandExt;

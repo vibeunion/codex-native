@@ -6900,6 +6900,7 @@ dependencies = [
  "pi-agent-core",
  "pi-app",
  "pi-protocol",
+ "rand 0.10.4",
  "raw-window-handle",
  "reqwest",
  "serde",
