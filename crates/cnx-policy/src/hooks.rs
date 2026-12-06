@@ -759,7 +759,11 @@ mod tests {
                 name: "Blocker".into(),
                 event: HookEvent::PreToolUse,
                 tool_matcher: Some("write_file|edit_file".into()),
-                command: "echo blocked-by-hook >&2; exit 2".into(),
+                command: if cfg!(windows) {
+                    "echo blocked-by-hook 1>&2 & exit /b 2".into()
+                } else {
+                    "echo blocked-by-hook >&2; exit 2".into()
+                },
                 timeout_secs: 10,
                 block_on_failure: true,
                 enabled: true,

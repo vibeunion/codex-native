@@ -138,7 +138,15 @@ fn resolve_server_command(spec: &LspServerSpec) -> Option<(&'static str, &'stati
 
 pub fn path_to_file_uri(path: &Path) -> String {
     let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = abs.to_string_lossy().replace('\\', "/");
+    let raw_str = abs.to_string_lossy();
+    let normalized = if let Some(unc) = raw_str.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(stripped) = raw_str.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        raw_str.into_owned()
+    };
+    let raw = normalized.replace('\\', "/");
     let encoded: String = raw
         .bytes()
         .map(|b| match b {
@@ -157,8 +165,12 @@ pub fn path_to_file_uri(path: &Path) -> String {
 
 pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
-    let rest = if cfg!(windows) {
-        rest.strip_prefix('/').unwrap_or(rest)
+    let rest = if cfg!(windows)
+        && rest.as_bytes().first() == Some(&b'/')
+        && rest.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(2) == Some(&b':')
+    {
+        &rest[1..]
     } else {
         rest
     };
