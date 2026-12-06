@@ -66,7 +66,7 @@ export async function extract(sourcePath) {
       settings_radius: "12px",
     },
     implementation: {
-      target: "codex-native/crates/pi-desktop",
+      target: "codex-native/crates/cnx-desktop",
       renderer: "GPUI native; no copied React/Electron runtime",
       codex_behavior_reference: "local reverse contract and captured Codex 21477 frames",
     },

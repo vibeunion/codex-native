@@ -1,0 +1,366 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
+use cnx_runtime::skills::{SkillCategory, SkillRegistry};
+use cnx_runtime::{
+    auth::CredentialStore, AgentEvent, AppIdentity, EngineKind, Message, ModelConfig, PiAgent,
+    PolicyProfile, Session,
+};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::*;
+use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+mod agentconfig_sync;
+mod app_state;
+mod automation_ui;
+mod bootstrap;
+mod command_palette;
+mod execution;
+mod file_summary;
+mod floating_hud;
+mod generative_ui;
+mod installer;
+mod interactions;
+mod mermaid;
+mod native_tray;
+mod native_webview;
+mod notifications;
+#[cfg(feature = "nsh-ui")]
+mod nsh_runtime;
+mod open_external;
+mod panels;
+mod popout_window;
+mod projects;
+mod provider_actions;
+mod pty_terminal;
+mod screenshot_capture;
+mod settings;
+mod single_instance;
+mod skill_i18n;
+mod sub_views;
+mod syntax;
+mod theme;
+mod transcript_scroll;
+mod ui_action;
+mod ui_primitives;
+mod ui_state;
+mod voice_input;
+mod workbench;
+mod workflow_pane;
+mod workflow_timeline;
+mod workflow_view;
+pub(crate) use cnx_app::{
+    agentconfig_links, agentconfig_sources, codex_import, desktop_state, file_browser, fts_index,
+    github, i18n, review, session_store, task_state, workspace_trust, workspace_watch,
+};
+use i18n::{I18nText, Language};
+use theme::{ThemeColors, ThemePreference};
+pub(crate) use ui_state::{
+    CachedDiskSkills, CachedGeneralContext, CachedSubagentProfiles, CachedWorkspaceHooks,
+    CachedWorkspaceTrust,
+};
+
+const MODELS: &[(&str, &str)] = cnx_app::DEFAULT_MODELS;
+#[derive(Clone)]
+pub struct ConversationItem {
+    pub id: String,
+    pub title: String,
+    pub is_active: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MessageFeedback {
+    Like,
+    Dislike,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArtifactPaneState {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub content: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ArtifactViewMode {
+    #[default]
+    Preview,
+    Code,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum RightPanelTab {
+    #[default]
+    Diff,
+    Files,
+    Search,
+    Preview,
+    GitHub,
+    Worktrees,
+    Checkpoints,
+    Problems,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PreviewInteractionMode {
+    #[default]
+    Annotate,
+    Interact,
+}
+
+pub struct PendingMcpElicitation {
+    pub server_id: String,
+    pub message: String,
+    pub schema_preview: String,
+    pub responder: Option<tokio::sync::oneshot::Sender<cnx_runtime::McpElicitationResponse>>,
+}
+
+pub struct PendingMcpSampling {
+    pub server_id: String,
+    pub prompt_preview: String,
+    pub system_prompt: Option<String>,
+    pub max_tokens: Option<u32>,
+    pub messages: Vec<cnx_runtime::McpSamplingMessage>,
+    pub responder: Option<tokio::sync::oneshot::Sender<cnx_runtime::McpSamplingResponse>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Hash)]
+pub enum SidebarStatusFilter {
+    #[default]
+    All,
+    Running,
+    NeedsApproval,
+    Unread,
+    Pinned,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThreadViewFilter {
+    #[default]
+    All,
+    PinnedOnly,
+    CodeOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastedSnippetChip {
+    pub id: String,
+    pub title: String,
+    pub line_count: usize,
+    pub byte_len: usize,
+    pub content: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityEventKind {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+pub struct ActivityEvent {
+    pub id: u64,
+    pub timestamp_ms: i64,
+    pub kind: ActivityEventKind,
+    pub title: String,
+    pub detail: String,
+    pub session_id: Option<String>,
+}
+
+pub(crate) fn shared_desktop_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+    RUNTIME.get_or_init(|| tokio::runtime::Runtime::new().expect("desktop runtime"))
+}
+
+struct PiDesktopApp {
+    pub identity: AppIdentity,
+    pub artifact_pane: Option<ArtifactPaneState>,
+    pub artifact_visible: bool,
+    pub artifact_view_mode: ArtifactViewMode,
+    workspace_dir: PathBuf,
+    project_nav: ui_state::ProjectNavState,
+    session: Session,
+    session_history: HashMap<String, Session>,
+    session_summaries: HashMap<String, desktop_state::SessionSummary>,
+    session_lru: std::collections::VecDeque<String>,
+    task_states: HashMap<String, task_state::TaskState>,
+    review: review::ReviewState,
+    workflow_pane: Option<workflow_pane::WorkflowPane>,
+    conversations: Vec<ConversationItem>,
+    draft_state: ui_state::DraftState,
+    plan_mode_sessions: HashSet<String>,
+    pty_manager: pty_terminal::PtyManager,
+    project_overrides: desktop_state::ProjectOverrides,
+    #[allow(dead_code)]
+    skill_i18n_cache: skill_i18n::SkillTranslationCache,
+    follow_up_queues: HashMap<String, Vec<desktop_state::QueuedPromptItem>>,
+    activity: ui_state::ActivityState,
+    agent: Arc<PiAgent>,
+    workflow_controls: cnx_runtime::workflow_control::WorkflowControls,
+    input_state: Entity<TextareaState>,
+    settings_ui: ui_state::SettingsUiState,
+    sidebar: ui_state::SidebarState,
+    language: Language,
+    theme_preference: ThemePreference,
+    preferences: desktop_state::Preferences,
+    api_base: String,
+    api_key: String,
+    model_identifier: String,
+    provider_ui: ui_state::ProviderUiState,
+    status_message: String,
+    tokens_used: usize,
+    is_executing: bool,
+    run_error: Option<String>,
+    run_stopped: bool,
+    run_generation: u64,
+    active_runs: HashMap<String, execution::ActiveRun>,
+    unread_completed_sessions: HashSet<String>,
+    session_always_approved_tools: HashMap<String, HashSet<String>>,
+    mcp_manager: Arc<cnx_runtime::mcp::McpManager>,
+    runtime: &'static tokio::runtime::Runtime,
+    skill_registry: SkillRegistry,
+    skill_category: Option<SkillCategory>,
+    caches: ui_state::RenderCaches,
+    sub_views: ui_state::SubViews,
+    scroll_ui: ui_state::ScrollUiState,
+    overlay_ui: ui_state::OverlayUiState,
+    transcript_ui: ui_state::TranscriptUiState,
+    native_ui: ui_state::NativePlatformState,
+    ws_index: ui_state::WorkspaceIndexState,
+    persistence: ui_state::PersistenceState,
+    _subscriptions: Vec<Subscription>,
+    #[cfg(feature = "nsh-ui")]
+    nsh_surfaces: std::cell::RefCell<nsh_runtime::NshSurfaceCache>,
+    #[cfg(feature = "nsh-ui")]
+    _nsh_submission_poll: Option<Task<()>>,
+    gh: app_state::GitHubState,
+    git_tools: app_state::GitToolsState,
+    dev_tools: app_state::FileDevToolsState,
+    agentconfig: app_state::AgentConfigState,
+    codex_import: app_state::CodexImportState,
+    sync_remote: app_state::SyncRemoteState,
+    review_ui: app_state::ReviewUiState,
+    terminal_ui: app_state::TerminalUiState,
+    auto_state: app_state::AutomationState,
+    mcp_ui: app_state::McpUiState,
+    skill_prompt: app_state::SkillPromptState,
+    policy_hooks: app_state::PolicyHooksState,
+    ws_ops: app_state::WorkspaceOpsState,
+    dev_preview: app_state::DevPreviewState,
+    codex_eco: app_state::CodexEcosystemState,
+    aux_ui: app_state::AuxUiState,
+}
+
+#[allow(dead_code)]
+fn mask_api_key(key: &str, language: Language) -> String {
+    if key.trim().is_empty() {
+        match language {
+            Language::Chinese => "未配置",
+            Language::English => "Not configured",
+        }
+        .into()
+    } else {
+        "••••••••".into()
+    }
+}
+fn main() {
+    match installer::handle_cli_args() {
+        Ok(true) => return,
+        Ok(false) => {}
+        Err(error) => {
+            eprintln!("Startup command failed: {error:#}");
+            std::process::exit(1);
+        }
+    }
+    installer::windows_tools::prepend_bundled_coreutils_to_process_path();
+    tracing_subscriber::fmt::init();
+    let cli_payload = single_instance::parse_cli_launch_args(std::env::args().skip(1));
+    let ipc_sock = single_instance::default_ipc_socket_path();
+    if single_instance::try_forward_to_running_instance(&ipc_sock, &cli_payload) {
+        return;
+    }
+
+    let identity = AppIdentity::from_environment();
+    let (url_sender, mut url_receiver) = tokio::sync::mpsc::channel(16);
+    let (cli_sender, mut cli_receiver) = tokio::sync::mpsc::channel(16);
+    if !cli_payload.is_empty() {
+        let _ = cli_sender.try_send(cli_payload);
+    }
+    single_instance::start_ipc_listener(ipc_sock, cli_sender.clone());
+    for argument in std::env::args().skip(1) {
+        agentconfig_links::enqueue_url(&url_sender, argument);
+    }
+    #[cfg(feature = "nsh-ui")]
+    nsh_runtime::init_ui_sets();
+    let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let cli_sender_urls = cli_sender.clone();
+    application.on_open_urls(move |urls| {
+        for url in urls {
+            if let Some(deep) = single_instance::parse_codex_deep_link(&url) {
+                let _ = cli_sender_urls.try_send(deep);
+            } else {
+                agentconfig_links::enqueue_url(&url_sender, url);
+            }
+        }
+    });
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        interactions::bind_keys(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(1200.), px(800.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(480.), px(640.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(identity.brand_name.clone().into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(22.), px(23.))),
+            }),
+            ..Default::default()
+        };
+        let (window_handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
+            cx.new(|cx| projects::DesktopShell::new(window, cx))
+        })
+        .expect("open workbench");
+        let view_cli = view.clone();
+        cx.spawn(async move |cx| {
+            while let Some(url) = url_receiver.recv().await {
+                if cx
+                    .update_window(window_handle, |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            this.receive_agentconfig_url(&url, window, cx);
+                        });
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |cx| {
+            while let Some(payload) = cli_receiver.recv().await {
+                if cx
+                    .update_window(window_handle, |_, window, cx| {
+                        view_cli.update(cx, |this, cx| {
+                            this.handle_cli_launch(payload, window, cx);
+                        });
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
+}

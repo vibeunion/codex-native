@@ -1,19 +1,19 @@
 [workspace]
 members = [
-    "crates/pi-protocol",
-    "crates/pi-providers",
-    "crates/pi-sandbox",
-    "crates/pi-mcp",
-    "crates/pi-tools",
-    "crates/pi-policy",
-    "crates/pi-integrations",
-    "crates/pi-agent-core",
-    "crates/pi-workspace",
-    "crates/pi-harness",
-    "crates/pi-app",
-    "crates/pi-cli",
-    "crates/pi-desktop",
-    "crates/codex-sandbox-daemon",
+    "crates/cnx-protocol",
+    "crates/cnx-providers",
+    "crates/cnx-sandbox",
+    "crates/cnx-mcp",
+    "crates/cnx-tools",
+    "crates/cnx-policy",
+    "crates/cnx-integrations",
+    "crates/cnx-runtime",
+    "crates/cnx-workspace",
+    "crates/cnx-harness",
+    "crates/cnx-app",
+    "crates/cnx-cli",
+    "crates/cnx-desktop",
+    "crates/cnx-sandboxd",
 ]
 resolver = "2"
 

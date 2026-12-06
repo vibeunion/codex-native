@@ -115,7 +115,7 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
         $SourceModel = $TempModel
     } catch {
         Write-Warning "从 GitHub 下载失败: $_"
-        Write-Host "若未联网或处于内网，请先执行 `cargo build --release -p pi-desktop` 并在本地运行本脚本。" -ForegroundColor Yellow
+        Write-Host "若未联网或处于内网，请先执行 `cargo build --release -p cnx-desktop` 并在本地运行本脚本。" -ForegroundColor Yellow
         throw
     }
 }

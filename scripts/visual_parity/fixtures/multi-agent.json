@@ -8,7 +8,7 @@
   "delivery": "仅用于检查布局与恢复行为，不代表真实 Agent 执行结果。",
   "changes": [
     {
-      "path": "crates/pi-desktop/src/workbench.rs",
+      "path": "crates/cnx-desktop/src/workbench.rs",
       "added": 9,
       "removed": 8
     }

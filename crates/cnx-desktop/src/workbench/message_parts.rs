@@ -1,0 +1,967 @@
+use super::*;
+
+impl PiDesktopApp {
+    pub(super) fn render_user_message(
+        &self,
+        message: &Message,
+        view: Div,
+        content_width: Pixels,
+        c: &ThemeColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (body, epilogue) = split_user_input_epilogue(&message.content, None);
+        let attached_skills = message.skills.as_deref().unwrap_or(&[]);
+        let attached_files = message.files.as_deref().unwrap_or(&[]);
+        let attached_images = message.images.as_deref().unwrap_or(&[]);
+        if body.trim().is_empty()
+            && epilogue.is_none()
+            && attached_skills.is_empty()
+            && attached_files.is_empty()
+            && attached_images.is_empty()
+        {
+            return div().into_any_element();
+        }
+        let bubble_width = user_message_bubble_width(content_width);
+        let bubble_surface = rgb(c.root_bg).blend(rgba(c.card_user_bg));
+        let message_id = message.id.clone();
+        let copy_text = message.content.clone();
+
+        let mut bubble_card = user_message_bubble_frame(bubble_width, c);
+
+        if !attached_skills.is_empty() || !attached_files.is_empty() {
+            let inspect_hint = self.tr("点击查看说明", "Click to view instructions");
+            let file_hint = self.tr("点击查看文件变更", "Click to open in review");
+            let skill_pills = attached_skills.iter().map(|skill_id| {
+                let display_name = self.skill_display_name(skill_id);
+                let skill_opt = self.skill_registry.get(skill_id).cloned();
+                let tooltip = format!("{display_name} · {inspect_hint}");
+                Button::new(format!("msg-skill-{}-{skill_id}", message.id))
+                    .ghost()
+                    .small()
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(c.card_border))
+                    .bg(rgb(c.card_bg))
+                    .tooltip(tooltip)
+                    .accessibility_label(display_name.clone())
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w_0()
+                            .max_w(px(220.))
+                            .child(
+                                Icon::new(Glyph::WandSparkles)
+                                    .size(px(12.))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(c.foreground_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(display_name),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(skill) = skill_opt.as_ref() {
+                            this.open_skill_detail(skill, window, cx);
+                        }
+                    }))
+            });
+            let file_pills = attached_files.iter().enumerate().map(|(idx, rel_path)| {
+                let short_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
+                let path_for_click = rel_path.clone();
+                let tooltip = format!("{rel_path} · {file_hint}");
+                Button::new(format!("msg-file-{}-{idx}", message.id))
+                    .ghost()
+                    .small()
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgba(c.card_border))
+                    .bg(rgb(c.card_bg))
+                    .tooltip(tooltip)
+                    .accessibility_label(rel_path.clone())
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .min_w_0()
+                            .max_w(px(220.))
+                            .child(
+                                Icon::new(Glyph::FileText)
+                                    .size(px(12.))
+                                    .flex_shrink_0()
+                                    .text_color(rgba(c.foreground_subtle)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(short_name),
+                            ),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_review_file(path_for_click.clone(), window, cx);
+                    }))
+            });
+            bubble_card = bubble_card.child(
+                div()
+                    .id(format!("user-skills-{}", message.id))
+                    .w_full()
+                    .min_w_0()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(skill_pills)
+                    .children(file_pills),
+            );
+        }
+
+        if !attached_images.is_empty() {
+            let thumbs: Vec<_> = attached_images
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, img_att)| {
+                    let key = format!("msg-img-{}-{idx}", message.id);
+                    let img_res = self.cached_tool_image(&key, img_att)?;
+                    Some(
+                        div()
+                            .id(format!("user-msg-img-{}-{idx}", message.id))
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(rgba(c.card_border))
+                            .bg(rgb(c.card_bg))
+                            .child(
+                                gpui::img(gpui::ImageSource::Image(img_res))
+                                    .max_w(px(180.))
+                                    .max_h(px(120.))
+                                    .object_fit(gpui::ObjectFit::Contain),
+                            )
+                            .into_any_element(),
+                    )
+                })
+                .collect();
+            if !thumbs.is_empty() {
+                bubble_card = bubble_card.child(
+                    div()
+                        .w_full()
+                        .h_flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .children(thumbs),
+                );
+            }
+        }
+
+        if !body.trim().is_empty() {
+            let text: SharedString = body.to_string().into();
+            let ui_font_size = self.ui_text(14.);
+            let max_text_width = user_message_text_width(bubble_width);
+            let cache_key = (
+                message.id.clone(),
+                body.len(),
+                (f32::from(max_text_width) * 10.0).round() as i32,
+                (f32::from(ui_font_size) * 10.0).round() as i32,
+            );
+            let cached_height = self
+                .caches
+                .user_msg_height_cache
+                .borrow()
+                .get(&cache_key)
+                .copied();
+            let text_height = match cached_height {
+                Some(height) => height,
+                None => {
+                    let run = gpui::TextRun {
+                        len: text.len(),
+                        font: window.text_style().font(),
+                        color: rgb(c.text_primary).into(),
+                        background_color: None,
+                        underline: None,
+                        strikethrough: None,
+                    };
+                    let measured = window
+                        .text_system()
+                        .shape_text(
+                            text.clone(),
+                            ui_font_size,
+                            &[run],
+                            Some(max_text_width),
+                            None,
+                        )
+                        .ok()
+                        .map(|lines| {
+                            lines
+                                .iter()
+                                .map(|line| {
+                                    line.size(user_message_line_height(ui_font_size)).height
+                                })
+                                .sum::<Pixels>()
+                        });
+                    let mut cache = self.caches.user_msg_height_cache.borrow_mut();
+                    if cache.len() >= 512 {
+                        cache.clear();
+                    }
+                    cache.insert(cache_key, measured);
+                    measured
+                }
+            };
+            let expand_key = user_message_disclosure_key(&self.session.id, &message.id, body);
+            let expanded = self.transcript_ui.expanded_tools.contains(&expand_key);
+            let expandable = user_message_disclosure_is_visible(expanded, text_height);
+            let max_height = user_message_height_motion(
+                expand_key.clone().into(),
+                expanded,
+                text_height,
+                self.preferences.reduced_motion,
+                window,
+                cx,
+            );
+            let toggle_label = if expanded {
+                self.tr("收起消息", "Collapse message")
+            } else {
+                self.tr("展开消息", "Expand message")
+            };
+
+            let body_element = div()
+                .relative()
+                .min_w_0()
+                .v_flex()
+                .child(
+                    user_message_content_frame(self.ui_text(14.), max_height).child(
+                        gpui_kit::base::SelectableText::new(format!("user-{}", message.id), text),
+                    ),
+                )
+                .when(expandable, |body| {
+                    body.child(
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .justify_center()
+                            .when(!expanded, |toggle| {
+                                toggle.absolute().bottom_0().left_0().child(
+                                    div()
+                                        .absolute()
+                                        .bottom_0()
+                                        .left_0()
+                                        .right_0()
+                                        .h(user_message_fade_height(text_height, max_height))
+                                        .bg(gpui::linear_gradient(
+                                            180.,
+                                            gpui::linear_color_stop(bubble_surface.alpha(0.), 0.),
+                                            gpui::linear_color_stop(bubble_surface, 1.),
+                                        )),
+                                )
+                            })
+                            .when(expanded, |toggle| toggle.pt(px(8.)))
+                            .child(UserMessageDisclosure {
+                                id: expand_key.clone().into(),
+                                expanded,
+                                colors: *c,
+                                reduced_motion: self.preferences.reduced_motion,
+                                button: user_message_disclosure_button(
+                                    expand_key.clone(),
+                                    expanded,
+                                )
+                                .tooltip(toggle_label)
+                                .accessibility_label(toggle_label)
+                                .child(
+                                    Icon::new(if expanded {
+                                        Glyph::ChevronUp
+                                    } else {
+                                        Glyph::ChevronDown
+                                    })
+                                    .size(px(16.)),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.toggle_tool_expansion(&expand_key);
+                                        this.notify_transcript(cx);
+                                    },
+                                )),
+                            }),
+                    )
+                });
+
+            bubble_card = bubble_card.child(body_element);
+        }
+
+        if let Some(epilogue_text) = epilogue {
+            let epilogue_key = format!("user-epilogue-{}-{}", self.session.id, message.id);
+            let epilogue_open = self.transcript_ui.expanded_tools.contains(&epilogue_key);
+            let epilogue_label = self.tr("工作流引擎指令", "Workflow engine instructions");
+            let epilogue_trimmed = trim_epilogue_lead(epilogue_text);
+
+            let epilogue_element = div()
+                .id(format!("epilogue-{}", message.id))
+                .v_flex()
+                .items_start()
+                .gap(px(4.))
+                .min_w_0()
+                .w_full()
+                .child(
+                    user_epilogue_toggle(
+                        format!("epilogue-toggle-{}", message.id),
+                        epilogue_label,
+                        epilogue_open,
+                        self.ui_text(10.),
+                        c,
+                    )
+                    .on_click(cx.listener({
+                        let key = epilogue_key.clone();
+                        move |this, _, _, cx| {
+                            this.toggle_tool_expansion(&key);
+                            this.notify_transcript(cx);
+                        }
+                    })),
+                )
+                .when(epilogue_open, |f| {
+                    f.child(
+                        div()
+                            .id(format!("epilogue-body-{}", message.id))
+                            .w_full()
+                            .max_h(px(240.))
+                            .overflow_y_scroll()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(self.ui_text(12.))
+                            .line_height(relative(1.5))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(gpui_kit::base::SelectableText::new(
+                                format!("epilogue-text-{}", message.id),
+                                epilogue_trimmed.to_string(),
+                            )),
+                    )
+                });
+
+            bubble_card = bubble_card.child(epilogue_element);
+        }
+
+        self.track_message_hover(message_id.clone(), view.items_end(), cx)
+            .child(
+                div()
+                    .min_w_0()
+                    .max_w(bubble_width)
+                    .v_flex()
+                    .items_end()
+                    .child(bubble_card)
+                    .when(!copy_text.is_empty(), |column| {
+                        column.child(self.message_actions(
+                            &message_id,
+                            copy_text.into(),
+                            message.pinned,
+                            false,
+                            None,
+                            c,
+                            window,
+                            cx,
+                        ))
+                    }),
+            )
+            .into_any_element()
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "GPUI tool result row keeps explicit render index, container, width, theme, and context inputs"
+    )]
+    pub(super) fn render_tool_result_message(
+        &self,
+        message: &Message,
+        tool: &cnx_runtime::ToolResult,
+        render_index: &CachedTranscriptRenderIndex,
+        view: Div,
+        content_width: Pixels,
+        c: &ThemeColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.aux_ui.tool_errors_only_filter && !tool.is_error {
+            return div().into_any_element();
+        }
+        let id = tool.tool_call_id.clone();
+        let expanded = self.transcript_ui.expanded_tools.contains(&id);
+        let arguments = render_index.tool_call_args.get(id.as_str());
+        let command_text = argument_text(arguments, "command")
+            .filter(|_| matches!(tool.name.as_str(), "bash" | "execute" | "shell"))
+            .map(str::to_owned);
+        let mut copy = tool_summary_copy(
+            &tool.name,
+            arguments,
+            if tool.is_error {
+                ToolSummaryPhase::Failed
+            } else {
+                ToolSummaryPhase::Done
+            },
+        );
+        // An open terminal row moves the command into the panel.
+        if terminal_summary_hides_detail(&tool.name, expanded, command_text.is_some()) {
+            copy.detail.clear();
+        }
+        let (mut summary, label) = self.present_summary(copy, Some(expanded), KindEmphasis::Quiet);
+        let group_name: SharedString = format!("tool-hover-{id}").into();
+        let (_opacity, radians) = disclosure_motion(
+            DisclosureMotionOptions {
+                id: format!("tool-chevron-{id}").into(),
+                revealed: expanded,
+                expanded,
+                reduced_motion: self.preferences.reduced_motion,
+                duration_ms: 200,
+                ease: [0.0, 0.0, 0.2, 1.0],
+            },
+            window,
+            cx,
+        );
+        summary.chevron_opacity = if expanded { 1. } else { 0. };
+        summary.chevron_radians = radians;
+        summary.chevron_group = Some(group_name.clone());
+        let tooltip = if tool.is_error && !tool.output.trim().is_empty() {
+            clip_tooltip(tool.output.trim())
+        } else {
+            label.clone()
+        };
+        view.gap(px(0.))
+            .child(
+                div()
+                    .id(group_name.clone())
+                    .group(group_name)
+                    .max_w_full()
+                    .self_start()
+                    .child(
+                        Button::new(format!("tool-{id}"))
+                            .text()
+                            .h_auto()
+                            .p_0()
+                            .w_auto()
+                            .max_w_full()
+                            .self_start()
+                            .justify_start()
+                            .toggled(expanded)
+                            .accessibility_label(label)
+                            .tooltip(tooltip)
+                            .child(tool_summary_content(&summary, c))
+                            .on_click({
+                                let toggle_id = id.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.transcript_ui.expanded_tools.contains(&toggle_id) {
+                                        let command_key =
+                                            execute_command_key(&this.session.id, &toggle_id);
+                                        this.transcript_ui.expanded_tools.remove(&command_key);
+                                        this.scroll_ui
+                                            .tool_output_scroll
+                                            .borrow_mut()
+                                            .remove(&format!("{command_key}:scroll"));
+                                    }
+                                    this.toggle_tool_expansion(&toggle_id);
+                                    this.notify_transcript(cx);
+                                })
+                            }),
+                    ),
+            )
+            .when(
+                matches!(tool.name.as_str(), "desktop" | "browser") && !tool.images.is_empty(),
+                |view| {
+                    let mut cards = view;
+                    for (idx, attachment) in tool.images.iter().enumerate() {
+                        let cache_key = format!("{}:{idx}", message.id);
+                        let Some(img_handle) = self.cached_tool_image(&cache_key, attachment)
+                        else {
+                            continue;
+                        };
+                        let dims = match (attachment.width, attachment.height) {
+                            (Some(w), Some(h)) => format!("{w}×{h}"),
+                            _ => attachment.mime_type.clone(),
+                        };
+                        let action_label =
+                            argument_text(arguments, "action").unwrap_or("screenshot");
+                        cards = cards.child(
+                            div()
+                                .mt(px(6.))
+                                .mb(px(4.))
+                                .p(px(10.))
+                                .rounded(px(10.))
+                                .border_1()
+                                .border_color(rgba(c.settings_border))
+                                .bg(rgb(c.panel_bg))
+                                .v_flex()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .text_size(self.ui_text(12.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(format!("{} · {}", tool.name, action_label))
+                                        .child(dims),
+                                )
+                                .child(
+                                    gpui_kit::img(img_handle)
+                                        .max_h(px(220.))
+                                        .max_w_full()
+                                        .object_fit(gpui_kit::ObjectFit::Contain)
+                                        .rounded(px(6.)),
+                                ),
+                        );
+                    }
+                    cards
+                },
+            )
+            .when_some(
+                {
+                    #[cfg(feature = "nsh-ui")]
+                    {
+                        if tool.name == "render_nsh_ui" && !tool.is_error {
+                            cnx_runtime::tools::nsh_ui::parse_nsh_ui_tool_output(&tool.output)
+                        } else {
+                            None
+                        }
+                    }
+                    #[cfg(not(feature = "nsh-ui"))]
+                    {
+                        Option::<()>::None
+                    }
+                },
+                |view, ui| {
+                    #[cfg(feature = "nsh-ui")]
+                    {
+                        view.child(self.render_nsh_ui_tool_card(&message.id, &ui, c, window, cx))
+                    }
+                    #[cfg(not(feature = "nsh-ui"))]
+                    {
+                        _ = &ui;
+                        view
+                    }
+                },
+            )
+            .when(expanded, |view| {
+                let (_, output_max_height) = raw_tool_output_presentation(&tool.name);
+                let output_font_size = raw_tool_output_font_size(
+                    &tool.name,
+                    f32::from(self.preferences.ui_font_size_px),
+                );
+                let chrome = tool_output_chrome(&tool.name);
+                let scroll_id = format!("tool-output-scroll-{}", message.id);
+                let scroll = self
+                    .scroll_ui
+                    .tool_output_scroll
+                    .borrow_mut()
+                    .entry(scroll_id.clone())
+                    .or_default()
+                    .clone();
+                let wheel_scroll = scroll.clone();
+                let output = tool.output.clone();
+                let empty_output = chrome.bordered && output.trim().is_empty();
+                let no_output = self.tr("没有输出。", "No output.").to_string();
+                view.child(
+                    div()
+                        .min_w_0()
+                        .mt(chrome.before)
+                        .mb(chrome.after)
+                        .px(chrome.pad_x)
+                        .py(chrome.pad_y)
+                        .rounded(chrome.radius)
+                        .v_flex()
+                        .gap(px(12.))
+                        .bg(if chrome.bordered {
+                            rgb(c.panel_bg)
+                        } else {
+                            rgba(c.card_user_bg)
+                        })
+                        .when(chrome.bordered, |panel| {
+                            panel.border_1().border_color(rgba(c.settings_border))
+                        })
+                        .when(command_text.is_some(), |panel| {
+                            panel.child(self.execute_command_block(
+                                &id,
+                                command_text.as_deref().unwrap_or_default(),
+                                content_width,
+                                c,
+                                window,
+                                cx,
+                            ))
+                        })
+                        .child(if empty_output {
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(output_font_size)
+                                .line_height(px(20.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(no_output)
+                                .into_any_element()
+                        } else {
+                            div()
+                                .id(scroll_id)
+                                .min_w_0()
+                                .max_h(output_max_height)
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                                    let delta_y =
+                                        event.delta.pixel_delta(window.line_height()).y / px(1.);
+                                    let offset = -wheel_scroll.offset().y / px(1.);
+                                    let maximum = wheel_scroll.max_offset().y / px(1.);
+                                    if crate::transcript_scroll::nested_wheel_captures(
+                                        delta_y, offset, maximum,
+                                    ) {
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .text_size(output_font_size)
+                                .line_height(px(20.))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(gpui_kit::base::SelectableText::new(
+                                    format!("tool-output-{}", message.id),
+                                    output,
+                                ))
+                                .into_any_element()
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "GPUI reasoning accordion keeps explicit message, stream tail, width, theme, and context inputs"
+    )]
+    pub(super) fn append_reasoning_section(
+        &self,
+        message: &Message,
+        reasoning: &str,
+        last_message_id: Option<&str>,
+        mut view: Div,
+        content_width: Pixels,
+        c: &ThemeColors,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = format!("reasoning-{}", message.id);
+        let expanded = self.transcript_ui.expanded_tools.contains(&id);
+        let streaming_reasoning = reasoning_summary_is_streaming(
+            self.is_executing,
+            last_message_id == Some(message.id.as_str()),
+            message.content.is_empty(),
+            message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| !calls.is_empty()),
+        );
+        let thought = if streaming_reasoning {
+            self.tr("正在思考", "Thinking")
+        } else {
+            self.tr("思考", "Thought")
+        };
+        let duration = self.tr("持续了几秒", "a few seconds");
+        let muted = rgba(c.foreground_subtlest);
+        let text_size = self.ui_text(14.);
+        // Playback can still be showing the held line, so scroll that line rather than the latest one.
+        let streaming_summary =
+            if reasoning_streaming_summary_is_shown(streaming_reasoning, expanded) {
+                reasoning_streaming_summary_line(reasoning).and_then(|line| {
+                    let (generation, incoming, outgoing, wake) = remember_reasoning_summary(
+                        &self.scroll_ui.reasoning_summary_rolls,
+                        &message.id,
+                        line.index,
+                        line.text,
+                        std::time::Instant::now(),
+                        !self.preferences.reduced_motion,
+                    );
+                    if let Some(deadline) = wake {
+                        self.arm_reasoning_roll_wake(deadline, cx);
+                    }
+                    let label_width =
+                        shaped_text_width(window, thought, text_size, gpui::FontWeight::MEDIUM);
+                    let dot_width =
+                        shaped_text_width(window, "·", text_size, gpui::FontWeight::NORMAL);
+                    let budget = reasoning_summary_text_budget(
+                        reasoning_summary_row_width(content_width),
+                        label_width,
+                        dot_width,
+                    );
+                    visible_reasoning_summary(&incoming, outgoing.as_deref(), budget, |sample| {
+                        shaped_text_width(window, sample, text_size, gpui::FontWeight::NORMAL)
+                    })
+                    .map(|window| (window, generation))
+                })
+            } else {
+                self.scroll_ui
+                    .reasoning_summary_rolls
+                    .borrow_mut()
+                    .remove(&message.id);
+                None
+            };
+        let reasoning_label = if let Some((summary, _)) = streaming_summary.as_ref() {
+            if summary.text.is_empty() {
+                thought.to_string()
+            } else {
+                format!("{thought} · {}", summary.text)
+            }
+        } else if streaming_reasoning {
+            thought.to_string()
+        } else {
+            format!("{thought} · {duration}")
+        };
+        let reasoning_group: SharedString = format!("reasoning-hover-{id}").into();
+        let (_reasoning_opacity, reasoning_radians) = disclosure_motion(
+            DisclosureMotionOptions {
+                id: format!("reasoning-chevron-{}", message.id).into(),
+                revealed: expanded,
+                expanded,
+                reduced_motion: self.preferences.reduced_motion,
+                duration_ms: 150,
+                ease: [0.4, 0.0, 0.2, 1.0],
+            },
+            window,
+            cx,
+        );
+        view = view
+            .child(
+                div()
+                    .id(reasoning_group.clone())
+                    .group(reasoning_group.clone())
+                    .max_w_full()
+                    .self_start()
+                    .child(
+                        Button::new(id.clone())
+                            .text()
+                            .h_auto()
+                            .p_0()
+                            .w_auto()
+                            .max_w_full()
+                            .self_start()
+                            .justify_start()
+                            .toggled(expanded)
+                            .accessibility_label(reasoning_label.clone())
+                            .tooltip(reasoning_label)
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .max_w_full()
+                                    .text_size(text_size)
+                                    .child(
+                                        Icon::new(Glyph::Brain)
+                                            .size(px(16.))
+                                            .flex_shrink_0()
+                                            .text_color(muted),
+                                    )
+                                    .child(if streaming_reasoning {
+                                        if self.preferences.reduced_motion {
+                                            medium_label(thought.into(), gradient_text_strong(c))
+                                        } else {
+                                            sweeping_medium_label(
+                                                format!("reasoning-sweep-{}", message.id).into(),
+                                                thought.into(),
+                                                gradient_text_strong(c),
+                                            )
+                                        }
+                                    } else {
+                                        medium_label(thought.into(), muted)
+                                    })
+                                    .when(!streaming_reasoning, |row| {
+                                        row.child(
+                                            div().flex_shrink_0().text_color(muted).child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .whitespace_nowrap()
+                                                .text_color(muted)
+                                                .child(duration),
+                                        )
+                                    })
+                                    .when_some(streaming_summary, |row, (summary, generation)| {
+                                        let surface = rgb(c.root_bg);
+                                        let summary_color = rgba(c.foreground_subtle);
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_weight(gpui::FontWeight::NORMAL)
+                                                .text_color(muted)
+                                                .child("·"),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .overflow_hidden()
+                                                .flex_shrink_0()
+                                                .when(summary.scroll_left > px(0.), |line| {
+                                                    line.w(summary.client_width)
+                                                        .min_w(summary.client_width)
+                                                        .max_w(summary.client_width)
+                                                })
+                                                .font_weight(gpui::FontWeight::NORMAL)
+                                                .text_color(summary_color)
+                                                .child(rolling_reasoning_summary(
+                                                    format!(
+                                                        "reasoning-roll-{}-{generation}",
+                                                        message.id
+                                                    )
+                                                    .into(),
+                                                    summary.text,
+                                                    summary.outgoing,
+                                                    summary.scroll_left,
+                                                    summary.outgoing_scroll_left,
+                                                    text_size,
+                                                    summary_color,
+                                                ))
+                                                .when(summary.masked, |line| {
+                                                    let line_height = text_size * 2.;
+                                                    line.child(reasoning_summary_edge(
+                                                        ReasoningSummaryEdge::Leading,
+                                                        surface,
+                                                        line_height,
+                                                    ))
+                                                    .child(reasoning_summary_edge(
+                                                        ReasoningSummaryEdge::Trailing,
+                                                        surface,
+                                                        line_height,
+                                                    ))
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .opacity(if expanded { 1. } else { 0. })
+                                            .when(!expanded, |el| {
+                                                el.group_hover(reasoning_group, |s| s.opacity(1.))
+                                            })
+                                            .child(
+                                                Icon::new(Glyph::ChevronRight)
+                                                    .size(px(16.))
+                                                    .text_color(muted)
+                                                    .rotate(gpui::radians(reasoning_radians)),
+                                            ),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_tool_expansion(&id);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when(expanded, |view| {
+                let scroll_id = format!("reasoning-scroll-{}", message.id);
+                let scroll = self
+                    .scroll_ui
+                    .tool_output_scroll
+                    .borrow_mut()
+                    .entry(scroll_id.clone())
+                    .or_default()
+                    .clone();
+                let follow = self
+                    .scroll_ui
+                    .reasoning_scroll_follow
+                    .borrow_mut()
+                    .entry(scroll_id.clone())
+                    .or_insert_with(|| std::rc::Rc::new(std::cell::Cell::new(true)))
+                    .clone();
+                let wheel_scroll = scroll.clone();
+                let wheel_follow = follow.clone();
+                let scroll_top = -f32::from(scroll.offset().y);
+                let max_scroll = f32::from(scroll.max_offset().y);
+                let (mask_top, mask_bottom) = reasoning_scroll_mask(scroll_top, max_scroll);
+                let surface = rgb(c.root_bg);
+                let pin_scroll = scroll.clone();
+                let pin_follow = follow.clone();
+                let pin_entity = cx.entity_id();
+                view.child(
+                    div()
+                        .relative()
+                        .pt(px(12.))
+                        .child(
+                            div()
+                                .id(scroll_id)
+                                .ml(px(8.))
+                                .pl(px(14.))
+                                .border_l_1()
+                                .border_color(rgba(c.settings_border))
+                                .max_h(px(240.))
+                                .min_w_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&scroll)
+                                .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                                    let delta_y =
+                                        event.delta.pixel_delta(window.line_height()).y / px(1.);
+                                    let offset = -wheel_scroll.offset().y / px(1.);
+                                    let maximum = wheel_scroll.max_offset().y / px(1.);
+                                    if delta_y != 0. {
+                                        wheel_follow.set(reasoning_follow_after_wheel(
+                                            offset, maximum, delta_y,
+                                        ));
+                                    }
+                                    if crate::transcript_scroll::nested_wheel_captures(
+                                        delta_y, offset, maximum,
+                                    ) {
+                                        cx.stop_propagation();
+                                    }
+                                })
+                                .text_size(text_size)
+                                .line_height(px(text_size.as_f32() * 1.5))
+                                .text_color(muted)
+                                .child(gpui_kit::base::SelectableText::new(
+                                    format!("reasoning-text-{}", message.id),
+                                    reasoning.to_owned(),
+                                )),
+                        )
+                        .child(
+                            gpui::canvas(
+                                |_, _, _| (),
+                                move |_, _, _, cx| {
+                                    if !pin_follow.get() {
+                                        return;
+                                    }
+                                    let top = -f32::from(pin_scroll.offset().y);
+                                    let maximum = f32::from(pin_scroll.max_offset().y);
+                                    if maximum - top > REASONING_BOTTOM_LOCK {
+                                        let offset = pin_scroll.offset();
+                                        pin_scroll.set_offset(point(offset.x, px(-maximum)));
+                                        cx.notify(pin_entity);
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .w(px(0.))
+                            .h(px(0.)),
+                        )
+                        .when(mask_top, |body| {
+                            body.child(reasoning_scroll_fade(true, surface))
+                        })
+                        .when(mask_bottom, |body| {
+                            body.child(reasoning_scroll_fade(false, surface))
+                        }),
+                )
+            })
+            .when(!expanded, |view| {
+                if let Some(follow) = self
+                    .scroll_ui
+                    .reasoning_scroll_follow
+                    .borrow()
+                    .get(&format!("reasoning-scroll-{}", message.id))
+                {
+                    follow.set(true);
+                }
+                view
+            });
+        view
+    }
+}

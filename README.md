@@ -19,7 +19,7 @@ Captured from the native GPUI desktop build at a 1200 × 800 logical window size
 ## ⚡ Tech Stack Architecture
 
 * **Desktop UI & Rendering**: Native GPU rendering engine (120 FPS hardware acceleration).
-* **Agent Core**: Native autonomous runtime (`pi-agent-core`):
+* **Agent Core**: Native autonomous runtime (`cnx-runtime`):
   * Full autonomous tool execution loop (`read_file`, `write_file`, `edit_file`, `bash`, `grep`, `find`, `office`, `calc`).
   * Built-in **10+ Native High-Performance Skills**: Office spreadsheet/table analytics, Word (.docx) unpacker & text extractor, presentation slide decks (Marp/Slidev), ASCII charting, scientific math evaluator, descriptive statistics, linear regression, linear algebra/matrix math, loan PMT / financial modeling, unit conversion, and calendar business days.
   * Streaming providers through an OpenAI-compatible Chat Completions endpoint.
@@ -41,7 +41,7 @@ The default display name is `Codex Native`. Override the identity without changi
 source files:
 
 ```bash
-APP_BRAND_NAME="Example Labs" cargo run -p pi-desktop
+APP_BRAND_NAME="Example Labs" cargo run -p cnx-desktop
 ```
 
 `APP_AGENT_NAME` defaults to `<brand> Agent`, and `APP_DESCRIPTION` defaults to
@@ -54,17 +54,17 @@ artifacts. The executable and internal module names remain stable for compatibil
 The desktop build enables both runtimes by default:
 
 ```bash
-cargo build -p pi-desktop
+cargo build -p cnx-desktop
 ```
 
-For a full single-runtime build (including `nsh-ui` interactive components and the matching JSON-RPC / IDE harness binary: `pi-harness` for `pi-only`, `codex-harness` for `codex-only`), disable defaults and select one bundle feature:
+For a full single-runtime build (including `nsh-ui` interactive components and the matching JSON-RPC / IDE harness binary: `cnx-harness` for `cnx-only`, `codex-harness` for `codex-only`), disable defaults and select one bundle feature:
 
 ```bash
-cargo build -p pi-desktop --no-default-features --features codex-only
-cargo build -p pi-desktop --no-default-features --features pi-only
+cargo build -p cnx-desktop --no-default-features --features codex-only
+cargo build -p cnx-desktop --no-default-features --features cnx-only
 ```
 
-For slim builds without `nsh-ui`, use `--no-default-features --features codex-harness` or `--no-default-features --features pi-native`.
+For slim builds without `nsh-ui`, use `--no-default-features --features codex-harness` or `--no-default-features --features cnx-native`.
 
 When only one runtime is compiled, the Settings page removes the runtime
 selector and persisted sessions/preferences are normalized to that runtime.
@@ -77,20 +77,20 @@ selector and persisted sessions/preferences are normalized to that runtime.
 .
 ├── Cargo.toml                  # 14-crate Cargo workspace definition (0 cyclic dependencies)
 ├── crates/
-│   ├── pi-protocol/            # Layer 0: Domain types, session/workflow DTOs, tool trait, JSON Schema & path utils
-│   ├── pi-providers/           # Layer 1: Streaming LLM wire providers, OAuth/JWT auth, keychain & provider registry
-│   ├── pi-sandbox/             # Layer 1: OS/container/remote sandbox, command & network guards, SSH bridge & processes
-│   ├── pi-mcp/                 # Layer 1: MCP client & OAuth integration
-│   ├── pi-tools/               # Layer 2: Builtin tools (fs, bash, search, browser/CDP, desktop, office, calc, web), LSP & skills
-│   ├── pi-policy/              # Layer 3: Policy evaluation, Codex rules, hooks, DLP redaction, audit log & output spool
-│   ├── pi-integrations/        # Layer 4: Worktrees, Codex/Claude/Cursor import, plugins, automations, marketplace, rewind & sync
-│   ├── pi-agent-core/          # Layer 5: Autonomous agent turn loop, TurnMiddleware, compaction, delegation & SessionRuntime
-│   ├── pi-workspace/           # Layer 5: Workspace file browser, Git diff/review engine, AI code review & GitHub DevOps
-│   ├── pi-app/                 # Layer 6: UI-free application service, SQLite state/session store, FTS search, i18n & failover
-│   ├── pi-harness/             # Layer 6: JSON-RPC app-server harnesses (codex-harness, pi-harness), MCP stdio server & headless
-│   ├── pi-cli/                 # Layer 7: CLI & harness binaries (codex-cli, codex-exec, codex-harness, pi-harness, office-cli, calc-cli)
-│   ├── pi-desktop/             # Layer 7: Native GPUI desktop application (workbench, panels, settings, interactions, workflow UI)
-│   └── codex-sandbox-daemon/   # Layer 7: Standalone remote sandbox HTTP daemon
+│   ├── cnx-protocol/            # Layer 0: Domain types, session/workflow DTOs, tool trait, JSON Schema & path utils
+│   ├── cnx-providers/           # Layer 1: Streaming LLM wire providers, OAuth/JWT auth, keychain & provider registry
+│   ├── cnx-sandbox/             # Layer 1: OS/container/remote sandbox, command & network guards, SSH bridge & processes
+│   ├── cnx-mcp/                 # Layer 1: MCP client & OAuth integration
+│   ├── cnx-tools/               # Layer 2: Builtin tools (fs, bash, search, browser/CDP, desktop, office, calc, web), LSP & skills
+│   ├── cnx-policy/              # Layer 3: Policy evaluation, Codex rules, hooks, DLP redaction, audit log & output spool
+│   ├── cnx-integrations/        # Layer 4: Worktrees, Codex/Claude/Cursor import, plugins, automations, marketplace, rewind & sync
+│   ├── cnx-runtime/          # Layer 5: Autonomous agent turn loop, TurnMiddleware, compaction, delegation & SessionRuntime
+│   ├── cnx-workspace/           # Layer 5: Workspace file browser, Git diff/review engine, AI code review & GitHub DevOps
+│   ├── cnx-app/                 # Layer 6: UI-free application service, SQLite state/session store, FTS search, i18n & failover
+│   ├── cnx-harness/             # Layer 6: JSON-RPC app-server harnesses (codex-harness, cnx-harness), MCP stdio server & headless
+│   ├── cnx-cli/                 # Layer 7: CLI & harness binaries (cnx-cli, cnx-exec, codex-harness, cnx-harness, office-cli, calc-cli)
+│   ├── cnx-desktop/             # Layer 7: Native GPUI desktop application (workbench, panels, settings, interactions, workflow UI)
+│   └── cnx-sandboxd/   # Layer 7: Standalone remote sandbox HTTP daemon
 └── .github/workflows/
     └── build.yml               # Multi-platform CI pipeline (macOS + Windows)
 ```
@@ -108,12 +108,12 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 ### Run Tests
 ```bash
 cargo test --workspace
-cargo test --locked -p pi-protocol --test architecture_guardrails -- --nocapture
+cargo test --locked -p cnx-protocol --test architecture_guardrails -- --nocapture
 ```
 
 ### Run Desktop App
 ```bash
-cargo run -p pi-desktop
+cargo run -p cnx-desktop
 # 或者直接运行编译出的原生二进制文件：
 ./codex-native
 ```
@@ -141,7 +141,7 @@ The macOS default model path is the directory above. Override it when needed:
 export WHISPER_CLI_PATH=/opt/homebrew/bin/whisper-cli
 export WHISPER_MODEL_PATH="$HOME/Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"
 export WHISPER_LANGUAGE=auto
-cargo run -p pi-desktop
+cargo run -p cnx-desktop
 ```
 
 The first use may require granting microphone access to the app in macOS

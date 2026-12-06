@@ -1,0 +1,2106 @@
+use super::*;
+
+impl PiDesktopApp {
+    pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_ui.show_settings = false;
+        self.sidebar.selected_nav = "chat";
+        if crate::ui_primitives::review_uses_single_column(window.viewport_size().width) {
+            self.workflow_pane = None;
+        }
+        self.input_state
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn active_draft_skills(&self) -> &[String] {
+        self.draft_state
+            .draft_skills
+            .get(&self.session.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn attach_draft_skill(
+        &mut self,
+        skill_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_executing {
+            return;
+        }
+        let skills = self
+            .draft_state
+            .draft_skills
+            .entry(self.session.id.clone())
+            .or_default();
+        if !skills.iter().any(|existing| existing == &skill_id) {
+            skills.push(skill_id);
+        }
+        self.persist_active_session();
+        self.focus_composer(window, cx);
+    }
+
+    pub(crate) fn detach_draft_skill(&mut self, skill_id: &str, cx: &mut Context<Self>) {
+        if let Some(skills) = self.draft_state.draft_skills.get_mut(&self.session.id) {
+            skills.retain(|existing| existing != skill_id);
+            if skills.is_empty() {
+                self.draft_state.draft_skills.remove(&self.session.id);
+            }
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn ensure_workspace_files_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.ws_index.workspace_files_loaded || self.ws_index.workspace_files_loading {
+            return;
+        }
+        self.ws_index.workspace_files_loading = true;
+        let ws = self.workspace_dir.clone();
+        let lsp_mgr = self.ws_ops.lsp_manager.clone();
+        let probe = self.runtime.spawn(async move {
+            let ws_scan = ws.clone();
+            let (files, mut symbols) = tokio::task::spawn_blocking(move || {
+                let files = workbench::mentions::collect_workspace_files(&ws_scan, 2000);
+                let sym_slice = &files[..files.len().min(400)];
+                let symbols = workbench::mentions::collect_workspace_symbols_from_files(
+                    &ws_scan, sym_slice, 400,
+                );
+                (files, symbols)
+            })
+            .await
+            .unwrap_or_default();
+            let servers = lsp_mgr
+                .as_ref()
+                .map(|m| m.available_servers())
+                .unwrap_or_default();
+            if let Some(mgr) = lsp_mgr.as_ref() {
+                if let Ok(lsp_syms) = mgr.workspace_symbols("").await {
+                    symbols = workbench::mentions::merge_lsp_symbols(symbols, &lsp_syms, "");
+                }
+            }
+            (files, symbols, servers)
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((files, symbols, servers)) = probe.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.ws_index.workspace_files = files;
+                    this.ws_index.workspace_symbols = symbols;
+                    this.ws_ops.lsp_servers = servers;
+                    this.ws_index.workspace_files_loaded = true;
+                    this.ws_index.workspace_files_loading = false;
+                    cx.notify();
+                });
+            } else {
+                let _ = this.update(cx, |this, _| {
+                    this.ws_index.workspace_files_loading = false;
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn active_draft_files(&self) -> &[String] {
+        self.draft_state
+            .draft_files
+            .get(&self.session.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn attach_draft_skill_inline(&mut self, skill_id: String, cx: &mut Context<Self>) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        let skills = self
+            .draft_state
+            .draft_skills
+            .entry(self.session.id.clone())
+            .or_default();
+        if !skills.iter().any(|existing| existing == &skill_id) {
+            skills.push(skill_id);
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn attach_draft_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        let files = self
+            .draft_state
+            .draft_files
+            .entry(self.session.id.clone())
+            .or_default();
+        if !files.iter().any(|existing| existing == &path) {
+            files.push(path);
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn detach_draft_file(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(files) = self.draft_state.draft_files.get_mut(&self.session.id) {
+            files.retain(|existing| existing != path);
+            if files.is_empty() {
+                self.draft_state.draft_files.remove(&self.session.id);
+            }
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub fn refresh_problems_panel(&mut self, cx: &mut Context<Self>) {
+        if self.ws_ops.problems_loading {
+            return;
+        }
+        let Some(mgr) = self.ws_ops.lsp_manager.clone() else {
+            self.ws_ops.problems_notice = self
+                .tr(
+                    "当前工作区未初始化 LSP 管理器",
+                    "LSP manager not initialized for workspace",
+                )
+                .into();
+            cx.notify();
+            return;
+        };
+        self.ws_ops.problems_loading = true;
+        self.ws_ops.problems_notice = self
+            .tr(
+                "正在收集 LSP 编译/静态诊断...",
+                "Collecting LSP diagnostics...",
+            )
+            .into();
+        let is_zh = self.language == Language::Chinese;
+        let worker = self
+            .runtime
+            .spawn(async move { mgr.diagnostics(None).await });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ws_ops.problems_loading = false;
+                match res {
+                    Ok(Ok(diags)) => {
+                        let errs = diags
+                            .iter()
+                            .filter(|d| d.severity.eq_ignore_ascii_case("error"))
+                            .count();
+                        let warns = diags
+                            .iter()
+                            .filter(|d| d.severity.eq_ignore_ascii_case("warning"))
+                            .count();
+                        this.ws_ops.problems_notice = if is_zh {
+                            format!("共 {} 条诊断（{} 错误，{} 警告）", diags.len(), errs, warns)
+                        } else {
+                            format!(
+                                "{} diagnostics ({} errors, {} warnings)",
+                                diags.len(),
+                                errs,
+                                warns
+                            )
+                        };
+                        this.ws_ops.problems_diagnostics = diags;
+                    }
+                    Ok(Err(err)) => this.ws_ops.problems_notice = format!("LSP error: {err:#}"),
+                    Err(err) => this.ws_ops.problems_notice = format!("Task error: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn fix_all_problems_with_agent(&mut self, cx: &mut Context<Self>) {
+        if self.ws_ops.problems_diagnostics.is_empty() || self.is_executing {
+            return;
+        }
+        let mut lines = Vec::new();
+        for d in self.ws_ops.problems_diagnostics.iter().take(25) {
+            lines.push(format!(
+                "- [{}] {}:{}:{}: {}",
+                d.severity, d.file, d.line, d.col, d.message
+            ));
+        }
+        let prompt = format!(
+            "Please diagnose and fix the following compiler/LSP diagnostics in the workspace cleanly:\n\n{}",
+            lines.join("\n")
+        );
+        self.submit_prompt(prompt, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn active_workspace_dir(&self) -> PathBuf {
+        self.session.effective_workspace(&self.workspace_dir)
+    }
+
+    pub(crate) fn session_workspace_dir(&self, session_id: &str) -> PathBuf {
+        self.session_ref(session_id)
+            .map(|s| s.effective_workspace(&self.workspace_dir))
+            .unwrap_or_else(|| self.workspace_dir.clone())
+    }
+
+    pub(crate) fn is_workspace_trusted(&self, root: &std::path::Path) -> bool {
+        let now = std::time::Instant::now();
+        let cached = {
+            let guard = self.caches.workspace_trust_cache.borrow();
+            guard
+                .as_ref()
+                .filter(|c| {
+                    c.workspace == root
+                        && !c.refreshing
+                        && now.duration_since(c.fetched_at) < std::time::Duration::from_secs(8)
+                })
+                .map(|c| Arc::clone(&c.report))
+        };
+        let report = if let Some(hit) = cached {
+            hit
+        } else {
+            let loaded = Arc::new(crate::workspace_trust::inspect_workspace_risks(root));
+            *self.caches.workspace_trust_cache.borrow_mut() = Some(CachedWorkspaceTrust {
+                workspace: root.to_path_buf(),
+                fetched_at: now,
+                refreshing: false,
+                report: Arc::clone(&loaded),
+            });
+            loaded
+        };
+        !report.has_risks()
+            || self
+                .preferences
+                .trusted_workspaces
+                .contains(&report.workspace_key)
+    }
+
+    pub(crate) fn trust_active_workspace(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let key = crate::workspace_trust::canonical_workspace_key(&ws);
+        self.preferences.trusted_workspaces.insert(key.clone());
+        self.ws_index.dismissed_trust_workspaces.remove(&key);
+        self.invalidate_workspace_trust_cache();
+        self.status_message = if self.language == Language::Chinese {
+            format!("已信任工作区：{}", ws.display())
+        } else {
+            format!("Trusted workspace: {}", ws.display())
+        };
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_workspace_trust_banner(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let key = crate::workspace_trust::canonical_workspace_key(&ws);
+        self.ws_index.dismissed_trust_workspaces.insert(key);
+        self.invalidate_workspace_trust_cache();
+        self.status_message = self
+            .tr(
+                "已继续保持受限模式（跳过工作区 Hooks 与初始化脚本）",
+                "Continuing in restricted mode (workspace hooks & setup scripts skipped)",
+            )
+            .to_string();
+        cx.notify();
+    }
+
+    pub(crate) fn revoke_workspace_trust(&mut self, key: String, cx: &mut Context<Self>) {
+        self.preferences.trusted_workspaces.remove(&key);
+        self.ws_index.dismissed_trust_workspaces.remove(&key);
+        self.invalidate_workspace_trust_cache();
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn migrate_credentials_to_keychain_action(&mut self, cx: &mut Context<Self>) {
+        let store = CredentialStore::new(CredentialStore::default_path());
+        match store.migrate_to_keychain() {
+            Ok(level) => {
+                let lbl = if self.language == Language::Chinese {
+                    level.label_zh()
+                } else {
+                    level.label_en()
+                };
+                self.status_message = if self.language == Language::Chinese {
+                    format!("凭据保护状态已更新：{lbl}")
+                } else {
+                    format!("Credential storage protection: {lbl}")
+                };
+            }
+            Err(err) => {
+                self.run_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn run_doctor_command(&mut self, post_to_chat: bool, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let is_zh = self.language == Language::Chinese;
+        let cred_status = CredentialStore::new(CredentialStore::default_path())
+            .protection_status()
+            .label_en()
+            .to_string();
+        self.status_message = self
+            .tr(
+                "正在运行环境诊断 (/doctor)...",
+                "Running environment doctor (/doctor)...",
+            )
+            .into();
+        let task = self.runtime.spawn_blocking(move || {
+            cnx_runtime::doctor::run_environment_doctor(Some(&ws), Some(cred_status))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(report) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = if is_zh {
+                        format!(
+                            "环境诊断完成：{} 项正常，{} 项警告，{} 项异常",
+                            report.ok_count, report.warn_count, report.error_count
+                        )
+                    } else {
+                        format!(
+                            "Doctor complete: {} OK, {} warnings, {} errors",
+                            report.ok_count, report.warn_count, report.error_count
+                        )
+                    };
+                    if post_to_chat {
+                        let md = cnx_runtime::doctor::format_doctor_markdown(&report);
+                        this.session.messages.push(Message::assistant(md));
+                        this.persist_active_session();
+                    }
+                    this.aux_ui.last_doctor_report = Some(report);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn cleanup_managed_caches_action(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let is_zh = self.language == Language::Chinese;
+        let cred_status = CredentialStore::new(CredentialStore::default_path())
+            .protection_status()
+            .label_en()
+            .to_string();
+        let task = self.runtime.spawn_blocking(move || {
+            let data_dir = cnx_runtime::default_managed_data_dir()
+                .ok_or_else(|| anyhow::anyhow!("Managed data directory unavailable"))?;
+            let cleanup = cnx_runtime::doctor::cleanup_managed_caches(&data_dir, 7)?;
+            let report = cnx_runtime::doctor::run_environment_doctor(Some(&ws), Some(cred_status));
+            Ok::<_, anyhow::Error>((cleanup, report))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok((cleanup, report))) = task.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.status_message = if is_zh {
+                        format!(
+                            "已清理 {} 个过期缓存文件，释放 {:.2} MB",
+                            cleanup.removed_files,
+                            cleanup.reclaimed_bytes as f64 / (1024.0 * 1024.0)
+                        )
+                    } else {
+                        format!(
+                            "Cleaned {} expired cache file(s), reclaimed {:.2} MB",
+                            cleanup.removed_files,
+                            cleanup.reclaimed_bytes as f64 / (1024.0 * 1024.0)
+                        )
+                    };
+                    this.aux_ui.last_cache_cleanup = Some(cleanup);
+                    this.aux_ui.last_doctor_report = Some(report);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_reasoning_effort(
+        &mut self,
+        effort: cnx_runtime::ReasoningEffort,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.reasoning_effort = effort;
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn set_service_tier_mode(&mut self, raw: &str, cx: &mut Context<Self>) {
+        let normalized = match raw.trim().to_ascii_lowercase().as_str() {
+            "on" | "fast" | "priority" | "1" | "true" => "priority",
+            "flex" => "flex",
+            _ => "",
+        };
+        self.preferences.service_tier = normalized.to_string();
+        self.status_message = match normalized {
+            "priority" => self
+                .tr(
+                    "已开启 Fast Mode (priority)",
+                    "Fast Mode enabled (priority)",
+                )
+                .into(),
+            "flex" => self
+                .tr("已切换为 Flex 低费率通道", "Switched to Flex service tier")
+                .into(),
+            _ => self
+                .tr("已恢复默认推理通道 (Auto)", "Service tier reset to Auto")
+                .into(),
+        };
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_service_tier(&mut self, cx: &mut Context<Self>) {
+        let next = match self.preferences.service_tier.trim() {
+            "" => "priority",
+            "priority" => "flex",
+            _ => "",
+        };
+        self.set_service_tier_mode(next, cx);
+    }
+
+    pub(crate) fn is_plan_mode_active(&self) -> bool {
+        self.plan_mode_sessions.contains(&self.session.id)
+    }
+
+    pub(crate) fn set_plan_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if enabled {
+            self.plan_mode_sessions.insert(self.session.id.clone());
+        } else {
+            self.plan_mode_sessions.remove(&self.session.id);
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_plan_mode(&mut self, cx: &mut Context<Self>) {
+        let next = !self.is_plan_mode_active();
+        self.set_plan_mode(next, cx);
+    }
+
+    pub(crate) fn approve_plan_and_execute(&mut self, cx: &mut Context<Self>) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        self.plan_mode_sessions.remove(&self.session.id);
+        self.persist_active_session();
+        let prompt = self
+            .tr(
+                "请按照上面的计划开始执行。",
+                "Approved. Please proceed to execute the plan above.",
+            )
+            .to_string();
+        self.submit_prompt(prompt, cx);
+    }
+
+    pub(crate) fn active_draft_images(&self) -> &[cnx_runtime::ImageAttachment] {
+        self.draft_state
+            .draft_images
+            .get(&self.session.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn attach_image_bytes(
+        &mut self,
+        raw: &[u8],
+        format: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_session_executing(&self.session.id) || raw.is_empty() {
+            return false;
+        }
+        let Ok(processed) = cnx_runtime::tools::image_utils::process_encoded_image(
+            raw,
+            format,
+            cnx_runtime::tools::image_utils::DEFAULT_MAX_IMAGE_EDGE,
+            82,
+        ) else {
+            return false;
+        };
+        use base64::Engine as _;
+        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&processed.bytes);
+        let attachment = cnx_runtime::ImageAttachment {
+            mime_type: processed.mime_type,
+            data_base64,
+            width: Some(processed.width),
+            height: Some(processed.height),
+        };
+        let list = self
+            .draft_state
+            .draft_images
+            .entry(self.session.id.clone())
+            .or_default();
+        if list.len() >= 6 {
+            self.run_error = Some(
+                self.tr(
+                    "单条消息最多附加 6 张图片。",
+                    "A maximum of 6 images can be attached per message.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return false;
+        }
+        list.push(attachment);
+        self.persist_active_session();
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn paste_image_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let mut attached = false;
+        for entry in item.entries() {
+            match entry {
+                gpui::ClipboardEntry::Image(img) => {
+                    if self.attach_image_bytes(&img.bytes, img.format.extension(), cx) {
+                        attached = true;
+                    }
+                }
+                gpui::ClipboardEntry::ExternalPaths(ext) => {
+                    if self.attach_dropped_paths(ext.paths(), cx) {
+                        attached = true;
+                    }
+                }
+                gpui::ClipboardEntry::String(_) => {}
+            }
+        }
+        if !attached && self.run_error.is_none() {
+            self.status_message = self
+                .tr("剪贴板中未检测到图片。", "No image found in clipboard.")
+                .into();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn attach_dropped_paths(
+        &mut self,
+        paths: &[PathBuf],
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        enum DroppedAttachment {
+            Image(Vec<u8>, String),
+            WorkspaceFile(String),
+        }
+        let ws = self.active_workspace_dir();
+        let owned_paths = paths.to_vec();
+        let rt = self.runtime;
+        cx.spawn(async move |this, cx| {
+            let items = rt
+                .spawn_blocking(move || {
+                    let canonical_ws = fs::canonicalize(&ws).ok();
+                    let mut out = Vec::new();
+                    for path in owned_paths {
+                        let ext = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.to_ascii_lowercase());
+                        let is_image = matches!(
+                            ext.as_deref(),
+                            Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif")
+                        );
+                        if is_image {
+                            if let Ok(bytes) =
+                                crate::execution::read_file_bytes_bounded(&path, 20 * 1024 * 1024)
+                            {
+                                let fmt = ext.as_deref().unwrap_or("png").to_string();
+                                out.push(DroppedAttachment::Image(bytes, fmt));
+                            }
+                            continue;
+                        }
+                        if path.is_file() {
+                            if let Some(ws_root) = canonical_ws.as_ref() {
+                                if let Ok(canon) = fs::canonicalize(&path) {
+                                    if let Ok(rel) = canon.strip_prefix(ws_root) {
+                                        out.push(DroppedAttachment::WorkspaceFile(
+                                            rel.to_string_lossy().replace('\\', "/"),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                })
+                .await
+                .unwrap_or_default();
+            if items.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let mut attached = false;
+                for item in items {
+                    match item {
+                        DroppedAttachment::Image(bytes, fmt) => {
+                            if this.attach_image_bytes(&bytes, &fmt, cx) {
+                                attached = true;
+                            }
+                        }
+                        DroppedAttachment::WorkspaceFile(rel_str) => {
+                            this.attach_draft_file(rel_str, cx);
+                            attached = true;
+                        }
+                    }
+                }
+                if attached {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        true
+    }
+
+    pub(crate) fn detach_draft_image(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(images) = self.draft_state.draft_images.get_mut(&self.session.id) {
+            if idx < images.len() {
+                images.remove(idx);
+            }
+            if images.is_empty() {
+                self.draft_state.draft_images.remove(&self.session.id);
+            }
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn new_worktree_conversation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let new_id = desktop_state::new_id();
+        let ws = self.workspace_dir.clone();
+        let trusted = self.is_workspace_trusted(&ws);
+        let rt = self.runtime;
+        self.status_message = self
+            .tr(
+                "正在创建 Worktree 隔离线程...",
+                "Creating worktree thread...",
+            )
+            .into();
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = rt
+                .spawn_blocking(move || {
+                    let info = cnx_runtime::worktree::create_thread_worktree(&ws, &new_id)?;
+                    let setup_res = if trusted {
+                        Some(cnx_runtime::worktree::run_worktree_setup_script(
+                            &ws, &info.path,
+                        ))
+                    } else {
+                        None
+                    };
+                    anyhow::Ok((info, setup_res))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok((info, setup_res))) => {
+                    let setup_note = match setup_res {
+                        Some(Ok(Some(_))) => {
+                            this.tr("（已运行初始化脚本）", " (setup script complete)")
+                        }
+                        Some(Ok(None)) => "",
+                        Some(Err(err)) => {
+                            this.run_error = Some(err.to_string());
+                            ""
+                        }
+                        None => this.tr(
+                            "（受限工作区：跳过 setup 脚本）",
+                            " (untrusted: setup skipped)",
+                        ),
+                    };
+                    this.new_conversation(window, cx);
+                    this.session.worktree_path = Some(info.path.to_string_lossy().into_owned());
+                    this.session.worktree_branch = Some(info.branch.clone());
+                    this.session.base_branch = Some(info.base_branch);
+                    this.persist_active_session();
+                    this.status_message = if this.language == Language::Chinese {
+                        format!("已创建 Worktree 隔离线程：{}{}", info.branch, setup_note)
+                    } else {
+                        format!("Created worktree thread: {}{}", info.branch, setup_note)
+                    };
+                    cx.notify();
+                }
+                Ok(Err(err)) => {
+                    this.run_error = Some(err.to_string());
+                    cx.notify();
+                }
+                Err(err) => {
+                    this.run_error = Some(format!("Worktree task failed: {err}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn merge_active_worktree(
+        &mut self,
+        strategy: cnx_runtime::worktree::WorktreeMergeStrategy,
+        cx: &mut Context<Self>,
+    ) {
+        let (Some(wt_path), Some(wt_branch), Some(base_branch)) = (
+            self.session.worktree_path.as_deref(),
+            self.session.worktree_branch.as_deref(),
+            self.session.base_branch.as_deref(),
+        ) else {
+            return;
+        };
+        let commit_msg = format!("feat: merge worktree {}", self.session.title);
+        match cnx_runtime::worktree::merge_worktree_to_base(
+            std::path::Path::new(wt_path),
+            &self.workspace_dir,
+            wt_branch,
+            base_branch,
+            strategy,
+            Some(&commit_msg),
+        ) {
+            Ok(res) => {
+                if !res.conflicts.is_empty() {
+                    let conflict_prompt = format!(
+                        "Merging worktree branch `{wt_branch}` into `{base_branch}` produced conflicts in:\n{}\n\nPlease inspect the conflict markers in the workspace and help resolve them.",
+                        res.conflicts
+                            .iter()
+                            .map(|f| format!("- {f}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    );
+                    self.run_error = Some(res.summary);
+                    if !self.is_executing {
+                        self.submit_prompt(conflict_prompt, cx);
+                    }
+                } else {
+                    self.status_message = res.summary;
+                    self.refresh_review(cx);
+                }
+                cx.notify();
+            }
+            Err(err) => {
+                self.run_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn apply_active_worktree(&mut self, cx: &mut Context<Self>) {
+        self.merge_active_worktree(cnx_runtime::worktree::WorktreeMergeStrategy::ApplyPatch, cx);
+    }
+
+    pub(crate) fn cleanup_active_worktree(&mut self, cx: &mut Context<Self>) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        let Some(wt_path) = self.session.worktree_path.clone() else {
+            return;
+        };
+        let branch = self.session.worktree_branch.clone();
+        match cnx_runtime::worktree::remove_thread_worktree(
+            &self.workspace_dir,
+            std::path::Path::new(&wt_path),
+            branch.as_deref(),
+            true,
+        ) {
+            Ok(()) => {
+                self.session.worktree_path = None;
+                self.session.worktree_branch = None;
+                self.session.base_branch = None;
+                self.persist_active_session();
+                self.status_message = self
+                    .tr("已清理当前 Worktree。", "Cleaned up active worktree.")
+                    .into();
+                cx.notify();
+            }
+            Err(err) => {
+                self.run_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn commit_rename_conversation(&mut self, cx: &mut Context<Self>) {
+        let Some(target_id) = self.sidebar.renaming_session_id.take() else {
+            return;
+        };
+        let next_title = self
+            .sidebar
+            .rename_session_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if !next_title.is_empty() {
+            let _ = self.ensure_session_loaded(&target_id);
+            if let Some(session) = self.session_mut(&target_id) {
+                session.title = next_title.clone();
+            }
+            if let Some(summary) = self.session_summaries.get_mut(&target_id) {
+                summary.title = next_title.clone();
+            }
+            if let Some(entry) = self
+                .conversations
+                .iter_mut()
+                .find(|entry| entry.id == target_id)
+            {
+                entry.title = next_title;
+            }
+            self.persist_active_session();
+            cx.emit(projects::ProjectEvent::RefreshTree);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_rename_conversation(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_title = self
+            .session_ref(id)
+            .map(|s| s.title.clone())
+            .unwrap_or_default();
+        self.sidebar.renaming_session_id = Some(id.to_string());
+        self.sidebar.rename_session_input.update(cx, |input, cx| {
+            input.set_value(current_title, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pin_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.ensure_session_loaded(id) {
+            return;
+        }
+        if let Some(session) = self.session_mut(id) {
+            session.pinned = !session.pinned;
+            let pinned = session.pinned;
+            if let Some(summary) = self.session_summaries.get_mut(id) {
+                summary.pinned = pinned;
+            }
+            self.persist_active_session();
+            cx.emit(projects::ProjectEvent::RefreshTree);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_archive_conversation(&mut self, id: &str, cx: &mut Context<Self>) {
+        if !self.ensure_session_loaded(id) {
+            return;
+        }
+        if let Some(session) = self.session_mut(id) {
+            session.archived = !session.archived;
+            let archived = session.archived;
+            if let Some(summary) = self.session_summaries.get_mut(id) {
+                summary.archived = archived;
+            }
+            self.persist_active_session();
+            cx.emit(projects::ProjectEvent::RefreshTree);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_project_collapse(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if !self.project_nav.collapsed_projects.remove(&root) {
+            self.project_nav.collapsed_projects.insert(root);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_project_thread(
+        &mut self,
+        root: PathBuf,
+        session_id: Option<String>,
+        start_new: bool,
+        start_worktree: bool,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(projects::ProjectEvent::OpenProjectThread {
+            root,
+            session_id,
+            start_new,
+            start_worktree,
+        });
+    }
+
+    pub(crate) fn set_sandbox_mode(
+        &mut self,
+        mode: cnx_runtime::SandboxMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.sandbox_mode = mode;
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn set_sandbox_allow_network(&mut self, allow: bool, cx: &mut Context<Self>) {
+        self.preferences.sandbox_allow_network = allow;
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn set_sandbox_backend(
+        &mut self,
+        backend: cnx_runtime::SandboxBackend,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.sandbox_backend = backend;
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_sandbox_allowed_domains(&mut self, cx: &mut Context<Self>) {
+        let Some(ph) = self.policy_hooks.inputs.as_ref() else {
+            return;
+        };
+        let raw = ph.sandbox_domains_input.read(cx).value().to_string();
+        let domains: Vec<String> = raw
+            .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        self.preferences.sandbox_allowed_domains = domains;
+        self.settings_ui.settings_saved = true;
+        self.settings_ui.settings_error.clear();
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_session_budget(&mut self, cx: &mut Context<Self>) {
+        let Some(ph) = self.policy_hooks.inputs.as_ref() else {
+            return;
+        };
+        let raw = ph.session_budget_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.preferences.session_budget_usd = None;
+            self.settings_ui.settings_error.clear();
+            self.settings_ui.settings_saved = true;
+            self.persist_active_session();
+            cx.notify();
+            return;
+        }
+        match raw.parse::<f64>() {
+            Ok(val) if val > 0.0 && val.is_finite() => {
+                self.preferences.session_budget_usd = Some(val);
+                self.settings_ui.settings_error.clear();
+                self.settings_ui.settings_saved = true;
+                self.persist_active_session();
+            }
+            _ => {
+                self.settings_ui.settings_error = self
+                    .tr(
+                        "请输入有效的正数预算上限（美元），或留空表示不限制。",
+                        "Enter a valid positive USD budget cap, or leave empty for unlimited.",
+                    )
+                    .into();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_max_agent_iterations(&mut self, max_iters: usize, cx: &mut Context<Self>) {
+        self.preferences.max_agent_iterations = max_iters.clamp(5, 60);
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub fn start_devcontainer_action(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let Some(spec) = self
+            .ws_ops
+            .detected_devcontainer
+            .clone()
+            .or_else(|| cnx_runtime::discover_devcontainer(&ws))
+        else {
+            self.ws_ops.worktree_notice = self
+                .tr(
+                    "未检测到 .devcontainer/devcontainer.json",
+                    "No .devcontainer/devcontainer.json found",
+                )
+                .into();
+            cx.notify();
+            return;
+        };
+        if self.ws_ops.devcontainer_busy {
+            return;
+        }
+        self.ws_ops.detected_devcontainer = Some(spec.clone());
+        self.ws_ops.devcontainer_busy = true;
+        self.ws_ops.worktree_notice = self
+            .tr("正在启动 DevContainer...", "Starting DevContainer...")
+            .into();
+        let task = self
+            .runtime
+            .spawn(async move { cnx_runtime::start_or_attach_devcontainer(&ws, &spec).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.ws_ops.devcontainer_busy = false;
+                match res {
+                    Ok(Ok(cfg)) => {
+                        if let Some(sr) = this.sync_remote.inputs.as_ref() {
+                            let (t_in, d_in) = (
+                                sr.direct_remote_target_input.clone(),
+                                sr.direct_remote_dir_input.clone(),
+                            );
+                            t_in.update(cx, |i, cx| i.set_value(cfg.target.clone(), window, cx));
+                            d_in.update(cx, |i, cx| {
+                                i.set_value(cfg.remote_workdir.clone(), window, cx)
+                            });
+                        }
+                        this.preferences.direct_remote = cfg.clone();
+                        this.persist_active_session();
+                        this.ws_ops.worktree_notice = format!(
+                            "DevContainer attached ({} -> {})",
+                            cfg.target, cfg.remote_workdir
+                        );
+                    }
+                    Ok(Err(err)) => this.ws_ops.worktree_notice = err.to_string(),
+                    Err(err) => this.ws_ops.worktree_notice = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn stop_devcontainer_action(&mut self, cx: &mut Context<Self>) {
+        if self.ws_ops.devcontainer_busy {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        self.ws_ops.devcontainer_busy = true;
+        let task = self
+            .runtime
+            .spawn(async move { cnx_runtime::stop_devcontainer(&ws).await });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ws_ops.devcontainer_busy = false;
+                match res {
+                    Ok(Ok(())) => {
+                        if this.preferences.direct_remote.mode
+                            == cnx_runtime::DirectRemoteMode::DockerExec
+                            && this
+                                .preferences
+                                .direct_remote
+                                .target
+                                .starts_with("codex-devc-")
+                        {
+                            this.preferences.direct_remote.enabled = false;
+                            this.persist_active_session();
+                        }
+                        this.ws_ops.worktree_notice = this
+                            .tr("已停止并移除 DevContainer", "Stopped DevContainer")
+                            .into();
+                    }
+                    Ok(Err(err)) => this.ws_ops.worktree_notice = err.to_string(),
+                    Err(err) => this.ws_ops.worktree_notice = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_message_pin(&mut self, msg_id: &str, cx: &mut Context<Self>) {
+        let Some(msg) = self.session.messages.iter_mut().find(|m| m.id == msg_id) else {
+            return;
+        };
+        msg.pinned = !msg.pinned;
+        let pinned_now = msg.pinned;
+        let _ = desktop_state::toggle_pinned_message_id(
+            &mut self.preferences.pinned_message_ids,
+            &self.session.id,
+            msg_id,
+        );
+        self.status_message = if pinned_now {
+            self.tr(
+                "📌 已固定此消息：/compact 时将原样保留",
+                "📌 Message pinned: preserved verbatim across /compact",
+            )
+            .into()
+        } else {
+            self.tr("已取消消息固定", "Unpinned message").into()
+        };
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn fork_from_message(
+        &mut self,
+        msg_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_executing {
+            return;
+        }
+        let Some(pos) = self.session.messages.iter().position(|m| m.id == msg_id) else {
+            return;
+        };
+        self.persist_active_session();
+        let new_id = desktop_state::new_id();
+        let mut forked = self.session.fork(new_id.clone(), self.session.engine);
+        forked.messages.truncate(pos + 1);
+        forked.title = format!(
+            "{} {}",
+            self.session.title,
+            self.tr("(节点分支)", "(Branch)")
+        );
+        self.session_summaries.insert(
+            new_id.clone(),
+            desktop_state::SessionSummary::from_session(&forked),
+        );
+        self.session_history.insert(new_id.clone(), forked.clone());
+        self.conversations.insert(
+            0,
+            ConversationItem {
+                id: new_id.clone(),
+                title: forked.title,
+                is_active: false,
+            },
+        );
+        let _ = self.switch_to_session(&new_id, window, cx);
+        cx.emit(projects::ProjectEvent::RefreshTree);
+        cx.notify();
+    }
+
+    pub(crate) fn start_edit_user_message(
+        &mut self,
+        msg_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_executing {
+            return;
+        }
+        let Some(msg) = self
+            .session
+            .messages
+            .iter()
+            .find(|m| m.id == msg_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.overlay_ui.editing_message_id = Some(msg.id);
+        self.input_state.update(cx, |input, cx| {
+            input.set_value(msg.content, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay_ui.palette_open = true;
+        self.overlay_ui.palette_selected = 0;
+        self.overlay_ui.palette_query.update(cx, |input, cx| {
+            input.clean(window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn adjust_ui_zoom_action(&mut self, delta: Option<i8>, cx: &mut Context<Self>) {
+        let next = match delta {
+            Some(d) => {
+                (i16::from(self.preferences.ui_font_size_px) + i16::from(d)).clamp(11, 22) as u8
+            }
+            None => 14,
+        };
+        if self.preferences.ui_font_size_px != next {
+            self.preferences.ui_font_size_px = next;
+            self.persist_active_session();
+        }
+        self.status_message = if self.language == Language::Chinese {
+            format!("界面字号：{next}px")
+        } else {
+            format!("UI zoom: {next}px")
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn apply_code_block_to_file_action(
+        &mut self,
+        rel_path: String,
+        code: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.active_workspace_dir();
+        match crate::file_browser::write_code_block_to_workspace(&ws, &rel_path, &code) {
+            Ok(_) => {
+                *self.caches.file_tree_cache.borrow_mut() = None;
+                self.status_message = if self.language == Language::Chinese {
+                    format!("已应用代码块到 {rel_path}")
+                } else {
+                    format!("Applied code block to {rel_path}")
+                };
+                self.refresh_review(cx);
+            }
+            Err(err) => {
+                self.status_message = format!("Apply code block failed: {err:#}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay_ui.palette_open = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_shortcuts_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.aux_ui.shortcuts_modal_open = !self.aux_ui.shortcuts_modal_open;
+        if self.aux_ui.shortcuts_modal_open {
+            self.aux_ui.shortcuts_filter_input.update(cx, |i, cx| {
+                i.clean(window, cx);
+                i.focus(window, cx);
+            });
+        } else {
+            self.focus_composer(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn shortcut_cheatsheet_rows(
+        &self,
+        query: &str,
+    ) -> Vec<(&'static str, &'static str, String)> {
+        let is_zh = self.language == Language::Chinese;
+        let ov = &self.preferences.keybinding_overrides;
+        let active = |key: &str, def: &str| -> String {
+            ov.get(key)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(def)
+                .to_string()
+        };
+        let mut rows: Vec<(&'static str, &'static str, String)> = vec![
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "新建线程任务"
+                } else {
+                    "New Task"
+                },
+                active("new_task", primary_key!("n")),
+            ),
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "打开命令面板"
+                } else {
+                    "Command Palette"
+                },
+                active("toggle_search", primary_key!("k")),
+            ),
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "显示/隐藏侧栏"
+                } else {
+                    "Toggle Sidebar"
+                },
+                active("toggle_sidebar", primary_key!("b")),
+            ),
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "快捷键速查表"
+                } else {
+                    "Keyboard Shortcuts Cheat Sheet"
+                },
+                primary_key!("/").into(),
+            ),
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "打开设置"
+                } else {
+                    "Open Settings"
+                },
+                active("settings", primary_key!(",")),
+            ),
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "放大 / 缩小 / 重置字号"
+                } else {
+                    "Zoom In / Out / Reset"
+                },
+                format!(
+                    "{} / {} / {}",
+                    primary_key!("="),
+                    primary_key!("-"),
+                    primary_key!("0")
+                ),
+            ),
+            (
+                if is_zh {
+                    "对话与输入"
+                } else {
+                    "Composer & Thread"
+                },
+                if is_zh {
+                    "聚焦输入框"
+                } else {
+                    "Focus Composer"
+                },
+                active("focus_composer", primary_key!("l")),
+            ),
+            (
+                if is_zh {
+                    "对话与输入"
+                } else {
+                    "Composer & Thread"
+                },
+                if is_zh {
+                    "反向搜索历史提示词"
+                } else {
+                    "Reverse Prompt History Search"
+                },
+                "ctrl-r".into(),
+            ),
+            (
+                if is_zh {
+                    "对话与输入"
+                } else {
+                    "Composer & Thread"
+                },
+                if is_zh {
+                    "会话内文本查找"
+                } else {
+                    "Find in Thread"
+                },
+                primary_key!("f").into(),
+            ),
+            (
+                if is_zh {
+                    "对话与输入"
+                } else {
+                    "Composer & Thread"
+                },
+                if is_zh {
+                    "切换计划模式"
+                } else {
+                    "Toggle Plan Mode"
+                },
+                active("toggle_plan_mode", primary_key!("shift-p")),
+            ),
+            (
+                if is_zh {
+                    "对话与输入"
+                } else {
+                    "Composer & Thread"
+                },
+                if is_zh {
+                    "粘贴剪贴板图片"
+                } else {
+                    "Paste Image"
+                },
+                active("paste_image", primary_key!("shift-v")),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
+                    "打开/关闭代码审查"
+                } else {
+                    "Toggle Review Panel"
+                },
+                active("toggle_review", primary_key!("shift-d")),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
+                    "打开/关闭 PTY 终端"
+                } else {
+                    "Toggle PTY Terminal"
+                },
+                active("toggle_terminal", primary_key!("j")),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
+                    "Diff 上一/下一 Hunk"
+                } else {
+                    "Prev / Next Diff Hunk"
+                },
+                "alt-up / alt-down".into(),
+            ),
+            (
+                if is_zh {
+                    "运行控制"
+                } else {
+                    "Execution Control"
+                },
+                if is_zh {
+                    "紧急停止当前运行"
+                } else {
+                    "Emergency Stop Run"
+                },
+                if cfg!(target_os = "macos") {
+                    "cmd-shift-escape"
+                } else {
+                    "ctrl-alt-escape"
+                }
+                .into(),
+            ),
+            (
+                if is_zh {
+                    "运行控制"
+                } else {
+                    "Execution Control"
+                },
+                if is_zh {
+                    "关闭弹窗 / 返回输入"
+                } else {
+                    "Dismiss Overlay"
+                },
+                "escape".into(),
+            ),
+        ];
+        let q = query.trim().to_lowercase();
+        if !q.is_empty() {
+            rows.retain(|(cat, lbl, combo)| {
+                cnx_protocol::util::contains_ignore_case(cat, &q)
+                    || cnx_protocol::util::contains_ignore_case(lbl, &q)
+                    || cnx_protocol::util::contains_ignore_case(combo, &q)
+            });
+        }
+        rows
+    }
+
+    pub(crate) fn palette_items(&self, cx: &App) -> Arc<Vec<command_palette::PaletteItem>> {
+        let query = self.overlay_ui.palette_query.read(cx).value().to_string();
+        let is_zh = self.language == Language::Chinese;
+        let cache_sig = {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            query.hash(&mut hasher);
+            is_zh.hash(&mut hasher);
+            self.workspace_dir.hash(&mut hasher);
+            self.session.id.hash(&mut hasher);
+            self.session.title.hash(&mut hasher);
+            self.session.messages.len().hash(&mut hasher);
+            self.session.updated_at.hash(&mut hasher);
+            self.session.archived.hash(&mut hasher);
+            self.review.branches.len().hash(&mut hasher);
+            for b in &self.review.branches {
+                b.hash(&mut hasher);
+            }
+            let enabled_models = self.provider_ui.provider_registry.enabled_models();
+            enabled_models.len().hash(&mut hasher);
+            for m in enabled_models {
+                m.key.hash(&mut hasher);
+                m.display_name.hash(&mut hasher);
+            }
+            self.project_nav.project_tree_groups.len().hash(&mut hasher);
+            for g in &self.project_nav.project_tree_groups {
+                g.root.hash(&mut hasher);
+                g.name.hash(&mut hasher);
+                g.threads.len().hash(&mut hasher);
+                for t in &g.threads {
+                    t.id.hash(&mut hasher);
+                    t.title.hash(&mut hasher);
+                    t.archived.hash(&mut hasher);
+                }
+            }
+            self.session_history.len().hash(&mut hasher);
+            let mut hist_acc = 0u64;
+            for s in self.session_history.values() {
+                if s.id == self.session.id {
+                    continue;
+                }
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                s.id.hash(&mut h);
+                s.title.hash(&mut h);
+                s.messages.len().hash(&mut h);
+                s.updated_at.hash(&mut h);
+                s.archived.hash(&mut h);
+                hist_acc = hist_acc.wrapping_add(h.finish());
+            }
+            hist_acc.hash(&mut hasher);
+            self.skill_prompt.custom_prompts.len().hash(&mut hasher);
+            for p in &self.skill_prompt.custom_prompts {
+                p.name.hash(&mut hasher);
+            }
+            self.skill_registry.all().len().hash(&mut hasher);
+            hasher.finish()
+        };
+
+        if let Some((sig, cached)) = self.caches.palette_items_cache.borrow().as_ref() {
+            if *sig == cache_sig {
+                return Arc::clone(cached);
+            }
+        }
+
+        let models: Vec<(String, String)> = self
+            .provider_ui
+            .provider_registry
+            .enabled_models()
+            .into_iter()
+            .map(|m| {
+                let src = self.provider_ui.provider_registry.source_label(&m.source);
+                (m.key.clone(), format!("{} · {src}", m.display_name))
+            })
+            .collect();
+        let mut loaded: HashMap<PathBuf, Vec<&Session>> = HashMap::new();
+        let mut active_sessions: Vec<&Session> = self
+            .session_history
+            .values()
+            .filter(|s| s.id != self.session.id)
+            .collect();
+        active_sessions.push(&self.session);
+        loaded.insert(self.workspace_dir.clone(), active_sessions);
+        let built = Arc::new(command_palette::search_palette_items_extended(
+            &query,
+            is_zh,
+            &models,
+            &self.review.branches,
+            &self.project_nav.project_tree_groups,
+            &loaded,
+            crate::workbench::slash_commands::BUILTIN_SLASH_COMMANDS,
+            &self.skill_prompt.custom_prompts,
+            self.skill_registry.all(),
+        ));
+        *self.caches.palette_items_cache.borrow_mut() = Some((cache_sig, Arc::clone(&built)));
+        built
+    }
+
+    pub(crate) fn activate_selected_palette_item(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let items = self.palette_items(cx);
+        if items.is_empty() {
+            return;
+        }
+        let idx = self.overlay_ui.palette_selected.min(items.len() - 1);
+        let chosen = items[idx].clone();
+        self.activate_palette_item(chosen, window, cx);
+    }
+
+    pub(crate) fn activate_palette_item(
+        &mut self,
+        item: command_palette::PaletteItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.overlay_ui.palette_open = false;
+        match item.kind {
+            command_palette::PaletteItemKind::Action(act) => match act {
+                command_palette::PaletteAction::NewTask => self.new_conversation(window, cx),
+                command_palette::PaletteAction::NewWorktree => {
+                    self.new_worktree_conversation(window, cx)
+                }
+                command_palette::PaletteAction::TogglePlanMode => self.toggle_plan_mode(cx),
+                command_palette::PaletteAction::ToggleReview => self.toggle_review(window, cx),
+                command_palette::PaletteAction::ToggleTerminal => self.toggle_terminal(cx),
+                command_palette::PaletteAction::OpenSettings => {
+                    self.settings_ui.show_settings = true;
+                    cx.notify();
+                }
+                command_palette::PaletteAction::CompactSession => {
+                    self.compact_active_session(None, cx)
+                }
+                command_palette::PaletteAction::PopoutDiff => {
+                    popout_window::open_popout_diff(self.active_workspace_dir(), self.language, cx);
+                }
+                command_palette::PaletteAction::PopoutThread => {
+                    popout_window::open_popout_thread(
+                        self.session.title.clone(),
+                        self.session.messages.clone(),
+                        self.language,
+                        cx,
+                    );
+                }
+                command_palette::PaletteAction::OpenInIde => {
+                    let targets = open_external::cached_available_targets();
+                    if let Some(target) = targets.first().copied() {
+                        if let Err(err) =
+                            open_external::open_workspace_in(target, &self.active_workspace_dir())
+                        {
+                            self.run_error = Some(err.to_string());
+                        }
+                    }
+                    cx.notify();
+                }
+                command_palette::PaletteAction::OpenInNewWindow => {
+                    let ws = self.active_workspace_dir();
+                    if let Ok(exe) = std::env::current_exe() {
+                        if let Err(err) = std::process::Command::new(exe)
+                            .arg("--new-window")
+                            .arg("--workspace")
+                            .arg(&ws)
+                            .spawn()
+                        {
+                            self.run_error = Some(err.to_string());
+                        } else {
+                            self.status_message = if self.language == Language::Chinese {
+                                format!("已在新窗口打开工作区：{}", ws.display())
+                            } else {
+                                format!("Opened workspace in new window: {}", ws.display())
+                            };
+                        }
+                    }
+                    cx.notify();
+                }
+                command_palette::PaletteAction::SetSandbox(mode) => self.set_sandbox_mode(mode, cx),
+                command_palette::PaletteAction::SetReasoning(effort) => {
+                    self.set_reasoning_effort(effort, cx)
+                }
+                command_palette::PaletteAction::ToggleFastMode => self.cycle_service_tier(cx),
+                command_palette::PaletteAction::RunDoctor => self.run_doctor_command(true, cx),
+                command_palette::PaletteAction::ShowShortcuts => {
+                    self.toggle_shortcuts_modal(window, cx)
+                }
+                command_palette::PaletteAction::ZoomIn => self.adjust_ui_zoom_action(Some(1), cx),
+                command_palette::PaletteAction::ZoomOut => self.adjust_ui_zoom_action(Some(-1), cx),
+                command_palette::PaletteAction::ZoomReset => self.adjust_ui_zoom_action(None, cx),
+                command_palette::PaletteAction::DuplicateThread => {
+                    self.duplicate_active_session_action(window, cx)
+                }
+                command_palette::PaletteAction::OpenAdvancedGitTools => {
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
+                    self.review_ui.review_advanced_git_open = true;
+                    self.ensure_review_advanced_inputs(window, cx);
+                    self.notify_review(cx);
+                }
+                command_palette::PaletteAction::OpenMoreGitHubTools => {
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::GitHub;
+                    self.gh.gh_more_tools_open = true;
+                    self.ensure_gh_more_tools_inputs(window, cx);
+                    self.notify_review(cx);
+                }
+                command_palette::PaletteAction::OpenEngineeringTools => {
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::Problems;
+                    self.ws_ops.problems_more_tools_open = true;
+                    self.ensure_problems_tools_inputs(window, cx);
+                    if self.dev_tools.workspace_tasks.is_empty() {
+                        self.refresh_workspace_tasks_action(cx);
+                    }
+                    self.notify_review(cx);
+                }
+                command_palette::PaletteAction::ToggleMoreFileTools => {
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::Files;
+                    self.dev_tools.file_more_tools_open = !self.dev_tools.file_more_tools_open;
+                    self.notify_review(cx);
+                }
+            },
+            command_palette::PaletteItemKind::Model { key } => {
+                self.select_managed_model(&key, window, cx);
+            }
+            command_palette::PaletteItemKind::Branch { name } => {
+                self.switch_review_branch(name, cx);
+            }
+            command_palette::PaletteItemKind::Thread { root, session_id } => {
+                self.open_project_thread(root, Some(session_id), false, false, cx);
+            }
+            command_palette::PaletteItemKind::SlashCommand { cmd } => {
+                let next = format!("/{cmd} ");
+                self.input_state.update(cx, |i, cx| {
+                    i.set_value(next.clone(), window, cx);
+                    i.focus(window, cx);
+                });
+                self.draft_state
+                    .drafts
+                    .insert(self.session.id.clone(), next);
+            }
+            command_palette::PaletteItemKind::Prompt { name } => {
+                if let Some((idx, tmpl)) = self
+                    .skill_prompt
+                    .custom_prompts
+                    .iter()
+                    .enumerate()
+                    .find(|(_, p)| p.name == name)
+                    .map(|(i, p)| (i, p.clone()))
+                {
+                    if !cnx_runtime::extract_template_variables(&tmpl.body).is_empty() {
+                        self.skill_prompt.prompt_library_open = true;
+                        self.select_prompt_library_template(idx, window, cx);
+                        return;
+                    }
+                    let current = self.input_state.read(cx).value().to_string();
+                    let next = if current.trim().is_empty() {
+                        tmpl.body
+                    } else {
+                        format!("{}\n\n{}", current.trim_end(), tmpl.body)
+                    };
+                    self.input_state.update(cx, |i, cx| {
+                        i.set_value(next.clone(), window, cx);
+                        i.focus(window, cx);
+                    });
+                    self.draft_state
+                        .drafts
+                        .insert(self.session.id.clone(), next);
+                }
+            }
+            command_palette::PaletteItemKind::Skill { id } => {
+                let current = self.input_state.read(cx).value().to_string();
+                let next = if current.trim().is_empty() {
+                    format!("${id} ")
+                } else {
+                    format!("{} ${id} ", current.trim_end())
+                };
+                self.input_state.update(cx, |i, cx| {
+                    i.set_value(next.clone(), window, cx);
+                    i.focus(window, cx);
+                });
+                self.draft_state
+                    .drafts
+                    .insert(self.session.id.clone(), next);
+            }
+        }
+        self.focus_composer(window, cx);
+    }
+
+    pub(crate) fn open_inbox_item(
+        &mut self,
+        inbox_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self
+            .auto_state
+            .automation_inbox
+            .iter()
+            .position(|i| i.id == inbox_id)
+        else {
+            return;
+        };
+        self.auto_state.automation_inbox[pos].unread = false;
+        let session_id = self.auto_state.automation_inbox[pos].session_id.clone();
+        self.persist_active_session();
+        self.activate_conversation(&session_id, window, cx);
+    }
+
+    pub(crate) fn apply_inbox_worktree(&mut self, inbox_id: &str, cx: &mut Context<Self>) {
+        let Some(item) = self
+            .auto_state
+            .automation_inbox
+            .iter()
+            .find(|i| i.id == inbox_id)
+            .cloned()
+        else {
+            return;
+        };
+        let (Some(wt_path), Some(base_branch)) = (item.worktree_path, item.base_branch) else {
+            return;
+        };
+        match cnx_runtime::worktree::apply_worktree_to_base(
+            std::path::Path::new(&wt_path),
+            &self.workspace_dir,
+            &base_branch,
+        ) {
+            Ok(res) => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!(
+                        "已应用自动化结果（{} 个文件）到 {base_branch}",
+                        res.applied_files
+                    )
+                } else {
+                    format!(
+                        "Applied automation ({} file(s)) to {base_branch}",
+                        res.applied_files
+                    )
+                };
+                self.refresh_review(cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.run_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn archive_inbox_item(&mut self, inbox_id: &str, cx: &mut Context<Self>) {
+        if let Some(item) = self
+            .auto_state
+            .automation_inbox
+            .iter_mut()
+            .find(|i| i.id == inbox_id)
+        {
+            item.archived = true;
+            item.unread = false;
+            self.persist_active_session();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn mark_all_inbox_read(&mut self, cx: &mut Context<Self>) {
+        if mark_all_inbox_items_read(&mut self.auto_state.automation_inbox) > 0 {
+            self.persist_active_session();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn archive_read_inbox_items(&mut self, cx: &mut Context<Self>) {
+        if archive_read_inbox_items_vec(&mut self.auto_state.automation_inbox) > 0 {
+            self.persist_active_session();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn run_automation_now(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(idx) = self.auto_state.automations.iter().position(|j| j.id == id) {
+            self.trigger_automation_job(idx, cx);
+        }
+    }
+
+    pub(crate) fn dry_run_automation(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(job) = self
+            .auto_state
+            .automations
+            .iter()
+            .find(|j| j.id == id)
+            .cloned()
+        else {
+            return;
+        };
+        let dry_id = desktop_state::new_id();
+        let mut session = Session::new(dry_id.clone(), format!("[Dry-Run] {}", job.name));
+        session.set_engine(self.preferences.engine);
+        self.plan_mode_sessions.insert(dry_id.clone());
+        self.session_summaries.insert(
+            dry_id.clone(),
+            desktop_state::SessionSummary::from_session(&session),
+        );
+        self.session_history.insert(dry_id.clone(), session);
+        self.conversations.insert(
+            0,
+            ConversationItem {
+                id: dry_id.clone(),
+                title: format!("[Dry-Run] {}", job.name),
+                is_active: false,
+            },
+        );
+        let dry_prompt = format!(
+            "[Dry-Run Read-Only Preview — DO NOT modify files or run mutating commands; analyze and summarize proposed actions only]\n\n{}",
+            job.prompt
+        );
+        self.submit_prompt_for_session(
+            dry_id.clone(),
+            dry_prompt,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            cx,
+        );
+        if let Some(run) = self.active_runs.get_mut(&dry_id) {
+            run.automation_source = Some((job.id, job.name.clone()));
+        }
+        self.auto_state
+            .automation_run_starts
+            .insert(dry_id, desktop_state::now());
+        self.status_message = if self.language == Language::Chinese {
+            format!("已启动只读 Dry-Run 试跑：{}", job.name)
+        } else {
+            format!("Started read-only Dry-Run for: {}", job.name)
+        };
+        self.persist_active_session();
+        cx.emit(projects::ProjectEvent::RefreshTree);
+        cx.notify();
+    }
+
+    pub fn apply_automation_template(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tpl) = BUILTIN_AUTOMATION_TEMPLATES.get(idx) else {
+            return;
+        };
+        let is_zh = self.language == Language::Chinese;
+        let name = if is_zh { tpl.name_zh } else { tpl.name_en };
+        let prompt = if is_zh { tpl.prompt_zh } else { tpl.prompt_en };
+        self.ensure_automation_inputs(window, cx);
+        self.auto_state.automation_editing = None;
+        self.auto_state.automation_form = true;
+        self.auto_state.automation_error.clear();
+        self.auto_state.automation_schedule_kind = tpl.schedule_kind;
+        self.auto_state.automation_trigger_kind = tpl.trigger_kind;
+        self.auto_state.automation_use_worktree = tpl.use_worktree;
+        self.auto_state.automation_reuse_thread = false;
+        if let Some(a) = self.auto_state.inputs.as_ref() {
+            let (n_in, p_in, m_in, c_in, f_in) = (
+                a.automation_name.clone(),
+                a.automation_prompt.clone(),
+                a.automation_minutes.clone(),
+                a.automation_cron_input.clone(),
+                a.automation_trigger_filter_input.clone(),
+            );
+            n_in.update(cx, |i, cx| i.set_value(name, window, cx));
+            p_in.update(cx, |i, cx| i.set_value(prompt, window, cx));
+            m_in.update(cx, |i, cx| i.set_value(tpl.minutes.to_string(), window, cx));
+            c_in.update(cx, |i, cx| i.set_value(tpl.cron_expr, window, cx));
+            f_in.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_automations_paused_all(&mut self, cx: &mut Context<Self>) {
+        self.preferences.automations_paused_all = !self.preferences.automations_paused_all;
+        self.auto_state.automation_gh_notice = if self.preferences.automations_paused_all {
+            self.tr(
+                "已全局暂停所有后台自动化调度",
+                "Paused all background automation schedules",
+            )
+            .into()
+        } else {
+            self.tr(
+                "已恢复后台自动化调度",
+                "Resumed background automation schedules",
+            )
+            .into()
+        };
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub fn cycle_automation_quiet_hours(&mut self, cx: &mut Context<Self>) {
+        self.preferences.automation_quiet_hours = match self.preferences.automation_quiet_hours {
+            None => Some((23, 8)),
+            Some((23, 8)) => Some((22, 7)),
+            Some(_) => None,
+        };
+        self.auto_state.automation_gh_notice = match self.preferences.automation_quiet_hours {
+            Some((s, e)) => format!("Quiet hours active: {s:02}:00–{e:02}:00"),
+            None => self
+                .tr("已关闭自动化静默时段", "Disabled automation quiet hours")
+                .into(),
+        };
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn export_automations_bundle_action(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let autos = self.auto_state.automations.clone();
+        let count = autos.len();
+        let worker = cx.background_executor().spawn(async move {
+            let dir = ws.join(".codex");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("automations.json");
+            let json = desktop_state::export_automations_json(&autos)?;
+            std::fs::write(&path, json)?;
+            anyhow::Ok(path)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(path) => {
+                        this.auto_state.automation_gh_notice = if this.language == Language::Chinese
+                        {
+                            format!("已导出 {count} 条自动化到 {}", path.display())
+                        } else {
+                            format!("Exported {count} automations to {}", path.display())
+                        };
+                    }
+                    Err(err) => {
+                        this.auto_state.automation_gh_notice = format!("Export failed: {err:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn import_automations_bundle_action(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let path = ws.join(".codex").join("automations.json");
+        let read_path = path.clone();
+        let read_task = cx
+            .background_executor()
+            .spawn(async move { read_text_file_bounded(&read_path, 4 * 1024 * 1024) });
+        cx.spawn(async move |this, cx| {
+            let read_result = read_task.await;
+            let _ = this.update(cx, |this, cx| {
+                let raw = match read_result {
+                    Ok(s) => s,
+                    Err(err) => {
+                        this.auto_state.automation_gh_notice =
+                            format!("Read {} failed: {err}", path.display());
+                        cx.notify();
+                        return;
+                    }
+                };
+                match desktop_state::merge_imported_automations(
+                    &mut this.auto_state.automations,
+                    &raw,
+                ) {
+                    Ok(added) => {
+                        this.persist_active_session();
+                        this.auto_state.automation_gh_notice = if this.language == Language::Chinese
+                        {
+                            format!("已从 {} 导入 {added} 条新自动化", path.display())
+                        } else {
+                            format!("Imported {added} new automation(s) from {}", path.display())
+                        };
+                    }
+                    Err(err) => {
+                        this.auto_state.automation_gh_notice = format!("Import failed: {err:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}

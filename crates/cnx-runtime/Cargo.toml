@@ -1,0 +1,51 @@
+[package]
+name = "cnx-runtime"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pi coding agent core runtime written in pure Rust"
+
+[features]
+default = ["codex-harness", "cnx-native", "nsh-ui"]
+codex-harness = [
+    "cnx-protocol/codex-harness",
+    "cnx-providers/codex-harness",
+    "cnx-sandbox/codex-harness",
+    "cnx-mcp/codex-harness",
+    "cnx-tools/codex-harness",
+    "cnx-policy/codex-harness",
+    "cnx-integrations/codex-harness",
+]
+cnx-native = [
+    "cnx-protocol/cnx-native",
+    "cnx-providers/cnx-native",
+    "cnx-sandbox/cnx-native",
+    "cnx-mcp/cnx-native",
+    "cnx-tools/cnx-native",
+    "cnx-policy/cnx-native",
+    "cnx-integrations/cnx-native",
+]
+codex-only = ["codex-harness", "nsh-ui"]
+cnx-only = ["cnx-native", "nsh-ui"]
+nsh-ui = ["cnx-tools/nsh-ui"]
+
+[dependencies]
+cnx-protocol = { path = "../cnx-protocol", default-features = false }
+cnx-providers = { path = "../cnx-providers", default-features = false }
+cnx-sandbox = { path = "../cnx-sandbox", default-features = false }
+cnx-mcp = { path = "../cnx-mcp", default-features = false }
+cnx-tools = { path = "../cnx-tools", default-features = false }
+cnx-policy = { path = "../cnx-policy", default-features = false }
+cnx-integrations = { path = "../cnx-integrations", default-features = false }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+futures = { workspace = true }
+tracing = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1204,6 +1204,289 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
+name = "cnx-app"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cnx-protocol",
+ "cnx-runtime",
+ "cnx-workspace",
+ "libc",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cnx-cli"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cnx-harness",
+ "cnx-runtime",
+ "rand 0.10.4",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cnx-desktop"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "cnx-app",
+ "cnx-protocol",
+ "cnx-runtime",
+ "cpal",
+ "global-hotkey",
+ "gpui-kit",
+ "libc",
+ "nsh-core",
+ "nsh-platform-gpui",
+ "rand 0.10.4",
+ "raw-window-handle",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "cnx-harness"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "cnx-protocol",
+ "cnx-runtime",
+ "cnx-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cnx-integrations"
+version = "0.3.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.23.1",
+ "cnx-mcp",
+ "cnx-policy",
+ "cnx-protocol",
+ "cnx-providers",
+ "cnx-sandbox",
+ "cnx-tools",
+ "flate2",
+ "libc",
+ "pbkdf2 0.13.0",
+ "rand 0.10.4",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
+name = "cnx-mcp"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "cnx-protocol",
+ "cnx-providers",
+ "futures",
+ "libc",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
+name = "cnx-policy"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cnx-mcp",
+ "cnx-protocol",
+ "cnx-providers",
+ "cnx-sandbox",
+ "cnx-tools",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cnx-protocol"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "cnx-providers"
+version = "0.3.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.23.1",
+ "cnx-protocol",
+ "futures",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
+name = "cnx-runtime"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "cnx-integrations",
+ "cnx-mcp",
+ "cnx-policy",
+ "cnx-protocol",
+ "cnx-providers",
+ "cnx-sandbox",
+ "cnx-tools",
+ "futures",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "cnx-sandbox"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "cnx-protocol",
+ "cnx-providers",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "cnx-sandboxd"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cnx-protocol",
+ "cnx-runtime",
+ "rand 0.10.4",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "cnx-tools"
+version = "0.3.0"
+dependencies = [
+ "accessibility-sys",
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "cnx-protocol",
+ "cnx-providers",
+ "cnx-sandbox",
+ "core-foundation-sys",
+ "flate2",
+ "image",
+ "libc",
+ "nsh-base",
+ "nsh-bundler",
+ "nsh-core",
+ "nsh-engine",
+ "rand 0.10.4",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uiautomation",
+ "url",
+ "xcap",
+]
+
+[[package]]
+name = "cnx-workspace"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "cnx-integrations",
+ "cnx-policy",
+ "cnx-protocol",
+ "cnx-providers",
+ "cnx-sandbox",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "cobs"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1251,23 +1534,6 @@ dependencies = [
  "serde",
  "termcolor",
  "unicode-width",
-]
-
-[[package]]
-name = "codex-sandbox-daemon"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "pi-agent-core",
- "pi-protocol",
- "rand 0.10.4",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -6829,272 +7095,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c6fd9027e2d9319be6349febd1db4e8d02aa544921200c9b777720ac34a3aa89"
 dependencies = [
  "siphasher",
-]
-
-[[package]]
-name = "pi-agent-core"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "futures",
- "pi-integrations",
- "pi-mcp",
- "pi-policy",
- "pi-protocol",
- "pi-providers",
- "pi-sandbox",
- "pi-tools",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "pi-app"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "libc",
- "pi-agent-core",
- "pi-protocol",
- "pi-workspace",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
-]
-
-[[package]]
-name = "pi-cli"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "pi-agent-core",
- "pi-harness",
- "rand 0.10.4",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-desktop"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "cpal",
- "global-hotkey",
- "gpui-kit",
- "libc",
- "nsh-core",
- "nsh-platform-gpui",
- "pi-agent-core",
- "pi-app",
- "pi-protocol",
- "rand 0.10.4",
- "raw-window-handle",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
-]
-
-[[package]]
-name = "pi-harness"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "base64 0.23.1",
- "pi-agent-core",
- "pi-protocol",
- "pi-workspace",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-integrations"
-version = "0.3.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "base64 0.23.1",
- "flate2",
- "libc",
- "pbkdf2 0.13.0",
- "pi-mcp",
- "pi-policy",
- "pi-protocol",
- "pi-providers",
- "pi-sandbox",
- "pi-tools",
- "rand 0.10.4",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "toml 0.8.23",
- "url",
-]
-
-[[package]]
-name = "pi-mcp"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "futures",
- "libc",
- "pi-protocol",
- "pi-providers",
- "rand 0.10.4",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "toml 0.8.23",
- "url",
-]
-
-[[package]]
-name = "pi-policy"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "libc",
- "pi-mcp",
- "pi-protocol",
- "pi-providers",
- "pi-sandbox",
- "pi-tools",
- "regex",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-protocol"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-providers"
-version = "0.3.0"
-dependencies = [
- "aes-gcm",
- "anyhow",
- "base64 0.23.1",
- "futures",
- "pi-protocol",
- "rand 0.10.4",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "toml 0.8.23",
- "url",
-]
-
-[[package]]
-name = "pi-sandbox"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "libc",
- "pi-protocol",
- "pi-providers",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
-]
-
-[[package]]
-name = "pi-tools"
-version = "0.3.0"
-dependencies = [
- "accessibility-sys",
- "anyhow",
- "async-trait",
- "base64 0.23.1",
- "core-foundation-sys",
- "flate2",
- "image",
- "libc",
- "nsh-base",
- "nsh-bundler",
- "nsh-core",
- "nsh-engine",
- "pi-protocol",
- "pi-providers",
- "pi-sandbox",
- "rand 0.10.4",
- "regex",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.11.3",
- "tempfile",
- "tokio",
- "tracing",
- "uiautomation",
- "url",
- "xcap",
-]
-
-[[package]]
-name = "pi-workspace"
-version = "0.3.0"
-dependencies = [
- "anyhow",
- "pi-integrations",
- "pi-policy",
- "pi-protocol",
- "pi-providers",
- "pi-sandbox",
- "reqwest",
- "rusqlite",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
 ]
 
 [[package]]
