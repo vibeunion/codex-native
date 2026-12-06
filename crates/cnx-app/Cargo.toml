@@ -1,0 +1,31 @@
+[package]
+name = "cnx-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Application service layer: SQLite stores, FTS search, state, review, GitHub, and failover turn runner (zero UI deps)"
+
+[features]
+default = ["codex-harness", "cnx-native"]
+codex-harness = ["cnx-protocol/codex-harness", "cnx-runtime/codex-harness", "cnx-workspace/codex-harness"]
+cnx-native = ["cnx-protocol/cnx-native", "cnx-runtime/cnx-native", "cnx-workspace/cnx-native"]
+
+[dependencies]
+cnx-protocol = { path = "../cnx-protocol", default-features = false }
+cnx-workspace = { path = "../cnx-workspace", default-features = false }
+cnx-runtime = { path = "../cnx-runtime", default-features = false }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

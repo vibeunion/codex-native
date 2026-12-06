@@ -1,0 +1,188 @@
+#[cfg(not(any(feature = "codex-harness", feature = "cnx-native")))]
+compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
+
+pub mod agent;
+pub mod compact;
+pub mod identity;
+pub mod session_runtime;
+pub mod types;
+pub mod usage_analytics;
+pub mod workflow;
+pub mod workflow_control;
+
+pub use cnx_integrations::{
+    agent_config, cli_handoff, codex_automations, codex_import, codex_plugins, cross_import,
+    custom_prompts, dev_server, doc_cache, doctor, gist_sync, git_hooks, github_actions,
+    ide_context, local_memory, marketplace, multi_root, project_tasks, rewind, skill_eval,
+    team_config, transcript_search, updater, voice_models, worktree,
+};
+pub use cnx_mcp as mcp;
+pub use cnx_policy::{audit_log, codex_rules, dlp, hooks, output_spool, runtime};
+pub use cnx_protocol::session;
+pub use cnx_providers::{
+    auth, codex_config, keychain, local_llm, provider, provider_registry, proxy,
+};
+pub use cnx_sandbox::{
+    command_guard, container_runtime, devcontainer, network_guard, process_manager, remote_sandbox,
+    sandbox, ssh_bridge,
+};
+pub use cnx_tools::{
+    codebase_index, codex_memories, lsp, skill_recorder, skills, tools, workspace_context,
+    workspace_search,
+};
+
+pub use agent::delegation::{apply_swarm_worktree_patch, cleanup_swarm_worktree};
+pub use agent::{
+    AgentBuilder, AgentModelTiers, AgentPolicyOptions, AgentPromptOptions, MiddlewareFlow,
+    MiddlewarePipeline, PiAgent, ToolApprovalRequest, TurnMiddleware,
+};
+pub use audit_log::{default_audit_log_path, export_audit_csv, read_audit_entries, AuditLogEntry};
+pub use cli_handoff::{
+    default_shared_sessions_dir, list_shared_sessions, load_shared_session, save_shared_session,
+};
+pub use codebase_index::{CodeSearchHit, CodebaseIndex, EmbeddingConfig, IndexSyncStats};
+pub use codex_automations::{
+    discover_codex_automations, discover_default_codex_automations, parse_rrule_to_schedule,
+    DiscoveredCodexAutomation,
+};
+pub use codex_config::{
+    default_managed_data_dir, list_codex_profiles, list_default_codex_profiles,
+    load_default_model_catalog, load_default_shell_environment_policy, load_model_catalog,
+    load_shell_environment_policy, write_codex_profile, CodexModelCatalogEntry, CodexProfileSpec,
+    CodexShellEnvPolicy,
+};
+pub use codex_memories::{
+    default_managed_codex_memories_dir, inspect_codex_memories, inspect_default_codex_memories,
+    inspect_effective_codex_memories, search_codex_memories, snapshot_codex_memories_to_managed,
+    CodexMemoryHit, CodexMemoryMigrationReport, CodexMemoryOverview, CodexMemorySource,
+};
+pub use codex_plugins::{
+    default_managed_plugins_dir, discover_codex_plugins, discover_default_codex_plugins,
+    discover_managed_and_external_codex_plugins, discover_managed_plugins,
+    install_marketplace_from_url, install_marketplace_from_url_to_managed,
+    migrate_codex_plugins_to_managed, set_managed_plugin_enabled, sync_git_marketplace,
+    sync_git_marketplace_to_managed, CodexMarketplaceConfig, CodexMarketplaceSourceType,
+    CodexPluginCompatibility, CodexPluginMigrationReport, CodexPluginSnapshot, CodexPluginSource,
+    DiscoveredCodexPlugin, MarketplaceSyncOutcome,
+};
+pub use codex_rules::{
+    codex_rules_to_approval_rules, import_codex_approval_rules, load_codex_approval_rules,
+    load_default_codex_approval_rules, merge_codex_approval_rules, parse_codex_rules_str,
+    CodexPrefixRule, CodexRuleDecision,
+};
+pub use command_guard::{analyze_command_safety, CommandRiskFinding, CommandRiskLevel};
+pub use cross_import::{discover_all_cross_tool_imports, CrossToolImportSummary};
+pub use custom_prompts::{
+    extract_template_variables, render_prompt_template, save_workspace_prompt_template,
+    CustomPromptTemplate,
+};
+pub use dev_server::{DevServerManager, DevServerPreset, DevServerSnapshot};
+pub use devcontainer::{
+    detect_container_runtime, discover_devcontainer, start_or_attach_devcontainer,
+    stop_devcontainer, DevContainerSpec,
+};
+pub use dlp::{DlpConfig, DlpRedactionReport};
+pub use doc_cache::{default_docs_cache_dir, CachedDocEntry};
+pub use gist_sync::{GistPullOutcome, GistPushResult, GistSyncConfig, GistSyncManifest};
+pub use github_actions::{WorkflowExportSpec, WorkflowSchedule};
+pub use hooks::{run_hooks_with_mcp, HookConfig, HookEvent, HookKind, HookRunOutcome};
+pub use ide_context::{
+    default_ide_context_path, format_ide_context_prompt, inspect_ide_bridge_extensions,
+    install_ide_bridge_extension, jetbrains_bridge_script, read_ide_context_snapshot,
+    uninstall_ide_bridge_extension, write_ide_context_snapshot, IdeContextSnapshot, IdeDiagnostic,
+    IdeExtensionStatus, IdeExtensionTarget,
+};
+pub use identity::AppIdentity;
+pub use local_llm::{
+    discover_local_llm_providers, infer_model_capabilities, DiscoveredLocalModel,
+    DiscoveredLocalProvider,
+};
+pub use local_memory::{
+    default_memory_store_path, distill_session_memories, export_workspace_memory_md,
+    format_memories_appendix, load_memories, merge_memories, save_memories, MemoryItem,
+    MemoryScope,
+};
+pub use marketplace::{
+    MarketplaceIndex, MarketplaceItem, MarketplaceItemKind, MarketplaceMcpSpec,
+    DEFAULT_MARKETPLACE_REPO,
+};
+pub use mcp::{
+    McpChangeNotification, McpClientCallbacks, McpDeferredStats, McpElicitationRequest,
+    McpElicitationResponse, McpListChangedKind, McpSamplingMessage, McpSamplingRequest,
+    McpSamplingResponse, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
+};
+pub use multi_root::MultiRootRepoStatus;
+pub use network_guard::{domain_matches_allowlist, DomainFilterProxy};
+pub use output_spool::{spool_large_tool_output, SpooledOutput, DEFAULT_TOOL_OUTPUT_INLINE_LIMIT};
+pub use process_manager::{ExecCommandOutput, ProcessManager, ProcessSnapshot};
+pub use project_tasks::{discover_project_tasks, ProjectTaskKind, ProjectTaskSpec};
+pub use provider::{
+    resolve_wire_provider, ChatRequestContext, LlmClient, RetryPolicy, WireProvider,
+    WireStreamDecoder,
+};
+pub use proxy::ProxyConfig;
+pub use remote_sandbox::{
+    builtin_plugin_catalog, CreateRemoteSandboxRequest, InstalledPluginState, PluginCatalogItem,
+    RemoteSandboxClient, RemoteSandboxConfig, RemoteSandboxDiffSnapshot, RemoteSandboxInfo,
+    REMOTE_SANDBOX_PLUGIN_ID,
+};
+pub use runtime::{
+    evaluate_tool_policy, evaluate_tool_policy_full, evaluate_tool_policy_with_rules,
+    suggest_command_prefix, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope,
+    ApprovalRuleSource, EngineSelection, PolicyProfile, RuntimeCapabilities, ToolApprovalDecision,
+    ToolPolicyVerdict,
+};
+pub use sandbox::{
+    detect_sandbox_enforcement, is_sandbox_degraded, sandbox_status_summary, SandboxBackend,
+    SandboxConfig, SandboxEnforcement, SandboxMode,
+};
+pub use session::{MessageBranchPoint, Session};
+pub use session_runtime::{
+    parse_sandbox_and_policy, resolve_model_config_with_profile, AgentAssembler, AgentAssemblySpec,
+    SessionEvent, SessionHandle, SessionOp, SessionRuntime,
+};
+pub use skill_eval::{
+    build_skill_ab_eval_prompt, evaluate_skill_triggers, parse_skill_eval_cases, SkillEvalCase,
+    SkillEvalCaseResult, SkillEvalReport,
+};
+pub use skill_recorder::{
+    extract_steps_from_session, render_skill_markdown, sanitize_skill_slug, save_recorded_skill,
+    RecordedStep, SkillRecording,
+};
+pub use skills::{
+    discover_github_repo_skills, install_github_skill, CliExample, GitHubSkillEntry, Skill,
+    SkillCategory, SkillRegistry,
+};
+pub use ssh_bridge::{DirectRemoteConfig, DirectRemoteMode};
+pub use team_config::{load_team_config, save_team_config, TeamWorkspaceConfig};
+pub use tools::apply_patch::extract_patch_paths;
+pub use tools::ask_user::{
+    UserQuestionItem, UserQuestionOption, UserQuestionRequest, UserQuestionResponse,
+};
+pub use tools::browser::{
+    capture_cdp_preview, chrome_debug_launch_command, inspect_cdp_element_at, interact_cdp_preview,
+    launch_chrome_with_debugging, probe_chrome_cdp, CdpDomHit, CdpInteractionKind,
+    CdpPreviewCapture, ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
+};
+pub use tools::image_gen::GenerateImageTool;
+pub use tools::image_utils::render_visual_pins_overlay;
+pub use tools::image_utils::VisualPin;
+pub use tools::office::{extract_pdf_preview, PdfPreview};
+pub use tools::web::{WebSearchBackend, WebSearchConfig, WebSearchTool};
+pub use tools::{Tool, ToolRegistry};
+pub use transcript_search::TranscriptSearchHit;
+pub use types::{
+    AgentEvent, AgentPersonality, EngineKind, ImageAttachment, Message, ModelConfig,
+    ProviderRateLimitInfo, ReasoningEffort, Role, SessionSource, ToolCall, ToolResult,
+};
+pub use updater::{ReleaseAsset, UpdateCheckResult};
+pub use voice_models::WhisperModelPreset;
+pub use workspace_context::{
+    build_prompt_context_breakdown, discover_instructions_for_paths, estimate_tokens,
+    PromptContextBreakdown, PromptContextItem, WorkspaceInstruction,
+};
+pub use workspace_search::{
+    analyze_workspace_stats, apply_workspace_replace, preview_workspace_replace,
+    scan_workspace_todos, LanguageStat, LargeFileStat, ReplaceFilePreview, ReplaceReport,
+    SearchMatch, WorkspaceCodeStats, WorkspaceTodoItem, WorkspaceTodoReport,
+};

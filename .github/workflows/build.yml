@@ -73,18 +73,18 @@ jobs:
 
       - name: Verify Zero WebView Dependencies
         run: |
-          if cargo tree --locked -p pi-desktop -e normal | grep -iE 'wry|webkit|webview'; then
-            echo "Unexpected WebView dependency detected in pi-desktop"
+          if cargo tree --locked -p cnx-desktop -e normal | grep -iE 'wry|webkit|webview'; then
+            echo "Unexpected WebView dependency detected in cnx-desktop"
             exit 1
           fi
 
       - name: Check Without NSH UI Feature (macOS)
-        run: cargo check --locked -p pi-desktop --no-default-features --features codex-harness,pi-native
+        run: cargo check --locked -p cnx-desktop --no-default-features --features codex-harness,cnx-native
 
-      - name: Check Pi-Only Single-Engine Build
+      - name: Check CNX-Only Single-Engine Build
         run: |
-          cargo check --locked -p pi-desktop --no-default-features --features pi-only
-          cargo check --locked -p pi-cli --bin pi-harness --no-default-features --features pi-only
+          cargo check --locked -p cnx-desktop --no-default-features --features cnx-only
+          cargo check --locked -p cnx-cli --bin cnx-harness --no-default-features --features cnx-only
 
   build-macos:
     name: Build macOS Binary (arm64)

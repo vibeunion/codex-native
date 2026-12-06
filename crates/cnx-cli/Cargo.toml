@@ -1,0 +1,56 @@
+[package]
+name = "cnx-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "CLI binaries and harnesses for Codex Native (office-cli, calc-cli, cnx-cli, cnx-exec, codex-harness, cnx-harness)"
+
+[features]
+default = ["codex-harness", "cnx-native", "nsh-ui"]
+codex-harness = ["cnx-runtime/codex-harness", "cnx-harness/codex-harness"]
+cnx-native = ["cnx-runtime/cnx-native", "cnx-harness/cnx-native"]
+codex-only = ["codex-harness", "nsh-ui"]
+cnx-only = ["cnx-native", "nsh-ui"]
+nsh-ui = ["cnx-runtime/nsh-ui", "cnx-harness/nsh-ui"]
+
+[dependencies]
+cnx-runtime = { path = "../cnx-runtime", default-features = false }
+cnx-harness = { path = "../cnx-harness", default-features = false }
+anyhow = { workspace = true }
+rand = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[[bin]]
+name = "office-cli"
+path = "src/bin/office_cli.rs"
+
+[[bin]]
+name = "calc-cli"
+path = "src/bin/calc_cli.rs"
+
+[[bin]]
+name = "sensenova-live-test"
+path = "src/bin/sensenova_live_test.rs"
+
+[[bin]]
+name = "codex-harness"
+path = "src/bin/codex_harness.rs"
+required-features = ["codex-harness"]
+
+[[bin]]
+name = "cnx-harness"
+path = "src/bin/cnx_harness.rs"
+required-features = ["cnx-native"]
+
+[[bin]]
+name = "cnx-exec"
+path = "src/bin/cnx_exec.rs"
+
+[[bin]]
+name = "cnx-cli"
+path = "src/bin/cnx_cli.rs"

@@ -1,0 +1,1152 @@
+use super::*;
+
+impl PiDesktopApp {
+    pub(super) fn composer_user_question_card(
+        &self,
+        target_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.active_pending_question().map(|pq| {
+            let sid_submit = self.session.id.clone();
+            let sid_cancel = self.session.id.clone();
+            let is_zh = self.language == Language::Chinese;
+            div()
+                .id(format!("uq-card-{}", pq.id))
+                .w(target_width)
+                .max_w_full()
+                .mb(px(8.))
+                .p(px(12.))
+                .rounded(px(12.))
+                .border_1()
+                .border_color(rgb(c.link))
+                .bg(rgb(c.card_bg))
+                .v_flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Icon::new(Glyph::MessageCircle)
+                                .size(px(15.))
+                                .text_color(rgb(c.link)),
+                        )
+                        .child(
+                            div()
+                                .font_medium()
+                                .text_size(self.ui_text(13.))
+                                .child(self.tr("请确认选择以继续", "Clarification requested")),
+                        ),
+                )
+                .children(pq.questions.iter().enumerate().map(|(q_idx, q)| {
+                    let chosen = pq.selections.get(q_idx);
+                    div()
+                        .v_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(self.ui_text(12.))
+                                .font_medium()
+                                .child(format!(
+                                    "{}{}",
+                                    q.question,
+                                    if q.multi_select {
+                                        if is_zh {
+                                            " (可多选)"
+                                        } else {
+                                            " (multi-select)"
+                                        }
+                                    } else {
+                                        ""
+                                    }
+                                )),
+                        )
+                        .child(div().h_flex().flex_wrap().gap(px(6.)).children(
+                            q.options.iter().enumerate().map(|(o_idx, opt)| {
+                                let is_selected =
+                                    chosen.is_some_and(|set| set.contains(&opt.label));
+                                let lbl = opt.label.clone();
+                                let lbl_click = opt.label.clone();
+                                let sid_opt = self.session.id.clone();
+                                let mut btn = Button::new(format!("uq-opt-{q_idx}-{o_idx}"))
+                                    .ghost()
+                                    .small()
+                                    .selected(is_selected)
+                                    .border_1()
+                                    .border_color(rgba(c.card_border))
+                                    .child(lbl);
+                                if let Some(desc) = &opt.description {
+                                    btn = btn.tooltip(desc.clone());
+                                }
+                                btn.on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_user_question_option(
+                                        &sid_opt,
+                                        q_idx,
+                                        lbl_click.clone(),
+                                        cx,
+                                    );
+                                }))
+                            }),
+                        ))
+                }))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.overlay_ui.user_question_input).h(px(30.))),
+                        )
+                        .child(
+                            Button::new("uq-cancel")
+                                .ghost()
+                                .small()
+                                .child(self.tr("取消", "Cancel"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.cancel_user_question(&sid_cancel, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("uq-submit")
+                                .primary()
+                                .small()
+                                .child(self.tr("确认提交", "Submit Answer"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.submit_user_question_response(&sid_submit, window, cx);
+                                })),
+                        ),
+                )
+                .into_any_element()
+        })
+    }
+
+    pub(super) fn append_composer_dock_overlays(
+        &self,
+        dock: Div,
+        target_width: Pixels,
+        show_plan_approve_bar: bool,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        dock
+            .when_some(
+                self.follow_up_queues
+                    .get(&self.session.id)
+                    .filter(|q| !q.is_empty())
+                    .cloned(),
+                |dock, items| {
+                    let queue_paused = self
+                        .task_states
+                        .get(&self.session.id)
+                        .is_some_and(|s| s.queue_paused);
+                    dock.child(
+                        div()
+                            .w(target_width)
+                            .max_w_full()
+                            .mb(px(6.))
+                            .p(px(8.))
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgba(c.card_border))
+                            .bg(rgb(c.card_bg))
+                            .v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_semibold()
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(format!(
+                                                "{} ({}){}",
+                                                self.tr("待执行后续指令队列", "Queued Follow-Up Prompts"),
+                                                items.len(),
+                                                if queue_paused { " [Paused]" } else { "" }
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .gap(px(4.))
+                                            .child(
+                                                Button::new("q-pause-toggle")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .selected(queue_paused)
+                                                    .child(if queue_paused {
+                                                        self.tr("继续队列", "Resume")
+                                                    } else {
+                                                        self.tr("暂停队列", "Pause")
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_follow_up_queue_paused(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new("q-clear-all")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .child(self.tr("清空", "Clear"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_follow_up_queue(cx);
+                                                    })),
+                                            ),
+                                    ),
+                            )
+                            .children(items.into_iter().map(|item| {
+                                let id_mode = item.id.clone();
+                                let id_up = item.id.clone();
+                                let id_down = item.id.clone();
+                                let id_edit = item.id.clone();
+                                let id_run = item.id.clone();
+                                let id_del = item.id.clone();
+                                let is_steer = item.mode == desktop_state::QueuedPromptMode::SteerNow;
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .px(px(6.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .bg(rgba(c.card_user_bg))
+                                    .child(
+                                        Button::new(format!("q-mode-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(is_steer)
+                                            .child(if is_steer { "Steer" } else { "Next" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_queue_item_mode(&id_mode, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .child(item.text),
+                                    )
+                                    .child(
+                                        Button::new(format!("q-up-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child("↑")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.move_queue_item(&id_up, -1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("q-down-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child("↓")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.move_queue_item(&id_down, 1, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("q-run-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child(if self.is_executing {
+                                                "Steer ▶"
+                                            } else {
+                                                "▶"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.run_queue_item_now(&id_run, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("q-edit-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .tooltip(self.tr("回填到输入框编辑", "Edit in Composer"))
+                                            .child("✎")
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.edit_queue_item_in_composer(
+                                                    &id_edit, window, cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("q-del-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_queue_item(&id_del, cx);
+                                            })),
+                                    )
+                            })),
+                    )
+                },
+            )
+            .when(self.skill_prompt.prompt_history_search_open, |dock| {
+                let Some(sp_inputs) = self.skill_prompt.inputs.as_ref() else {
+                    return dock;
+                };
+                let q = sp_inputs.prompt_history_query_input.read(cx).value().to_string();
+                let matches = draft_prompts::search_prompt_history(
+                    &self.preferences.prompt_history,
+                    &q,
+                    10,
+                );
+                dock.child(
+                    div()
+                        .w_full()
+                        .max_w(px(760.))
+                        .mx_auto()
+                        .mb_1()
+                        .p_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .bg(rgb(c.panel_bg))
+                        .v_flex()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_semibold()
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child("Ctrl+R"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&sp_inputs.prompt_history_query_input).h(px(26.))),
+                                )
+                                .child(
+                                    Button::new("prompt-hist-close-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .child("×")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.skill_prompt.prompt_history_search_open = false;
+                                            this.focus_composer(window, cx);
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when(matches.is_empty(), |box_el| {
+                            box_el.child(
+                                div()
+                                    .px_2()
+                                    .py(px(4.))
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr("没有匹配的历史提示词。", "No matching prompt history.")),
+                            )
+                        })
+                        .children(matches.into_iter().map(|(hidx, entry)| {
+                            let apply_text = entry.clone();
+                            Button::new(format!("prompt-hist-hit-{hidx}"))
+                                .ghost()
+                                .xsmall()
+                                .w_full()
+                                .justify_start()
+                                .child(div().truncate().text_size(px(11.5)).child(entry))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_prompt_history_entry(apply_text.clone(), window, cx);
+                                }))
+                        })),
+                )
+            })
+            .when_some(self.codex_eco.ide_context.clone(), |dock, ctx| {
+                let fname = ctx
+                    .active_file
+                    .as_deref()
+                    .and_then(|p| std::path::Path::new(p).file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("IDE")
+                    .to_string();
+                let line_part = match (ctx.selection_start_line, ctx.selection_end_line) {
+                    (Some(a), Some(b)) if b >= a => format!("L{a}-{b}"),
+                    _ => ctx
+                        .cursor_line
+                        .map(|l| format!("L{l}"))
+                        .unwrap_or_default(),
+                };
+                let diag_count = ctx.diagnostics.len();
+                let attached = self.codex_eco.ide_context_attached;
+                let editor = if ctx.editor.trim().is_empty() {
+                    "IDE".to_string()
+                } else {
+                    ctx.editor
+                };
+                dock.child(
+                    div()
+                        .w(target_width)
+                        .max_w_full()
+                        .mb(px(6.))
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(if attached {
+                            rgb(c.link)
+                        } else {
+                            rgba(c.card_border)
+                        })
+                        .bg(rgb(c.card_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            Button::new("ide-ctx-toggle")
+                                .ghost()
+                                .xsmall()
+                                .child(format!(
+                                    "{}: {} {} {} ({})",
+                                    editor,
+                                    fname,
+                                    line_part,
+                                    if diag_count > 0 {
+                                        format!("· {diag_count} diag")
+                                    } else {
+                                        String::new()
+                                    },
+                                    if attached {
+                                        self.tr("已附加", "Attached")
+                                    } else {
+                                        self.tr("未附加", "Muted")
+                                    }
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_ide_context_attached(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("ide-ctx-clear")
+                                .ghost()
+                                .xsmall()
+                                .child(Icon::new(Glyph::X).size(px(12.)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.clear_ide_context(cx);
+                                })),
+                        ),
+                )
+            })
+            .child({
+                let xray = self.compute_context_xray_breakdown(cx);
+                let xray_open = self.aux_ui.context_xray_open;
+                let active_rules = xray.instruction_items.iter().filter(|i| i.enabled).count();
+                div()
+                    .w(target_width)
+                    .max_w_full()
+                    .mb(px(6.))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if xray_open {
+                        rgb(c.link)
+                    } else {
+                        rgba(c.card_border)
+                    })
+                    .bg(rgb(c.card_bg))
+                    .v_flex()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Button::new("ctx-xray-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(format!(
+                                        "{}: ~{} tok · {} rules · {} hist",
+                                        self.tr("上下文透视", "Context X-Ray"),
+                                        xray.total_tokens,
+                                        active_rules,
+                                        xray.history_tokens
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_context_xray_action(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        Button::new("ctx-xray-skills")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(self.aux_ui.context_include_skills)
+                                            .child(format!("Skills ~{}", xray.skills_tokens))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_context_skills_action(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ctx-xray-mem")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(self.aux_ui.context_include_memories)
+                                            .child(format!("Mem ~{}", xray.memories_tokens))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_context_memories_action(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("ctx-xray-prune-tools")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(self.is_executing)
+                                            .tooltip(self.tr(
+                                                "零 Token 就地折叠旧轮次超长工具输出（跳过已固定与最近消息）",
+                                                "Fold oversized old tool outputs locally (0 LLM tokens; skips pinned & recent turns)",
+                                            ))
+                                            .child(self.tr("瘦身输出", "Prune Tools"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prune_session_tool_outputs_action(cx);
+                                            })),
+                                    )
+                                    .when(self.policy_hooks.dlp_redacted_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(6.))
+                                                .bg(rgba(c.card_user_bg))
+                                                .text_size(px(10.))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(format!(
+                                                    "🛡 DLP: {}",
+                                                    self.policy_hooks.dlp_redacted_count
+                                                )),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .when(xray_open, |card| {
+                        let deferred_preview = self.mcp_manager.deferred_stats_preview(
+                            self.preferences
+                                .mcp_deferred_loading
+                                .then_some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
+                        );
+                        let summary_line = if deferred_preview.deferred_tools > 0 {
+                            format!(
+                                "System: ~{} tok · Tools Schema: ~{} tok (MCP Deferred -~{} tok / {} tools) · IDE: ~{} tok · History: ~{} tok",
+                                xray.system_tokens,
+                                xray.tools_tokens,
+                                deferred_preview.estimated_tokens_saved,
+                                deferred_preview.deferred_tools,
+                                xray.ide_tokens,
+                                xray.history_tokens
+                            )
+                        } else {
+                            format!(
+                                "System: ~{} tok · Tools Schema: ~{} tok · IDE: ~{} tok · History: ~{} tok",
+                                xray.system_tokens,
+                                xray.tools_tokens,
+                                xray.ide_tokens,
+                                xray.history_tokens
+                            )
+                        };
+                        card.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(summary_line),
+                        )
+                        .when(!xray.instruction_items.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(xray.instruction_items.into_iter().enumerate().map(
+                                        |(idx, item)| {
+                                            let lbl = item.label.clone();
+                                            Button::new(format!("ctx-xray-rule-{idx}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(item.enabled)
+                                                .child(format!(
+                                                    "{} {} (~{})",
+                                                    if item.enabled { "[x]" } else { "[ ]" },
+                                                    item.label,
+                                                    item.tokens
+                                                ))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_instruction_label_action(
+                                                        lbl.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        },
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    Button::new("ctx-xray-heavy-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(self.aux_ui.xray_breakdown_open)
+                                        .child(self.tr("Top Token 占用明细 (按轮次/工具)", "Top Context Consumers (Per Turn/Tool)"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.aux_ui.xray_breakdown_open = !this.aux_ui.xray_breakdown_open;
+                                            this.notify_composer(cx);
+                                        })),
+                                ),
+                        )
+                        .when(self.aux_ui.xray_breakdown_open, |card| {
+                            let heavy = compute_context_heavy_items(&self.session.messages, 8);
+                            card.child(
+                                div()
+                                    .v_flex()
+                                    .gap(px(3.))
+                                    .pt(px(2.))
+                                    .children(heavy.into_iter().enumerate().map(|(hidx, h)| {
+                                        let mid_fold = h.message_id.clone();
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .bg(rgba(c.card_user_bg))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(10.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(format!(
+                                                        "{} · ~{} tok ({:.1}%) · {}",
+                                                        h.label, h.tokens, h.pct, h.preview
+                                                    )),
+                                            )
+                                            .when(h.can_fold_tool, |row| {
+                                                row.child(
+                                                    Button::new(format!("ctx-fold-tool-{hidx}"))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .disabled(self.is_executing)
+                                                        .child(self.tr("折叠", "Fold"))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.prune_single_tool_output_action(
+                                                                mid_fold.clone(),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                            })
+                                    })),
+                            )
+                        })
+                    })
+            })
+            .when(self.overlay_ui.editing_message_id.is_some(), |dock| {
+                dock.child(
+                    div()
+                        .w(target_width)
+                        .max_w_full()
+                        .mb(px(6.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(c.link))
+                        .bg(rgb(c.card_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(self.ui_text(12.))
+                                .text_color(rgb(c.text_primary))
+                                .child(self.tr(
+                                    "正在编辑历史消息，发送后将分叉重跑该节点。",
+                                    "Editing message — sending will create a sibling branch.",
+                                )),
+                        )
+                        .child(
+                            Button::new("edit-rewind-toggle")
+                                .ghost()
+                                .small()
+                                .selected(self.aux_ui.editing_rewind_files)
+                                .child(self.tr("回滚该轮文件", "Rewind files"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.aux_ui.editing_rewind_files = !this.aux_ui.editing_rewind_files;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("cancel-edit-msg")
+                                .ghost()
+                                .small()
+                                .child(self.tr("取消", "Cancel"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.overlay_ui.editing_message_id = None;
+                                    this.input_state.update(cx, |i, cx| i.clean(window, cx));
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .when_some(
+                self.overlay_ui.pending_mcp_elicitation.as_ref().map(|e| {
+                    (
+                        e.server_id.clone(),
+                        e.message.clone(),
+                        e.schema_preview.clone(),
+                    )
+                }),
+                |dock, (srv, msg, schema)| {
+                    dock.child(
+                        div()
+                            .w(target_width)
+                            .max_w_full()
+                            .mb(px(8.))
+                            .p_3()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(c.link))
+                            .bg(rgb(c.card_bg))
+                            .v_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(13.))
+                                            .font_semibold()
+                                            .child(format!("MCP Elicitation · {srv}")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgb(c.text_primary))
+                                    .child(msg),
+                            )
+                            .when(!schema.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .id("mcp-elicitation-schema-scroll")
+                                        .max_h(px(80.))
+                                        .overflow_y_scroll()
+                                        .p(px(6.))
+                                        .rounded(px(6.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(11.))
+                                        .child(schema),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when_some(self.mcp_ui.inputs.as_ref(), |row, mcp_inputs| {
+                                        row.child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&mcp_inputs.mcp_elicitation_input)),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("mcp-elicit-accept")
+                                            .primary()
+                                            .small()
+                                            .child(self.tr("提交", "Submit"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.respond_mcp_elicitation_action(
+                                                    true, false, window, cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mcp-elicit-decline")
+                                            .ghost()
+                                            .small()
+                                            .child(self.tr("拒绝", "Decline"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.respond_mcp_elicitation_action(
+                                                    false, false, window, cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mcp-elicit-cancel")
+                                            .ghost()
+                                            .small()
+                                            .child(self.tr("取消", "Cancel"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.respond_mcp_elicitation_action(
+                                                    false, true, window, cx,
+                                                );
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when_some(
+                self.overlay_ui.pending_mcp_sampling
+                    .as_ref()
+                    .map(|s| (s.server_id.clone(), s.prompt_preview.clone())),
+                |dock, (srv, preview)| {
+                    dock.child(
+                        div()
+                            .w(target_width)
+                            .max_w_full()
+                            .mb(px(8.))
+                            .p_3()
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgb(c.link))
+                            .bg(rgb(c.card_bg))
+                            .v_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(13.))
+                                    .font_semibold()
+                                    .child(format!("MCP Sampling · {srv}")),
+                            )
+                            .child(
+                                div()
+                                    .id("mcp-sampling-preview-scroll")
+                                    .max_h(px(90.))
+                                    .overflow_y_scroll()
+                                    .p(px(6.))
+                                    .rounded(px(6.))
+                                    .bg(rgba(c.card_user_bg))
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(11.))
+                                    .child(preview),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Button::new("mcp-sampling-approve")
+                                            .primary()
+                                            .small()
+                                            .child(self.tr("批准并调用模型", "Approve & Generate"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.respond_mcp_sampling_action(true, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mcp-sampling-decline")
+                                            .ghost()
+                                            .small()
+                                            .child(self.tr("拒绝", "Decline"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.respond_mcp_sampling_action(false, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when(show_plan_approve_bar, |dock| {
+                dock.child(
+                    div()
+                        .w(target_width)
+                        .max_w_full()
+                        .mb(px(8.))
+                        .px(px(14.))
+                        .py(px(10.))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(c.link))
+                        .bg(rgb(c.card_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .min_w_0()
+                                .child(
+                                    Icon::new(Glyph::FileText)
+                                        .size(px(15.))
+                                        .text_color(rgb(c.link)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(self.ui_text(13.))
+                                        .font_medium()
+                                        .text_color(rgb(c.text_primary))
+                                        .truncate()
+                                        .child(self.tr(
+                                            "只读计划模式：方案分析完成，可批准后自动执行",
+                                            "Plan Mode (read-only): ready to approve and execute",
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new("plan-revise-btn")
+                                        .ghost()
+                                        .small()
+                                        .child(self.tr("提出修改意见", "Revise Plan"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.focus_composer(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("plan-exit-btn")
+                                        .ghost()
+                                        .small()
+                                        .child(self.tr("退出计划", "Exit Plan"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_plan_mode(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("plan-approve-btn")
+                                        .primary()
+                                        .small()
+                                        .child(self.tr("批准并执行", "Approve & Execute"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.approve_plan_and_execute(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    pub(super) fn draft_suggested_prompts(
+        &self,
+        content_width: Pixels,
+        c: &ThemeColors,
+        outer_scroll: &ScrollHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.native_ui.show_quick_actions {
+            return None;
+        }
+        let target_width = content_width.min(px(672.));
+        let scroll = window
+            .use_keyed_state("draft-prompts-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let actions = DRAFT_SUGGESTED_PROMPTS
+            .iter()
+            .enumerate()
+            .map(|(ordinal, item)| {
+                let label = self.tr(item.label_zh, item.label_en);
+                let prompt = self.tr(item.prompt_zh, item.prompt_en).to_string();
+                let id: SharedString = format!("suggested-prompt-{}", item.id).into();
+                draft_prompts::PromptAction {
+                    id: id.clone(),
+                    button: Button::new(id)
+                        .tooltip(prompt.clone())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.input_state.update(cx, |input, cx| {
+                                input.set_value(prompt.clone(), window, cx);
+                            });
+                            this.draft_state
+                                .drafts
+                                .insert(this.session.id.clone(), prompt.clone());
+                            this.persist_active_session();
+                            this.focus_composer(window, cx);
+                        })),
+                    label,
+                    glyph: item.glyph,
+                    font_size: self.ui_text(14.),
+                    colors: *c,
+                    disabled: self.is_executing,
+                    reduced_motion: self.preferences.reduced_motion,
+                    ordinal,
+                    scroll: scroll.clone(),
+                    outer_scroll: outer_scroll.clone(),
+                }
+            });
+        Some(
+            draft_prompts::wrapper()
+                .child(
+                    draft_prompts::viewport(target_width)
+                        .track_scroll(&scroll)
+                        .child(draft_prompts::strip().children(actions)),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn goal_banner(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.task_states.get(&self.session.id)?;
+        let goal = state.goal.as_ref()?;
+        Some(
+            div()
+                .id("conversation-goal-banner")
+                .w_full()
+                .h_flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py(px(6.))
+                .border_b_1()
+                .border_color(rgba(c.dock_border))
+                .bg(rgb(c.card_bg))
+                .text_size(self.ui_text(12.))
+                .child(
+                    div()
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(self.tr("目标", "Goal")),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .text_color(rgb(c.text_primary))
+                        .child(goal.objective.clone()),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(rgba(c.dock_border))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(format!("{} · #{}", goal.status, goal.iteration)),
+                )
+                .child(
+                    icon_button("goal-clear", self.tr("清除目标", "Clear goal"), Glyph::X)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(state) = this.task_states.get_mut(&this.session.id) {
+                                state.goal = None;
+                            }
+                            this.persist_active_session();
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn draft_onboard_banner(
+        &self,
+        content_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        self.model_setup_notice(content_width, c, cx)
+    }
+
+    pub(crate) fn pending_recovery_banner(
+        &self,
+        content_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let state = self.task_states.get(&self.session.id)?;
+        let pending_text = state.pending_recovery.clone()?;
+        let empty = !self
+            .session
+            .messages
+            .iter()
+            .any(|message| message.role != cnx_runtime::Role::System);
+        let retry_text = pending_text.clone();
+        Some(
+            recovery::wrapper(empty)
+                .id("pending-command-recovery-banner")
+                .role(Role::Status)
+                .child(
+                    recovery::column(content_width, empty).child(
+                        recovery::surface(self.ui_text(14.), c)
+                        .child(
+                            recovery::message(self.tr(
+                                "CLI 重启前已提交的输入没有进入对话",
+                                "A command submitted before the CLI restarted did not enter the conversation.",
+                            )),
+                        )
+                        .child(
+                            recovery::resend_button(
+                                self.tr("重新发送", "Resend"),
+                                self.ui_text(14.),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if let Some(state) = this.task_states.get_mut(&this.session.id) {
+                                    state.pending_recovery = None;
+                                }
+                                this.input_state.update(cx, |input, cx| {
+                                    input.set_value(retry_text.clone(), window, cx);
+                                });
+                                this.draft_state.drafts.insert(this.session.id.clone(), retry_text.clone());
+                                this.persist_active_session();
+                                this.focus_composer(window, cx);
+                            })),
+                        )
+                        .child(
+                            recovery::dismiss_button(
+                                self.tr("忽略", "Dismiss"),
+                                self.ui_text(14.),
+                                c,
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(state) = this.task_states.get_mut(&this.session.id) {
+                                    state.pending_recovery = None;
+                                }
+                                this.persist_active_session();
+                                cx.notify();
+                            })),
+                        ),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+}

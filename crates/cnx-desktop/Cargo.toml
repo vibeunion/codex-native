@@ -1,0 +1,45 @@
+[package]
+name = "cnx-desktop"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Codex Native configurable AI coding desktop interface"
+
+[features]
+default = ["codex-harness", "cnx-native", "nsh-ui"]
+codex-harness = ["cnx-app/codex-harness", "cnx-runtime/codex-harness", "cnx-protocol/codex-harness"]
+cnx-native = ["cnx-app/cnx-native", "cnx-runtime/cnx-native", "cnx-protocol/cnx-native"]
+codex-only = ["codex-harness", "nsh-ui"]
+cnx-only = ["cnx-native", "nsh-ui"]
+nsh-ui = ["cnx-runtime/nsh-ui", "dep:nsh-platform-gpui", "dep:nsh-core"]
+
+[[bin]]
+name = "codex-native"
+path = "src/main.rs"
+
+[dependencies]
+cnx-app = { path = "../cnx-app", default-features = false }
+cnx-protocol = { path = "../cnx-protocol", default-features = false }
+cnx-runtime = { path = "../cnx-runtime", default-features = false }
+gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
+cpal = "0.18.2"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+reqwest = { workspace = true }
+rand = { workspace = true }
+libc = "0.2.191"
+global-hotkey = "0.11.0"
+raw-window-handle = "0.6.2"
+base64 = "0.23.1"
+nsh-platform-gpui = { version = "0.8.1", default-features = false, features = ["js", "plot", "svg"], optional = true }
+nsh-core = { version = "0.8.1", optional = true }
+
+[dev-dependencies]
+tempfile = "3.27.0"

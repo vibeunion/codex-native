@@ -1,0 +1,22 @@
+[package]
+name = "cnx-sandboxd"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Self-hosted remote sandbox container daemon for Codex Native"
+
+[dependencies]
+cnx-protocol = { path = "../cnx-protocol" }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+rand = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+cnx-runtime = { path = "../cnx-runtime" }
+tempfile = "3.27.0"
