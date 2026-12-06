@@ -12,7 +12,6 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     sync::{Mutex, MutexGuard},
-    time::SystemTime,
 };
 
 const JOURNAL_COMPACT_MAX_BYTES: u64 = 512 * 1024;
@@ -91,7 +90,7 @@ fn should_compact_journal(journal_path: &Path, byte_len: u64) -> bool {
 }
 
 #[cfg(unix)]
-type FileStamp = (u64, u64, u64, Option<SystemTime>);
+type FileStamp = (u64, u64, u64, Option<std::time::SystemTime>);
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]

@@ -361,6 +361,14 @@ pub fn start_ipc_listener(
         .ok();
 }
 
+#[cfg(any(windows, test))]
+fn generate_ipc_token() -> String {
+    use rand::Rng as _;
+    let mut buf = [0u8; 32];
+    rand::rng().fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 #[cfg(windows)]
 pub fn start_ipc_listener(
     _socket_path: PathBuf,
@@ -391,7 +399,7 @@ pub fn start_ipc_listener(
                 return;
             };
             let port = addr.port();
-            let token = uuid::Uuid::new_v4().to_string();
+            let token = generate_ipc_token();
             let port_file = default_windows_ipc_port_path();
             if let Some(parent) = port_file.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -485,5 +493,15 @@ mod tests {
 
         let pr2 = parse_codex_deep_link("codex://pr?number=456").unwrap();
         assert_eq!(pr2.pr_number, Some(456));
+    }
+
+    #[test]
+    fn generates_unique_hex_ipc_tokens() {
+        let a = generate_ipc_token();
+        let b = generate_ipc_token();
+        assert_eq!(a.len(), 64);
+        assert_eq!(b.len(), 64);
+        assert!(a.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(a, b);
     }
 }

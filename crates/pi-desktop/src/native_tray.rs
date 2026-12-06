@@ -3,7 +3,7 @@
 //! Uses a lightweight Swift helper binary cached under `~/.codex-native/helpers/`
 //! without adding heavyweight tray crate dependencies to Cargo.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
@@ -122,7 +122,7 @@ impl NativeTrayController {
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
-                bail!("Native tray helper is unsupported on this OS; tray status is exported to ~/.codex-native/tray-status.json.")
+                anyhow::bail!("Native tray helper is unsupported on this OS; tray status is exported to ~/.codex-native/tray-status.json.")
             }
         };
         let stdin = child.stdin.take().context("Tray helper stdin missing")?;
@@ -227,7 +227,7 @@ fn ensure_macos_tray_helper() -> Result<PathBuf> {
     .context("Failed to invoke swiftc for macOS NSStatusBar tray helper")?;
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp_bin);
-        bail!(
+        anyhow::bail!(
             "swiftc failed compiling tray helper: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
