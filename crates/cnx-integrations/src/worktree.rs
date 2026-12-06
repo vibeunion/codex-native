@@ -1363,6 +1363,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path();
         run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "core.autocrlf", "false"]).unwrap();
         run_git(root, &["config", "user.name", "Test User"]).unwrap();
         run_git(root, &["config", "user.email", "test@example.com"]).unwrap();
         fs::write(root.join("README.md"), "hello\n").unwrap();

@@ -780,6 +780,9 @@ index 1111111..2222222 100644
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         git(ws, &["init", "-q"]).await.unwrap();
+        git(ws, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         git(ws, &["config", "user.name", "Test"]).await.unwrap();
         git(ws, &["config", "user.email", "test@example.com"])
             .await
@@ -966,6 +969,9 @@ index 1111111..2222222 100644
         )
         .await
         .unwrap();
+        git(&clone_a, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         git(&clone_a, &["config", "user.name", "Test"])
             .await
             .unwrap();
@@ -993,6 +999,9 @@ index 1111111..2222222 100644
         )
         .await
         .unwrap();
+        git(&clone_b, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         git(&clone_b, &["config", "user.name", "TestB"])
             .await
             .unwrap();
@@ -1259,6 +1268,9 @@ index 1111111..2222222 100644
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         git(ws, &["init", "-b", "main"]).await.unwrap();
+        git(ws, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         git(ws, &["config", "user.email", "test@example.com"])
             .await
             .unwrap();
@@ -1451,6 +1463,9 @@ index 1111111..2222222 100644
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         git(ws, &["init", "-b", "main"]).await.unwrap();
+        git(ws, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         git(ws, &["config", "user.email", "test@example.com"])
             .await
             .unwrap();
@@ -1503,6 +1518,9 @@ index 1111111..2222222 100644
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         git(ws, &["init", "-b", "main", "-q"]).await.unwrap();
+        git(ws, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         git(ws, &["config", "user.email", "dev@example.com"])
             .await
             .unwrap();
@@ -1536,6 +1554,9 @@ index 1111111..2222222 100644
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path();
         git(ws, &["init", "-b", "main", "-q"]).await.unwrap();
+        git(ws, &["config", "core.autocrlf", "false"])
+            .await
+            .unwrap();
         git(ws, &["config", "user.email", "dev@example.com"])
             .await
             .unwrap();
