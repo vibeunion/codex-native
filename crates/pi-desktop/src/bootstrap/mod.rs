@@ -1,0 +1,133 @@
+use super::*;
+
+mod caches;
+mod startup_tasks;
+mod state_init;
+mod subscriptions;
+mod workspace_init;
+
+impl PiDesktopApp {
+    pub(crate) fn cached_tool_image(
+        &self,
+        key: &str,
+        attachment: &pi_agent_core::ImageAttachment,
+    ) -> Option<Arc<gpui_kit::Image>> {
+        if let Some(existing) = self.caches.tool_image_cache.borrow().get(key).cloned() {
+            return Some(existing);
+        }
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&attachment.data_base64)
+            .ok()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let fmt = if attachment.mime_type.eq_ignore_ascii_case("image/jpeg")
+            || attachment.mime_type.eq_ignore_ascii_case("image/jpg")
+        {
+            gpui_kit::ImageFormat::Jpeg
+        } else {
+            gpui_kit::ImageFormat::Png
+        };
+        let image = Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
+        let mut cache = self.caches.tool_image_cache.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), image.clone());
+        Some(image)
+    }
+
+    pub(crate) fn ui_text(&self, base: f32) -> Pixels {
+        px(desktop_state::ui_text_px(
+            base,
+            self.preferences.ui_font_size_px,
+        ))
+    }
+
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let workspace_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::for_workspace(workspace_dir, false, None, window, cx)
+    }
+
+    pub fn t(&self) -> &'static I18nText {
+        self.language.text()
+    }
+    pub(crate) fn tr(&self, zh: &'static str, en: &'static str) -> &'static str {
+        if self.language == Language::Chinese {
+            zh
+        } else {
+            en
+        }
+    }
+    pub fn current_model(&self) -> String {
+        if let Some(active) = self.provider_ui.provider_registry.active_model() {
+            return active.display_name.clone();
+        }
+        MODELS
+            .iter()
+            .find(|(_, id)| *id == self.model_identifier)
+            .map(|(name, _)| name.to_string())
+            .unwrap_or_else(|| self.model_identifier.clone())
+    }
+    pub fn toggle_tool_expansion(&mut self, id: &str) {
+        if !self.transcript_ui.expanded_tools.remove(id) {
+            self.transcript_ui.expanded_tools.insert(id.to_string());
+        }
+        self.persist_active_session();
+    }
+
+    pub(crate) fn init_sub_views(&mut self, cx: &mut Context<Self>) {
+        let app_entity = cx.entity();
+        self.sub_views.composer_view =
+            Some(cx.new(|cx| sub_views::ComposerView::new(app_entity.clone(), cx)));
+        self.sub_views.terminal_view =
+            Some(cx.new(|cx| sub_views::TerminalDrawerView::new(app_entity.clone(), cx)));
+        self.sub_views.review_pane_view =
+            Some(cx.new(|cx| sub_views::ReviewPaneView::new(app_entity.clone(), cx)));
+        self.sub_views.sidebar_view =
+            Some(cx.new(|cx| sub_views::SidebarView::new(app_entity.clone(), cx)));
+        self.sub_views.transcript_view =
+            Some(cx.new(|cx| sub_views::TranscriptView::new(app_entity, cx)));
+    }
+
+    pub(crate) fn notify_transcript(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.sub_views.transcript_view {
+            view.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn notify_composer(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.sub_views.composer_view {
+            view.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn notify_terminal(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.sub_views.terminal_view {
+            view.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn notify_review(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.sub_views.review_pane_view {
+            view.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn notify_sidebar(&self, cx: &mut Context<Self>) {
+        if let Some(view) = &self.sub_views.sidebar_view {
+            view.update(cx, |_, cx| cx.notify());
+        } else {
+            cx.notify();
+        }
+    }
+}

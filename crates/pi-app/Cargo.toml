@@ -1,0 +1,31 @@
+[package]
+name = "pi-app"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Application service layer: SQLite stores, FTS search, state, review, GitHub, and failover turn runner (zero UI deps)"
+
+[features]
+default = ["codex-harness", "pi-native"]
+codex-harness = ["pi-protocol/codex-harness", "pi-agent-core/codex-harness", "pi-workspace/codex-harness"]
+pi-native = ["pi-protocol/pi-native", "pi-agent-core/pi-native", "pi-workspace/pi-native"]
+
+[dependencies]
+pi-protocol = { path = "../pi-protocol", default-features = false }
+pi-workspace = { path = "../pi-workspace", default-features = false }
+pi-agent-core = { path = "../pi-agent-core", default-features = false }
+anyhow = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

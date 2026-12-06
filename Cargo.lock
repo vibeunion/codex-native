@@ -1255,10 +1255,12 @@ dependencies = [
 
 [[package]]
 name = "codex-sandbox-daemon"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "pi-agent-core",
+ "pi-protocol",
+ "rand 0.10.4",
  "regex",
  "serde",
  "serde_json",
@@ -6831,42 +6833,61 @@ dependencies = [
 
 [[package]]
 name = "pi-agent-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
- "accessibility-sys",
- "aes-gcm",
  "anyhow",
  "async-trait",
- "base64 0.23.1",
- "core-foundation-sys",
- "flate2",
  "futures",
- "image",
- "libc",
- "nsh-base",
- "nsh-bundler",
- "nsh-core",
- "nsh-engine",
- "pbkdf2 0.13.0",
- "rand 0.10.4",
+ "pi-integrations",
+ "pi-mcp",
+ "pi-policy",
+ "pi-protocol",
+ "pi-providers",
+ "pi-sandbox",
+ "pi-tools",
  "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pi-app"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "pi-agent-core",
+ "pi-protocol",
+ "pi-workspace",
  "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "pi-cli"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "pi-agent-core",
+ "pi-harness",
+ "rand 0.10.4",
+ "serde_json",
  "tempfile",
  "tokio",
- "toml 0.8.23",
- "tracing",
- "uiautomation",
- "url",
- "xcap",
 ]
 
 [[package]]
 name = "pi-desktop"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -6877,9 +6898,10 @@ dependencies = [
  "nsh-core",
  "nsh-platform-gpui",
  "pi-agent-core",
+ "pi-app",
+ "pi-protocol",
  "raw-window-handle",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -6887,6 +6909,191 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "pi-harness"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "pi-agent-core",
+ "pi-protocol",
+ "pi-workspace",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "pi-integrations"
+version = "0.3.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.23.1",
+ "flate2",
+ "libc",
+ "pbkdf2 0.13.0",
+ "pi-mcp",
+ "pi-policy",
+ "pi-protocol",
+ "pi-providers",
+ "pi-sandbox",
+ "pi-tools",
+ "rand 0.10.4",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
+name = "pi-mcp"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "futures",
+ "libc",
+ "pi-protocol",
+ "pi-providers",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
+name = "pi-policy"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "pi-mcp",
+ "pi-protocol",
+ "pi-providers",
+ "pi-sandbox",
+ "pi-tools",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "pi-protocol"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "pi-providers"
+version = "0.3.0"
+dependencies = [
+ "aes-gcm",
+ "anyhow",
+ "base64 0.23.1",
+ "futures",
+ "pi-protocol",
+ "rand 0.10.4",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "toml 0.8.23",
+ "url",
+]
+
+[[package]]
+name = "pi-sandbox"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "libc",
+ "pi-protocol",
+ "pi-providers",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "pi-tools"
+version = "0.3.0"
+dependencies = [
+ "accessibility-sys",
+ "anyhow",
+ "async-trait",
+ "base64 0.23.1",
+ "core-foundation-sys",
+ "flate2",
+ "image",
+ "libc",
+ "nsh-base",
+ "nsh-bundler",
+ "nsh-core",
+ "nsh-engine",
+ "pi-protocol",
+ "pi-providers",
+ "pi-sandbox",
+ "rand 0.10.4",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uiautomation",
+ "url",
+ "xcap",
+]
+
+[[package]]
+name = "pi-workspace"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "pi-integrations",
+ "pi-policy",
+ "pi-protocol",
+ "pi-providers",
+ "pi-sandbox",
+ "reqwest",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -9004,7 +9211,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

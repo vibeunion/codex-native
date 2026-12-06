@@ -111,21 +111,23 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         aliases: &[],
         usage: "/bisect <good_ref> <test_cmd>",
         summary_zh: "启动 AI 自动 git bisect 二分排查并定位引入回归的提交",
-        summary_en: "Run AI-driven `git bisect` to pinpoint the commit that introduced a regression",
+        summary_en:
+            "Run AI-driven `git bisect` to pinpoint the commit that introduced a regression",
     },
     SlashCommandSpec {
         name: "status",
         aliases: &[],
         usage: "/status",
         summary_zh: "显示当前模型、沙箱后端、MCP、Git 分支与上下文预算摘要",
-        summary_en: "Show active model, sandbox backend, MCP, Git branch, and Context X-Ray summary",
+        summary_en:
+            "Show active model, sandbox backend, MCP, Git branch, and Context X-Ray summary",
     },
     SlashCommandSpec {
         name: "export",
         aliases: &[],
-        usage: "/export [md|json]",
-        summary_zh: "导出当前会话为 Markdown 或 JSON 文件",
-        summary_en: "Export the active conversation to Markdown or JSON",
+        usage: "/export [md|json|html]",
+        summary_zh: "导出当前会话为 Markdown、JSON 或独立 HTML 文件",
+        summary_en: "Export the active conversation to Markdown, JSON, or HTML",
     },
     SlashCommandSpec {
         name: "mcp",
@@ -140,6 +142,27 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         usage: "/clean",
         summary_zh: "清理当前仓库中已合并或超过 7 天未动且干净的 Git Worktree",
         summary_en: "Prune merged or clean stale (7d+) Git worktrees in this repository",
+    },
+    SlashCommandSpec {
+        name: "profile",
+        aliases: &[],
+        usage: "/profile [name]",
+        summary_zh: "查看或一键切换 `~/.codex/config.toml` 中定义的命名 Profile",
+        summary_en: "List or switch named profiles from `~/.codex/config.toml`",
+    },
+    SlashCommandSpec {
+        name: "fast",
+        aliases: &["tier"],
+        usage: "/fast [on|off|flex]",
+        summary_zh: "切换 Fast Mode 加速推理通道 (`service_tier`: priority / flex / auto)",
+        summary_en: "Toggle Fast Mode inference tier (`service_tier`: priority / flex / auto)",
+    },
+    SlashCommandSpec {
+        name: "doctor",
+        aliases: &["health"],
+        usage: "/doctor",
+        summary_zh: "诊断本机 Git / gh / Sandbox / Keychain / 缓存体积并给出修复建议",
+        summary_en: "Inspect local Git, gh, sandbox, keychain, and cache health diagnostics",
     },
 ];
 
@@ -169,6 +192,9 @@ pub enum SlashCommand {
     ExportSession { format: Option<String> },
     McpStatus,
     CleanWorktrees,
+    SwitchProfile { name: Option<String> },
+    SwitchFast { mode: Option<String> },
+    RunDoctor,
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -245,6 +271,9 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "export" => Some(SlashCommand::ExportSession { format: opt_rest }),
         "mcp" => Some(SlashCommand::McpStatus),
         "clean" => Some(SlashCommand::CleanWorktrees),
+        "profile" => Some(SlashCommand::SwitchProfile { name: opt_rest }),
+        "fast" | "tier" => Some(SlashCommand::SwitchFast { mode: opt_rest }),
+        "doctor" | "health" => Some(SlashCommand::RunDoctor),
         _ => None,
     }
 }
@@ -258,28 +287,6 @@ pub(crate) fn extract_active_slash_query(input: &str) -> Option<&str> {
     Some(query)
 }
 
-fn score_fuzzy_match(text: &str, query: &str) -> Option<usize> {
-    let text_lower = text.to_lowercase();
-    let query_lower = query.trim().to_lowercase();
-    if query_lower.is_empty() {
-        return Some(0);
-    }
-    if text_lower.starts_with(&query_lower) {
-        return Some(text_lower.len() - query_lower.len());
-    }
-    if let Some(idx) = text_lower.find(&query_lower) {
-        return Some(100 + idx);
-    }
-    let mut score = 200usize;
-    let mut search_from = 0usize;
-    for ch in query_lower.chars() {
-        let found = text_lower[search_from..].find(ch)?;
-        score += found;
-        search_from += found + ch.len_utf8();
-    }
-    Some(score + text_lower.len().saturating_sub(query_lower.len()))
-}
-
 pub(crate) fn filter_slash_commands(query: &str) -> Vec<&'static SlashCommandSpec> {
     let normalized = query.trim().to_lowercase();
     if normalized.is_empty() {
@@ -290,7 +297,9 @@ pub(crate) fn filter_slash_commands(query: &str) -> Vec<&'static SlashCommandSpe
         .filter_map(|spec| {
             let best = std::iter::once(spec.name)
                 .chain(spec.aliases.iter().copied())
-                .filter_map(|candidate| score_fuzzy_match(candidate, &normalized))
+                .filter_map(|candidate| {
+                    super::mentions::score_fuzzy_match_lower(candidate, &normalized)
+                })
                 .min()?;
             Some((best, spec))
         })
@@ -465,8 +474,14 @@ mod tests {
             parse_slash_command("/wt"),
             Some(SlashCommand::Worktree { action: None })
         );
-        assert_eq!(parse_slash_command("/review ai"), Some(SlashCommand::RunAiReview));
-        assert_eq!(parse_slash_command("/import"), Some(SlashCommand::ImportExternal));
+        assert_eq!(
+            parse_slash_command("/review ai"),
+            Some(SlashCommand::RunAiReview)
+        );
+        assert_eq!(
+            parse_slash_command("/import"),
+            Some(SlashCommand::ImportExternal)
+        );
     }
 
     #[test]

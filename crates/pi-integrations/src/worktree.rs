@@ -1,0 +1,1582 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: PathBuf,
+    pub branch: String,
+    pub base_branch: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeApplyResult {
+    pub applied_files: usize,
+    pub patch_bytes: usize,
+    pub committed_in_worktree: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeMergeStrategy {
+    ApplyPatch,
+    SquashCommit,
+    MergeCommit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeMergeResult {
+    pub applied_files: usize,
+    pub strategy: WorktreeMergeStrategy,
+    pub conflicts: Vec<String>,
+    pub summary: String,
+}
+
+pub fn find_worktree_setup_script(repo_dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        ".codex/worktree-setup.sh",
+        ".codex/setup.sh",
+        ".pi/worktree-setup.sh",
+    ] {
+        let candidate = repo_dir.join(rel);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn read_worktree_setup_script(repo_dir: &Path) -> (PathBuf, String) {
+    if let Some(existing) = find_worktree_setup_script(repo_dir) {
+        let body = std::fs::read_to_string(&existing).unwrap_or_default();
+        return (existing, body);
+    }
+    let default_path = repo_dir.join(".codex").join("worktree-setup.sh");
+    let template = "#!/bin/sh\n# Runs automatically when creating a new thread Worktree.\n# Available env: $CODEX_REPO_ROOT, $CODEX_WORKTREE_DIR\nset -e\nif [ -f \"$CODEX_REPO_ROOT/.env\" ] && [ ! -f \"$CODEX_WORKTREE_DIR/.env\" ]; then\n  cp \"$CODEX_REPO_ROOT/.env\" \"$CODEX_WORKTREE_DIR/.env\"\nfi\n".to_string();
+    (default_path, template)
+}
+
+pub fn write_worktree_setup_script(repo_dir: &Path, content: &str) -> Result<PathBuf> {
+    let path = repo_dir.join(".codex").join("worktree-setup.sh");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, content)
+        .with_context(|| format!("Failed to write setup script {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut perms = std::fs::metadata(&path)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms)?;
+    }
+    Ok(path)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeHydrateConfig {
+    #[serde(default)]
+    pub copy_files: Vec<String>,
+    #[serde(default)]
+    pub symlink_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeHydrateReport {
+    pub copied: Vec<String>,
+    pub symlinked: Vec<String>,
+}
+
+fn is_safe_relative_asset_path(rel: &str) -> bool {
+    let p = Path::new(rel.trim());
+    !rel.trim().is_empty()
+        && !p.is_absolute()
+        && !p.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::RootDir
+            )
+        })
+}
+
+pub fn read_worktree_hydrate_json(repo_dir: &Path) -> (PathBuf, String) {
+    let path = repo_dir.join(".codex").join("worktree.json");
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        return (path, raw);
+    }
+    let template = serde_json::to_string_pretty(&WorktreeHydrateConfig {
+        copy_files: vec![".env.local".to_string()],
+        symlink_paths: Vec::new(),
+    })
+    .unwrap_or_else(|_| {
+        "{\n  \"copy_files\": [\".env.local\"],\n  \"symlink_paths\": []\n}\n".into()
+    });
+    (path, template)
+}
+
+pub fn save_worktree_hydrate_json(repo_dir: &Path, raw: &str) -> Result<PathBuf> {
+    let parsed: WorktreeHydrateConfig =
+        serde_json::from_str(raw).context("Invalid JSON schema for .codex/worktree.json")?;
+    for path_str in parsed.copy_files.iter().chain(parsed.symlink_paths.iter()) {
+        anyhow::ensure!(
+            is_safe_relative_asset_path(path_str),
+            "Unsafe relative asset path in .codex/worktree.json: {path_str}"
+        );
+    }
+    let path = repo_dir.join(".codex").join("worktree.json");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, raw)?;
+    Ok(path)
+}
+
+/// Copies gitignored local `.env*` files (and optional `.codex/worktree.json` assets) into a fresh worktree.
+pub fn hydrate_worktree_environment(repo_dir: &Path, worktree_dir: &Path) -> WorktreeHydrateReport {
+    const MAX_HYDRATE_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let mut report = WorktreeHydrateReport::default();
+    let cfg_path = repo_dir.join(".codex").join("worktree.json");
+    let custom: WorktreeHydrateConfig =
+        pi_protocol::paths::read_contained_utf8(repo_dir, &cfg_path, 256 * 1024)
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+    let Ok(canon_repo) = std::fs::canonicalize(repo_dir) else {
+        return report;
+    };
+    let Ok(canon_worktree) = std::fs::canonicalize(worktree_dir) else {
+        return report;
+    };
+
+    let mut copy_list: Vec<String> = vec![
+        ".env".into(),
+        ".env.local".into(),
+        ".env.development".into(),
+        ".env.test".into(),
+    ];
+    for item in custom.copy_files {
+        let t = item.trim().to_string();
+        if !t.is_empty() && !copy_list.contains(&t) {
+            copy_list.push(t);
+        }
+    }
+
+    for rel in copy_list {
+        if !is_safe_relative_asset_path(&rel) {
+            continue;
+        }
+        let src = repo_dir.join(&rel);
+        let Ok(src_meta) = std::fs::symlink_metadata(&src) else {
+            continue;
+        };
+        if src_meta.file_type().is_symlink()
+            || !src_meta.is_file()
+            || src_meta.len() > MAX_HYDRATE_FILE_BYTES
+        {
+            continue;
+        }
+        let Ok(canon_src) = std::fs::canonicalize(&src) else {
+            continue;
+        };
+        if !canon_src.starts_with(&canon_repo) {
+            continue;
+        }
+        let dst = canon_worktree.join(&rel);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            if std::fs::create_dir_all(parent).is_err() {
+                continue;
+            }
+            if !std::fs::canonicalize(parent)
+                .map(|p| p.starts_with(&canon_worktree))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        if std::fs::copy(&canon_src, &dst).is_ok() {
+            report.copied.push(rel);
+        }
+    }
+
+    for rel in custom.symlink_paths {
+        let t = rel.trim();
+        if !is_safe_relative_asset_path(t) {
+            continue;
+        }
+        let src = repo_dir.join(t);
+        let Ok(canon_src) = std::fs::canonicalize(&src) else {
+            continue;
+        };
+        if !canon_src.starts_with(&canon_repo) {
+            continue;
+        }
+        let dst = canon_worktree.join(t);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            if !std::fs::canonicalize(parent)
+                .map(|p| p.starts_with(&canon_worktree))
+                .unwrap_or(false)
+            {
+                continue;
+            }
+        }
+        #[cfg(unix)]
+        let ok = std::os::unix::fs::symlink(&canon_src, &dst).is_ok();
+        #[cfg(windows)]
+        let ok = if canon_src.is_dir() {
+            std::os::windows::fs::symlink_dir(&canon_src, &dst).is_ok()
+        } else {
+            std::os::windows::fs::symlink_file(&canon_src, &dst).is_ok()
+        };
+        #[cfg(not(any(unix, windows)))]
+        let ok = false;
+        if ok {
+            report.symlinked.push(t.to_string());
+        }
+    }
+    report
+}
+
+pub(crate) struct BoundedCmdOutput {
+    pub status: std::process::ExitStatus,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_truncated: bool,
+    #[allow(dead_code)]
+    pub stderr_truncated: bool,
+}
+
+fn spawn_sync_pipe_drain<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+    limit: usize,
+) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut truncated = false;
+        if let Some(mut p) = pipe {
+            let mut buf = [0u8; 8192];
+            while let Ok(n) = p.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if out.len() < limit {
+                    let keep = n.min(limit - out.len());
+                    out.extend_from_slice(&buf[..keep]);
+                    if keep < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+        (out, truncated)
+    })
+}
+
+pub(crate) fn run_cmd_bounded(
+    cmd: &mut Command,
+    label: &str,
+    stdin_bytes: Option<&[u8]>,
+    timeout: std::time::Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> Result<BoundedCmdOutput> {
+    cmd.stdin(if stdin_bytes.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to start {label}"))?;
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let write_h = stdin_bytes.map(|bytes| {
+        let owned = bytes.to_vec();
+        std::thread::spawn(move || {
+            if let Some(mut p) = stdin_pipe {
+                let _ = p.write_all(&owned);
+                drop(p);
+            }
+        })
+    });
+    let out_h = spawn_sync_pipe_drain(stdout_pipe, max_stdout);
+    let err_h = spawn_sync_pipe_drain(stderr_pipe, max_stderr);
+    let started = std::time::Instant::now();
+    let status = loop {
+        if let Some(st) = child.try_wait()? {
+            break st;
+        }
+        if started.elapsed() >= timeout {
+            #[cfg(unix)]
+            {
+                let pid = child.id();
+                if pid > 0 {
+                    unsafe {
+                        libc::kill(-(pid as i32), libc::SIGKILL);
+                    }
+                }
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(h) = write_h {
+                let _ = h.join();
+            }
+            let _ = out_h.join();
+            let _ = err_h.join();
+            bail!("{label} timed out after {:.0}s", timeout.as_secs_f32());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    if let Some(h) = write_h {
+        let _ = h.join();
+    }
+    let (stdout, stdout_truncated) = out_h.join().unwrap_or_default();
+    let (stderr, stderr_truncated) = err_h.join().unwrap_or_default();
+    Ok(BoundedCmdOutput {
+        status,
+        stdout,
+        stderr,
+        stdout_truncated,
+        stderr_truncated,
+    })
+}
+
+pub fn run_worktree_setup_script(repo_dir: &Path, worktree_dir: &Path) -> Result<Option<String>> {
+    let Some(script) = find_worktree_setup_script(repo_dir) else {
+        return Ok(None);
+    };
+    let mut cmd = Command::new("sh");
+    cmd.arg(&script)
+        .current_dir(worktree_dir)
+        .env("CODEX_REPO_ROOT", repo_dir)
+        .env("CODEX_WORKTREE_DIR", worktree_dir);
+    let output = run_cmd_bounded(
+        &mut cmd,
+        &format!("worktree setup script {}", script.display()),
+        None,
+        std::time::Duration::from_secs(60),
+        256 * 1024,
+        128 * 1024,
+    )
+    .with_context(|| {
+        format!(
+            "Failed to execute worktree setup script {}",
+            script.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!(
+            "Worktree setup script {} failed: {stderr}",
+            script.display()
+        );
+    }
+    Ok(Some(
+        String::from_utf8_lossy(&output.stdout).trim().to_string(),
+    ))
+}
+
+fn run_git_raw(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    const MAX_GIT_RAW_BYTES: usize = 16 * 1024 * 1024;
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let output = run_cmd_bounded(
+        &mut cmd,
+        &format!("git {}", args.join(" ")),
+        None,
+        std::time::Duration::from_secs(60),
+        MAX_GIT_RAW_BYTES,
+        128 * 1024,
+    )
+    .with_context(|| format!("Failed to execute git {:?} in {}", args, dir.display()))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        bail!("git {} failed: {}", args.join(" "), detail);
+    }
+    anyhow::ensure!(
+        !output.stdout_truncated,
+        "git {} output exceeded 16 MiB limit",
+        args.join(" ")
+    );
+    Ok(output.stdout)
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    let bytes = run_git_raw(dir, args)?;
+    Ok(String::from_utf8_lossy(&bytes).trim().to_string())
+}
+
+pub fn is_git_repo(dir: &Path) -> bool {
+    dir.exists()
+        && run_git(dir, &["rev-parse", "--is-inside-work-tree"])
+            .is_ok_and(|out| out.eq_ignore_ascii_case("true"))
+}
+
+pub fn repo_root(dir: &Path) -> Result<PathBuf> {
+    let top = run_git(dir, &["rev-parse", "--show-toplevel"])?;
+    Ok(PathBuf::from(top))
+}
+
+pub fn current_branch(dir: &Path) -> Result<String> {
+    let branch = run_git(dir, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    if branch != "HEAD" && !branch.is_empty() {
+        return Ok(branch);
+    }
+    if let Ok(sym) = run_git(dir, &["symbolic-ref", "--short", "HEAD"]) {
+        if !sym.is_empty() {
+            return Ok(sym);
+        }
+    }
+    run_git(dir, &["rev-parse", "--short", "HEAD"])
+}
+
+pub fn list_branches(dir: &Path) -> Result<Vec<String>> {
+    let raw = run_git(dir, &["branch", "--format=%(refname:short)"])?;
+    let mut branches: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    branches.sort();
+    branches.dedup();
+    Ok(branches)
+}
+
+fn validate_git_branch_arg(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty()
+            && !trimmed.starts_with('-')
+            && !trimmed.contains('\0')
+            && !trimmed.chars().any(char::is_whitespace)
+            && !trimmed.contains(".."),
+        "Invalid branch name: {raw}"
+    );
+    Ok(trimmed)
+}
+
+pub fn checkout_branch(dir: &Path, branch: &str) -> Result<()> {
+    let trimmed = validate_git_branch_arg(branch)?;
+    run_git(dir, &["checkout", trimmed])?;
+    Ok(())
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let slug: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "session".to_string()
+    } else {
+        trimmed.chars().take(48).collect()
+    }
+}
+
+fn default_worktrees_root(repo_root: &Path) -> PathBuf {
+    let base = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let mut hasher = DefaultHasher::new();
+    repo_root.hash(&mut hasher);
+    let hash = hasher.finish();
+    let name = repo_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(sanitize_slug)
+        .unwrap_or_else(|| "repo".into());
+    base.join(".codex-native")
+        .join("worktrees")
+        .join(format!("{name}-{hash:08x}"))
+}
+
+pub fn create_thread_worktree(repo_dir: &Path, session_id: &str) -> Result<WorktreeInfo> {
+    let root = repo_root(repo_dir)?;
+    let worktrees_root = default_worktrees_root(&root);
+    create_thread_worktree_in(&root, session_id, &worktrees_root)
+}
+
+pub fn create_thread_worktree_in(
+    repo_dir: &Path,
+    session_id: &str,
+    worktrees_root: &Path,
+) -> Result<WorktreeInfo> {
+    let root = repo_root(repo_dir)?;
+    if run_git(&root, &["rev-parse", "--verify", "HEAD"]).is_err() {
+        bail!("Git repository has no commits yet; create an initial commit before creating a worktree.");
+    }
+    let base_branch = current_branch(&root)?;
+    let slug = sanitize_slug(session_id);
+    std::fs::create_dir_all(worktrees_root).with_context(|| {
+        format!(
+            "Failed to create worktrees directory {}",
+            worktrees_root.display()
+        )
+    })?;
+
+    let mut suffix = slug.clone();
+    let mut branch = format!("codex/{suffix}");
+    let mut wt_path = worktrees_root.join(format!("wt-{suffix}"));
+    if wt_path.exists()
+        || run_git(
+            &root,
+            &["show-ref", "--verify", &format!("refs/heads/{branch}")],
+        )
+        .is_ok()
+    {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        suffix = format!("{slug}-{ts}");
+        branch = format!("codex/{suffix}");
+        wt_path = worktrees_root.join(format!("wt-{suffix}"));
+    }
+
+    let wt_str = wt_path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Worktree path is not valid UTF-8"))?;
+    run_git(&root, &["worktree", "add", "-b", &branch, wt_str, "HEAD"])?;
+    let canonical = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
+    let _ = hydrate_worktree_environment(&root, &canonical);
+    Ok(WorktreeInfo {
+        path: canonical,
+        branch,
+        base_branch,
+    })
+}
+
+/// Creates a new isolated thread worktree and carries over tracked + untracked local changes from `repo_dir`.
+pub fn create_worktree_with_local_changes(repo_dir: &Path, label: &str) -> Result<WorktreeInfo> {
+    let root = repo_root(repo_dir)?;
+    let tracked_patch = run_git_raw(&root, &["diff", "--binary", "HEAD"]).unwrap_or_default();
+    let untracked_raw = run_git_raw(&root, &["ls-files", "--others", "--exclude-standard", "-z"])
+        .unwrap_or_default();
+    let untracked_paths: Vec<String> = untracked_raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+
+    let info = create_thread_worktree(&root, label)?;
+
+    if !tracked_patch.is_empty() {
+        let mut cmd = Command::new("git");
+        cmd.args(["apply", "--whitespace=nowarn", "-"])
+            .current_dir(&info.path)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        let out = run_cmd_bounded(
+            &mut cmd,
+            "git apply (worktree handoff)",
+            Some(&tracked_patch),
+            std::time::Duration::from_secs(30),
+            64 * 1024,
+            128 * 1024,
+        )
+        .context("Failed to execute git apply for worktree handoff")?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("Worktree created, but failed to migrate tracked changes: {err}");
+        }
+    }
+
+    for rel in untracked_paths {
+        let src = root.join(&rel);
+        let dst = info.path.join(&rel);
+        if src.is_file() {
+            if let Some(parent) = dst.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::copy(&src, &dst);
+        }
+    }
+
+    Ok(info)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalHandoffResult {
+    pub worktree: WorktreeInfo,
+    pub transferred_tracked_bytes: usize,
+    pub transferred_untracked_files: usize,
+    pub local_cleaned: bool,
+    pub backup_stash_ref: Option<String>,
+}
+
+/// Transfers uncommitted local changes (tracked diff + untracked files) from the
+/// current checkout into a fresh isolated Worktree, optionally stashing local
+/// changes so the primary checkout returns clean while keeping a recoverable backup.
+pub fn handoff_local_changes_to_worktree(
+    repo_dir: &Path,
+    label: &str,
+    clean_local: bool,
+) -> Result<LocalHandoffResult> {
+    if !is_git_repo(repo_dir) {
+        bail!("Not a Git repository: {}", repo_dir.display());
+    }
+    let root = repo_root(repo_dir)?;
+    let tracked_patch = run_git_raw(&root, &["diff", "--binary", "HEAD"]).unwrap_or_default();
+    let untracked_raw = run_git_raw(&root, &["ls-files", "--others", "--exclude-standard", "-z"])
+        .unwrap_or_default();
+    let untracked_count = untracked_raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .count();
+
+    if tracked_patch.is_empty() && untracked_count == 0 {
+        bail!("No local uncommitted changes to hand off to a worktree");
+    }
+
+    let worktree = create_worktree_with_local_changes(&root, label)?;
+    let mut local_cleaned = false;
+    let mut backup_stash_ref = None;
+
+    if clean_local {
+        let stash_msg = format!("codex-native handoff backup {}", worktree.branch);
+        run_git(
+            &root,
+            &["stash", "push", "--include-untracked", "-m", &stash_msg],
+        )?;
+        local_cleaned = true;
+        backup_stash_ref = run_git(&root, &["rev-parse", "--short", "stash@{0}"]).ok();
+    }
+
+    Ok(LocalHandoffResult {
+        worktree,
+        transferred_tracked_bytes: tracked_patch.len(),
+        transferred_untracked_files: untracked_count,
+        local_cleaned,
+        backup_stash_ref,
+    })
+}
+
+/// Rebases the worktree branch onto `base_branch`, automatically aborting cleanly if conflicts arise.
+fn run_git_bounded_with_timeout(
+    worktree_dir: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+    max_bytes: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+    let mut cmd = Command::new("git");
+    cmd.args(args)
+        .current_dir(worktree_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true");
+    let out = run_cmd_bounded(
+        &mut cmd,
+        &format!("git {}", args.join(" ")),
+        None,
+        timeout,
+        max_bytes,
+        max_bytes,
+    )?;
+    Ok((out.status, out.stdout, out.stderr))
+}
+
+pub fn rebase_worktree_onto_base(worktree_dir: &Path, base_branch: &str) -> Result<String> {
+    let base = validate_git_branch_arg(base_branch)?;
+    if !worktree_dir.exists() {
+        bail!(
+            "Worktree directory does not exist: {}",
+            worktree_dir.display()
+        );
+    }
+    if worktree_has_changes(worktree_dir)? {
+        bail!("Worktree has uncommitted changes; commit or stash before rebasing onto {base}");
+    }
+    match run_git_bounded_with_timeout(
+        worktree_dir,
+        &["rebase", base],
+        std::time::Duration::from_secs(60),
+        128 * 1024,
+    ) {
+        Ok((status, stdout_b, _stderr_b)) if status.success() => {
+            let stdout = String::from_utf8_lossy(&stdout_b).trim().to_string();
+            Ok(if stdout.is_empty() {
+                format!("Rebased cleanly onto {base}")
+            } else {
+                stdout
+            })
+        }
+        Ok((_, stdout_b, stderr_b)) => {
+            let _ = run_git_bounded_with_timeout(
+                worktree_dir,
+                &["rebase", "--abort"],
+                std::time::Duration::from_secs(10),
+                64 * 1024,
+            );
+            let stderr = String::from_utf8_lossy(&stderr_b).trim().to_string();
+            let stdout = String::from_utf8_lossy(&stdout_b).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            bail!("Rebase onto {base_branch} hit conflicts and was aborted cleanly: {detail}");
+        }
+        Err(err) => {
+            let _ = run_git_bounded_with_timeout(
+                worktree_dir,
+                &["rebase", "--abort"],
+                std::time::Duration::from_secs(10),
+                64 * 1024,
+            );
+            Err(err).context("Failed to complete git rebase")
+        }
+    }
+}
+
+pub fn worktree_has_changes(worktree_dir: &Path) -> Result<bool> {
+    let status = run_git(worktree_dir, &["status", "--porcelain"])?;
+    Ok(!status.is_empty())
+}
+
+pub fn apply_worktree_to_base(
+    worktree_dir: &Path,
+    base_dir: &Path,
+    base_branch: &str,
+) -> Result<WorktreeApplyResult> {
+    if !worktree_dir.exists() {
+        bail!(
+            "Worktree directory does not exist: {}",
+            worktree_dir.display()
+        );
+    }
+    let mut committed_in_worktree = false;
+    if worktree_has_changes(worktree_dir)? {
+        run_git(worktree_dir, &["add", "-A"])?;
+        run_git(
+            worktree_dir,
+            &[
+                "-c",
+                "user.name=Codex Native",
+                "-c",
+                "user.email=codex-native@local",
+                "commit",
+                "--no-verify",
+                "-m",
+                "chore(worktree): snapshot changes for apply",
+            ],
+        )?;
+        committed_in_worktree = true;
+    }
+
+    let range = format!("{base_branch}..HEAD");
+    let changed_files = run_git(worktree_dir, &["diff", "--name-only", &range])?;
+    let applied_files = changed_files
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .count();
+    let patch = run_git_raw(worktree_dir, &["diff", "--binary", &range])?;
+    let patch_bytes = patch.len();
+    if patch.is_empty() {
+        return Ok(WorktreeApplyResult {
+            applied_files: 0,
+            patch_bytes: 0,
+            committed_in_worktree,
+        });
+    }
+
+    let mut apply_cmd = Command::new("git");
+    apply_cmd
+        .args(["apply", "--whitespace=nowarn", "-"])
+        .current_dir(base_dir)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let output = run_cmd_bounded(
+        &mut apply_cmd,
+        "git apply (worktree patch)",
+        Some(&patch),
+        std::time::Duration::from_secs(30),
+        64 * 1024,
+        128 * 1024,
+    )
+    .context("Failed running git apply")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        bail!("Failed to apply worktree patch to base branch: {stderr}");
+    }
+
+    Ok(WorktreeApplyResult {
+        applied_files,
+        patch_bytes,
+        committed_in_worktree,
+    })
+}
+
+pub fn merge_worktree_to_base(
+    worktree_dir: &Path,
+    base_dir: &Path,
+    branch: &str,
+    base_branch: &str,
+    strategy: WorktreeMergeStrategy,
+    commit_message: Option<&str>,
+) -> Result<WorktreeMergeResult> {
+    if strategy == WorktreeMergeStrategy::ApplyPatch {
+        let res = apply_worktree_to_base(worktree_dir, base_dir, base_branch)?;
+        return Ok(WorktreeMergeResult {
+            applied_files: res.applied_files,
+            strategy,
+            conflicts: Vec::new(),
+            summary: format!(
+                "Applied {} file(s) as patch onto {base_branch}",
+                res.applied_files
+            ),
+        });
+    }
+
+    if worktree_has_changes(worktree_dir)? {
+        run_git(worktree_dir, &["add", "-A"])?;
+        run_git(
+            worktree_dir,
+            &[
+                "-c",
+                "user.name=Codex Native",
+                "-c",
+                "user.email=codex-native@local",
+                "commit",
+                "--no-verify",
+                "-m",
+                "chore(worktree): snapshot changes before merge",
+            ],
+        )?;
+    }
+
+    checkout_branch(base_dir, base_branch)?;
+    let changed_files = run_git(
+        worktree_dir,
+        &["diff", "--name-only", &format!("{base_branch}..HEAD")],
+    )
+    .unwrap_or_default();
+    let applied_files = changed_files
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .count();
+
+    let merge_args: Vec<&str> = match strategy {
+        WorktreeMergeStrategy::SquashCommit => vec!["merge", "--squash", branch],
+        WorktreeMergeStrategy::MergeCommit => vec!["merge", "--no-ff", "--no-edit", branch],
+        WorktreeMergeStrategy::ApplyPatch => unreachable!(),
+    };
+
+    let mut merge_cmd = Command::new("git");
+    merge_cmd
+        .args([
+            "-c",
+            "user.name=Codex Native",
+            "-c",
+            "user.email=codex-native@local",
+        ])
+        .args(&merge_args)
+        .current_dir(base_dir)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_EDITOR", "true");
+    let merge_out = run_cmd_bounded(
+        &mut merge_cmd,
+        "git merge (worktree)",
+        None,
+        std::time::Duration::from_secs(60),
+        256 * 1024,
+        128 * 1024,
+    )
+    .context("Failed running git merge")?;
+
+    if !merge_out.status.success() {
+        let unmerged =
+            run_git(base_dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
+        let conflicts: Vec<String> = unmerged
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !conflicts.is_empty() {
+            return Ok(WorktreeMergeResult {
+                applied_files,
+                strategy,
+                conflicts,
+                summary: format!(
+                    "Merge conflicts detected when merging {branch} into {base_branch}"
+                ),
+            });
+        }
+        let stderr = String::from_utf8_lossy(&merge_out.stderr)
+            .trim()
+            .to_string();
+        bail!("git merge failed: {stderr}");
+    }
+
+    if strategy == WorktreeMergeStrategy::SquashCommit {
+        let msg = commit_message
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .unwrap_or("chore: merge worktree changes");
+        let staged = run_git(base_dir, &["diff", "--cached", "--name-only"]).unwrap_or_default();
+        if !staged.trim().is_empty() {
+            run_git(
+                base_dir,
+                &[
+                    "-c",
+                    "user.name=Codex Native",
+                    "-c",
+                    "user.email=codex-native@local",
+                    "commit",
+                    "-m",
+                    msg,
+                ],
+            )?;
+        }
+    }
+
+    Ok(WorktreeMergeResult {
+        applied_files,
+        strategy,
+        conflicts: Vec::new(),
+        summary: format!(
+            "Merged {} ({} file(s)) into {} via {:?}",
+            branch, applied_files, base_branch, strategy
+        ),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEntry {
+    pub path: PathBuf,
+    pub branch: String,
+    pub head: String,
+    pub is_main: bool,
+    pub is_prunable: bool,
+    pub dirty_files: usize,
+    pub disk_bytes: u64,
+    pub merged_into_base: bool,
+}
+
+fn bounded_dir_bytes(dir: &Path, max_files: usize) -> u64 {
+    let mut total = 0u64;
+    let mut seen = 0usize;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in rd.flatten() {
+            if seen >= max_files {
+                return total;
+            }
+            seen += 1;
+            let p = entry.path();
+            let name = entry.file_name();
+            if name == ".git" || name == "target" || name == "node_modules" {
+                continue;
+            }
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_dir() {
+                    stack.push(p);
+                } else {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    total
+}
+
+pub fn list_worktree_entries(repo_dir: &Path) -> Result<Vec<WorktreeEntry>> {
+    if !is_git_repo(repo_dir) {
+        return Ok(Vec::new());
+    }
+    let porcelain = run_git(repo_dir, &["worktree", "list", "--porcelain"])?;
+    let merged_raw = run_git(
+        repo_dir,
+        &["branch", "--format=%(refname:short)", "--merged", "HEAD"],
+    )
+    .unwrap_or_default();
+    let merged_set: std::collections::HashSet<&str> = merged_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let canonical_repo = std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+
+    let mut entries = Vec::new();
+    let mut cur_path: Option<PathBuf> = None;
+    let mut cur_head = String::new();
+    let mut cur_branch = String::new();
+    let mut cur_prunable = false;
+
+    let flush = |entries: &mut Vec<WorktreeEntry>,
+                 cur_path: &mut Option<PathBuf>,
+                 cur_head: &mut String,
+                 cur_branch: &mut String,
+                 cur_prunable: &mut bool| {
+        if let Some(path) = cur_path.take() {
+            let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let is_main = canon == canonical_repo || entries.is_empty();
+            let dirty_files = if path.exists() {
+                run_git(&path, &["status", "--porcelain"])
+                    .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let disk_bytes = if path.exists() && !is_main {
+                bounded_dir_bytes(&path, 1500)
+            } else {
+                0
+            };
+            let branch = std::mem::take(cur_branch);
+            let merged_into_base =
+                !is_main && !branch.is_empty() && merged_set.contains(branch.as_str());
+            entries.push(WorktreeEntry {
+                path,
+                branch,
+                head: std::mem::take(cur_head),
+                is_main,
+                is_prunable: *cur_prunable,
+                dirty_files,
+                disk_bytes,
+                merged_into_base,
+            });
+            *cur_prunable = false;
+        }
+    };
+
+    for line in porcelain.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            flush(
+                &mut entries,
+                &mut cur_path,
+                &mut cur_head,
+                &mut cur_branch,
+                &mut cur_prunable,
+            );
+            continue;
+        }
+        if let Some(p) = trimmed.strip_prefix("worktree ") {
+            cur_path = Some(PathBuf::from(p.trim()));
+        } else if let Some(h) = trimmed.strip_prefix("HEAD ") {
+            cur_head = h.trim().chars().take(8).collect();
+        } else if let Some(b) = trimmed.strip_prefix("branch ") {
+            let b = b.trim();
+            cur_branch = b.strip_prefix("refs/heads/").unwrap_or(b).to_string();
+        } else if trimmed.starts_with("prunable") {
+            cur_prunable = true;
+        }
+    }
+    flush(
+        &mut entries,
+        &mut cur_path,
+        &mut cur_head,
+        &mut cur_branch,
+        &mut cur_prunable,
+    );
+
+    Ok(entries)
+}
+
+pub fn prune_merged_worktrees(repo_dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = list_worktree_entries(repo_dir)?;
+    let mut removed = Vec::new();
+    for entry in entries {
+        if entry.is_main {
+            continue;
+        }
+        if entry.is_prunable || (entry.merged_into_base && entry.dirty_files == 0) {
+            let branch_opt = if entry.branch.is_empty() {
+                None
+            } else {
+                Some(entry.branch.as_str())
+            };
+            if remove_thread_worktree(repo_dir, &entry.path, branch_opt, entry.merged_into_base)
+                .is_ok()
+            {
+                removed.push(entry.path);
+            }
+        }
+    }
+    let _ = run_git(repo_dir, &["worktree", "prune"]);
+    Ok(removed)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeHealth {
+    pub path: PathBuf,
+    pub branch: String,
+    pub ahead_of_base: usize,
+    pub behind_base: usize,
+    pub dirty_files: usize,
+    pub is_stale: bool,
+    pub last_commit_age_days: Option<u64>,
+}
+
+pub fn inspect_worktree_health(repo_dir: &Path, base_branch: &str) -> Result<Vec<WorktreeHealth>> {
+    let entries = list_worktree_entries(repo_dir)?;
+    let base = if base_branch.trim().is_empty() {
+        "main"
+    } else {
+        validate_git_branch_arg(base_branch)?
+    };
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut out = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let (ahead_of_base, behind_base) = if !entry.is_main && entry.path.exists() {
+            let range = format!("{base}...HEAD");
+            run_git(
+                &entry.path,
+                &["rev-list", "--left-right", "--count", &range],
+            )
+            .ok()
+            .and_then(|s| {
+                let mut parts = s.split_whitespace();
+                let behind = parts.next()?.parse::<usize>().ok()?;
+                let ahead = parts.next()?.parse::<usize>().ok()?;
+                Some((ahead, behind))
+            })
+            .unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+
+        let last_commit_age_days = if entry.path.exists() {
+            run_git(&entry.path, &["log", "-1", "--format=%ct"])
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|ts| now_secs.saturating_sub(ts) / 86_400)
+        } else {
+            None
+        };
+
+        let is_stale = !entry.is_main
+            && (entry.is_prunable
+                || (entry.dirty_files == 0
+                    && (entry.merged_into_base
+                        || last_commit_age_days.is_some_and(|days| days >= 7))));
+
+        out.push(WorktreeHealth {
+            path: entry.path,
+            branch: entry.branch,
+            ahead_of_base,
+            behind_base,
+            dirty_files: entry.dirty_files,
+            is_stale,
+            last_commit_age_days,
+        });
+    }
+    Ok(out)
+}
+
+pub fn sync_worktree_from_base(wt_path: &Path, base_branch: &str, rebase: bool) -> Result<String> {
+    if !wt_path.exists() {
+        bail!("Worktree path does not exist: {}", wt_path.display());
+    }
+    let dirty = run_git(wt_path, &["status", "--porcelain"])
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+    if dirty > 0 {
+        bail!(
+            "Worktree '{}' has {} uncommitted file(s); commit or stash before syncing.",
+            wt_path.display(),
+            dirty
+        );
+    }
+    let base = if base_branch.trim().is_empty() {
+        "main"
+    } else {
+        validate_git_branch_arg(base_branch)?
+    };
+    if rebase {
+        if let Err(err) = run_git(wt_path, &["rebase", base]) {
+            let _ = run_git(wt_path, &["rebase", "--abort"]);
+            bail!("Rebase onto '{base}' hit conflicts and was aborted cleanly: {err}");
+        }
+        Ok(format!(
+            "Rebased worktree '{}' cleanly onto '{base}'.",
+            wt_path.display()
+        ))
+    } else {
+        if let Err(err) = run_git(wt_path, &["merge", "--no-edit", base]) {
+            let _ = run_git(wt_path, &["merge", "--abort"]);
+            bail!("Merge from '{base}' hit conflicts and was aborted cleanly: {err}");
+        }
+        Ok(format!(
+            "Merged '{base}' cleanly into worktree '{}'.",
+            wt_path.display()
+        ))
+    }
+}
+
+pub fn prune_stale_worktrees(
+    repo_dir: &Path,
+    base_branch: &str,
+    max_age_days: u64,
+) -> Result<Vec<PathBuf>> {
+    let health = inspect_worktree_health(repo_dir, base_branch)?;
+    let entries = list_worktree_entries(repo_dir)?;
+    let mut removed = Vec::new();
+    for item in health {
+        let Some(entry) = entries.iter().find(|e| e.path == item.path) else {
+            continue;
+        };
+        if entry.is_main {
+            continue;
+        }
+        let aged_out = item
+            .last_commit_age_days
+            .is_some_and(|days| days >= max_age_days);
+        if entry.is_prunable || (item.dirty_files == 0 && (entry.merged_into_base || aged_out)) {
+            let branch_opt = (!entry.branch.is_empty()).then_some(entry.branch.as_str());
+            if remove_thread_worktree(repo_dir, &entry.path, branch_opt, entry.merged_into_base)
+                .is_ok()
+            {
+                removed.push(entry.path.clone());
+            }
+        }
+    }
+    let _ = run_git(repo_dir, &["worktree", "prune"]);
+    Ok(removed)
+}
+
+pub fn create_worktree_for_pr(repo_dir: &Path, pr_number: u64) -> Result<WorktreeInfo> {
+    if !is_git_repo(repo_dir) {
+        bail!("Current workspace is not a git repository");
+    }
+    let base_branch = current_branch(repo_dir)?;
+    let branch = format!("pr-{pr_number}-review");
+    let fetch_ref = format!("pull/{pr_number}/head:{branch}");
+    // Force update local PR branch ref cleanly
+    let _ = run_git(repo_dir, &["branch", "-D", &branch]);
+    run_git(repo_dir, &["fetch", "origin", &fetch_ref])?;
+
+    let wt_root = default_worktrees_root(repo_dir);
+    let repo_name = repo_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(sanitize_slug)
+        .unwrap_or_else(|| "repo".into());
+    let dest = wt_root.join(format!("{repo_name}-pr-{pr_number}"));
+    if dest.exists() {
+        let _ = remove_thread_worktree(repo_dir, &dest, None, false);
+    }
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let dest_str = dest
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("Worktree path is not valid UTF-8"))?;
+    run_git(repo_dir, &["worktree", "add", dest_str, &branch])?;
+    let _ = hydrate_worktree_environment(repo_dir, &dest);
+    let _ = run_worktree_setup_script(repo_dir, &dest);
+
+    Ok(WorktreeInfo {
+        path: dest,
+        branch,
+        base_branch,
+    })
+}
+
+pub fn remove_thread_worktree(
+    repo_dir: &Path,
+    worktree_dir: &Path,
+    branch: Option<&str>,
+    delete_branch: bool,
+) -> Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(worktree_dir) {
+        anyhow::ensure!(
+            !meta.file_type().is_symlink(),
+            "Refusing to remove symlinked worktree path: {}",
+            worktree_dir.display()
+        );
+        let wt_str = worktree_dir
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("Worktree path is not valid UTF-8"))?;
+        if run_git(repo_dir, &["worktree", "remove", "--force", wt_str]).is_err() {
+            let canon_repo =
+                std::fs::canonicalize(repo_dir).unwrap_or_else(|_| repo_dir.to_path_buf());
+            let canon_wt = std::fs::canonicalize(worktree_dir)?;
+            let wt_root = default_worktrees_root(&canon_repo);
+            let canon_wt_root = std::fs::canonicalize(&wt_root).unwrap_or(wt_root);
+            let is_worktree_gitlink = canon_wt.join(".git").is_file();
+            let under_wt_root = canon_wt != canon_wt_root && canon_wt.starts_with(&canon_wt_root);
+            anyhow::ensure!(
+                canon_wt != canon_repo
+                    && !canon_repo.starts_with(&canon_wt)
+                    && (under_wt_root || is_worktree_gitlink),
+                "Refusing fallback deletion of non-worktree directory: {}",
+                worktree_dir.display()
+            );
+            std::fs::remove_dir_all(&canon_wt)?;
+            let _ = run_git(repo_dir, &["worktree", "prune"]);
+        }
+    } else if is_git_repo(repo_dir) {
+        let _ = run_git(repo_dir, &["worktree", "prune"]);
+    }
+
+    if delete_branch {
+        if let Some(branch_name) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+            let safe_branch = validate_git_branch_arg(branch_name)?;
+            let _ = run_git(repo_dir, &["branch", "-D", safe_branch]);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    fn init_temp_repo() -> tempfile::TempDir {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        run_git(root, &["init"]).unwrap();
+        run_git(root, &["config", "user.name", "Test User"]).unwrap();
+        run_git(root, &["config", "user.email", "test@example.com"]).unwrap();
+        fs::write(root.join("README.md"), "hello\n").unwrap();
+        run_git(root, &["add", "."]).unwrap();
+        run_git(root, &["commit", "-m", "initial"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn create_apply_and_remove_worktree_round_trip() {
+        let repo = init_temp_repo();
+        let wt_root = tempdir().unwrap();
+        assert!(is_git_repo(repo.path()));
+        let base_branch = current_branch(repo.path()).unwrap();
+
+        let info = create_thread_worktree_in(repo.path(), "thread-1", wt_root.path()).unwrap();
+        assert!(info.path.exists());
+        assert_eq!(info.base_branch, base_branch);
+        assert!(info.branch.starts_with("codex/thread-1"));
+
+        fs::write(info.path.join("README.md"), "hello from worktree\n").unwrap();
+        fs::write(info.path.join("added.txt"), "new file\n").unwrap();
+        assert!(worktree_has_changes(&info.path).unwrap());
+
+        // Base repo remains untouched until apply
+        assert_eq!(
+            fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "hello\n"
+        );
+        assert!(!repo.path().join("added.txt").exists());
+
+        let applied = apply_worktree_to_base(&info.path, repo.path(), &info.base_branch).unwrap();
+        assert_eq!(applied.applied_files, 2);
+        assert!(applied.patch_bytes > 0);
+        assert!(applied.committed_in_worktree);
+        assert_eq!(
+            fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "hello from worktree\n"
+        );
+        assert_eq!(
+            fs::read_to_string(repo.path().join("added.txt")).unwrap(),
+            "new file\n"
+        );
+
+        remove_thread_worktree(repo.path(), &info.path, Some(&info.branch), true).unwrap();
+        assert!(!info.path.exists());
+        assert!(!list_branches(repo.path()).unwrap().contains(&info.branch));
+    }
+
+    #[test]
+    fn branch_listing_and_checkout_work() {
+        let repo = init_temp_repo();
+        let initial = current_branch(repo.path()).unwrap();
+        run_git(repo.path(), &["checkout", "-b", "feature/demo"]).unwrap();
+        assert_eq!(current_branch(repo.path()).unwrap(), "feature/demo");
+        let branches = list_branches(repo.path()).unwrap();
+        assert!(branches.contains(&initial));
+        assert!(branches.contains(&"feature/demo".to_string()));
+        checkout_branch(repo.path(), &initial).unwrap();
+        assert_eq!(current_branch(repo.path()).unwrap(), initial);
+    }
+
+    #[test]
+    fn setup_script_and_squash_merge_work() {
+        let repo = init_temp_repo();
+        let wt_root = tempdir().unwrap();
+        let codex_dir = repo.path().join(".codex");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("worktree-setup.sh"),
+            "echo setup_ran > setup_marker.txt\n",
+        )
+        .unwrap();
+
+        let initial = current_branch(repo.path()).unwrap();
+        let info = create_thread_worktree_in(repo.path(), "wt-squash", wt_root.path()).unwrap();
+        let setup_res = run_worktree_setup_script(repo.path(), &info.path).unwrap();
+        assert!(setup_res.is_some());
+        assert!(info.path.join("setup_marker.txt").exists());
+
+        fs::write(info.path.join("feature.txt"), "squash feature\n").unwrap();
+        let merged = merge_worktree_to_base(
+            &info.path,
+            repo.path(),
+            &info.branch,
+            &initial,
+            WorktreeMergeStrategy::SquashCommit,
+            Some("feat: squashed worktree"),
+        )
+        .unwrap();
+        assert!(merged.conflicts.is_empty());
+        assert!(merged.applied_files >= 1);
+        assert!(repo.path().join("feature.txt").exists());
+        let log = run_git(repo.path(), &["log", "-1", "--pretty=%s"]).unwrap();
+        assert_eq!(log, "feat: squashed worktree");
+    }
+
+    #[test]
+    fn lists_and_prunes_merged_worktrees() {
+        let repo = init_temp_repo();
+        let wt_root = tempdir().unwrap();
+        let info = create_thread_worktree_in(repo.path(), "wt-list", wt_root.path()).unwrap();
+        let entries = list_worktree_entries(repo.path()).unwrap();
+        assert!(entries.len() >= 2);
+        assert!(entries
+            .iter()
+            .any(|e| e.branch == info.branch && !e.is_main));
+
+        // Worktree starts at base HEAD, so it is clean & merged -> prune removes it.
+        let pruned = prune_merged_worktrees(repo.path()).unwrap();
+        assert!(pruned
+            .iter()
+            .any(|p| p == &info.path || p.ends_with(info.path.file_name().unwrap())));
+    }
+
+    #[test]
+    fn handoff_local_changes_moves_tracked_and_untracked_to_worktree() {
+        let repo = init_temp_repo();
+        fs::write(repo.path().join("README.md"), "modified locally\n").unwrap();
+        fs::write(repo.path().join("scratch.txt"), "untracked note\n").unwrap();
+
+        let res = handoff_local_changes_to_worktree(repo.path(), "handoff-demo", true).unwrap();
+        assert!(res.transferred_tracked_bytes > 0);
+        assert_eq!(res.transferred_untracked_files, 1);
+        assert!(res.local_cleaned);
+        assert!(res.backup_stash_ref.is_some());
+
+        // Worktree contains both changes; main checkout is clean again.
+        assert_eq!(
+            fs::read_to_string(res.worktree.path.join("README.md")).unwrap(),
+            "modified locally\n"
+        );
+        assert_eq!(
+            fs::read_to_string(res.worktree.path.join("scratch.txt")).unwrap(),
+            "untracked note\n"
+        );
+        assert!(!repo.path().join("scratch.txt").exists());
+        assert_eq!(
+            fs::read_to_string(repo.path().join("README.md")).unwrap(),
+            "hello\n"
+        );
+
+        let _ = remove_thread_worktree(
+            repo.path(),
+            &res.worktree.path,
+            Some(&res.worktree.branch),
+            true,
+        );
+    }
+
+    #[test]
+    fn hydrates_env_and_worktree_json_assets_safely_without_traversal() {
+        let repo = init_temp_repo();
+        fs::write(repo.path().join(".env"), "PORT=4000\n").unwrap();
+        fs::create_dir_all(repo.path().join(".codex")).unwrap();
+        fs::create_dir_all(repo.path().join("config")).unwrap();
+        fs::write(repo.path().join("config/local.json"), "{\"ok\":true}").unwrap();
+        fs::write(
+            repo.path().join(".codex/worktree.json"),
+            r#"{"copy_files":["config/local.json","../outside.txt"],"symlink_paths":[]}"#,
+        )
+        .unwrap();
+
+        let wt_root = tempdir().unwrap();
+        let info = create_thread_worktree_in(repo.path(), "hydrate-test", wt_root.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(info.path.join(".env")).unwrap(),
+            "PORT=4000\n"
+        );
+        assert_eq!(
+            fs::read_to_string(info.path.join("config/local.json")).unwrap(),
+            "{\"ok\":true}"
+        );
+
+        assert!(save_worktree_hydrate_json(repo.path(), "{not json").is_err());
+        assert!(save_worktree_hydrate_json(
+            repo.path(),
+            r#"{"copy_files":["../secret"],"symlink_paths":[]}"#
+        )
+        .is_err());
+        let saved = save_worktree_hydrate_json(
+            repo.path(),
+            r#"{"copy_files":[".env.local"],"symlink_paths":[]}"#,
+        )
+        .unwrap();
+        assert!(saved.ends_with(".codex/worktree.json"));
+        let (_, loaded) = read_worktree_hydrate_json(repo.path());
+        assert!(loaded.contains(".env.local"));
+    }
+
+    #[test]
+    fn rejects_flag_branch_names_and_refuses_removing_non_worktree_directory() {
+        let repo = init_temp_repo();
+        assert!(checkout_branch(repo.path(), "-f").is_err());
+        assert!(checkout_branch(repo.path(), "--detach").is_err());
+        assert!(remove_thread_worktree(repo.path(), repo.path(), None, false).is_err());
+
+        let unrelated = tempdir().unwrap();
+        fs::write(unrelated.path().join("keep.txt"), "safe").unwrap();
+        assert!(remove_thread_worktree(repo.path(), unrelated.path(), None, false).is_err());
+        assert!(unrelated.path().join("keep.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hydrate_skips_symlinked_env_escaping_repo() {
+        let repo = init_temp_repo();
+        let outside = tempdir().unwrap();
+        let secret = outside.path().join("secret.env");
+        fs::write(&secret, "TOP_SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(&secret, repo.path().join(".env")).unwrap();
+
+        let wt_root = tempdir().unwrap();
+        let info = create_thread_worktree_in(repo.path(), "symlink-test", wt_root.path()).unwrap();
+        assert!(!info.path.join(".env").exists());
+    }
+}

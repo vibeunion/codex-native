@@ -18,13 +18,13 @@ impl WorkflowControls {
     pub fn stopping(&self, id: &str) -> Option<bool> {
         self.workflows
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .map(|sender| *sender.borrow())
     }
 
     pub fn stop(&self, id: &str) -> bool {
-        let controls = self.workflows.lock().unwrap();
+        let controls = self.workflows.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sender) = controls.get(id) else {
             return false;
         };
@@ -38,8 +38,9 @@ impl WorkflowControls {
     }
 
     pub fn stop_node(&self, workflow_id: &str, node_id: &str) -> bool {
-        let controls = self.nodes.lock().unwrap();
-        let Some((cancel_tx, _)) = controls.get(&(workflow_id.to_string(), node_id.to_string())) else {
+        let controls = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((cancel_tx, _)) = controls.get(&(workflow_id.to_string(), node_id.to_string()))
+        else {
             return false;
         };
         cancel_tx.send_if_modified(|stopping| {
@@ -56,8 +57,9 @@ impl WorkflowControls {
         if trimmed.is_empty() {
             return false;
         }
-        let controls = self.nodes.lock().unwrap();
-        let Some((_, steer_tx)) = controls.get(&(workflow_id.to_string(), node_id.to_string())) else {
+        let controls = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, steer_tx)) = controls.get(&(workflow_id.to_string(), node_id.to_string()))
+        else {
             return false;
         };
         steer_tx.send(trimmed.to_string()).is_ok()
@@ -65,7 +67,10 @@ impl WorkflowControls {
 
     pub(crate) fn register(&self, id: String) -> (Registration, watch::Receiver<bool>) {
         let (sender, receiver) = watch::channel(false);
-        self.workflows.lock().unwrap().insert(id.clone(), sender);
+        self.workflows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), sender);
         (
             Registration {
                 id,
@@ -86,10 +91,10 @@ impl WorkflowControls {
     ) {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let (steer_tx, steer_rx) = mpsc::unbounded_channel();
-        self.nodes
-            .lock()
-            .unwrap()
-            .insert((workflow_id.clone(), node_id.clone()), (cancel_tx, steer_tx));
+        self.nodes.lock().unwrap_or_else(|e| e.into_inner()).insert(
+            (workflow_id.clone(), node_id.clone()),
+            (cancel_tx, steer_tx),
+        );
         (
             NodeRegistration {
                 workflow_id,
@@ -108,7 +113,11 @@ pub(crate) struct Registration {
 }
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.controls.workflows.lock().unwrap().remove(&self.id);
+        self.controls
+            .workflows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
     }
 }
 
@@ -122,7 +131,7 @@ impl Drop for NodeRegistration {
         self.controls
             .nodes
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .remove(&(self.workflow_id.clone(), self.node_id.clone()));
     }
 }

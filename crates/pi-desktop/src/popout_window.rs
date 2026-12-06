@@ -1,6 +1,6 @@
 use crate::i18n::Language;
 use crate::review::{self, ReviewMode};
-use crate::syntax::highlight_code_line;
+use crate::syntax::highlight_code_line_ranges;
 use crate::theme::ThemeColors;
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -17,13 +17,16 @@ pub enum PopoutKind {
         workspace: PathBuf,
         mode: ReviewMode,
         snapshot: Option<review::ReviewSnapshot>,
+        diff_version: u64,
         selected: Option<String>,
         loading: bool,
         error: Option<String>,
     },
     Thread {
         title: String,
-        messages: Vec<Message>,
+        visible_messages: std::sync::Arc<Vec<Message>>,
+        last_msg_len: usize,
+        raw_msg_count: usize,
         session_id: Option<String>,
         app: Option<WeakEntity<crate::PiDesktopApp>>,
         is_running: bool,
@@ -44,9 +47,7 @@ enum PopoutDiffRow {
 
 #[derive(Clone)]
 struct CachedPopoutDiff {
-    selected_file: String,
-    diff_len: usize,
-    diff_hash: u64,
+    diff_version: u64,
     dark: bool,
     rows: std::sync::Arc<Vec<PopoutDiffRow>>,
 }
@@ -66,27 +67,21 @@ fn build_popout_diff_rows(
                 review::DiffLineKind::Removed => (0xe0313120, "-"),
                 review::DiffLineKind::Context => (0x00000000, " "),
             };
-            let spans = highlight_code_line(selected_file, &line.text, dark);
-            let mut text = String::with_capacity(line.text.len());
-            let mut highlights = Vec::new();
-            for (segment, col) in spans {
-                let start = text.len();
-                text.push_str(&segment);
-                let end = text.len();
-                if let Some(color_hex) = col {
-                    highlights.push((
-                        start..end,
-                        gpui::HighlightStyle {
-                            color: Some(rgb(color_hex).into()),
-                            ..gpui::HighlightStyle::default()
-                        },
-                    ));
-                }
+            let ranges = highlight_code_line_ranges(selected_file, &line.text, dark);
+            let mut highlights = Vec::with_capacity(ranges.len());
+            for (range, color_hex) in ranges {
+                highlights.push((
+                    range,
+                    gpui::HighlightStyle {
+                        color: Some(rgb(color_hex).into()),
+                        ..gpui::HighlightStyle::default()
+                    },
+                ));
             }
             rows.push(PopoutDiffRow::Line {
                 bg_rgba,
                 prefix,
-                text: text.into(),
+                text: line.text.into(),
                 highlights,
             });
         }
@@ -111,6 +106,7 @@ impl PopoutWindowView {
                 workspace,
                 mode: ReviewMode::Unstaged,
                 snapshot: None,
+                diff_version: 0,
                 selected: None,
                 loading: true,
                 error: None,
@@ -127,11 +123,21 @@ impl PopoutWindowView {
     }
 
     pub fn new_thread(title: String, messages: Vec<Message>, language: Language) -> Self {
-        let count = messages.iter().filter(|m| m.role != Role::System).count();
+        let raw_msg_count = messages.len();
+        let last_msg_len = messages.last().map_or(0, |m| m.content.len());
+        let visible_messages: std::sync::Arc<Vec<Message>> = std::sync::Arc::new(
+            messages
+                .into_iter()
+                .filter(|m| m.role != Role::System)
+                .collect(),
+        );
+        let count = visible_messages.len();
         Self {
             kind: PopoutKind::Thread {
                 title,
-                messages,
+                visible_messages,
+                last_msg_len,
+                raw_msg_count,
                 session_id: None,
                 app: None,
                 is_running: false,
@@ -163,9 +169,18 @@ impl PopoutWindowView {
             Snapshot(Option<(String, Vec<Message>, bool)>),
         }
         let mut last_sig: Option<u64> = None;
+        let mut idle_ticks: u32 = 0;
+        let mut was_running = true;
         let task = cx.spawn(async move |this, cx| loop {
+            let poll_ms = if was_running {
+                400
+            } else if idle_ticks >= 6 {
+                2000
+            } else {
+                600
+            };
             cx.background_executor()
-                .timer(Duration::from_millis(500))
+                .timer(Duration::from_millis(poll_ms))
                 .await;
             let tick = cx.update(|app_cx| {
                 let Some(ent) = app_poll.upgrade() else {
@@ -182,29 +197,45 @@ impl PopoutWindowView {
             match tick {
                 PollTick::Closed => break,
                 PollTick::Unchanged => {
+                    idle_ticks = idle_ticks.saturating_add(1);
                     if this.upgrade().is_none() {
                         break;
                     }
                 }
                 PollTick::Snapshot(snap) => {
+                    idle_ticks = 0;
+                    if let Some((_, _, next_running)) = snap.as_ref() {
+                        was_running = *next_running;
+                    }
                     let keep = this
                         .update(cx, |this, cx| {
                             if let PopoutKind::Thread {
                                 title,
-                                messages,
+                                visible_messages,
+                                last_msg_len,
+                                raw_msg_count,
                                 is_running,
                                 ..
                             } = &mut this.kind
                             {
                                 if let Some((next_title, next_msgs, next_running)) = snap {
+                                    let next_raw_count = next_msgs.len();
+                                    let next_last_len =
+                                        next_msgs.last().map_or(0, |m| m.content.len());
                                     if *title != next_title
-                                        || messages.len() != next_msgs.len()
-                                        || messages.last().map(|m| m.content.len())
-                                            != next_msgs.last().map(|m| m.content.len())
+                                        || *raw_msg_count != next_raw_count
+                                        || *last_msg_len != next_last_len
                                         || *is_running != next_running
                                     {
                                         *title = next_title;
-                                        *messages = next_msgs;
+                                        *visible_messages = std::sync::Arc::new(
+                                            next_msgs
+                                                .into_iter()
+                                                .filter(|m| m.role != Role::System)
+                                                .collect(),
+                                        );
+                                        *raw_msg_count = next_raw_count;
+                                        *last_msg_len = next_last_len;
                                         *is_running = next_running;
                                         cx.notify();
                                     }
@@ -218,11 +249,21 @@ impl PopoutWindowView {
                 }
             }
         });
-        let initial_count = messages.iter().filter(|m| m.role != Role::System).count();
+        let raw_msg_count = messages.len();
+        let last_msg_len = messages.last().map_or(0, |m| m.content.len());
+        let visible_messages: std::sync::Arc<Vec<Message>> = std::sync::Arc::new(
+            messages
+                .into_iter()
+                .filter(|m| m.role != Role::System)
+                .collect(),
+        );
+        let initial_count = visible_messages.len();
         Self {
             kind: PopoutKind::Thread {
                 title,
-                messages,
+                visible_messages,
+                last_msg_len,
+                raw_msg_count,
                 session_id: Some(session_id),
                 app: Some(app),
                 is_running,
@@ -258,15 +299,13 @@ impl PopoutWindowView {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
-                    rt.block_on(review::snapshot(&ws, m, sel))
+                    crate::shared_desktop_runtime().block_on(review::snapshot(&ws, m, sel))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if let PopoutKind::Diff {
                     snapshot,
+                    diff_version,
                     selected,
                     loading,
                     error,
@@ -278,6 +317,7 @@ impl PopoutWindowView {
                         Ok(snap) => {
                             *selected = snap.selected.clone();
                             *snapshot = Some(snap);
+                            *diff_version = diff_version.wrapping_add(1);
                         }
                         Err(e) => *error = Some(e.to_string()),
                     }
@@ -302,19 +342,13 @@ impl Render for PopoutWindowView {
         match &self.kind {
             PopoutKind::Thread {
                 title,
-                messages,
+                visible_messages,
                 session_id,
                 app,
                 is_running,
                 ..
             } => {
-                let visible_msgs: std::sync::Arc<Vec<Message>> = std::sync::Arc::new(
-                    messages
-                        .iter()
-                        .filter(|m| m.role != Role::System)
-                        .cloned()
-                        .collect(),
-                );
+                let visible_msgs = std::sync::Arc::clone(visible_messages);
                 let count = visible_msgs.len();
                 let title_str = title.clone();
                 let running_now = *is_running;
@@ -362,7 +396,9 @@ impl Render for PopoutWindowView {
                                     }),
                             )
                             .when(running_now, |hdr| {
-                                if let (Some(app_ref), Some(sid)) = (stop_app.clone(), stop_sid.clone()) {
+                                if let (Some(app_ref), Some(sid)) =
+                                    (stop_app.clone(), stop_sid.clone())
+                                {
                                     hdr.child(
                                         Button::new("popout-stop-run")
                                             .secondary()
@@ -392,7 +428,13 @@ impl Render for PopoutWindowView {
                                         return div().into_any_element();
                                     };
                                     let role_label = match m.role {
-                                        Role::User => if is_zh { "用户" } else { "User" },
+                                        Role::User => {
+                                            if is_zh {
+                                                "用户"
+                                            } else {
+                                                "User"
+                                            }
+                                        }
                                         Role::Assistant => "Assistant",
                                         Role::Tool => "Tool",
                                         Role::System => "System",
@@ -435,45 +477,29 @@ impl Render for PopoutWindowView {
                 workspace,
                 mode,
                 snapshot,
+                diff_version,
                 loading,
                 error,
                 ..
             } => {
                 let current_mode = *mode;
-                let files = snapshot
-                    .as_ref()
-                    .map(|s| s.files.clone())
-                    .unwrap_or_default();
+                let files: &[String] = snapshot.as_ref().map(|s| s.files.as_slice()).unwrap_or(&[]);
                 let selected_file = snapshot
                     .as_ref()
-                    .and_then(|s| s.selected.clone())
-                    .unwrap_or_default();
-                let diff_raw = snapshot
-                    .as_ref()
-                    .map(|s| s.diff.clone())
-                    .unwrap_or_default();
-                let diff_hash = {
-                    use std::hash::{Hash, Hasher};
-                    let mut h = std::collections::hash_map::DefaultHasher::new();
-                    diff_raw.hash(&mut h);
-                    h.finish()
-                };
+                    .and_then(|s| s.selected.as_deref())
+                    .unwrap_or("");
                 let (rows, cache_reset_needed) = {
                     let mut cache = self.diff_cache.borrow_mut();
                     let hit = cache.as_ref().is_some_and(|cached| {
-                        cached.selected_file == selected_file
-                            && cached.diff_len == diff_raw.len()
-                            && cached.diff_hash == diff_hash
-                            && cached.dark == dark
+                        cached.diff_version == *diff_version && cached.dark == dark
                     });
                     if hit {
                         (cache.as_ref().unwrap().rows.clone(), false)
                     } else {
-                        let built = build_popout_diff_rows(&selected_file, &diff_raw, dark);
+                        let diff_raw = snapshot.as_ref().map(|s| s.diff.as_str()).unwrap_or("");
+                        let built = build_popout_diff_rows(selected_file, diff_raw, dark);
                         *cache = Some(CachedPopoutDiff {
-                            selected_file: selected_file.clone(),
-                            diff_len: diff_raw.len(),
-                            diff_hash,
+                            diff_version: *diff_version,
                             dark,
                             rows: built.clone(),
                         });
@@ -507,9 +533,15 @@ impl Render for PopoutWindowView {
                             .child(div().flex_1())
                             .children(
                                 [
-                                    (ReviewMode::Unstaged, if is_zh { "未暂存" } else { "Unstaged" }),
+                                    (
+                                        ReviewMode::Unstaged,
+                                        if is_zh { "未暂存" } else { "Unstaged" },
+                                    ),
                                     (ReviewMode::Staged, if is_zh { "已暂存" } else { "Staged" }),
-                                    (ReviewMode::Branch, if is_zh { "分支差异" } else { "Branch" }),
+                                    (
+                                        ReviewMode::Branch,
+                                        if is_zh { "分支差异" } else { "Branch" },
+                                    ),
                                 ]
                                 .into_iter()
                                 .enumerate()
@@ -541,15 +573,14 @@ impl Render for PopoutWindowView {
                             ),
                     )
                     .when(*loading, |d| {
-                        d.child(div().p_4().child(if is_zh { "加载中..." } else { "Loading..." }))
+                        d.child(div().p_4().child(if is_zh {
+                            "加载中..."
+                        } else {
+                            "Loading..."
+                        }))
                     })
                     .when_some(error.clone(), |d, err| {
-                        d.child(
-                            div()
-                                .p_4()
-                                .text_color(rgb(c.workflow_error))
-                                .child(err),
-                        )
+                        d.child(div().p_4().text_color(rgb(c.workflow_error)).child(err))
                     })
                     .child(
                         div()
@@ -565,7 +596,7 @@ impl Render for PopoutWindowView {
                                     .p_2()
                                     .v_flex()
                                     .gap_1()
-                                    .children(files.into_iter().map(|f| {
+                                    .children(files.iter().map(|f| {
                                         let sel = f.clone();
                                         let is_sel = selected_file == f;
                                         Button::new(format!("popout-f-{f}"))
@@ -573,7 +604,7 @@ impl Render for PopoutWindowView {
                                             .small()
                                             .justify_start()
                                             .selected(is_sel)
-                                            .child(div().truncate().child(f))
+                                            .child(div().truncate().child(f.clone()))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if let PopoutKind::Diff { selected, .. } =
                                                     &mut this.kind
@@ -592,12 +623,16 @@ impl Render for PopoutWindowView {
                                     .p_3()
                                     .v_flex()
                                     .when(rows.is_empty(), |col| {
-                                        col.overflow_y_scroll()
-                                            .track_scroll(&self.scroll)
-                                            .child(gpui_kit::base::SelectableText::new(
+                                        let raw_text = snapshot
+                                            .as_ref()
+                                            .map(|s| s.diff.clone())
+                                            .unwrap_or_default();
+                                        col.overflow_y_scroll().track_scroll(&self.scroll).child(
+                                            gpui_kit::base::SelectableText::new(
                                                 "popout-diff-raw",
-                                                diff_raw.clone(),
-                                            ))
+                                                raw_text,
+                                            ),
+                                        )
                                     })
                                     .when(!rows.is_empty(), |col| {
                                         let rows_arc = rows.clone();
@@ -678,12 +713,7 @@ pub fn open_popout_diff(workspace: PathBuf, language: Language, cx: &mut App) {
     });
 }
 
-pub fn open_popout_thread(
-    title: String,
-    messages: Vec<Message>,
-    language: Language,
-    cx: &mut App,
-) {
+pub fn open_popout_thread(title: String, messages: Vec<Message>, language: Language, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
@@ -723,13 +753,7 @@ pub fn open_popout_thread_live(
     let _ = cx.open_window(options, |_, cx| {
         cx.new(|cx| {
             PopoutWindowView::new_thread_live(
-                app,
-                session_id,
-                title,
-                messages,
-                is_running,
-                language,
-                cx,
+                app, session_id, title, messages, is_running, language, cx,
             )
         })
     });

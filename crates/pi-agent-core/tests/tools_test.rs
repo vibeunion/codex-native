@@ -1,11 +1,11 @@
-use pi_agent_core::tools::ToolRegistry;
+use pi_agent_core::tools::standard_tools;
 use serde_json::json;
 use tempfile::tempdir;
 
 #[tokio::test]
 async fn test_pi_fs_tools_roundtrip() {
     let dir = tempdir().unwrap();
-    let registry = ToolRegistry::with_standard_tools(dir.path());
+    let registry = standard_tools(dir.path());
 
     // Test write_file
     let write_tool = registry.get("write_file").expect("write_file tool");
@@ -83,7 +83,7 @@ async fn test_pi_fs_tools_roundtrip() {
 #[tokio::test]
 async fn test_calc_tool_scientific_suite() {
     let dir = tempdir().unwrap();
-    let registry = ToolRegistry::with_standard_tools(dir.path());
+    let registry = standard_tools(dir.path());
     let calc = registry.get("calc").expect("calc tool");
 
     // 1. Math Evaluator
@@ -277,7 +277,7 @@ async fn test_calc_tool_scientific_suite() {
 #[tokio::test]
 async fn test_office_tool_suite() {
     let dir = tempdir().unwrap();
-    let registry = ToolRegistry::with_standard_tools(dir.path());
+    let registry = standard_tools(dir.path());
     let office = registry.get("office").expect("office tool");
 
     let csv_sample = "name,role,salary,department\nAlice,Engineer,12000,Dev\nBob,Designer,9500,Design\nCharlie,PM,14000,Product\nDavid,Architect,18000,Dev\n";

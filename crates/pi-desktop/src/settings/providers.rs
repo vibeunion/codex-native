@@ -85,12 +85,13 @@ impl PiDesktopApp {
         let small_text = self.ui_text(12.);
         let primary = cx.theme().primary;
         let (en_acct, tot_acct, en_ch, tot_ch, en_mod, tot_mod) =
-            self.provider_registry.enabled_counts();
+            self.provider_ui.provider_registry.enabled_counts();
         let en_conn = en_acct + en_ch;
         let tot_conn = tot_acct + tot_ch;
 
-        let active_model = self.provider_registry.active_model().cloned();
+        let active_model = self.provider_ui.provider_registry.active_model().cloned();
         let enabled_models: Vec<(String, String, String)> = self
+            .provider_ui
             .provider_registry
             .enabled_models()
             .into_iter()
@@ -98,7 +99,7 @@ impl PiDesktopApp {
                 (
                     m.key.clone(),
                     m.display_name.clone(),
-                    self.provider_registry.source_label(&m.source),
+                    self.provider_ui.provider_registry.source_label(&m.source),
                 )
             })
             .collect();
@@ -114,7 +115,7 @@ impl PiDesktopApp {
             };
             let sub_text = match &active_model {
                 Some(m) => {
-                    let src = self.provider_registry.source_label(&m.source);
+                    let src = self.provider_ui.provider_registry.source_label(&m.source);
                     if has_cred {
                         format!("{} · {}", m.model_id, src)
                     } else {
@@ -148,17 +149,13 @@ impl PiDesktopApp {
                             .min_w_0()
                             .items_center()
                             .gap(px(10.))
-                            .child(
-                                div()
-                                    .size(px(8.))
-                                    .rounded_full()
-                                    .flex_shrink_0()
-                                    .bg(if active_model.is_some() && has_cred {
-                                        rgb(c.accent_green)
-                                    } else {
-                                        rgba(c.foreground_subtle)
-                                    }),
-                            )
+                            .child(div().size(px(8.)).rounded_full().flex_shrink_0().bg(
+                                if active_model.is_some() && has_cred {
+                                    rgb(c.accent_green)
+                                } else {
+                                    rgba(c.foreground_subtle)
+                                },
+                            ))
                             .child(
                                 div()
                                     .v_flex()
@@ -212,15 +209,12 @@ impl PiDesktopApp {
                                             menu = menu.item(
                                                 PopupMenuItem::new(format!("{display} · {src}"))
                                                     .checked(
-                                                        active_key.as_deref()
-                                                            == Some(key.as_str()),
+                                                        active_key.as_deref() == Some(key.as_str()),
                                                     )
                                                     .on_click(move |_, window, cx| {
                                                         let _ = app.update(cx, |this, cx| {
                                                             this.select_managed_model(
-                                                                &key_clone,
-                                                                window,
-                                                                cx,
+                                                                &key_clone, window, cx,
                                                             );
                                                         });
                                                     }),
@@ -234,7 +228,7 @@ impl PiDesktopApp {
             )
         };
 
-        let is_connections = !matches!(self.provider_tab, ProviderTab::Models);
+        let is_connections = !matches!(self.provider_ui.provider_tab, ProviderTab::Models);
         let tabs = [
             (
                 ProviderTab::Accounts,
@@ -256,25 +250,21 @@ impl PiDesktopApp {
             ),
         ];
 
-        let mut root = div()
-            .v_flex()
-            .gap(px(14.))
-            .child(active_bar)
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .children(tabs.into_iter().map(|(tab, id, active, label)| {
-                        chip_button(id, active, label, font_size, primary, c).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.provider_tab = tab;
-                                this.settings_error.clear();
-                                cx.notify();
-                            }),
-                        )
-                    })),
-            );
+        let mut root = div().v_flex().gap(px(14.)).child(active_bar).child(
+            h_flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(8.))
+                .children(tabs.into_iter().map(|(tab, id, active, label)| {
+                    chip_button(id, active, label, font_size, primary, c).on_click(cx.listener(
+                        move |this, _, _, cx| {
+                            this.provider_ui.provider_tab = tab;
+                            this.settings_ui.settings_error.clear();
+                            cx.notify();
+                        },
+                    ))
+                })),
+        );
 
         if !self.status_message.is_empty() {
             root = root.child(
@@ -289,7 +279,7 @@ impl PiDesktopApp {
             );
         }
 
-        let body = match self.provider_tab {
+        let body = match self.provider_ui.provider_tab {
             ProviderTab::Models => self.models_tab_view(c, cx),
             ProviderTab::Accounts | ProviderTab::Channels | ProviderTab::CodexSync => {
                 self.connections_tab_view(c, cx)
@@ -299,11 +289,7 @@ impl PiDesktopApp {
         root.child(body).into_any_element()
     }
 
-    fn connections_tab_view(
-        &self,
-        c: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn connections_tab_view(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let font_size = self.ui_text(14.);
         let small_text = self.ui_text(12.);
         let primary = cx.theme().primary;
@@ -312,7 +298,7 @@ impl PiDesktopApp {
         let account_tokens = creds.load_account_tokens().unwrap_or_default();
 
         let mut provider_counts = std::collections::HashMap::<AuthProvider, usize>::new();
-        for acct in &self.provider_registry.accounts {
+        for acct in &self.provider_ui.provider_registry.accounts {
             *provider_counts.entry(acct.provider).or_insert(0) += 1;
         }
         let has_multi_account_pool = provider_counts.values().any(|&cnt| cnt >= 2);
@@ -361,7 +347,7 @@ impl PiDesktopApp {
                     .child(
                         chip_button(
                             "quick-custom-api",
-                            self.channel_form_open && self.channel_advanced_open && self.channel_editing_id.is_none(),
+                            self.provider_ui.channel_form_open && self.settings_ui.channel_advanced_open && self.provider_ui.channel_editing_id.is_none(),
                             self.tr("自定义 API", "Custom API"),
                             small_text,
                             primary,
@@ -387,16 +373,16 @@ impl PiDesktopApp {
                     .child(
                         chip_button(
                             "quick-oauth-login",
-                            self.oauth_panel_open,
+                            self.settings_ui.oauth_panel_open,
                             self.tr("OAuth 账号登录", "OAuth Login"),
                             small_text,
                             primary,
                             c,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.oauth_panel_open = !this.oauth_panel_open;
-                            if this.oauth_panel_open {
-                                this.channel_form_open = false;
+                            this.settings_ui.oauth_panel_open = !this.settings_ui.oauth_panel_open;
+                            if this.settings_ui.oauth_panel_open {
+                                this.provider_ui.channel_form_open = false;
                             }
                             cx.notify();
                         })),
@@ -405,10 +391,21 @@ impl PiDesktopApp {
 
         let mut root = div().v_flex().gap(px(12.)).child(quick_connect_card);
 
-        if self.channel_form_open {
-            let key_masked = self.channel_key_input.read(cx).presentation().is_masked();
-            let preset_name = self.channel_name_input.read(cx).value().trim().to_string();
-            let form_title = if self.channel_editing_id.is_some() {
+        if self.provider_ui.channel_form_open {
+            let key_masked = self
+                .provider_ui
+                .channel_key_input
+                .read(cx)
+                .presentation()
+                .is_masked();
+            let preset_name = self
+                .provider_ui
+                .channel_name_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            let form_title = if self.provider_ui.channel_editing_id.is_some() {
                 self.tr("编辑 API 渠道", "Edit API Channel").to_string()
             } else if !preset_name.is_empty() {
                 format!("{} · {preset_name}", self.tr("接入", "Connect"))
@@ -435,13 +432,14 @@ impl PiDesktopApp {
                             Button::new("toggle-channel-advanced")
                                 .ghost()
                                 .small()
-                                .child(if self.channel_advanced_open {
+                                .child(if self.settings_ui.channel_advanced_open {
                                     self.tr("收起高级选项 ▾", "Hide Advanced ▾")
                                 } else {
                                     self.tr("自定义地址与高级选项 ▸", "Custom URL & Advanced ▸")
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.channel_advanced_open = !this.channel_advanced_open;
+                                    this.settings_ui.channel_advanced_open =
+                                        !this.settings_ui.channel_advanced_open;
                                     cx.notify();
                                 })),
                         ),
@@ -454,9 +452,9 @@ impl PiDesktopApp {
                         .w_full()
                         .h(px(34.))
                         .child(SettingsField::new(
-                            &self.channel_key_input,
+                            &self.provider_ui.channel_key_input,
                             settings_input(
-                                Input::new(&self.channel_key_input),
+                                Input::new(&self.provider_ui.channel_key_input),
                                 px(34.),
                                 font_size,
                                 c,
@@ -472,7 +470,7 @@ impl PiDesktopApp {
                                 .right(px(5.))
                                 .top(px(5.))
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.channel_key_input.update(cx, |state, cx| {
+                                    this.provider_ui.channel_key_input.update(cx, |state, cx| {
                                         state.toggle_masked(window, cx);
                                     });
                                     cx.notify();
@@ -480,15 +478,15 @@ impl PiDesktopApp {
                         ),
                     c,
                 ))
-                .when(self.channel_advanced_open, |panel| {
+                .when(self.settings_ui.channel_advanced_open, |panel| {
                     panel
                         .child(provider_field(
                             self.tr("渠道名称", "Channel Name"),
                             font_size,
                             SettingsField::new(
-                                &self.channel_name_input,
+                                &self.provider_ui.channel_name_input,
                                 settings_input(
-                                    Input::new(&self.channel_name_input),
+                                    Input::new(&self.provider_ui.channel_name_input),
                                     px(32.),
                                     font_size,
                                     c,
@@ -503,9 +501,9 @@ impl PiDesktopApp {
                             "Base URL",
                             font_size,
                             SettingsField::new(
-                                &self.channel_base_input,
+                                &self.provider_ui.channel_base_input,
                                 settings_input(
-                                    Input::new(&self.channel_base_input),
+                                    Input::new(&self.provider_ui.channel_base_input),
                                     px(32.),
                                     font_size,
                                     c,
@@ -529,67 +527,83 @@ impl PiDesktopApp {
                                 .child(
                                     chip_button(
                                         "wire-chat",
-                                        self.channel_wire_api == WireApi::ChatCompletions,
+                                        self.provider_ui.channel_wire_api
+                                            == WireApi::ChatCompletions,
                                         "Chat Completions",
                                         small_text,
                                         primary,
                                         c,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.channel_wire_api = WireApi::ChatCompletions;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.provider_ui.channel_wire_api =
+                                                WireApi::ChatCompletions;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     chip_button(
                                         "wire-responses",
-                                        self.channel_wire_api == WireApi::Responses,
+                                        self.provider_ui.channel_wire_api == WireApi::Responses,
                                         "Responses",
                                         small_text,
                                         primary,
                                         c,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.channel_wire_api = WireApi::Responses;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.provider_ui.channel_wire_api = WireApi::Responses;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     chip_button(
                                         "wire-anthropic",
-                                        self.channel_wire_api == WireApi::AnthropicMessages,
+                                        self.provider_ui.channel_wire_api
+                                            == WireApi::AnthropicMessages,
                                         "Anthropic",
                                         small_text,
                                         primary,
                                         c,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.channel_wire_api = WireApi::AnthropicMessages;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.provider_ui.channel_wire_api =
+                                                WireApi::AnthropicMessages;
+                                            cx.notify();
+                                        },
+                                    )),
                                 )
                                 .child(
                                     chip_button(
                                         "wire-gemini",
-                                        self.channel_wire_api == WireApi::GeminiNative,
+                                        self.provider_ui.channel_wire_api == WireApi::GeminiNative,
                                         "Gemini",
                                         small_text,
                                         primary,
                                         c,
                                     )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.channel_wire_api = WireApi::GeminiNative;
-                                        cx.notify();
-                                    })),
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.provider_ui.channel_wire_api =
+                                                WireApi::GeminiNative;
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
                         )
                         .child(provider_field(
-                            self.tr("初始模型 ID（可选，逗号分隔）", "Initial Model IDs (optional, comma-separated)"),
+                            self.tr(
+                                "初始模型 ID（可选，逗号分隔）",
+                                "Initial Model IDs (optional, comma-separated)",
+                            ),
                             font_size,
                             SettingsField::new(
-                                &self.channel_models_input,
+                                &self.provider_ui.channel_models_input,
                                 settings_input(
-                                    Input::new(&self.channel_models_input),
+                                    Input::new(&self.provider_ui.channel_models_input),
                                     px(32.),
                                     font_size,
                                     c,
@@ -625,9 +639,9 @@ impl PiDesktopApp {
                                 font_size,
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.channel_form_open = false;
-                                this.channel_editing_id = None;
-                                this.channel_advanced_open = false;
+                                this.provider_ui.channel_form_open = false;
+                                this.provider_ui.channel_editing_id = None;
+                                this.settings_ui.channel_advanced_open = false;
                                 cx.notify();
                             })),
                         ),
@@ -635,7 +649,7 @@ impl PiDesktopApp {
             root = root.child(form_card);
         }
 
-        if self.oauth_panel_open {
+        if self.settings_ui.oauth_panel_open {
             let oauth_card = card(c)
                 .p(px(16.))
                 .gap(px(12.))
@@ -656,7 +670,7 @@ impl PiDesktopApp {
                                 SettingsSelect::new(
                                     "account-oauth-provider",
                                     settings_select(
-                                        Select::new(&self.account_oauth_provider),
+                                        Select::new(&self.provider_ui.account_oauth_provider),
                                         font_size,
                                         c,
                                     )
@@ -670,9 +684,9 @@ impl PiDesktopApp {
                         )
                         .child(
                             div().flex_1().min_w(px(180.)).child(SettingsField::new(
-                                &self.account_label_input,
+                                &self.provider_ui.account_label_input,
                                 settings_input(
-                                    Input::new(&self.account_label_input),
+                                    Input::new(&self.provider_ui.account_label_input),
                                     px(32.),
                                     font_size,
                                     c,
@@ -714,9 +728,11 @@ impl PiDesktopApp {
                                 Glyph::Download,
                                 small_text,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.import_default_codex_auth_account(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.import_default_codex_auth_account(window, cx);
+                                },
+                            )),
                         )
                         .child(
                             settings_secondary_button(
@@ -725,15 +741,19 @@ impl PiDesktopApp {
                                 Glyph::FolderPlus,
                                 small_text,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.import_codex_auth_files(window, cx);
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.import_codex_auth_files(window, cx);
+                                },
+                            )),
                         ),
                 );
             root = root.child(oauth_card);
         }
 
-        if self.provider_registry.channels.is_empty() && self.provider_registry.accounts.is_empty() {
+        if self.provider_ui.provider_registry.channels.is_empty()
+            && self.provider_ui.provider_registry.accounts.is_empty()
+        {
             root = root.child(
                 card(c).child(
                     div()
@@ -749,7 +769,7 @@ impl PiDesktopApp {
             );
         }
 
-        if !self.provider_registry.channels.is_empty() {
+        if !self.provider_ui.provider_registry.channels.is_empty() {
             let mut list_card = card(c).child(
                 div()
                     .px(px(16.))
@@ -761,21 +781,28 @@ impl PiDesktopApp {
                     .text_color(rgba(c.foreground_subtle))
                     .child(self.tr("API 渠道", "API Channels")),
             );
-            for (idx, channel) in self.provider_registry.channels.iter().enumerate() {
+            for (idx, channel) in self
+                .provider_ui
+                .provider_registry
+                .channels
+                .iter()
+                .enumerate()
+            {
                 let ch_id = channel.id.clone();
                 let ch_id_fetch = channel.id.clone();
                 let ch_id_edit = channel.id.clone();
                 let ch_id_del = channel.id.clone();
                 let has_key = channel_keys.contains_key(&channel.id);
-                let is_fetching = self.channel_fetching_id.as_deref() == Some(channel.id.as_str());
+                let is_fetching =
+                    self.provider_ui.channel_fetching_id.as_deref() == Some(channel.id.as_str());
                 let ch_models_total = self
-                    .provider_registry
+                    .provider_ui.provider_registry
                     .models
                     .iter()
                     .filter(|m| matches!(&m.source, ModelSource::Channel { channel_id } if channel_id == &channel.id))
                     .count();
                 let ch_models_enabled = self
-                    .provider_registry
+                    .provider_ui.provider_registry
                     .models
                     .iter()
                     .filter(|m| m.enabled && matches!(&m.source, ModelSource::Channel { channel_id } if channel_id == &channel.id))
@@ -788,7 +815,9 @@ impl PiDesktopApp {
                     .gap(px(12.))
                     .px(px(16.))
                     .py(px(12.))
-                    .when(idx > 0, |r| r.border_t_1().border_color(rgba(c.settings_border)))
+                    .when(idx > 0, |r| {
+                        r.border_t_1().border_color(rgba(c.settings_border))
+                    })
                     .child(
                         div()
                             .v_flex()
@@ -851,9 +880,11 @@ impl PiDesktopApp {
                                     small_text,
                                 )
                                 .disabled(is_fetching)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.fetch_channel_models(ch_id_fetch.clone(), window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.fetch_channel_models(ch_id_fetch.clone(), window, cx);
+                                    },
+                                )),
                             )
                             .child(
                                 settings_secondary_button(
@@ -862,9 +893,11 @@ impl PiDesktopApp {
                                     Glyph::Settings2,
                                     small_text,
                                 )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.open_edit_channel_form(&ch_id_edit, window, cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.open_edit_channel_form(&ch_id_edit, window, cx);
+                                    },
+                                )),
                             )
                             .child(SettingsSwitch::new(
                                 ("ch-toggle", idx),
@@ -893,7 +926,7 @@ impl PiDesktopApp {
             root = root.child(list_card);
         }
 
-        if !self.provider_registry.accounts.is_empty() {
+        if !self.provider_ui.provider_registry.accounts.is_empty() {
             let mut list_card = card(c).child(
                 div()
                     .px(px(16.))
@@ -919,7 +952,13 @@ impl PiDesktopApp {
                         ))
                     }),
             );
-            for (idx, account) in self.provider_registry.accounts.iter().enumerate() {
+            for (idx, account) in self
+                .provider_ui
+                .provider_registry
+                .accounts
+                .iter()
+                .enumerate()
+            {
                 let acct_id = account.id.clone();
                 let acct_id_default = account.id.clone();
                 let acct_id_del = account.id.clone();
@@ -942,7 +981,9 @@ impl PiDesktopApp {
                     .gap(px(12.))
                     .px(px(16.))
                     .py(px(12.))
-                    .when(idx > 0, |r| r.border_t_1().border_color(rgba(c.settings_border)))
+                    .when(idx > 0, |r| {
+                        r.border_t_1().border_color(rgba(c.settings_border))
+                    })
                     .child(
                         div()
                             .v_flex()
@@ -985,9 +1026,15 @@ impl PiDesktopApp {
                                         Glyph::Check,
                                         small_text,
                                     )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_default_account_profile(&acct_id_default, window, cx);
-                                    })),
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            this.set_default_account_profile(
+                                                &acct_id_default,
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    )),
                                 )
                             })
                             .child(SettingsSwitch::new(
@@ -1017,7 +1064,7 @@ impl PiDesktopApp {
             root = root.child(list_card);
         }
 
-        let local_count = self.local_llm_providers.len();
+        let local_count = self.codex_eco.local_llm_providers.len();
         root = root.child(collapsible_card(
             "providers-local-llm",
             self.tr("本地模型服务发现 (Ollama / LM Studio)", "Local Model Discovery (Ollama / LM Studio)"),
@@ -1036,7 +1083,7 @@ impl PiDesktopApp {
                     true,
                 )
             }),
-            self.settings_expanded_cards.contains("providers-local-llm"),
+            self.settings_ui.settings_expanded_cards.contains("providers-local-llm"),
             cx.listener(|this, _, _, cx| this.toggle_settings_card("providers-local-llm", cx)),
             || self.local_llm_discovery_card(c, cx),
             font_size,
@@ -1044,12 +1091,14 @@ impl PiDesktopApp {
             c,
         ));
 
-        let codex_open =
-            self.codex_sync_drawer_open || self.provider_tab == ProviderTab::CodexSync;
+        let codex_open = self.settings_ui.codex_sync_drawer_open
+            || self.provider_ui.provider_tab == ProviderTab::CodexSync;
         let suggested_aliases_bar = self.suggested_codex_workspace_aliases();
         let alias_total: usize = suggested_aliases_bar.iter().map(|(_, n)| *n).sum();
-        let alias_paths_bar: Vec<PathBuf> =
-            suggested_aliases_bar.iter().map(|(p, _)| p.clone()).collect();
+        let alias_paths_bar: Vec<PathBuf> = suggested_aliases_bar
+            .iter()
+            .map(|(p, _)| p.clone())
+            .collect();
         let first_alias_path = suggested_aliases_bar
             .first()
             .map(|(p, _)| p.display().to_string())
@@ -1075,15 +1124,15 @@ impl PiDesktopApp {
                                 .child(self.tr("从本机 Codex 迁移 / 导入", "Import from Local Codex")),
                         )
                         .child(settings_caption(
-                            if self.codex_workspace_unimported > 0 {
+                            if self.codex_eco.codex_workspace_unimported > 0 {
                                 match self.language {
                                     Language::Chinese => format!(
                                         "发现 {} 个当前项目的未导入会话，支持同步配置与账号。",
-                                        self.codex_workspace_unimported
+                                        self.codex_eco.codex_workspace_unimported
                                     ),
                                     Language::English => format!(
                                         "Found {} unimported sessions for this workspace.",
-                                        self.codex_workspace_unimported
+                                        self.codex_eco.codex_workspace_unimported
                                     ),
                                 }
                             } else if alias_total > 0 {
@@ -1110,12 +1159,12 @@ impl PiDesktopApp {
                     h_flex()
                         .items_center()
                         .gap(px(6.))
-                        .when(self.codex_workspace_unimported == 0 && alias_total > 0, |row| {
+                        .when(self.codex_eco.codex_workspace_unimported == 0 && alias_total > 0, |row| {
                             row.child(
                                 Button::new("quick-bind-codex-aliases")
                                     .primary()
                                     .small()
-                                    .disabled(self.codex_import_running || self.is_executing)
+                                    .disabled(self.codex_import.codex_import_running || self.is_executing)
                                     .child(self.tr("关联并导入", "Link & Import"))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.bind_codex_aliases_and_sync(
@@ -1143,21 +1192,21 @@ impl PiDesktopApp {
                                 .small()
                                 .child(if codex_open {
                                     self.tr("收起导入面板 ▾", "Hide Import ▾")
-                                } else if self.codex_workspace_unimported > 0 || alias_total > 0 {
+                                } else if self.codex_eco.codex_workspace_unimported > 0 || alias_total > 0 {
                                     self.tr("管理会话同步 ▸", "Sync Sessions ▸")
                                 } else {
                                     self.tr("展开导入面板 ▸", "Manage Import ▸")
                                 })
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    let next = !(this.codex_sync_drawer_open
-                                        || this.provider_tab == ProviderTab::CodexSync);
-                                    this.codex_sync_drawer_open = next;
-                                    if !next && this.provider_tab == ProviderTab::CodexSync {
-                                        this.provider_tab = ProviderTab::Accounts;
+                                    let next = !(this.settings_ui.codex_sync_drawer_open
+                                        || this.provider_ui.provider_tab == ProviderTab::CodexSync);
+                                    this.settings_ui.codex_sync_drawer_open = next;
+                                    if !next && this.provider_ui.provider_tab == ProviderTab::CodexSync {
+                                        this.provider_ui.provider_tab = ProviderTab::Accounts;
                                     }
                                     if next
-                                        && this.codex_import_discovery.is_none()
-                                        && !this.codex_import_scanning
+                                        && this.codex_import.codex_import_discovery.is_none()
+                                        && !this.codex_import.codex_import_scanning
                                     {
                                         this.scan_codex_home(None, window, cx);
                                     } else {
@@ -1176,31 +1225,29 @@ impl PiDesktopApp {
         root.into_any_element()
     }
 
-    fn models_tab_view(
-        &self,
-        c: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn models_tab_view(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let font_size = self.ui_text(14.);
         let small_text = self.ui_text(12.);
         let primary = cx.theme().primary;
         let query = self
+            .provider_ui
             .model_search_input
             .read(cx)
             .value()
             .trim()
             .to_lowercase();
         let active_key = self
+            .provider_ui
             .provider_registry
             .active_model()
             .map(|m| m.key.clone());
 
         let mut source_filters: Vec<(String, String)> = Vec::new();
-        for ch in &self.provider_registry.channels {
+        for ch in &self.provider_ui.provider_registry.channels {
             source_filters.push((format!("ch:{}", ch.id), ch.name.clone()));
         }
         let mut seen_pools = std::collections::HashSet::new();
-        for acct in &self.provider_registry.accounts {
+        for acct in &self.provider_ui.provider_registry.accounts {
             if seen_pools.insert(acct.provider) {
                 source_filters.push((
                     format!("pool:{}", acct.provider.as_str()),
@@ -1210,13 +1257,17 @@ impl PiDesktopApp {
         }
 
         let filtered_models: Vec<_> = self
+            .provider_ui
             .provider_registry
             .models
             .iter()
             .filter(|m| {
-                let effective_enabled =
-                    m.enabled && self.provider_registry.is_source_enabled(&m.source);
-                let passes_filter = match &self.model_filter_source {
+                let effective_enabled = m.enabled
+                    && self
+                        .provider_ui
+                        .provider_registry
+                        .is_source_enabled(&m.source);
+                let passes_filter = match &self.provider_ui.model_filter_source {
                     ModelFilter::All => true,
                     ModelFilter::EnabledOnly => effective_enabled,
                     ModelFilter::DisabledOnly => !m.enabled,
@@ -1228,22 +1279,22 @@ impl PiDesktopApp {
                 if query.is_empty() {
                     return true;
                 }
-                m.model_id.to_lowercase().contains(&query)
-                    || m.display_name.to_lowercase().contains(&query)
-                    || self
-                        .provider_registry
-                        .source_label(&m.source)
-                        .to_lowercase()
-                        .contains(&query)
+                pi_protocol::util::contains_ignore_case(&m.model_id, &query)
+                    || pi_protocol::util::contains_ignore_case(&m.display_name, &query)
+                    || pi_protocol::util::contains_ignore_case(
+                        &self.provider_ui.provider_registry.source_label(&m.source),
+                        &query,
+                    )
             })
-            .cloned()
             .collect();
 
-        let filtered_keys: Vec<String> = filtered_models.iter().map(|m| m.key.clone()).collect();
-        let keys_enable = filtered_keys.clone();
-        let keys_disable = filtered_keys.clone();
+        let filtered_keys: Arc<Vec<String>> =
+            Arc::new(filtered_models.iter().map(|m| m.key.clone()).collect());
+        let keys_enable = Arc::clone(&filtered_keys);
+        let keys_disable = Arc::clone(&filtered_keys);
 
         let mut available_targets: Vec<(ModelSource, String)> = self
+            .provider_ui
             .provider_registry
             .channels
             .iter()
@@ -1257,8 +1308,9 @@ impl PiDesktopApp {
             })
             .collect();
         let mut seen_pool_targets = std::collections::HashSet::new();
-        for acct in &self.provider_registry.accounts {
-            if acct.provider.supplies_model_credential() && seen_pool_targets.insert(acct.provider) {
+        for acct in &self.provider_ui.provider_registry.accounts {
+            if acct.provider.supplies_model_credential() && seen_pool_targets.insert(acct.provider)
+            {
                 available_targets.push((
                     ModelSource::ProviderPool {
                         provider: acct.provider,
@@ -1268,172 +1320,27 @@ impl PiDesktopApp {
             }
         }
         let current_target_label = self
+            .provider_ui
             .custom_model_target
             .as_ref()
-            .map(|s| self.provider_registry.source_label(s))
+            .map(|s| self.provider_ui.provider_registry.source_label(s))
             .or_else(|| available_targets.first().map(|(_, l)| l.clone()))
             .unwrap_or_else(|| self.tr("选择目标来源", "Select target").to_string());
 
-        let controls_card = card(c)
-            .p(px(14.))
-            .gap(px(10.))
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div().flex_1().min_w(px(200.)).child(SettingsField::new(
-                            &self.model_search_input,
-                            settings_input(
-                                Input::new(&self.model_search_input),
-                                px(32.),
-                                font_size,
-                                c,
-                            )
-                            .w_full(),
-                            c,
-                            self.preferences.reduced_motion,
-                        )),
-                    )
-                    .child(
-                        settings_secondary_button(
-                            "models-enable-all",
-                            self.tr("全部开启", "Enable All"),
-                            Glyph::Check,
-                            small_text,
-                        )
-                        .disabled(filtered_keys.is_empty())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.bulk_toggle_filtered_models(keys_enable.clone(), true, window, cx);
-                        })),
-                    )
-                    .child(
-                        settings_secondary_button(
-                            "models-disable-all",
-                            self.tr("全部关闭", "Disable All"),
-                            Glyph::X,
-                            small_text,
-                        )
-                        .disabled(filtered_keys.is_empty())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.bulk_toggle_filtered_models(
-                                keys_disable.clone(),
-                                false,
-                                window,
-                                cx,
-                            );
-                        })),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        chip_button(
-                            "mf-all",
-                            self.model_filter_source == ModelFilter::All,
-                            self.tr("全部", "All"),
-                            small_text,
-                            primary,
-                            c,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.model_filter_source = ModelFilter::All;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        chip_button(
-                            "mf-on",
-                            self.model_filter_source == ModelFilter::EnabledOnly,
-                            self.tr("已开启", "Enabled"),
-                            small_text,
-                            primary,
-                            c,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.model_filter_source = ModelFilter::EnabledOnly;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        chip_button(
-                            "mf-off",
-                            self.model_filter_source == ModelFilter::DisabledOnly,
-                            self.tr("已关闭", "Disabled"),
-                            small_text,
-                            primary,
-                            c,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.model_filter_source = ModelFilter::DisabledOnly;
-                            cx.notify();
-                        })),
-                    )
-                    .children(source_filters.into_iter().enumerate().map(|(i, (tag, label))| {
-                        let active = self.model_filter_source == ModelFilter::Source(tag.clone());
-                        chip_button(("mf-src", i), active, label, small_text, primary, c)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.model_filter_source = ModelFilter::Source(tag.clone());
-                                cx.notify();
-                            }))
-                    })),
-            )
-            .when(!available_targets.is_empty(), |panel| {
-                let targets_for_menu = available_targets.clone();
-                let app_weak = cx.entity().downgrade();
-                panel.child(
+        let controls_card =
+            card(c)
+                .p(px(14.))
+                .gap(px(10.))
+                .child(
                     h_flex()
                         .flex_wrap()
                         .items_center()
                         .gap(px(8.))
                         .child(
-                            Button::new("custom-model-target")
-                                .ghost()
-                                .small()
-                                .h(px(32.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(rgba(c.settings_border))
-                                .child(
-                                    h_flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .text_size(small_text)
-                                        .child(current_target_label)
-                                        .child(Icon::new(Glyph::ChevronDown).size(px(12.))),
-                                )
-                                .dropdown_menu_with_anchor(
-                                    Anchor::BottomLeft,
-                                    move |mut menu, _, _| {
-                                        for (src, label) in &targets_for_menu {
-                                            let app = app_weak.clone();
-                                            let src = src.clone();
-                                            menu = menu.item(
-                                                PopupMenuItem::new(label.clone()).on_click(
-                                                    move |_, _, cx| {
-                                                        let _ = app.update(cx, |this, cx| {
-                                                            this.custom_model_target =
-                                                                Some(src.clone());
-                                                            cx.notify();
-                                                        });
-                                                    },
-                                                ),
-                                            );
-                                        }
-                                        menu
-                                    },
-                                ),
-                        )
-                        .child(
-                            div().flex_1().min_w(px(180.)).child(SettingsField::new(
-                                &self.custom_model_input,
+                            div().flex_1().min_w(px(200.)).child(SettingsField::new(
+                                &self.provider_ui.model_search_input,
                                 settings_input(
-                                    Input::new(&self.custom_model_input),
+                                    Input::new(&self.provider_ui.model_search_input),
                                     px(32.),
                                     font_size,
                                     c,
@@ -1445,17 +1352,190 @@ impl PiDesktopApp {
                         )
                         .child(
                             settings_secondary_button(
-                                "add-custom-model-btn",
-                                self.tr("添加模型", "Add Model"),
-                                Glyph::Plus,
+                                "models-enable-all",
+                                self.tr("全部开启", "Enable All"),
+                                Glyph::Check,
                                 small_text,
                             )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.add_custom_managed_model(window, cx);
-                            })),
+                            .disabled(filtered_keys.is_empty())
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.bulk_toggle_filtered_models(
+                                        (*keys_enable).clone(),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
+                        )
+                        .child(
+                            settings_secondary_button(
+                                "models-disable-all",
+                                self.tr("全部关闭", "Disable All"),
+                                Glyph::X,
+                                small_text,
+                            )
+                            .disabled(filtered_keys.is_empty())
+                            .on_click(cx.listener(
+                                move |this, _, window, cx| {
+                                    this.bulk_toggle_filtered_models(
+                                        (*keys_disable).clone(),
+                                        false,
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            )),
                         ),
                 )
-            });
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            chip_button(
+                                "mf-all",
+                                self.provider_ui.model_filter_source == ModelFilter::All,
+                                self.tr("全部", "All"),
+                                small_text,
+                                primary,
+                                c,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.provider_ui.model_filter_source = ModelFilter::All;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            chip_button(
+                                "mf-on",
+                                self.provider_ui.model_filter_source == ModelFilter::EnabledOnly,
+                                self.tr("已开启", "Enabled"),
+                                small_text,
+                                primary,
+                                c,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.provider_ui.model_filter_source = ModelFilter::EnabledOnly;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            chip_button(
+                                "mf-off",
+                                self.provider_ui.model_filter_source == ModelFilter::DisabledOnly,
+                                self.tr("已关闭", "Disabled"),
+                                small_text,
+                                primary,
+                                c,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.provider_ui.model_filter_source = ModelFilter::DisabledOnly;
+                                cx.notify();
+                            })),
+                        )
+                        .children(source_filters.into_iter().enumerate().map(
+                            |(i, (tag, label))| {
+                                let active = self.provider_ui.model_filter_source
+                                    == ModelFilter::Source(tag.clone());
+                                chip_button(("mf-src", i), active, label, small_text, primary, c)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.provider_ui.model_filter_source =
+                                            ModelFilter::Source(tag.clone());
+                                        cx.notify();
+                                    }))
+                            },
+                        )),
+                )
+                .when(!available_targets.is_empty(), |panel| {
+                    let targets_for_menu = available_targets.clone();
+                    let app_weak = cx.entity().downgrade();
+                    panel.child(
+                        h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Button::new("custom-model-target")
+                                    .ghost()
+                                    .small()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgba(c.settings_border))
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .text_size(small_text)
+                                            .child(current_target_label)
+                                            .child(Icon::new(Glyph::ChevronDown).size(px(12.))),
+                                    )
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomLeft,
+                                        move |mut menu, _, _| {
+                                            for (src, label) in &targets_for_menu {
+                                                let app = app_weak.clone();
+                                                let src = src.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(label.clone()).on_click(
+                                                        move |_, _, cx| {
+                                                            let _ = app.update(cx, |this, cx| {
+                                                                this.provider_ui
+                                                                    .custom_model_target =
+                                                                    Some(src.clone());
+                                                                cx.notify();
+                                                            });
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(180.)).child(SettingsField::new(
+                                    &self.provider_ui.custom_model_input,
+                                    settings_input(
+                                        Input::new(&self.provider_ui.custom_model_input),
+                                        px(32.),
+                                        font_size,
+                                        c,
+                                    )
+                                    .w_full(),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                )),
+                            )
+                            .child(
+                                settings_secondary_button(
+                                    "add-custom-model-btn",
+                                    self.tr("添加模型", "Add Model"),
+                                    Glyph::Plus,
+                                    small_text,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.add_custom_managed_model(window, cx);
+                                    },
+                                )),
+                            ),
+                    )
+                });
+
+        struct ManagedModelRow {
+            key: String,
+            display_name: String,
+            model_id: String,
+            source_name: String,
+            enabled: bool,
+            source_enabled: bool,
+            is_active: bool,
+        }
 
         let list_card = if filtered_models.is_empty() {
             card(c).child(
@@ -1467,121 +1547,203 @@ impl PiDesktopApp {
                     .child(self.tr("没有匹配的模型。", "No matching models.")),
             )
         } else {
-            let mut mcard = card(c);
-            for (idx, model) in filtered_models.iter().enumerate() {
-                let key_select = model.key.clone();
-                let key_toggle = model.key.clone();
-                let key_del = model.key.clone();
-                let source_enabled = self.provider_registry.is_source_enabled(&model.source);
-                let source_name = self.provider_registry.source_label(&model.source);
-                let is_active = active_key.as_deref() == Some(model.key.as_str());
+            let rows: std::sync::Arc<Vec<ManagedModelRow>> = std::sync::Arc::new(
+                filtered_models
+                    .iter()
+                    .map(|model| ManagedModelRow {
+                        key: model.key.clone(),
+                        display_name: model.display_name.clone(),
+                        model_id: model.model_id.clone(),
+                        source_name: self
+                            .provider_ui
+                            .provider_registry
+                            .source_label(&model.source),
+                        enabled: model.enabled,
+                        source_enabled: self
+                            .provider_ui
+                            .provider_registry
+                            .is_source_enabled(&model.source),
+                        is_active: active_key.as_deref() == Some(model.key.as_str()),
+                    })
+                    .collect(),
+            );
+            let total_rows = rows.len();
+            let list_height = px((total_rows.min(8) as f32) * 56.0);
+            let colors_copy = *c;
+            let app_entity = cx.entity();
+            let reduced_motion = self.preferences.reduced_motion;
+            let mono_font = cx.theme().mono_font_family.clone();
+            let danger_color: gpui::Rgba = cx.theme().danger.into();
+            let source_disabled_lbl: SharedString = self.tr("来源已停用", "Source disabled").into();
+            let active_lbl: SharedString = self.tr("当前使用", "Active").into();
+            let use_lbl: &'static str = self.tr("使用", "Use");
 
-                let row = div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.))
-                    .px(px(16.))
-                    .py(px(10.))
-                    .when(idx > 0, |r| r.border_t_1().border_color(rgba(c.settings_border)))
-                    .child(
-                        div()
-                            .v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.))
-                            .child(
-                                h_flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .text_size(font_size)
-                                            .font_medium()
-                                            .text_color(if model.enabled && source_enabled {
-                                                rgb(c.text_primary)
-                                            } else {
-                                                rgba(c.foreground_subtle)
-                                            })
-                                            .truncate()
-                                            .child(model.display_name.clone()),
-                                    )
-                                    .child(badge_pill(
-                                        source_name,
-                                        small_text,
-                                        rgba(c.selected),
-                                        rgba(c.foreground_subtle),
-                                    ))
-                                    .when(!source_enabled, |r| {
-                                        r.child(badge_pill(
-                                            self.tr("来源已停用", "Source disabled"),
-                                            small_text,
-                                            rgba(c.card_user_bg),
-                                            cx.theme().danger.into(),
-                                        ))
-                                    })
-                                    .when(is_active, |r| {
-                                        r.child(badge_pill(
-                                            self.tr("当前使用", "Active"),
-                                            small_text,
-                                            rgba(c.selected),
-                                            rgb(c.accent_green),
-                                        ))
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .text_size(small_text)
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_color(rgba(c.foreground_subtle))
-                                    .truncate()
-                                    .child(model.model_id.clone()),
-                            ),
+            card(c).child(
+                div().w_full().h(list_height).child(
+                    gpui::uniform_list(
+                        "provider-models-list",
+                        total_rows,
+                        move |range, _window, _cx| {
+                            range
+                                .map(|idx| {
+                                    let model = &rows[idx];
+                                    let key_select = model.key.clone();
+                                    let key_toggle = model.key.clone();
+                                    let key_del = model.key.clone();
+                                    let app_use = app_entity.clone();
+                                    let app_toggle = app_entity.clone();
+                                    let app_del = app_entity.clone();
+                                    let source_disabled_text = source_disabled_lbl.clone();
+                                    let active_text = active_lbl.clone();
+                                    let use_text = use_lbl;
+
+                                    div()
+                                        .h(px(56.))
+                                        .w_full()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(12.))
+                                        .px(px(16.))
+                                        .when(idx > 0, |r| {
+                                            r.border_t_1()
+                                                .border_color(rgba(colors_copy.settings_border))
+                                        })
+                                        .child(
+                                            div()
+                                                .v_flex()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap(px(2.))
+                                                .child(
+                                                    h_flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(
+                                                            div()
+                                                                .text_size(font_size)
+                                                                .font_medium()
+                                                                .text_color(
+                                                                    if model.enabled
+                                                                        && model.source_enabled
+                                                                    {
+                                                                        rgb(colors_copy
+                                                                            .text_primary)
+                                                                    } else {
+                                                                        rgba(
+                                                                            colors_copy
+                                                                                .foreground_subtle,
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .truncate()
+                                                                .child(model.display_name.clone()),
+                                                        )
+                                                        .child(badge_pill(
+                                                            model.source_name.clone(),
+                                                            small_text,
+                                                            rgba(colors_copy.selected),
+                                                            rgba(colors_copy.foreground_subtle),
+                                                        ))
+                                                        .when(!model.source_enabled, |r| {
+                                                            r.child(badge_pill(
+                                                                source_disabled_text.clone(),
+                                                                small_text,
+                                                                rgba(colors_copy.card_user_bg),
+                                                                danger_color,
+                                                            ))
+                                                        })
+                                                        .when(model.is_active, |r| {
+                                                            r.child(badge_pill(
+                                                                active_text.clone(),
+                                                                small_text,
+                                                                rgba(colors_copy.selected),
+                                                                rgb(colors_copy.accent_green),
+                                                            ))
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(small_text)
+                                                        .font_family(mono_font.clone())
+                                                        .text_color(rgba(
+                                                            colors_copy.foreground_subtle,
+                                                        ))
+                                                        .truncate()
+                                                        .child(model.model_id.clone()),
+                                                ),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .flex_shrink_0()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .when(
+                                                    !model.is_active
+                                                        && model.enabled
+                                                        && model.source_enabled,
+                                                    |r| {
+                                                        r.child(
+                                                            settings_secondary_button(
+                                                                ("model-use", idx),
+                                                                use_text,
+                                                                Glyph::Check,
+                                                                small_text,
+                                                            )
+                                                            .on_click(move |_, window, cx| {
+                                                                app_use.update(cx, |this, cx| {
+                                                                    this.select_managed_model(
+                                                                        &key_select,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                        )
+                                                    },
+                                                )
+                                                .child(SettingsSwitch::new(
+                                                    ("model-toggle", idx),
+                                                    model.enabled,
+                                                    reduced_motion,
+                                                    model.display_name.clone().into(),
+                                                    move |checked: &bool, window, cx| {
+                                                        let checked = *checked;
+                                                        app_toggle.update(cx, |this, cx| {
+                                                            this.toggle_managed_model(
+                                                                &key_toggle,
+                                                                checked,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        });
+                                                    },
+                                                ))
+                                                .child(
+                                                    Button::new(("model-del", idx))
+                                                        .ghost()
+                                                        .small()
+                                                        .w(px(26.))
+                                                        .h(px(26.))
+                                                        .p_0()
+                                                        .icon(Glyph::X)
+                                                        .on_click(move |_, window, cx| {
+                                                            app_del.update(cx, |this, cx| {
+                                                                this.remove_managed_model(
+                                                                    &key_del, window, cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                ),
+                                        )
+                                })
+                                .collect()
+                        },
                     )
-                    .child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .items_center()
-                            .gap(px(8.))
-                            .when(!is_active && model.enabled && source_enabled, |r| {
-                                r.child(
-                                    settings_secondary_button(
-                                        ("model-use", idx),
-                                        self.tr("使用", "Use"),
-                                        Glyph::Check,
-                                        small_text,
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_managed_model(&key_select, window, cx);
-                                    })),
-                                )
-                            })
-                            .child(SettingsSwitch::new(
-                                ("model-toggle", idx),
-                                model.enabled,
-                                self.preferences.reduced_motion,
-                                model.display_name.clone().into(),
-                                cx.listener(move |this, checked: &bool, window, cx| {
-                                    this.toggle_managed_model(&key_toggle, *checked, window, cx);
-                                }),
-                            ))
-                            .child(
-                                Button::new(("model-del", idx))
-                                    .ghost()
-                                    .small()
-                                    .w(px(26.))
-                                    .h(px(26.))
-                                    .p_0()
-                                    .icon(Glyph::X)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_managed_model(&key_del, window, cx);
-                                    })),
-                            ),
-                    );
-                mcard = mcard.child(row);
-            }
-            mcard
+                    .size_full(),
+                ),
+            )
         };
 
         div()
@@ -1592,11 +1754,7 @@ impl PiDesktopApp {
             .into_any_element()
     }
 
-    fn codex_sync_tab_view(
-        &self,
-        c: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn codex_sync_tab_view(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let font_size = self.ui_text(14.);
         let small_text = self.ui_text(12.);
         let primary = cx.theme().primary;
@@ -1604,13 +1762,13 @@ impl PiDesktopApp {
         let bound_aliases = self.project_overrides.codex_source_roots.clone();
         let suggested_aliases = self.suggested_codex_workspace_aliases();
 
-        let sync_label = match (self.language, self.codex_workspace_unimported) {
+        let sync_label = match (self.language, self.codex_eco.codex_workspace_unimported) {
             (Language::Chinese, n) if n > 0 => format!("立即同步当前项目 ({n})"),
             (Language::Chinese, _) => "立即同步当前项目".to_string(),
             (Language::English, n) if n > 0 => format!("Sync Current Project ({n})"),
             (Language::English, _) => "Sync Current Project".to_string(),
         };
-        let last_sync_caption = self.codex_last_sync_at.map(|ts| {
+        let last_sync_caption = self.codex_eco.codex_last_sync_at.map(|ts| {
             let ago = desktop_state::now().saturating_sub(ts);
             match self.language {
                 Language::Chinese => {
@@ -1639,11 +1797,11 @@ impl PiDesktopApp {
                 ),
                 SettingsSwitch::new(
                     "codex-auto-sync-toggle",
-                    self.provider_registry.auto_sync_codex_sessions,
+                    self.provider_ui.provider_registry.auto_sync_codex_sessions,
                     self.preferences.reduced_motion,
                     self.tr("自动同步 Codex 会话", "Auto-sync Codex sessions").into(),
                     cx.listener(|this, checked: &bool, window, cx| {
-                        this.provider_registry.auto_sync_codex_sessions = *checked;
+                        this.provider_ui.provider_registry.auto_sync_codex_sessions = *checked;
                         this.save_provider_registry();
                         if *checked {
                             this.sync_current_workspace_codex_sessions(window, cx);
@@ -1672,7 +1830,7 @@ impl PiDesktopApp {
                             .h(px(28.))
                             .px(px(10.))
                             .rounded(px(7.))
-                            .disabled(self.codex_import_running || self.is_executing)
+                            .disabled(self.codex_import.codex_import_running || self.is_executing)
                             .child(
                                 h_flex()
                                     .items_center()
@@ -1699,6 +1857,68 @@ impl PiDesktopApp {
                     .when_some(last_sync_caption, |row, caption| {
                         row.child(settings_caption(caption, font_size, c))
                     }),
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .v_flex()
+                    .gap(px(6.))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(settings_caption(
+                                self.tr(
+                                    "Codex 命名 Profile（一键切换 / 显式写回 ~/.codex/config.toml）：",
+                                    "Codex Named Profiles (switch locally or sync back to ~/.codex/config.toml):",
+                                ),
+                                font_size,
+                                c,
+                            ))
+                            .child(
+                                settings_secondary_button(
+                                    "sync-profile-to-codex-toml",
+                                    self.tr("写回 ~/.codex/config.toml", "Sync to config.toml"),
+                                    Glyph::Check,
+                                    small_text,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_active_profile_to_codex_toml(cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .when(self.codex_eco.codex_profiles.is_empty(), |row| {
+                                row.child(settings_caption(
+                                    self.tr(
+                                        "尚未在 ~/.codex/config.toml 检测到 `[profiles.*]`；可用 `/profile` 或点击右侧按钮创建当前激活配置。",
+                                        "No `[profiles.*]` found in ~/.codex/config.toml; click Sync to save current preset.",
+                                    ),
+                                    font_size,
+                                    c,
+                                ))
+                            })
+                            .children(self.codex_eco.codex_profiles.iter().enumerate().map(|(idx, prof)| {
+                                let name_click = prof.name.clone();
+                                let active =
+                                    self.codex_eco.active_codex_profile.as_deref() == Some(prof.name.as_str());
+                                let desc = prof.model.as_deref().unwrap_or("default");
+                                Button::new(("codex-profile-chip", idx))
+                                    .ghost()
+                                    .small()
+                                    .selected(active)
+                                    .child(format!("{} ({})", prof.name, desc))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_codex_profile(&name_click, window, cx);
+                                    }))
+                            })),
+                    ),
             )
             .when(!bound_aliases.is_empty(), |panel| {
                 panel
@@ -1789,7 +2009,7 @@ impl PiDesktopApp {
                                                 .px(px(8.))
                                                 .rounded(px(6.))
                                                 .disabled(
-                                                    self.codex_import_running || self.is_executing,
+                                                    self.codex_import.codex_import_running || self.is_executing,
                                                 )
                                                 .child(div().text_size(small_text).child(bind_label))
                                                 .on_click(cx.listener(
@@ -1806,7 +2026,7 @@ impl PiDesktopApp {
                             )),
                     )
             })
-            .when(!self.codex_candidate_homes.is_empty(), |panel| {
+            .when(!self.codex_eco.codex_candidate_homes.is_empty(), |panel| {
                 panel
                     .child(div().h(px(1.)).bg(rgba(c.settings_border)))
                     .child(
@@ -1824,9 +2044,9 @@ impl PiDesktopApp {
                                 h_flex()
                                     .flex_wrap()
                                     .gap(px(6.))
-                                    .children(self.codex_candidate_homes.iter().enumerate().map(|(i, path)| {
+                                    .children(self.codex_eco.codex_candidate_homes.iter().enumerate().map(|(i, path)| {
                                         let active = self
-                                            .codex_import_discovery
+                                            .codex_import.codex_import_discovery
                                             .as_ref()
                                             .is_some_and(|d| d.codex_home == *path);
                                         let path_clone = path.clone();
@@ -1847,7 +2067,10 @@ impl PiDesktopApp {
             });
 
         let manual_io_card = card(c).child(setting_row(
-            self.tr("单个会话 JSON 导入 / 导出", "Single Session JSON Import / Export"),
+            self.tr(
+                "单个会话 JSON 导入 / 导出",
+                "Single Session JSON Import / Export",
+            ),
             self.tr(
                 "手动导入单个 Codex 会话 JSON 文件，或把当前会话导出为兼容 JSON。",
                 "Import a single Codex session JSON file or export the active session.",

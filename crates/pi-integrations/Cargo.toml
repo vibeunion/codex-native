@@ -1,0 +1,41 @@
+[package]
+name = "pi-integrations"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Ecosystem integrations: config sync, automations, import, marketplace, git hooks, updater, and worktree"
+
+[features]
+default = ["codex-harness", "pi-native"]
+codex-harness = ["pi-protocol/codex-harness", "pi-providers/codex-harness", "pi-sandbox/codex-harness", "pi-mcp/codex-harness", "pi-tools/codex-harness", "pi-policy/codex-harness"]
+pi-native = ["pi-protocol/pi-native", "pi-providers/pi-native", "pi-sandbox/pi-native", "pi-mcp/pi-native", "pi-tools/pi-native", "pi-policy/pi-native"]
+
+[dependencies]
+pi-protocol = { path = "../pi-protocol", default-features = false }
+pi-providers = { path = "../pi-providers", default-features = false }
+pi-sandbox = { path = "../pi-sandbox", default-features = false }
+pi-mcp = { path = "../pi-mcp", default-features = false }
+pi-tools = { path = "../pi-tools", default-features = false }
+pi-policy = { path = "../pi-policy", default-features = false }
+aes-gcm = { workspace = true }
+anyhow = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }
+pbkdf2 = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+toml = { workspace = true }
+url = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

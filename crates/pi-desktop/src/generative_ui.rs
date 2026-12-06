@@ -1,4 +1,5 @@
 use crate::theme::ThemeColors;
+pub use crate::ui_action::UiAction;
 use gpui_kit::base::{Disableable, StyledExt};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::gpui::*;
@@ -246,20 +247,6 @@ pub struct BarItem {
     pub display_value: Option<String>,
     #[serde(default)]
     pub tone: Option<BadgeTone>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct UiAction {
-    pub id: String,
-    pub label: String,
-    #[serde(default)]
-    pub prompt: Option<String>,
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub copy_text: Option<String>,
-    #[serde(default)]
-    pub payload: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -546,6 +533,26 @@ fn embedded_content(
 }
 
 fn read_workspace_artifact(workspace_dir: &Path, source: &str) -> std::io::Result<String> {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const MAX_ARTIFACT_CACHE_ENTRIES: usize = 32;
+    const ARTIFACT_CACHE_TTL: Duration = Duration::from_secs(5);
+    type ArtifactCache = Mutex<HashMap<(PathBuf, String), (Instant, String)>>;
+    static CACHE: OnceLock<ArtifactCache> = OnceLock::new();
+
+    let key = (workspace_dir.to_path_buf(), source.to_string());
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_at, cached_content)) = guard.get(&key) {
+            if cached_at.elapsed() < ARTIFACT_CACHE_TTL {
+                return Ok(cached_content.clone());
+            }
+        }
+    }
+
     let source = source.strip_prefix("file://").unwrap_or(source);
     let root = std::fs::canonicalize(workspace_dir)?;
     let candidate = if Path::new(source).is_absolute() {
@@ -567,7 +574,14 @@ fn read_workspace_artifact(workspace_dir: &Path, source: &str) -> std::io::Resul
             "embedded file is not a supported artifact",
         ));
     }
-    read_bounded_artifact(std::fs::File::open(path)?)
+    let content = read_bounded_artifact(std::fs::File::open(path)?)?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_ARTIFACT_CACHE_ENTRIES {
+            guard.clear();
+        }
+        guard.insert(key, (Instant::now(), content.clone()));
+    }
+    Ok(content)
 }
 
 fn read_bounded_artifact(reader: impl std::io::Read) -> std::io::Result<String> {
@@ -817,26 +831,31 @@ pub fn inject_theme_variables_to_html(content: &str, is_dark: bool, c: &ThemeCol
         c.link,
     );
 
+    const ARTIFACT_CSP: &str = "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline' https://www.gstatic.com; script-src 'unsafe-inline' https://www.gstatic.com; img-src data: blob:; font-src data: https://www.gstatic.com; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';\">";
+
     if let Some(pos) = find_ascii_case_insensitive(content, "<head>") {
         let insert_idx = pos + 6;
         format!(
-            "{}\n<script src=\"https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js\"></script>\n{}{}",
+            "{}\n{}\n<script src=\"https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js\"></script>\n{}{}",
             &content[..insert_idx],
+            ARTIFACT_CSP,
             theme_style,
             &content[insert_idx..]
         )
     } else if let Some(pos) = find_ascii_case_insensitive(content, "<html>") {
         let insert_idx = pos + 6;
         format!(
-            "{}<head>\n<script src=\"https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js\"></script>\n{}</head>{}",
+            "{}<head>\n{}\n<script src=\"https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js\"></script>\n{}</head>{}",
             &content[..insert_idx],
+            ARTIFACT_CSP,
             theme_style,
             &content[insert_idx..]
         )
     } else {
         format!(
-            "<!DOCTYPE html>\n<html class=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n<script src=\"https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js\"></script>\n{}\n</head>\n<body class=\"p-4\">\n{}\n</body>\n</html>",
+            "<!DOCTYPE html>\n<html class=\"{}\">\n<head>\n<meta charset=\"utf-8\">\n{}\n<script src=\"https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js\"></script>\n{}\n</head>\n<body class=\"p-4\">\n{}\n</body>\n</html>",
             mode_class,
+            ARTIFACT_CSP,
             theme_style,
             content
         )
@@ -2361,13 +2380,15 @@ mod tests {
 
     #[test]
     fn injects_theme_variables_to_html_properly() {
-        use crate::theme::ThemeColors;
-        let c = ThemeColors::dark();
+        let c = crate::theme::ThemeColors::dark();
         let raw_html = "<div>Hello World</div>";
         let injected = super::inject_theme_variables_to_html(raw_html, true, &c);
         assert!(injected.contains("--card:"));
         assert!(injected.contains("--background:"));
         assert!(injected.contains("tailwindcss.min.js"));
+        assert!(injected.contains("Content-Security-Policy"));
+        assert!(injected.contains("connect-src 'none'"));
+        assert!(injected.contains("frame-src 'none'"));
     }
 
     #[test]
@@ -2538,4 +2559,121 @@ mod tests {
                 if matches!(node.as_ref(), UiNode::Mermaid { source, .. } if source.contains("A[UI] --> B[Core]"))
         )));
     }
+
+    #[test]
+    fn split_markdown_code_blocks_extracts_lang_and_file_paths() {
+        let md = "Intro text.\n\n```rust:src/main.rs\nfn main() {}\n```\n\n```bash\ncargo test\n```\n\nTrailing.";
+        let parts = super::split_markdown_code_blocks(md);
+        assert_eq!(parts.len(), 4);
+        assert!(matches!(&parts[0], super::MarkdownPart::Prose(p) if p.contains("Intro")));
+        assert!(matches!(
+            &parts[1],
+            super::MarkdownPart::CodeBlock { lang, file_path: Some(fp), code }
+                if lang == "rust" && fp == "src/main.rs" && code == "fn main() {}"
+        ));
+        assert!(matches!(
+            &parts[2],
+            super::MarkdownPart::CodeBlock { lang, file_path: None, code }
+                if lang == "bash" && code == "cargo test"
+        ));
+        assert!(matches!(&parts[3], super::MarkdownPart::Prose(p) if p.contains("Trailing")));
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MarkdownPart {
+    Prose(String),
+    CodeBlock {
+        lang: String,
+        file_path: Option<String>,
+        code: String,
+    },
+}
+
+fn looks_like_workspace_rel_path(candidate: &str) -> bool {
+    let trimmed = candidate
+        .trim()
+        .trim_matches('`')
+        .trim_matches('"')
+        .trim_matches('\'');
+    !trimmed.is_empty()
+        && !trimmed.contains(' ')
+        && !trimmed.starts_with('/')
+        && !trimmed.contains("..")
+        && !trimmed.contains("://")
+        && (trimmed.contains('/') || trimmed.contains('.'))
+}
+
+/// Splits a Markdown segment into alternating prose sections and closed fenced code blocks
+/// (` ```lang ` or ` ```lang:path/to/file `), leaving unclosed streaming fences inside prose.
+pub fn split_markdown_code_blocks(md: &str) -> Vec<MarkdownPart> {
+    let mut parts = Vec::new();
+    let mut prose = String::new();
+    let mut lines = md.split_inclusive('\n').peekable();
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(rest_header) = trimmed.strip_prefix("```") {
+            let header = rest_header.trim();
+            let mut collected = String::new();
+            let mut closed = false;
+            let mut raw_block = String::from(line);
+            for next_line in lines.by_ref() {
+                raw_block.push_str(next_line);
+                if next_line.trim() == "```" {
+                    closed = true;
+                    break;
+                }
+                collected.push_str(next_line);
+            }
+            if !closed {
+                prose.push_str(&raw_block);
+                break;
+            }
+            if !prose.trim().is_empty() {
+                parts.push(MarkdownPart::Prose(std::mem::take(&mut prose)));
+            } else {
+                prose.clear();
+            }
+            let (lang, mut file_path) = match header.split_once(':') {
+                Some((l, p)) if looks_like_workspace_rel_path(p) => {
+                    (l.trim().to_ascii_lowercase(), Some(p.trim().to_string()))
+                }
+                _ => (
+                    header
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_lowercase(),
+                    None,
+                ),
+            };
+            let code_trimmed = collected.trim_end_matches(['\r', '\n']).to_string();
+            if file_path.is_none() {
+                if let Some(first_line) = code_trimmed.lines().next() {
+                    let candidate = first_line
+                        .trim()
+                        .strip_prefix("//")
+                        .or_else(|| first_line.trim().strip_prefix('#'))
+                        .map(str::trim)
+                        .unwrap_or("");
+                    if looks_like_workspace_rel_path(candidate) {
+                        file_path = Some(candidate.to_string());
+                    }
+                }
+            }
+            parts.push(MarkdownPart::CodeBlock {
+                lang,
+                file_path,
+                code: code_trimmed,
+            });
+        } else {
+            prose.push_str(line);
+        }
+    }
+
+    if (!prose.trim().is_empty() || parts.is_empty()) && !prose.is_empty() {
+        parts.push(MarkdownPart::Prose(prose));
+    }
+    parts
 }

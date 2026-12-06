@@ -1,5 +1,61 @@
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+const MAX_CONCURRENT_NOTIFICATION_REAPERS: usize = 4;
+const NOTIFICATION_REAPER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+static ACTIVE_NOTIFICATION_REAPERS: AtomicUsize = AtomicUsize::new(0);
+
+struct NotificationReaperSlot;
+impl Drop for NotificationReaperSlot {
+    fn drop(&mut self) {
+        ACTIVE_NOTIFICATION_REAPERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_reaped_with_timeout(mut cmd: Command, timeout: std::time::Duration) -> bool {
+    let prev = ACTIVE_NOTIFICATION_REAPERS.fetch_add(1, Ordering::AcqRel);
+    if prev >= MAX_CONCURRENT_NOTIFICATION_REAPERS {
+        ACTIVE_NOTIFICATION_REAPERS.fetch_sub(1, Ordering::AcqRel);
+        return false;
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            if std::thread::Builder::new()
+                .name("notif-reap".into())
+                .spawn(move || {
+                    let _slot = NotificationReaperSlot;
+                    let deadline = std::time::Instant::now() + timeout;
+                    while std::time::Instant::now() < deadline {
+                        match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => return,
+                            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                        }
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                })
+                .is_err()
+            {
+                ACTIVE_NOTIFICATION_REAPERS.fetch_sub(1, Ordering::AcqRel);
+                return false;
+            }
+            true
+        }
+        Err(_) => {
+            ACTIVE_NOTIFICATION_REAPERS.fetch_sub(1, Ordering::AcqRel);
+            false
+        }
+    }
+}
+
+fn spawn_reaped(cmd: Command) -> bool {
+    spawn_reaped_with_timeout(cmd, NOTIFICATION_REAPER_TIMEOUT)
+}
+
+#[cfg(test)]
 pub fn escape_applescript_string(input: &str) -> String {
     let cleaned: String = input
         .chars()
@@ -12,63 +68,8 @@ pub fn escape_applescript_string(input: &str) -> String {
     truncated.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-pub fn send_desktop_notification(title: &str, body: &str) {
-    if cfg!(test) {
-        return;
-    }
-    let clean_title = escape_applescript_string(title);
-    let clean_body = escape_applescript_string(body);
-    if clean_title.is_empty() && clean_body.is_empty() {
-        return;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let script = format!("display notification \"{clean_body}\" with title \"{clean_title}\"");
-        let _ = Command::new("osascript")
-            .args(["-e", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let _ = Command::new("notify-send")
-            .args([clean_title.as_str(), clean_body.as_str()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-
-    #[cfg(target_os = "windows")]
-    {
-        let script = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $n = New-Object System.Windows.Forms.NotifyIcon; \
-             $n.Icon = [System.Drawing.SystemIcons]::Information; \
-             $n.Visible = $true; \
-             $n.ShowBalloonTip(4000, '{}', '{}', [System.Windows.Forms.ToolTipIcon]::Info)",
-            clean_title.replace('\'', "''"),
-            clean_body.replace('\'', "''"),
-        );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
-    }
-}
-
-pub fn speak_completion_summary(text: &str) {
-    if cfg!(test) {
-        return;
-    }
-    let clean: String = text
-        .chars()
+fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
         .map(|c| match c {
             '\n' | '\r' | '\t' => ' ',
             other => other,
@@ -76,41 +77,83 @@ pub fn speak_completion_summary(text: &str) {
         .collect::<String>()
         .trim()
         .chars()
-        .take(160)
-        .collect();
+        .take(max_chars)
+        .collect()
+}
+
+pub fn send_desktop_notification(title: &str, body: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let clean_title = sanitize_notification_text(title, 240);
+    let clean_body = sanitize_notification_text(body, 240);
+    if clean_title.is_empty() && clean_body.is_empty() {
+        return;
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let script =
+            "on run argv\n  display notification (item 2 of argv) with title (item 1 of argv)\nend run";
+        let mut cmd = Command::new("osascript");
+        cmd.args(["-e", script, "--", &clean_title, &clean_body]);
+        spawn_reaped(cmd);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("notify-send");
+        cmd.args(["--", clean_title.as_str(), clean_body.as_str()]);
+        spawn_reaped(cmd);
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = "Add-Type -AssemblyName System.Windows.Forms; \
+             $n = New-Object System.Windows.Forms.NotifyIcon; \
+             $n.Icon = [System.Drawing.SystemIcons]::Information; \
+             $n.Visible = $true; \
+             $n.ShowBalloonTip(4000, $env:CN_NOTIFY_TITLE, $env:CN_NOTIFY_BODY, [System.Windows.Forms.ToolTipIcon]::Info)";
+        let mut cmd = Command::new("powershell");
+        cmd.env("CN_NOTIFY_TITLE", &clean_title)
+            .env("CN_NOTIFY_BODY", &clean_body)
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", script]);
+        spawn_reaped(cmd);
+    }
+}
+
+pub fn speak_completion_summary(text: &str) {
+    if cfg!(test) {
+        return;
+    }
+    let clean = sanitize_notification_text(text, 160);
     if clean.is_empty() {
         return;
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = Command::new("say")
-            .arg(&clean)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("say");
+        cmd.args(["--", &clean]);
+        spawn_reaped(cmd);
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = Command::new("spd-say")
-            .arg(&clean)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("spd-say");
+        cmd.args(["--", &clean]);
+        spawn_reaped(cmd);
     }
     #[cfg(target_os = "windows")]
     {
-        let script = format!(
-            "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak('{}')",
-            clean.replace('\'', "''")
-        );
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let script = "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).Speak($env:CN_SPEAK_TEXT)";
+        let mut cmd = Command::new("powershell");
+        cmd.env("CN_SPEAK_TEXT", &clean).args([
+            "-NoProfile",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ]);
+        spawn_reaped(cmd);
     }
 }
 
@@ -133,12 +176,9 @@ pub fn play_notification_chime(kind: NotificationSoundKind) {
             NotificationSoundKind::Error => "/System/Library/Sounds/Basso.aiff",
         };
         if std::path::Path::new(sound_file).is_file() {
-            let _ = Command::new("afplay")
-                .arg(sound_file)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            let mut cmd = Command::new("afplay");
+            cmd.arg(sound_file);
+            spawn_reaped(cmd);
         }
     }
     #[cfg(target_os = "linux")]
@@ -148,12 +188,9 @@ pub fn play_notification_chime(kind: NotificationSoundKind) {
             NotificationSoundKind::NeedsApproval => "dialog-information",
             NotificationSoundKind::Error => "dialog-error",
         };
-        let _ = Command::new("canberra-gtk-play")
-            .args(["-i", event])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let mut cmd = Command::new("canberra-gtk-play");
+        cmd.args(["-i", event]);
+        spawn_reaped(cmd);
     }
     #[cfg(target_os = "windows")]
     {
@@ -162,13 +199,10 @@ pub fn play_notification_chime(kind: NotificationSoundKind) {
             NotificationSoundKind::NeedsApproval => "Exclamation",
             NotificationSoundKind::Error => "Hand",
         };
-        let cmd = format!("[System.Media.SystemSounds]::{ps_sound}.Play()");
-        let _ = Command::new("powershell")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn();
+        let cmd_arg = format!("[System.Media.SystemSounds]::{ps_sound}.Play()");
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd_arg]);
+        spawn_reaped(cmd);
     }
 }
 
@@ -221,5 +255,42 @@ mod tests {
         let long = "中".repeat(300);
         let escaped = escape_applescript_string(&long);
         assert_eq!(escaped.chars().count(), 240);
+    }
+
+    #[test]
+    fn spawn_reaped_reaps_children_and_resets_counter() {
+        let cmd = if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            c.args(["/C", "echo ok"]);
+            c
+        } else {
+            Command::new("true")
+        };
+        assert!(spawn_reaped(cmd));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ACTIVE_NOTIFICATION_REAPERS.load(Ordering::Acquire) > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(ACTIVE_NOTIFICATION_REAPERS.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_reaped_with_timeout_kills_stalled_child_and_releases_slot() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("5");
+        assert!(spawn_reaped_with_timeout(
+            cmd,
+            std::time::Duration::from_millis(120)
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ACTIVE_NOTIFICATION_REAPERS.load(Ordering::Acquire) > 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(ACTIVE_NOTIFICATION_REAPERS.load(Ordering::Acquire), 0);
     }
 }

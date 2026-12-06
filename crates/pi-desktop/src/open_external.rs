@@ -1,6 +1,77 @@
 use anyhow::{bail, Context, Result};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::{Command, Stdio};
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const MAX_EXTERNAL_REAPERS: usize = 16;
+static ACTIVE_EXTERNAL_REAPERS: AtomicUsize = AtomicUsize::new(0);
+
+struct ExternalReaperSlot;
+impl Drop for ExternalReaperSlot {
+    fn drop(&mut self) {
+        ACTIVE_EXTERNAL_REAPERS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn spawn_reaped_detached(mut cmd: Command) -> std::io::Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = cmd.spawn()?;
+    if ACTIVE_EXTERNAL_REAPERS.fetch_add(1, Ordering::AcqRel) < MAX_EXTERNAL_REAPERS {
+        if std::thread::Builder::new()
+            .name("ext-reap".into())
+            .spawn(move || {
+                let _slot = ExternalReaperSlot;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                while std::time::Instant::now() < deadline {
+                    match child.try_wait() {
+                        Ok(Some(_)) | Err(_) => return,
+                        Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                    }
+                }
+            })
+            .is_err()
+        {
+            ACTIVE_EXTERNAL_REAPERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    } else {
+        ACTIVE_EXTERNAL_REAPERS.fetch_sub(1, Ordering::AcqRel);
+    }
+    Ok(())
+}
+
+pub(crate) fn launch_in_default_browser(target: &OsStr) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    const OPENER: &str = "open";
+    #[cfg(target_os = "windows")]
+    const OPENER: &str = "explorer.exe";
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    const OPENER: &str = "xdg-open";
+    let mut cmd = std::process::Command::new(OPENER);
+    cmd.arg(target);
+    spawn_reaped_detached(cmd).context("无法启动默认浏览器")?;
+    Ok(())
+}
+
+pub(crate) fn external_http_url(url: &str) -> Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(url).context("链接格式无效")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        bail!("只允许打开不含凭据的 HTTP(S) 链接");
+    }
+    Ok(parsed)
+}
+
+pub fn open_external_url(url: &str) -> Result<()> {
+    let parsed = external_http_url(url)?;
+    launch_in_default_browser(OsStr::new(parsed.as_str()))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalTarget {
@@ -139,6 +210,62 @@ pub fn detect_available_targets() -> Vec<ExternalTarget> {
         .collect()
 }
 
+type TargetsCache = std::sync::Mutex<(Option<std::time::Instant>, Vec<ExternalTarget>)>;
+
+fn targets_cache_slot() -> &'static TargetsCache {
+    static CACHE: std::sync::OnceLock<TargetsCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new((None, Vec::new())))
+}
+
+fn spawn_targets_refresh() {
+    static REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if REFRESHING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("detect-targets".into())
+        .spawn(move || {
+            let detected = detect_available_targets();
+            if let Ok(mut guard) = targets_cache_slot().lock() {
+                *guard = (Some(std::time::Instant::now()), detected);
+            }
+            REFRESHING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        REFRESHING.store(false, Ordering::Release);
+    }
+}
+
+pub fn warm_available_targets_cache() {
+    let needs_refresh = targets_cache_slot()
+        .lock()
+        .ok()
+        .is_none_or(|g| g.0.is_none());
+    if needs_refresh {
+        spawn_targets_refresh();
+    }
+}
+
+pub fn cached_available_targets() -> Vec<ExternalTarget> {
+    const TTL: std::time::Duration = std::time::Duration::from_secs(60);
+    if let Ok(guard) = targets_cache_slot().lock() {
+        if let Some(ts) = guard.0 {
+            if ts.elapsed() < TTL {
+                return guard.1.clone();
+            }
+            let stale = guard.1.clone();
+            drop(guard);
+            spawn_targets_refresh();
+            return stale;
+        }
+    }
+    spawn_targets_refresh();
+    vec![ExternalTarget::Finder, ExternalTarget::Terminal]
+}
+
 pub fn preferred_ide_target() -> ExternalTarget {
     let ide_order = [
         ExternalTarget::Cursor,
@@ -172,10 +299,19 @@ pub fn build_open_at_line_args(
         ExternalTarget::Zed => Some(("zed".into(), vec![format!("{path_str}:{ln}")])),
         ExternalTarget::IntelliJ | ExternalTarget::RustRover => {
             let bin = target.cli_name()?;
-            Some((bin.into(), vec!["--line".into(), ln.to_string(), path_str.into_owned()]))
+            Some((
+                bin.into(),
+                vec!["--line".into(), ln.to_string(), path_str.into_owned()],
+            ))
         }
-        ExternalTarget::Xcode => Some(("xed".into(), vec!["--line".into(), ln.to_string(), path_str.into_owned()])),
-        ExternalTarget::Ghostty | ExternalTarget::ITerm2 | ExternalTarget::Finder | ExternalTarget::Terminal => None,
+        ExternalTarget::Xcode => Some((
+            "xed".into(),
+            vec!["--line".into(), ln.to_string(), path_str.into_owned()],
+        )),
+        ExternalTarget::Ghostty
+        | ExternalTarget::ITerm2
+        | ExternalTarget::Finder
+        | ExternalTarget::Terminal => None,
     }
 }
 
@@ -185,21 +321,21 @@ pub fn open_file_at_line_in(
     rel_path: &str,
     line: usize,
 ) -> Result<()> {
-    let clean = rel_path.trim().trim_start_matches('/');
-    anyhow::ensure!(!clean.is_empty() && !clean.contains(".."), "Invalid file path");
-    let full = workspace.join(clean);
-    if !full.exists() {
-        bail!("File does not exist: {}", full.display());
-    }
+    let clean = rel_path.trim().trim_start_matches(['/', '\\']);
+    anyhow::ensure!(!clean.is_empty(), "Invalid file path");
+    let canonical_ws = std::fs::canonicalize(workspace)
+        .with_context(|| format!("Workspace does not exist: {}", workspace.display()))?;
+    let full = std::fs::canonicalize(workspace.join(clean))
+        .with_context(|| format!("File does not exist: {clean}"))?;
+    anyhow::ensure!(
+        full.starts_with(&canonical_ws),
+        "Refused to open path outside workspace: {clean}"
+    );
     if let Some((bin, args)) = build_open_at_line_args(target, &full, line) {
         if command_exists(&bin) {
-            Command::new(&bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .with_context(|| format!("Failed to launch {bin}"))?;
+            let mut cmd = Command::new(&bin);
+            cmd.args(&args);
+            spawn_reaped_detached(cmd).with_context(|| format!("Failed to launch {bin}"))?;
             return Ok(());
         }
     }
@@ -226,44 +362,34 @@ pub fn open_workspace_in(target: ExternalTarget, path: &Path) -> Result<()> {
                 }
             }
         }
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
+        spawn_reaped_detached(cmd)
             .with_context(|| format!("Failed to open {} via macOS `open`", path.display()))?;
         Ok(())
     }
 
     #[cfg(target_os = "linux")]
     {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
         match target {
             ExternalTarget::Finder => {
-                Command::new("xdg-open")
-                    .arg(path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("Failed to launch xdg-open")?;
+                let mut cmd = Command::new("xdg-open");
+                cmd.arg(dir);
+                spawn_reaped_detached(cmd).context("Failed to launch xdg-open")?;
             }
             ExternalTarget::Terminal => {
-                Command::new("x-terminal-emulator")
-                    .current_dir(path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .context("Failed to launch terminal")?;
+                let mut cmd = Command::new("x-terminal-emulator");
+                cmd.current_dir(dir);
+                spawn_reaped_detached(cmd).context("Failed to launch terminal")?;
             }
             _ => {
                 let bin = target.cli_name().unwrap_or("xdg-open");
-                Command::new(bin)
-                    .arg(path)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                    .with_context(|| format!("Failed to launch {bin}"))?;
+                let mut cmd = Command::new(bin);
+                cmd.arg(path);
+                spawn_reaped_detached(cmd).with_context(|| format!("Failed to launch {bin}"))?;
             }
         }
         Ok(())
@@ -271,19 +397,31 @@ pub fn open_workspace_in(target: ExternalTarget, path: &Path) -> Result<()> {
 
     #[cfg(target_os = "windows")]
     {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
         match target {
             ExternalTarget::Finder => {
-                Command::new("explorer").arg(path).spawn()?;
+                let mut cmd = Command::new("explorer");
+                if path.is_file() {
+                    cmd.arg(format!("/select,{}", path.display()));
+                } else {
+                    cmd.arg(path);
+                }
+                spawn_reaped_detached(cmd)?;
             }
             ExternalTarget::Terminal => {
-                Command::new("cmd")
-                    .args(["/c", "start", "cmd"])
-                    .current_dir(path)
-                    .spawn()?;
+                let mut cmd = Command::new("cmd");
+                cmd.args(["/c", "start", "cmd"]).current_dir(dir);
+                spawn_reaped_detached(cmd)?;
             }
             _ => {
                 let bin = target.cli_name().unwrap_or("explorer");
-                Command::new(bin).arg(path).spawn()?;
+                let mut cmd = Command::new(bin);
+                cmd.arg(path);
+                spawn_reaped_detached(cmd)?;
             }
         }
         Ok(())
@@ -292,6 +430,45 @@ pub fn open_workspace_in(target: ExternalTarget, path: &Path) -> Result<()> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         let _ = target;
+        bail!("Unsupported platform")
+    }
+}
+
+pub fn reveal_path_in_file_manager(path: &Path) -> Result<()> {
+    if !path.exists() {
+        bail!("Path does not exist: {}", path.display());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("open");
+        cmd.args(["-R"]).arg(path);
+        spawn_reaped_detached(cmd)
+            .with_context(|| format!("Failed to reveal {} in Finder", path.display()))?;
+        Ok(())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("explorer");
+        cmd.arg(format!("/select,{}", path.display()));
+        spawn_reaped_detached(cmd)
+            .with_context(|| format!("Failed to reveal {} in Explorer", path.display()))?;
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let dir = if path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(dir);
+        spawn_reaped_detached(cmd)
+            .with_context(|| format!("Failed to reveal {} via xdg-open", dir.display()))?;
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
         bail!("Unsupported platform")
     }
 }
@@ -319,7 +496,10 @@ mod tests {
         let f = Path::new("/tmp/repo/src/main.rs");
         assert_eq!(
             build_open_at_line_args(ExternalTarget::Cursor, f, 42),
-            Some(("cursor".into(), vec!["-g".into(), "/tmp/repo/src/main.rs:42".into()]))
+            Some((
+                "cursor".into(),
+                vec!["-g".into(), "/tmp/repo/src/main.rs:42".into()]
+            ))
         );
         assert_eq!(
             build_open_at_line_args(ExternalTarget::Zed, f, 10),
@@ -327,7 +507,46 @@ mod tests {
         );
         assert_eq!(
             build_open_at_line_args(ExternalTarget::RustRover, f, 7),
-            Some(("rustrover".into(), vec!["--line".into(), "7".into(), "/tmp/repo/src/main.rs".into()]))
+            Some((
+                "rustrover".into(),
+                vec!["--line".into(), "7".into(), "/tmp/repo/src/main.rs".into()]
+            ))
+        );
+        assert!(reveal_path_in_file_manager(Path::new("/nonexistent/wave15-file")).is_err());
+    }
+
+    #[test]
+    fn browser_links_only_allow_http_without_credentials() {
+        for url in [
+            "javascript:alert(1)",
+            "file:///tmp/widget.html",
+            "data:text/html,test",
+            "https://user:pass@example.com",
+            "https://user@example.com",
+            "--help",
+        ] {
+            assert!(super::external_http_url(url).is_err(), "{url}");
+        }
+        let parsed = super::external_http_url("HTTPS://EXAMPLE.COM/hello world?q=a&b=c").unwrap();
+        assert_eq!(parsed.as_str(), "https://example.com/hello%20world?q=a&b=c");
+    }
+
+    #[test]
+    fn open_file_at_line_in_rejects_escape_and_allows_double_dot_filename_check() {
+        let ws = tempfile::tempdir().unwrap();
+        let escape = open_file_at_line_in(ExternalTarget::Finder, ws.path(), "../escape.txt", 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            escape.contains("outside workspace") || escape.contains("does not exist"),
+            "unexpected error: {escape}"
+        );
+        let valid_name = open_file_at_line_in(ExternalTarget::Finder, ws.path(), "a..b.rs", 1)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            valid_name.contains("does not exist"),
+            "unexpected error: {valid_name}"
         );
     }
 }

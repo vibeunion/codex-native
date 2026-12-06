@@ -1,0 +1,2568 @@
+use super::*;
+
+impl PiDesktopApp {
+    pub(crate) fn live_thread_snapshot(
+        &self,
+        session_id: &str,
+    ) -> Option<(String, Vec<pi_agent_core::Message>, bool)> {
+        let sess = if self.session.id == session_id {
+            &self.session
+        } else {
+            self.session_history.get(session_id)?
+        };
+        Some((
+            sess.title.clone(),
+            sess.messages.clone(),
+            self.is_session_executing(session_id),
+        ))
+    }
+
+    pub fn popout_session_live(&mut self, session_id: String, cx: &mut Context<Self>) {
+        let _ = self.ensure_session_loaded(&session_id);
+        let Some((title, messages, running)) = self.live_thread_snapshot(&session_id) else {
+            return;
+        };
+        let app = cx.entity().downgrade();
+        crate::popout_window::open_popout_thread_live(
+            app,
+            session_id,
+            title,
+            messages,
+            running,
+            self.language,
+            cx,
+        );
+    }
+
+    // ── Remote File Preview & Pinned Context Files ──────────────────────────
+
+    pub fn open_remote_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(sid) = self.session.remote_sandbox_id.clone() else {
+            self.open_file_preview(rel_path, cx);
+            return;
+        };
+        let client = match self.current_remote_sandbox_client(cx) {
+            Ok(c) => c,
+            Err(err) => {
+                self.review_ui.review_action_notice = err.to_string();
+                cx.notify();
+                return;
+            }
+        };
+        let req_path = rel_path.clone();
+        self.sync_remote.remote_file_preview_loading = true;
+        self.ws_ops.selected_preview_file = Some(rel_path.clone());
+        let worker = self
+            .runtime
+            .spawn(async move { client.read_file(&sid, &req_path).await });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.remote_file_preview_loading = false;
+                match res {
+                    Ok(Ok(text)) => {
+                        this.ws_ops.selected_preview_file = Some(rel_path);
+                        this.ws_ops.preview_file_content = text;
+                        this.ws_ops.preview_line_start = None;
+                        this.ws_ops.preview_line_end = None;
+                        this.overlay_ui.right_panel_tab = RightPanelTab::Files;
+                        this.review_ui.review_visible = true;
+                    }
+                    Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
+                    Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn toggle_pin_workspace_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let clean = rel_path.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(pos) = self
+            .project_overrides
+            .pinned_files
+            .iter()
+            .position(|p| p == &clean)
+        {
+            self.project_overrides.pinned_files.remove(pos);
+        } else {
+            self.project_overrides.pinned_files.push(clean);
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    // ── GitHub Releases Auto-Updater ────────────────────────────────────────
+
+    pub fn save_update_repo(&mut self, cx: &mut Context<Self>) {
+        let Some(sr) = self.sync_remote.inputs.as_ref() else {
+            return;
+        };
+        self.preferences.update_repo = sr.update_repo_input.read(cx).value().trim().to_string();
+        self.schedule_save(cx);
+        self.sync_remote.update_notice = self
+            .tr("更新源仓库已保存", "Release repository saved")
+            .into();
+        cx.notify();
+    }
+
+    pub fn toggle_auto_check_updates(&mut self, cx: &mut Context<Self>) {
+        self.preferences.auto_check_updates = !self.preferences.auto_check_updates;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
+        if self.sync_remote.update_checking {
+            return;
+        }
+        let typed = self
+            .sync_remote
+            .inputs
+            .as_ref()
+            .map(|sr| sr.update_repo_input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let repo = if !typed.is_empty() {
+            self.preferences.update_repo = typed.clone();
+            self.schedule_save(cx);
+            typed
+        } else {
+            self.preferences.update_repo.trim().to_string()
+        };
+        if repo.is_empty() {
+            self.sync_remote.update_notice = self
+                .tr(
+                    "请先填写 GitHub Releases 仓库（格式 owner/repo）",
+                    "Enter a GitHub Releases repo (owner/repo) first",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let proxy = self.preferences.proxy.clone();
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        self.sync_remote.update_checking = true;
+        self.sync_remote.update_notice = self
+            .tr(
+                "正在检查 GitHub Releases 最新版本...",
+                "Checking GitHub Releases...",
+            )
+            .into();
+        let worker = self.runtime.spawn(async move {
+            pi_agent_core::updater::check_github_release(&repo, &current, &proxy).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.update_checking = false;
+                match res {
+                    Ok(Ok(info)) => {
+                        this.sync_remote.update_notice = if info.has_update {
+                            if this.language == Language::Chinese {
+                                format!(
+                                    "发现新版本 {}（当前 v{}）",
+                                    info.latest_version, info.current_version
+                                )
+                            } else {
+                                format!(
+                                    "Update available: {} (current v{})",
+                                    info.latest_version, info.current_version
+                                )
+                            }
+                        } else if this.language == Language::Chinese {
+                            format!("当前已是最新版本 (v{})", info.current_version)
+                        } else {
+                            format!("Already on the latest version (v{})", info.current_version)
+                        };
+                        this.sync_remote.update_info = Some(info);
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.update_notice = format!("Update check failed: {err}")
+                    }
+                    Err(err) => {
+                        this.sync_remote.update_notice = format!("Update task error: {err}")
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn download_available_update(&mut self, cx: &mut Context<Self>) {
+        if self.sync_remote.update_downloading {
+            return;
+        }
+        let Some(info) = self.sync_remote.update_info.clone() else {
+            return;
+        };
+        let Some(asset) = info.matched_asset else {
+            if !info.release_url.is_empty() {
+                let _ = crate::open_external::open_external_url(&info.release_url);
+            }
+            return;
+        };
+        let checksum = info.checksum_asset;
+        let proxy = self.preferences.proxy.clone();
+        let dest = pi_agent_core::updater::default_updates_download_dir();
+        self.sync_remote.update_downloading = true;
+        self.sync_remote.update_notice = if self.language == Language::Chinese {
+            format!("正在下载安装包 {}（含 SHA-256 校验）...", asset.name)
+        } else {
+            format!("Downloading {} (with SHA-256 verification)...", asset.name)
+        };
+        let worker = self.runtime.spawn(async move {
+            pi_agent_core::updater::download_release_asset(&asset, checksum.as_ref(), &dest, &proxy)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.update_downloading = false;
+                match res {
+                    Ok(Ok(path)) => {
+                        this.sync_remote.update_notice = if this.language == Language::Chinese {
+                            format!("下载并校验完成：{}", path.display())
+                        } else {
+                            format!("Downloaded & verified: {}", path.display())
+                        };
+                        this.sync_remote.update_downloaded_path = Some(path);
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.update_notice = format!("Download failed: {err}")
+                    }
+                    Err(err) => this.sync_remote.update_notice = format!("Download error: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn open_downloaded_update(&mut self, _cx: &mut Context<Self>) {
+        let Some(path) = self.sync_remote.update_downloaded_path.clone() else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&path).spawn();
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let _ = std::process::Command::new("explorer").arg(&path).spawn();
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+        }
+    }
+
+    // ── Multi-Root Coordinated Workspaces ───────────────────────────────────
+
+    pub fn add_additional_workspace_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_sync_remote_inputs(window, cx);
+        let Some(sr) = self.sync_remote.inputs.as_ref() else {
+            return;
+        };
+        let raw = sr.extra_repo_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            return;
+        }
+        let pb = PathBuf::from(&raw);
+        if !pb.exists() || !pb.is_dir() {
+            self.sync_remote.multi_root_notice = self
+                .tr(
+                    "目录不存在，请填写有效的本地仓库路径",
+                    "Directory does not exist",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let canonical = std::fs::canonicalize(&pb)
+            .unwrap_or(pb)
+            .to_string_lossy()
+            .into_owned();
+        if !self
+            .project_overrides
+            .additional_workspaces
+            .contains(&canonical)
+        {
+            self.project_overrides.additional_workspaces.push(canonical);
+            self.schedule_save(cx);
+        }
+        if let Some(sr) = self.sync_remote.inputs.as_ref() {
+            sr.extra_repo_input
+                .update(cx, |i, cx| i.set_value("", window, cx));
+        }
+        self.refresh_multi_root_statuses(cx);
+    }
+
+    pub fn remove_additional_workspace(&mut self, root_str: &str, cx: &mut Context<Self>) {
+        self.project_overrides
+            .additional_workspaces
+            .retain(|p| p != root_str);
+        self.schedule_save(cx);
+        self.refresh_multi_root_statuses(cx);
+    }
+
+    pub fn refresh_multi_root_statuses(&mut self, cx: &mut Context<Self>) {
+        let roots: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        self.sync_remote.multi_root_busy = true;
+        let worker = self
+            .runtime
+            .spawn_blocking(move || pi_agent_core::multi_root::inspect_additional_repos(&roots));
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.multi_root_busy = false;
+                if let Ok(statuses) = res {
+                    this.sync_remote.multi_root_statuses = statuses;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn batch_commit_multi_root_repos(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_remote.multi_root_busy {
+            return;
+        }
+        let msg = self
+            .review_ui
+            .review_commit_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if msg.is_empty() {
+            self.sync_remote.multi_root_notice = self
+                .tr(
+                    "请先在右侧 Commit 输入框填写提交说明",
+                    "Enter a commit message first",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let mut roots = vec![self.active_workspace_dir()];
+        for extra in &self.project_overrides.additional_workspaces {
+            let p = PathBuf::from(extra);
+            if !roots.contains(&p) {
+                roots.push(p);
+            }
+        }
+        self.sync_remote.multi_root_busy = true;
+        let worker = self.runtime.spawn_blocking(move || {
+            pi_agent_core::multi_root::batch_commit_repositories(&roots, &msg)
+        });
+        let win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_remote.multi_root_busy = false;
+                    if let Ok(outcomes) = res {
+                        let ok_count = outcomes.iter().filter(|(_, r)| r.is_ok()).count();
+                        let fail_count = outcomes.len().saturating_sub(ok_count);
+                        this.sync_remote.multi_root_notice = format!(
+                            "{}: {} ok, {} failed",
+                            this.tr("批量提交完成", "Batch commit complete"),
+                            ok_count,
+                            fail_count
+                        );
+                        if fail_count == 0 {
+                            this.review_ui
+                                .review_commit_input
+                                .update(cx, |i, cx| i.clean(window, cx));
+                        }
+                        this.refresh_multi_root_statuses(cx);
+                        this.refresh_review(cx);
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Local @doc Web Documentation Cache ──────────────────────────────────
+
+    pub fn fetch_and_cache_doc_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_remote.doc_cache_busy {
+            return;
+        }
+        self.ensure_sync_remote_inputs(window, cx);
+        let Some(sr) = self.sync_remote.inputs.as_ref() else {
+            return;
+        };
+        let url = sr.doc_url_input.read(cx).value().trim().to_string();
+        if url.is_empty() {
+            return;
+        }
+        let slug_val = sr.doc_slug_input.read(cx).value().trim().to_string();
+        let slug_hint = (!slug_val.is_empty()).then_some(slug_val);
+        let dir = pi_agent_core::default_docs_cache_dir();
+        let proxy = self.preferences.proxy.clone();
+        self.sync_remote.doc_cache_busy = true;
+        self.sync_remote.doc_cache_notice = self
+            .tr(
+                "正在抓取并缓存文档页面...",
+                "Fetching & caching documentation...",
+            )
+            .into();
+        let worker = self.runtime.spawn(async move {
+            pi_agent_core::doc_cache::fetch_and_cache_doc(&url, slug_hint.as_deref(), &dir, &proxy)
+                .await
+        });
+        let win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_remote.doc_cache_busy = false;
+                    match res {
+                        Ok(Ok(entry)) => {
+                            if let Some(sr) = this.sync_remote.inputs.as_ref() {
+                                let (url_in, slug_in) =
+                                    (sr.doc_url_input.clone(), sr.doc_slug_input.clone());
+                                url_in.update(cx, |i, cx| i.set_value("", window, cx));
+                                slug_in.update(cx, |i, cx| i.set_value("", window, cx));
+                            }
+                            this.sync_remote.cached_docs =
+                                pi_agent_core::doc_cache::list_cached_docs(
+                                    &pi_agent_core::default_docs_cache_dir(),
+                                );
+                            this.sync_remote.doc_cache_notice = format!(
+                                "{} @doc:{} ({} chars)",
+                                this.tr("已缓存文档", "Cached doc"),
+                                entry.slug,
+                                entry.char_count
+                            );
+                        }
+                        Ok(Err(err)) => {
+                            this.sync_remote.doc_cache_notice = format!("Doc fetch failed: {err}")
+                        }
+                        Err(err) => {
+                            this.sync_remote.doc_cache_notice = format!("Doc task error: {err}")
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn delete_cached_doc_entry(&mut self, slug: &str, cx: &mut Context<Self>) {
+        let dir = pi_agent_core::default_docs_cache_dir();
+        let _ = pi_agent_core::doc_cache::delete_cached_doc(&dir, slug);
+        self.sync_remote.cached_docs = pi_agent_core::doc_cache::list_cached_docs(&dir);
+        cx.notify();
+    }
+
+    // ── Git Merge Conflict Resolution ──────────────────────────────────────
+
+    pub fn resolve_conflict_file_action(
+        &mut self,
+        rel_path: String,
+        take_ours: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.review_ui.review_action_busy {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        self.review_ui.review_action_busy = true;
+        let worker = self.runtime.spawn(async move {
+            crate::review::resolve_file_conflicts(&ws, &rel_path, take_ours).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.review_ui.review_action_busy = false;
+                match res {
+                    Ok(Ok(())) => {
+                        this.review_ui.review_action_notice = this
+                            .tr("已解决并暂存冲突文件", "Resolved & staged conflicted file")
+                            .into();
+                        this.refresh_review(cx);
+                    }
+                    Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
+                    Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn ask_agent_resolve_conflicts(&mut self, cx: &mut Context<Self>) {
+        if self.review.conflicts.is_empty() || self.is_executing {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        let conflicts = self.review.conflicts.clone();
+        let worker = cx.background_executor().spawn(async move {
+            let mut details = Vec::with_capacity(conflicts.len());
+            for rel in conflicts {
+                let hunk_count = read_text_file_bounded(&ws.join(&rel), 2 * 1024 * 1024)
+                    .map(|raw| crate::review::parse_conflict_hunks(&raw).len())
+                    .unwrap_or(0);
+                details.push(format!("- {rel} ({hunk_count} conflict hunk(s))"));
+            }
+            details.join("\n")
+        });
+        cx.spawn(async move |this, cx| {
+            let files = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.is_executing {
+                    return;
+                }
+                let prompt = format!(
+                    "There are unresolved Git merge conflicts in the workspace:\n{files}\n\nInspect all conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`), resolve them preserving both intents cleanly, remove all conflict markers, stage the resolved files, and run relevant tests to verify."
+                );
+                this.submit_prompt(prompt, cx);
+            });
+        })
+        .detach();
+    }
+
+    // ── Workspace Full-Text Code Search ─────────────────────────────────────
+
+    pub fn toggle_ws_search_regex(&mut self, cx: &mut Context<Self>) {
+        self.ws_ops.ws_search_regex = !self.ws_ops.ws_search_regex;
+        cx.notify();
+    }
+
+    pub fn toggle_ws_search_case(&mut self, cx: &mut Context<Self>) {
+        self.ws_ops.ws_search_case = !self.ws_ops.ws_search_case;
+        cx.notify();
+    }
+
+    pub fn toggle_ws_search_hybrid(&mut self, cx: &mut Context<Self>) {
+        self.ws_ops.ws_search_hybrid = !self.ws_ops.ws_search_hybrid;
+        cx.notify();
+    }
+
+    pub fn reindex_workspace_action(&mut self, cx: &mut Context<Self>) {
+        if self.ws_ops.ws_search_busy {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        self.ws_ops.ws_search_busy = true;
+        self.ws_ops.ws_search_notice = self
+            .tr("正在增量重建索引...", "Reindexing codebase...")
+            .into();
+        let worker = self.runtime.spawn(async move {
+            let ws_sync = ws.clone();
+            let mut idx = tokio::task::spawn_blocking(move || -> anyhow::Result<(pi_agent_core::CodebaseIndex, pi_agent_core::IndexSyncStats)> {
+                let mut idx = pi_agent_core::CodebaseIndex::open_for_workspace(&ws_sync)?;
+                let stats = idx.sync_workspace(&ws_sync)?;
+                Ok((idx, stats))
+            })
+            .await??;
+            if let Some(cfg) = pi_agent_core::EmbeddingConfig::from_environment() {
+                let _ = idx.0.embed_missing_chunks(&cfg, 64).await;
+            }
+            Ok::<_, anyhow::Error>(idx.1)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ws_ops.ws_search_busy = false;
+                match res {
+                    Ok(Ok(stats)) => {
+                        this.ws_ops.ws_search_notice = if this.language == Language::Chinese {
+                            format!(
+                                "索引完成：扫描 {} 文件，更新 {}，分块 {}",
+                                stats.files_scanned, stats.files_indexed, stats.total_chunks
+                            )
+                        } else {
+                            format!(
+                                "Indexed {} files ({} updated, {} chunks)",
+                                stats.files_scanned, stats.files_indexed, stats.total_chunks
+                            )
+                        };
+                        this.ws_ops.ws_index_stats = Some(stats);
+                    }
+                    Ok(Err(err)) => this.ws_ops.ws_search_notice = err.to_string(),
+                    Err(err) => this.ws_ops.ws_search_notice = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn run_workspace_search(&mut self, cx: &mut Context<Self>) {
+        if self.ws_ops.ws_search_busy {
+            return;
+        }
+        let query = self
+            .ws_ops
+            .ws_search_query_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if query.is_empty() {
+            self.ws_ops.ws_search_results = Arc::new(Vec::new());
+            self.ws_ops.ws_hybrid_results.clear();
+            cx.notify();
+            return;
+        }
+        let path_filter = self
+            .ws_ops
+            .ws_search_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let use_regex = self.ws_ops.ws_search_regex;
+        let case_sensitive = self.ws_ops.ws_search_case;
+        let use_hybrid = self.ws_ops.ws_search_hybrid;
+        let ws = self.active_workspace_dir();
+        self.ws_ops.ws_search_busy = true;
+        self.ws_ops.ws_search_notice.clear();
+        if use_hybrid {
+            let worker = self.runtime.spawn(async move {
+                let ws_sync = ws.clone();
+                let (mut idx, stats) = tokio::task::spawn_blocking(move || -> anyhow::Result<(pi_agent_core::CodebaseIndex, pi_agent_core::IndexSyncStats)> {
+                    let mut idx = pi_agent_core::CodebaseIndex::open_for_workspace(&ws_sync)?;
+                    let stats = idx.sync_workspace(&ws_sync)?;
+                    Ok((idx, stats))
+                })
+                .await??;
+                let embed_cfg = pi_agent_core::EmbeddingConfig::from_environment();
+                if let Some(cfg) = &embed_cfg {
+                    let _ = idx.embed_missing_chunks(cfg, 32).await;
+                }
+                let mut hits = idx.search_hybrid(&query, 40, embed_cfg.as_ref()).await;
+                if !path_filter.is_empty() {
+                    let pf = path_filter.to_lowercase();
+                    hits.retain(|h| h.rel_path.to_lowercase().contains(&pf));
+                }
+                Ok::<_, anyhow::Error>((stats, hits))
+            });
+            cx.spawn(async move |this, cx| {
+                let res = worker.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.ws_ops.ws_search_busy = false;
+                    match res {
+                        Ok(Ok((stats, hits))) => {
+                            this.ws_ops.ws_index_stats = Some(stats);
+                            this.ws_ops.ws_search_notice = if this.language == Language::Chinese {
+                                format!("混合索引命中 {} 个代码块", hits.len())
+                            } else {
+                                format!("Hybrid index returned {} chunk(s)", hits.len())
+                            };
+                            this.ws_ops.ws_hybrid_results = hits;
+                            this.ws_ops.ws_search_results = Arc::new(Vec::new());
+                        }
+                        Ok(Err(err)) => this.ws_ops.ws_search_notice = err.to_string(),
+                        Err(err) => this.ws_ops.ws_search_notice = err.to_string(),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        let worker = self.runtime.spawn_blocking(move || {
+            pi_agent_core::workspace_search::search_workspace_text(
+                &ws,
+                &query,
+                use_regex,
+                case_sensitive,
+                &path_filter,
+                150,
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.ws_ops.ws_search_busy = false;
+                match res {
+                    Ok(Ok(hits)) => {
+                        this.ws_ops.ws_search_notice = if this.language == Language::Chinese {
+                            format!("找到 {} 处匹配", hits.len())
+                        } else {
+                            format!("Found {} match(es)", hits.len())
+                        };
+                        this.ws_ops.ws_search_results = Arc::new(hits);
+                        this.ws_ops.ws_hybrid_results.clear();
+                    }
+                    Ok(Err(err)) => this.ws_ops.ws_search_notice = err.to_string(),
+                    Err(err) => this.ws_ops.ws_search_notice = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Custom Slash Prompt Templates ───────────────────────────────────────
+
+    pub fn refresh_custom_prompts(&mut self) {
+        self.skill_prompt.custom_prompts = pi_agent_core::custom_prompts::discover_custom_prompts(
+            &self.workspace_dir,
+            pi_agent_core::workspace_context::user_home_dir().as_deref(),
+        );
+    }
+
+    pub fn save_custom_prompt_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_skill_prompt_inputs(window, cx);
+        let Some(sp) = self.skill_prompt.inputs.as_ref() else {
+            return;
+        };
+        let name = sp.prompt_name_input.read(cx).value().trim().to_string();
+        let desc = sp.prompt_desc_input.read(cx).value().trim().to_string();
+        let body = sp.prompt_body_input.read(cx).value().to_string();
+        match pi_agent_core::custom_prompts::save_custom_prompt(
+            &self.workspace_dir,
+            &name,
+            &desc,
+            &body,
+        ) {
+            Ok(path) => {
+                if let Some(sp) = self.skill_prompt.inputs.as_ref() {
+                    let (n_in, d_in, b_in) = (
+                        sp.prompt_name_input.clone(),
+                        sp.prompt_desc_input.clone(),
+                        sp.prompt_body_input.clone(),
+                    );
+                    n_in.update(cx, |i, cx| i.set_value("", window, cx));
+                    d_in.update(cx, |i, cx| i.set_value("", window, cx));
+                    b_in.update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                self.refresh_custom_prompts();
+                self.skill_prompt.prompt_notice =
+                    format!("Saved prompt template: {}", path.display());
+            }
+            Err(err) => self.skill_prompt.prompt_notice = err.to_string(),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_custom_prompt_entry(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let _ = pi_agent_core::custom_prompts::delete_custom_prompt(&path);
+        self.refresh_custom_prompts();
+        cx.notify();
+    }
+
+    pub fn toggle_prompt_library(&mut self, cx: &mut Context<Self>) {
+        self.skill_prompt.prompt_library_open = !self.skill_prompt.prompt_library_open;
+        if self.skill_prompt.prompt_library_open {
+            self.refresh_custom_prompts();
+        }
+        cx.notify();
+    }
+
+    pub fn select_prompt_library_template(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tmpl) = self.skill_prompt.custom_prompts.get(idx).cloned() else {
+            return;
+        };
+        self.skill_prompt.prompt_selected_idx = Some(idx);
+        let vars = pi_agent_core::extract_template_variables(&tmpl.body);
+        self.skill_prompt.prompt_var_inputs = vars
+            .into_iter()
+            .map(|name| {
+                let ph = name.clone();
+                let entity = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
+                (name, entity)
+            })
+            .collect();
+        cx.notify();
+    }
+
+    pub fn insert_selected_prompt_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(idx) = self.skill_prompt.prompt_selected_idx else {
+            return;
+        };
+        let Some(tmpl) = self.skill_prompt.custom_prompts.get(idx).cloned() else {
+            return;
+        };
+        let mut values = std::collections::HashMap::new();
+        for (name, input) in &self.skill_prompt.prompt_var_inputs {
+            values.insert(name.clone(), input.read(cx).value().to_string());
+        }
+        let rendered = pi_agent_core::render_prompt_template(&tmpl.body, &values);
+        let current = self.input_state.read(cx).value().to_string();
+        let next = if current.trim().is_empty() {
+            rendered
+        } else {
+            format!("{}\n\n{}", current.trim_end(), rendered)
+        };
+        self.input_state.update(cx, |i, cx| {
+            i.set_value(next.clone(), window, cx);
+            i.focus(window, cx);
+        });
+        self.draft_state
+            .drafts
+            .insert(self.session.id.clone(), next);
+        self.skill_prompt.prompt_library_open = false;
+        cx.notify();
+    }
+
+    pub fn save_composer_as_team_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_skill_prompt_inputs(window, cx);
+        let Some(sp) = self.skill_prompt.inputs.as_ref() else {
+            return;
+        };
+        let body = self.input_state.read(cx).value().to_string();
+        let name = sp.prompt_new_name_input.read(cx).value().trim().to_string();
+        let desc = sp.prompt_new_desc_input.read(cx).value().trim().to_string();
+        if name.is_empty() || body.trim().is_empty() {
+            self.skill_prompt.prompt_notice = self
+                .tr(
+                    "请输入模板名称并确保输入框中有提示词内容",
+                    "Enter a template name and non-empty composer text first",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        match pi_agent_core::save_workspace_prompt_template(&ws, &name, &desc, &body) {
+            Ok(path) => {
+                if let Some(sp) = self.skill_prompt.inputs.as_ref() {
+                    let (n_in, d_in) = (
+                        sp.prompt_new_name_input.clone(),
+                        sp.prompt_new_desc_input.clone(),
+                    );
+                    n_in.update(cx, |i, cx| i.set_value("", window, cx));
+                    d_in.update(cx, |i, cx| i.set_value("", window, cx));
+                }
+                self.refresh_custom_prompts();
+                self.skill_prompt.prompt_notice = if self.language == Language::Chinese {
+                    format!("已保存团队模板至 {}", path.display())
+                } else {
+                    format!("Saved team prompt to {}", path.display())
+                };
+            }
+            Err(err) => {
+                self.skill_prompt.prompt_notice = err.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    // ── Subagent Profile Editor ─────────────────────────────────────────────
+
+    pub fn save_subagent_profile_from_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .aux_ui
+            .subagent_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let desc = self
+            .aux_ui
+            .subagent_desc_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let tools_raw = self
+            .aux_ui
+            .subagent_tools_input
+            .read(cx)
+            .value()
+            .to_string();
+        let tools: Vec<String> = tools_raw
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let prompt = self
+            .aux_ui
+            .subagent_prompt_input
+            .read(cx)
+            .value()
+            .to_string();
+        match pi_agent_core::workspace_context::save_subagent_profile(
+            &self.workspace_dir,
+            &name,
+            &desc,
+            &prompt,
+            &tools,
+            Some(12),
+        ) {
+            Ok(path) => {
+                self.aux_ui
+                    .subagent_name_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.aux_ui
+                    .subagent_desc_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.aux_ui
+                    .subagent_tools_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.aux_ui
+                    .subagent_prompt_input
+                    .update(cx, |i, cx| i.set_value("", window, cx));
+                self.invalidate_subagent_profiles_cache();
+                self.aux_ui.subagent_notice = format!("Saved subagent: {}", path.display());
+            }
+            Err(err) => self.aux_ui.subagent_notice = err.to_string(),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_subagent_profile_entry(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let _ = pi_agent_core::workspace_context::delete_subagent_profile(&path);
+        self.invalidate_subagent_profiles_cache();
+        cx.notify();
+    }
+
+    // ── GitHub Actions Run Dispatch & Fix ───────────────────────────────────
+
+    pub fn trigger_gh_workflow_action(&mut self, workflow_name: String, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        self.gh.gh_actions_notice = format!("Dispatching {workflow_name}...");
+        let worker = self
+            .runtime
+            .spawn_blocking(move || github::trigger_workflow_dispatch(&ws, &workflow_name, &proxy));
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(_)) => {
+                        this.gh.gh_actions_notice = this
+                            .tr(
+                                "已触发 GitHub Actions 工作流",
+                                "Workflow dispatch triggered",
+                            )
+                            .into();
+                        this.refresh_github_panel(cx);
+                    }
+                    Ok(Err(err)) => this.gh.gh_actions_notice = format!("Dispatch failed: {err}"),
+                    Err(err) => this.gh.gh_actions_notice = format!("Dispatch error: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn trigger_gh_workflow_with_inputs_action(
+        &mut self,
+        workflow_file: String,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        let inputs_raw = self
+            .gh
+            .inputs
+            .as_ref()
+            .map(|g| g.gh_wf_inputs_input.read(cx).value().to_string())
+            .unwrap_or_default();
+        let mut pairs = github::parse_workflow_input_pairs(&inputs_raw);
+        if pairs.is_empty() {
+            if let Some(spec) = self
+                .gh
+                .gh_local_workflows
+                .iter()
+                .find(|w| w.file_name == workflow_file)
+            {
+                for (k, def) in &spec.inputs {
+                    if !def.is_empty() {
+                        pairs.push((k.clone(), def.clone()));
+                    }
+                }
+            }
+        }
+        self.gh.gh_actions_notice = format!("Dispatching {workflow_file}...");
+        let worker = self.runtime.spawn_blocking(move || {
+            github::trigger_workflow_dispatch_with_inputs(&ws, &workflow_file, None, &pairs, &proxy)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(_)) => {
+                        this.gh.gh_actions_notice = this
+                            .tr(
+                                "已带参触发 GitHub Actions 工作流",
+                                "Triggered workflow_dispatch with inputs",
+                            )
+                            .into();
+                        this.refresh_github_panel(cx);
+                    }
+                    Ok(Err(err)) => this.gh.gh_actions_notice = format!("Dispatch failed: {err}"),
+                    Err(err) => this.gh.gh_actions_notice = format!("Dispatch error: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn fix_failed_workflow_run(&mut self, run: github::GhWorkflowRun, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        let run_id = run.database_id;
+        self.gh.gh_actions_notice = format!("Fetching failed logs for run #{run_id}...");
+        let worker = self.runtime.spawn_blocking(move || {
+            github::fetch_workflow_run_failed_logs(&ws, run_id, &proxy).unwrap_or_default()
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.gh.gh_actions_notice.clear();
+                let logs = res.unwrap_or_default();
+                let prompt = format!(
+                    "Fix failed GitHub Actions workflow `{}` (run #{}, branch `{}`):\nURL: {}\n\n### Failed Logs:\n```text\n{}\n```\n\nIdentify the root cause, fix the code or workflow, and run local verification.",
+                    run.workflow_name, run_id, run.head_branch, run.url, logs.trim()
+                );
+                this.submit_prompt(prompt, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Local Voice / Whisper Model Downloader & TTS ────────────────────────
+
+    pub(crate) fn effective_voice_config(&self) -> crate::voice_input::VoiceInputConfig {
+        let mut cfg = crate::voice_input::VoiceInputConfig::from_environment();
+        if !self.preferences.voice_cli_path.trim().is_empty() {
+            cfg.binary_path = PathBuf::from(self.preferences.voice_cli_path.trim());
+        }
+        if !self.preferences.voice_model_path.trim().is_empty() {
+            cfg.model_path = Some(PathBuf::from(self.preferences.voice_model_path.trim()));
+        }
+        if !self.preferences.voice_language.trim().is_empty() {
+            cfg.language = self.preferences.voice_language.trim().to_string();
+        }
+        cfg
+    }
+
+    pub fn apply_voice_preferences(&mut self) {
+        let cfg = self.effective_voice_config();
+        self.native_ui.whisper_status = crate::voice_input::detect_whisper_cli(&cfg.binary_path);
+        self.native_ui.voice_input.update_config(cfg);
+    }
+
+    pub fn save_voice_settings(&mut self, cx: &mut Context<Self>) {
+        self.preferences.voice_cli_path = self
+            .aux_ui
+            .voice_cli_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.preferences.voice_model_path = self
+            .aux_ui
+            .voice_model_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let lang = self
+            .aux_ui
+            .voice_lang_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.preferences.voice_language = if lang.is_empty() { "auto".into() } else { lang };
+        self.apply_voice_preferences();
+        self.schedule_save(cx);
+        self.aux_ui.voice_notice = self
+            .tr(
+                "语音与 Whisper 配置已保存",
+                "Voice & Whisper settings saved",
+            )
+            .into();
+        cx.notify();
+    }
+
+    pub fn toggle_tts_on_completion(&mut self, cx: &mut Context<Self>) {
+        self.preferences.tts_on_completion = !self.preferences.tts_on_completion;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub fn download_whisper_model_preset(
+        &mut self,
+        preset_id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.aux_ui.voice_download_busy {
+            return;
+        }
+        let dir = pi_agent_core::voice_models::default_whisper_models_dir();
+        let proxy = self.preferences.proxy.clone();
+        self.aux_ui.voice_download_busy = true;
+        self.aux_ui.voice_notice = format!("Downloading Whisper model ({preset_id})...");
+        let worker = self.runtime.spawn(async move {
+            pi_agent_core::voice_models::download_whisper_model(preset_id, &dir, &proxy).await
+        });
+        let win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.aux_ui.voice_download_busy = false;
+                    match res {
+                        Ok(Ok(path)) => {
+                            let path_str = path.to_string_lossy().into_owned();
+                            this.preferences.voice_model_path = path_str.clone();
+                            this.aux_ui
+                                .voice_model_input
+                                .update(cx, |i, cx| i.set_value(path_str.clone(), window, cx));
+                            this.apply_voice_preferences();
+                            this.schedule_save(cx);
+                            this.aux_ui.voice_notice = format!("Model ready: {path_str}");
+                        }
+                        Ok(Err(err)) => {
+                            this.aux_ui.voice_notice = format!("Download failed: {err}")
+                        }
+                        Err(err) => this.aux_ui.voice_notice = format!("Download error: {err}"),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Custom Shortcuts ────────────────────────────────────────────────────
+
+    pub fn save_shortcut_override(&mut self, cx: &mut Context<Self>) {
+        let combo = self
+            .aux_ui
+            .shortcut_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if combo.is_empty() {
+            return;
+        }
+        let key = self.aux_ui.shortcut_action_selected.clone();
+        if let Some(conflict) =
+            detect_shortcut_conflict(&key, &combo, &self.preferences.keybinding_overrides)
+        {
+            self.aux_ui.shortcut_notice = if self.language == Language::Chinese {
+                format!("快捷键冲突：`{combo}` 已被 `{conflict}` 占用，请换一个组合键。")
+            } else {
+                format!("Shortcut conflict: `{combo}` is already bound to `{conflict}`.")
+            };
+            cx.notify();
+            return;
+        }
+        self.preferences
+            .keybinding_overrides
+            .insert(key.clone(), combo.clone());
+        apply_custom_keybindings(&self.preferences.keybinding_overrides, cx);
+        self.schedule_save(cx);
+        self.aux_ui.shortcut_notice = format!("Bound {key} -> {combo}");
+        cx.notify();
+    }
+
+    pub fn reset_shortcut_overrides(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.keybinding_overrides.clear();
+        self.aux_ui
+            .shortcut_key_input
+            .update(cx, |i, cx| i.set_value("", window, cx));
+        bind_keys(cx);
+        self.schedule_save(cx);
+        self.aux_ui.shortcut_notice = self
+            .tr(
+                "已恢复默认快捷键（重启窗口后完整清理）",
+                "Reset to default shortcuts",
+            )
+            .into();
+        cx.notify();
+    }
+
+    // ── IDE Open-at-Line & File Quick-Edit ──────────────────────────────────
+
+    pub fn toggle_preview_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws_ops.selected_preview_file.is_none() {
+            return;
+        }
+        self.ws_ops.preview_edit_mode = !self.ws_ops.preview_edit_mode;
+        self.ws_ops.preview_save_notice.clear();
+        if self.ws_ops.preview_edit_mode {
+            let content = self.ws_ops.preview_file_content.clone();
+            self.ws_ops
+                .preview_edit_input
+                .update(cx, |i, cx| i.set_value(content, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn save_preview_file_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.ws_ops.selected_preview_file.clone() else {
+            return;
+        };
+        let ws = self.active_workspace_dir();
+        let Some(safe) = crate::review::workspace_relative_path(&ws, &rel) else {
+            self.ws_ops.preview_save_notice = "Invalid path".into();
+            cx.notify();
+            return;
+        };
+        let updated = self.ws_ops.preview_edit_input.read(cx).value().to_string();
+        match file_browser::write_workspace_file(&ws, &safe, &updated) {
+            Ok(()) => {
+                self.ws_ops.preview_file_content = updated;
+                self.ws_ops.preview_edit_mode = false;
+                self.ws_ops.preview_save_notice = self.tr("已保存修改", "Saved file edits").into();
+                if self.review_ui.review_visible {
+                    self.refresh_review(cx);
+                }
+            }
+            Err(err) => self.ws_ops.preview_save_notice = format!("Save failed: {err}"),
+        }
+        cx.notify();
+    }
+
+    pub fn revert_preview_file_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ws_ops.preview_edit_mode {
+            return;
+        }
+        let original = self.ws_ops.preview_file_content.clone();
+        self.ws_ops
+            .preview_edit_input
+            .update(cx, |i, cx| i.set_value(original, window, cx));
+        self.ws_ops.preview_save_notice =
+            self.tr("已还原未保存修改", "Reverted unsaved edits").into();
+        cx.notify();
+    }
+
+    pub fn open_path_line_in_ide(&mut self, rel_path: String, line: usize, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let target = crate::open_external::preferred_ide_target();
+        if let Err(err) =
+            crate::open_external::open_file_at_line_in(target, &ws, &rel_path, line.max(1))
+        {
+            self.review_ui.review_action_notice = err.to_string();
+            cx.notify();
+        }
+    }
+
+    pub fn open_preview_file_in_ide(&mut self, cx: &mut Context<Self>) {
+        let Some(rel) = self.ws_ops.selected_preview_file.clone() else {
+            return;
+        };
+        let line = self.ws_ops.preview_line_start.unwrap_or(1);
+        self.open_path_line_in_ide(rel, line, cx);
+    }
+
+    // ── Local Dev Server Preview & Verify ───────────────────────────────────
+
+    pub fn start_dev_server_from_input(&mut self, cx: &mut Context<Self>) {
+        let Some(dev) = self.dev_preview.inputs.as_ref() else {
+            return;
+        };
+        let cmd = dev.dev_server_cmd_input.read(cx).value().trim().to_string();
+        let ws = self.active_workspace_dir();
+        match self.dev_preview.dev_server.start(&ws, &cmd) {
+            Ok(()) => {
+                self.dev_preview.dev_server_notice = format!("Started: {cmd}");
+                self.start_dev_server_poller(cx);
+            }
+            Err(err) => self.dev_preview.dev_server_notice = format!("Start failed: {err}"),
+        }
+        cx.notify();
+    }
+
+    pub fn stop_dev_server_action(&mut self, cx: &mut Context<Self>) {
+        self.dev_preview.dev_server.stop();
+        self.dev_preview.dev_server_poll_task = None;
+        self.dev_preview.dev_server_notice =
+            self.tr("开发服务器已停止", "Dev server stopped").into();
+        cx.notify();
+    }
+
+    pub fn restart_dev_server_action(&mut self, cx: &mut Context<Self>) {
+        let Some(dev) = self.dev_preview.inputs.as_ref() else {
+            return;
+        };
+        let cmd = dev.dev_server_cmd_input.read(cx).value().trim().to_string();
+        let ws = self.active_workspace_dir();
+        match self.dev_preview.dev_server.restart(&ws, &cmd) {
+            Ok(()) => {
+                self.dev_preview.dev_server_notice = format!("Restarted: {cmd}");
+                self.start_dev_server_poller(cx);
+            }
+            Err(err) => self.dev_preview.dev_server_notice = format!("Restart failed: {err}"),
+        }
+        cx.notify();
+    }
+
+    pub fn start_dev_server_poller(&mut self, cx: &mut Context<Self>) {
+        let dev_server = self.dev_preview.dev_server.clone();
+        self.dev_preview.dev_server_poll_task = Some(cx.spawn(async move |this, cx| {
+            let mut last_ver = dev_server.version();
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let still_running = dev_server.is_running();
+                let ver = dev_server.version();
+                if still_running && ver == last_ver {
+                    continue;
+                }
+                last_ver = ver;
+                let keep = this
+                    .update(cx, |this, cx| {
+                        this.notify_review(cx);
+                        still_running
+                    })
+                    .ok()
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub fn capture_preview_and_ask_agent(&mut self, cx: &mut Context<Self>) {
+        if self.is_executing {
+            return;
+        }
+        let snap = self.dev_preview.dev_server.snapshot();
+        let url = snap
+            .detected_url
+            .unwrap_or_else(|| "http://localhost:3000".into());
+        let tail_logs = snap
+            .logs
+            .iter()
+            .rev()
+            .take(25)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "Inspect the running local dev server at `{url}` using the `browser` tool (navigate, snapshot/screenshot, check console/network errors). Recent server logs:\n```text\n{tail_logs}\n```\n\nIdentify and fix any UI or runtime errors."
+        );
+        self.submit_prompt(prompt, cx);
+    }
+
+    // ── Git Stash & Commit History Actions ──────────────────────────────────
+
+    pub fn stash_push_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review_ui.review_action_busy {
+            return;
+        }
+        let msg = self
+            .review_ui
+            .stash_msg_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let ws = self.active_workspace_dir();
+        self.review_ui.review_action_busy = true;
+        let worker = self
+            .runtime
+            .spawn(async move { crate::review::stash_push(&ws, &msg).await });
+        let win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.review_ui.review_action_busy = false;
+                    match res {
+                        Ok(Ok(out)) => {
+                            this.review_ui
+                                .stash_msg_input
+                                .update(cx, |i, cx| i.clean(window, cx));
+                            this.review_ui.review_action_notice = if out.is_empty() {
+                                this.tr("已创建 Stash", "Stashed changes").into()
+                            } else {
+                                out
+                            };
+                            this.refresh_review(cx);
+                        }
+                        Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
+                        Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn stash_pop_action(&mut self, reference: String, cx: &mut Context<Self>) {
+        self.run_review_git_op(
+            move |ws: std::path::PathBuf| async move {
+                let _ = crate::review::stash_pop(&ws, &reference).await?;
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    pub fn stash_drop_action(&mut self, reference: String, cx: &mut Context<Self>) {
+        self.run_review_git_op(
+            move |ws: std::path::PathBuf| async move {
+                let _ = crate::review::stash_drop(&ws, &reference).await?;
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    pub fn revert_commit_action(&mut self, hash: String, cx: &mut Context<Self>) {
+        self.run_review_git_op(
+            move |ws: std::path::PathBuf| async move {
+                let _ = crate::review::revert_commit(&ws, &hash).await?;
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    pub fn cherry_pick_commit_action(&mut self, hash: String, cx: &mut Context<Self>) {
+        self.run_review_git_op(
+            move |ws: std::path::PathBuf| async move {
+                let _ = crate::review::cherry_pick_commit(&ws, &hash).await?;
+                Ok(())
+            },
+            cx,
+        );
+    }
+
+    // ── Clone GitHub Repository into Sidebar ────────────────────────────────
+
+    pub fn clone_github_repo_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws_ops.clone_repo_busy {
+            return;
+        }
+        let repo_input = self
+            .ws_ops
+            .clone_repo_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if repo_input.is_empty() {
+            return;
+        }
+        let dest_parent = self
+            .workspace_dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.workspace_dir.clone());
+        let proxy = self.preferences.proxy.clone();
+        self.ws_ops.clone_repo_busy = true;
+        self.ws_ops.clone_repo_notice = self
+            .tr(
+                "正在克隆仓库（应用 Proxy/镜像）...",
+                "Cloning repository (with proxy)...",
+            )
+            .into();
+        let worker = self.runtime.spawn_blocking(move || {
+            crate::github::clone_github_repo_with_proxy(&repo_input, &dest_parent, &proxy)
+        });
+        let win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.ws_ops.clone_repo_busy = false;
+                    match res {
+                        Ok(Ok(cloned_dir)) => {
+                            this.ws_ops
+                                .clone_repo_input
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                            this.ws_ops.clone_repo_notice =
+                                format!("Cloned: {}", cloned_dir.display());
+                            this.open_project_thread(cloned_dir, None, true, false, cx);
+                        }
+                        Ok(Err(err)) => {
+                            this.ws_ops.clone_repo_notice = format!("Clone failed: {err}")
+                        }
+                        Err(err) => this.ws_ops.clone_repo_notice = format!("Clone error: {err}"),
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Direct SSH / Docker DevContainer Bridge ─────────────────────────────
+
+    pub fn toggle_direct_remote_enabled(&mut self, cx: &mut Context<Self>) {
+        self.preferences.direct_remote.enabled = !self.preferences.direct_remote.enabled;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub fn toggle_direct_remote_mode(&mut self, cx: &mut Context<Self>) {
+        self.preferences.direct_remote.mode = match self.preferences.direct_remote.mode {
+            pi_agent_core::DirectRemoteMode::Ssh => pi_agent_core::DirectRemoteMode::DockerExec,
+            pi_agent_core::DirectRemoteMode::DockerExec => pi_agent_core::DirectRemoteMode::Ssh,
+        };
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub fn save_direct_remote_settings(&mut self, cx: &mut Context<Self>) {
+        let Some(sr) = self.sync_remote.inputs.as_ref() else {
+            return;
+        };
+        let target = sr
+            .direct_remote_target_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let remote_workdir = sr
+            .direct_remote_dir_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let parsed_port = sr
+            .direct_remote_port_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .ok();
+        let identity_file = sr
+            .direct_remote_key_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        self.preferences.direct_remote.target = target;
+        self.preferences.direct_remote.remote_workdir = remote_workdir;
+        if let Some(port) = parsed_port {
+            self.preferences.direct_remote.ssh_port = port;
+        }
+        self.preferences.direct_remote.identity_file = identity_file;
+        self.schedule_save(cx);
+        self.sync_remote.direct_remote_notice = self
+            .tr(
+                "SSH / DevContainer 直连配置已保存",
+                "Saved direct SSH / Container config",
+            )
+            .into();
+        cx.notify();
+    }
+
+    pub fn test_direct_remote_action(&mut self, cx: &mut Context<Self>) {
+        self.save_direct_remote_settings(cx);
+        if self.sync_remote.direct_remote_busy {
+            return;
+        }
+        let cfg = self.preferences.direct_remote.clone();
+        self.sync_remote.direct_remote_busy = true;
+        self.sync_remote.direct_remote_notice = self
+            .tr(
+                "正在测试 SSH / 容器连通性...",
+                "Testing SSH / container connection...",
+            )
+            .into();
+        let worker = self.runtime.spawn(async move {
+            pi_agent_core::ssh_bridge::test_direct_remote_connection(&cfg).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.direct_remote_busy = false;
+                match res {
+                    Ok(Ok(out)) => {
+                        this.sync_remote.direct_remote_notice = format!("Connected: {out}");
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.direct_remote_notice = format!("Connection failed: {err}");
+                    }
+                    Err(err) => {
+                        this.sync_remote.direct_remote_notice = format!("Test error: {err}")
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Side-Chat (Ephemeral Thread) ─────────────────────────────────────────
+
+    pub fn toggle_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.aux_ui.side_chat_open = !self.aux_ui.side_chat_open;
+        if self.aux_ui.side_chat_open {
+            let input_focus = self.aux_ui.side_chat_input.read(cx).focus_handle(cx);
+            input_focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_side_chat(&mut self, cx: &mut Context<Self>) {
+        self.aux_ui.side_chat_task = None;
+        self.aux_ui.side_chat_busy = false;
+        self.aux_ui.side_chat_error = None;
+        self.aux_ui.side_chat_messages.clear();
+        cx.notify();
+    }
+
+    pub fn insert_side_chat_into_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(last) = self
+            .aux_ui
+            .side_chat_messages
+            .iter()
+            .rev()
+            .find(|m| m.role == pi_agent_core::Role::Assistant && !m.content.trim().is_empty())
+        else {
+            return;
+        };
+        let snippet = format!("[Side-Chat Reference]\n{}", last.content.trim());
+        self.input_state.update(cx, |input, cx| {
+            let prev = input.value().to_string();
+            let merged = if prev.trim().is_empty() {
+                snippet
+            } else {
+                format!("{prev}\n\n{snippet}")
+            };
+            input.set_value(merged, window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(super) fn resolve_oneshot_model_config(
+        &self,
+        override_model: Option<&str>,
+        temperature: f32,
+    ) -> (pi_agent_core::ModelConfig, Vec<(String, String)>) {
+        let creds = pi_agent_core::auth::CredentialStore::new(
+            pi_agent_core::auth::CredentialStore::default_path(),
+        );
+        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let preferred_model = self.effective_model_id();
+        let target = override_model
+            .filter(|m| !m.trim().is_empty())
+            .and_then(|m| {
+                self.provider_ui
+                    .provider_registry
+                    .resolve_target(m.trim(), &creds, env_fallback)
+            })
+            .or_else(|| {
+                self.provider_ui
+                    .provider_registry
+                    .active_model()
+                    .and_then(|active| {
+                        self.provider_ui.provider_registry.resolve_target(
+                            &active.key,
+                            &creds,
+                            env_fallback,
+                        )
+                    })
+            })
+            .or_else(|| {
+                self.provider_ui.provider_registry.resolve_target(
+                    &preferred_model,
+                    &creds,
+                    env_fallback,
+                )
+            });
+
+        match target {
+            Some(resolved) => {
+                let mut headers = Vec::new();
+                if let Some(acct_hdr) = resolved.account_id_header {
+                    headers.push(("chatgpt-account-id".to_string(), acct_hdr));
+                }
+                (
+                    pi_agent_core::ModelConfig {
+                        provider: resolved.wire_api.as_provider_tag().into(),
+                        model: resolved.model_id,
+                        api_base: Some(resolved.base_url),
+                        api_key: resolved.bearer_token.or_else(|| {
+                            (!self.api_key.trim().is_empty()).then(|| self.api_key.clone())
+                        }),
+                        temperature,
+                        max_tokens: Some(4096),
+                    },
+                    headers,
+                )
+            }
+            None => (
+                pi_agent_core::ModelConfig {
+                    provider: "openai-compatible".into(),
+                    model: override_model
+                        .filter(|m| !m.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(preferred_model),
+                    api_base: Some(self.api_base.clone()),
+                    api_key: Some(self.api_key.clone()),
+                    temperature,
+                    max_tokens: Some(4096),
+                },
+                Vec::new(),
+            ),
+        }
+    }
+
+    pub fn send_side_chat_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.aux_ui.side_chat_busy {
+            return;
+        }
+        let question = self
+            .aux_ui
+            .side_chat_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if question.is_empty() {
+            return;
+        }
+        self.aux_ui
+            .side_chat_input
+            .update(cx, |i, cx| i.clean(window, cx));
+        self.aux_ui.side_chat_error = None;
+        self.aux_ui
+            .side_chat_messages
+            .push(pi_agent_core::Message::user(question));
+        self.aux_ui.side_chat_busy = true;
+
+        let (model, extra_headers) = self.resolve_oneshot_model_config(None, 0.2);
+
+        let mut req_messages = Vec::with_capacity(self.aux_ui.side_chat_messages.len() + 1);
+        req_messages.push(pi_agent_core::Message::system(format!(
+            "You are a concise side-chat coding assistant helping in workspace `{}`. Answer directly without assuming tool execution.",
+            self.active_workspace_dir().display()
+        )));
+        req_messages.extend(self.aux_ui.side_chat_messages.iter().cloned());
+
+        let client = pi_agent_core::LlmClient::new().with_extra_headers(extra_headers);
+        let worker = self.runtime.spawn(async move {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let res = client.stream_chat(&model, &req_messages, None, tx).await;
+            let _ = drain.await;
+            res
+        });
+
+        self.aux_ui.side_chat_task = Some(cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.aux_ui.side_chat_busy = false;
+                this.aux_ui.side_chat_task = None;
+                match res {
+                    Ok(Ok(reply)) => this.aux_ui.side_chat_messages.push(reply),
+                    Ok(Err(err)) => this.aux_ui.side_chat_error = Some(err.to_string()),
+                    Err(err) => this.aux_ui.side_chat_error = Some(err.to_string()),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    // ── Terminal Saved Actions ───────────────────────────────────────────────
+
+    pub fn save_terminal_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let label = self
+            .terminal_ui
+            .terminal_action_label_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let command = self
+            .terminal_ui
+            .terminal_action_cmd_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if label.is_empty() || command.is_empty() {
+            return;
+        }
+        let ws_key = self.active_workspace_dir().display().to_string();
+        let entry = desktop_state::SavedTerminalAction {
+            id: desktop_state::new_id(),
+            label,
+            command,
+        };
+        self.preferences
+            .saved_terminal_actions
+            .entry(ws_key)
+            .or_default()
+            .push(entry);
+        self.terminal_ui
+            .terminal_action_label_input
+            .update(cx, |i, cx| i.clean(window, cx));
+        self.terminal_ui
+            .terminal_action_cmd_input
+            .update(cx, |i, cx| i.clean(window, cx));
+        self.terminal_ui.terminal_action_editor_open = false;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub fn delete_terminal_action(&mut self, id: &str, cx: &mut Context<Self>) {
+        let ws_key = self.active_workspace_dir().display().to_string();
+        if let Some(list) = self.preferences.saved_terminal_actions.get_mut(&ws_key) {
+            list.retain(|a| a.id != id);
+            self.schedule_save(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn run_saved_terminal_action(&mut self, command: String, cx: &mut Context<Self>) {
+        self.terminal_ui.terminal_visible = true;
+        self.pty_manager.show_agent_logs = false;
+        let cwd = self.active_workspace_dir();
+        if let Ok(tab) = self.pty_manager.ensure_tab(&cwd) {
+            let _ = tab.write_line(&command);
+            self.start_pty_poller(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn run_code_block_in_terminal(
+        &mut self,
+        code: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if let Some(finding) = pi_agent_core::analyze_command_safety(trimmed) {
+            if matches!(
+                finding.level,
+                pi_agent_core::CommandRiskLevel::High | pi_agent_core::CommandRiskLevel::Critical
+            ) {
+                self.terminal_ui.terminal_visible = true;
+                self.pty_manager.show_agent_logs = false;
+                let single_line = trimmed.replace('\n', " && ");
+                self.terminal_ui.terminal_input.update(cx, |inp, cx| {
+                    inp.set_value(single_line, window, cx);
+                });
+                self.status_message = if self.language == Language::Chinese {
+                    format!(
+                        "[安全提示] 检测到高风险命令（{}），已填入终端输入框待您确认后再执行。",
+                        finding.reason
+                    )
+                } else {
+                    format!(
+                        "[Safety Guard] High-risk command ({}); placed in terminal input without auto-running.",
+                        finding.reason
+                    )
+                };
+                cx.notify();
+                return;
+            }
+        }
+        self.run_saved_terminal_action(trimmed.to_string(), cx);
+    }
+
+    pub fn open_code_block_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        self.open_file_preview(rel_path, cx);
+    }
+
+    pub fn clear_preview_runtime_errors(&mut self, cx: &mut Context<Self>) {
+        self.dev_preview.preview_console_errors.clear();
+        self.dev_preview.preview_failed_requests.clear();
+        self.sync_remote.browser_cdp_notice.clear();
+        self.notify_review(cx);
+        cx.notify();
+    }
+
+    pub fn send_preview_errors_to_ai(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut lines = Vec::new();
+        let url = self
+            .dev_preview
+            .inputs
+            .as_ref()
+            .map(|d| d.preview_url_input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if !url.is_empty() {
+            lines.push(format!("Preview URL: {url}"));
+        }
+        for err in &self.dev_preview.preview_console_errors {
+            lines.push(format!("[console] {err}"));
+        }
+        for req in &self.dev_preview.preview_failed_requests {
+            lines.push(format!("[http] {req}"));
+        }
+        if lines.is_empty() {
+            return;
+        }
+        let header = self.tr(
+            "请排查并修复以下 Preview 页面运行时报错：",
+            "Please diagnose and fix these Preview runtime errors:",
+        );
+        let prompt = format!("{header}\n- {}", lines.join("\n- "));
+        let existing = self.input_state.read(cx).value().to_string();
+        let composed = if existing.trim().is_empty() {
+            prompt
+        } else {
+            format!("{}\n\n{}", existing.trim_end(), prompt)
+        };
+        self.input_state.update(cx, |inp, cx| {
+            inp.replace_all(composed.clone(), window, cx);
+            let end = composed.len();
+            inp.set_selected_range(end..end, cx);
+            inp.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    // ── Review Multi-File Overview & Fold All ────────────────────────────────
+
+    pub fn toggle_review_all_files_mode(&mut self, cx: &mut Context<Self>) {
+        self.review_ui.review_all_files_mode = !self.review_ui.review_all_files_mode;
+        if self.review_ui.review_all_files_mode {
+            self.load_all_review_diffs(cx);
+        }
+        cx.notify();
+    }
+
+    pub fn load_all_review_diffs(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let mode = self.review.mode;
+        let files: Vec<String> = self.review.files.iter().take(30).cloned().collect();
+        if files.is_empty() || mode == review::ReviewMode::Untracked {
+            return;
+        }
+        let worker = self.runtime.spawn(async move {
+            use tokio::io::AsyncReadExt;
+            const MAX_ALL_REVIEW_DIFF_BYTES: usize = 8 * 1024 * 1024;
+            let branch_base = if mode == review::ReviewMode::Branch {
+                review::branch_diff_base(&ws).await
+            } else {
+                None
+            };
+            let mut cmd = tokio::process::Command::new("git");
+            cmd.arg("-c")
+                .arg("core.quotePath=false")
+                .arg("diff")
+                .arg("--no-ext-diff")
+                .arg("--no-textconv")
+                .arg("--no-color");
+            if mode == review::ReviewMode::Staged {
+                cmd.arg("--cached");
+            } else if mode == review::ReviewMode::Branch {
+                cmd.arg(branch_base.as_deref().unwrap_or("HEAD~1..HEAD"));
+            }
+            cmd.arg("--")
+                .args(&files)
+                .current_dir(&ws)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true);
+
+            let raw_bytes = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                let mut child = cmd.spawn().ok()?;
+                let mut stdout = child.stdout.take()?;
+                let mut bytes = Vec::with_capacity(64 * 1024);
+                let mut buf = [0u8; 8192];
+                let mut truncated = false;
+                loop {
+                    let n = stdout.read(&mut buf).await.ok()?;
+                    if n == 0 {
+                        break;
+                    }
+                    let remaining = MAX_ALL_REVIEW_DIFF_BYTES.saturating_sub(bytes.len());
+                    if remaining == 0 {
+                        truncated = true;
+                        break;
+                    }
+                    let keep = n.min(remaining);
+                    bytes.extend_from_slice(&buf[..keep]);
+                    if keep < n {
+                        truncated = true;
+                        break;
+                    }
+                }
+                if !truncated {
+                    let status = child.wait().await.ok()?;
+                    if !status.success() {
+                        return None;
+                    }
+                }
+                Some(bytes)
+            })
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+
+            let raw_text = String::from_utf8_lossy(&raw_bytes);
+            let mut out = HashMap::new();
+            let mut cur_buf = String::new();
+            let mut cur_a: Option<String> = None;
+            let mut cur_b: Option<String> = None;
+            let mut cur_rename: Option<String> = None;
+            let mut cur_fallback: Option<String> = None;
+
+            let flush = |out: &mut HashMap<String, Vec<review::DiffHunk>>,
+                         buf: &mut String,
+                         a: &mut Option<String>,
+                         b: &mut Option<String>,
+                         ren: &mut Option<String>,
+                         fb: &mut Option<String>| {
+                if buf.is_empty() {
+                    return;
+                }
+                if let Some(path) = ren
+                    .take()
+                    .or_else(|| b.take())
+                    .or_else(|| a.take())
+                    .or_else(|| fb.take())
+                {
+                    out.insert(path, review::parse_unified_diff(buf));
+                }
+                buf.clear();
+                *a = None;
+                *b = None;
+                *ren = None;
+                *fb = None;
+            };
+
+            for line in raw_text.lines() {
+                if let Some(after) = line.strip_prefix("diff --git ") {
+                    flush(
+                        &mut out,
+                        &mut cur_buf,
+                        &mut cur_a,
+                        &mut cur_b,
+                        &mut cur_rename,
+                        &mut cur_fallback,
+                    );
+                    cur_fallback = files
+                        .iter()
+                        .find(|req| after == format!("a/{req} b/{req}"))
+                        .cloned()
+                        .or_else(|| {
+                            after
+                                .split_whitespace()
+                                .nth(1)
+                                .map(|p| p.strip_prefix("b/").unwrap_or(p).to_string())
+                        });
+                } else if let Some(p) = line.strip_prefix("+++ b/") {
+                    cur_b = Some(p.to_string());
+                } else if let Some(p) = line.strip_prefix("--- a/") {
+                    cur_a = Some(p.to_string());
+                } else if let Some(p) = line.strip_prefix("rename to ") {
+                    cur_rename = Some(p.to_string());
+                }
+                cur_buf.push_str(line);
+                cur_buf.push('\n');
+            }
+            flush(
+                &mut out,
+                &mut cur_buf,
+                &mut cur_a,
+                &mut cur_b,
+                &mut cur_rename,
+                &mut cur_fallback,
+            );
+            out
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(map) = worker.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.review_ui.review_all_diffs = map;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn expand_all_review_files(&mut self, cx: &mut Context<Self>) {
+        self.review_ui.review_collapsed_files.clear();
+        cx.notify();
+    }
+
+    pub fn collapse_all_review_files(&mut self, cx: &mut Context<Self>) {
+        for f in &self.review.files {
+            self.review_ui.review_collapsed_files.insert(f.clone());
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_review_file_collapsed(&mut self, path: &str, cx: &mut Context<Self>) {
+        if !self.review_ui.review_collapsed_files.remove(path) {
+            self.review_ui
+                .review_collapsed_files
+                .insert(path.to_string());
+        }
+        cx.notify();
+    }
+
+    // ── Record Session -> SKILL.md ───────────────────────────────────────────
+
+    pub fn save_session_as_skill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_skill_prompt_inputs(window, cx);
+        let Some(sp) = self.skill_prompt.inputs.as_ref() else {
+            return;
+        };
+        let name = sp
+            .skill_record_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let desc = sp
+            .skill_record_desc_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if name.is_empty() {
+            self.skill_prompt.skill_record_notice =
+                self.t().skills_notice_record_name_required.into();
+            cx.notify();
+            return;
+        }
+        let steps = pi_agent_core::extract_steps_from_session(&self.session);
+        let recording = pi_agent_core::SkillRecording {
+            name,
+            description: desc,
+            steps,
+        };
+        let ws = self.active_workspace_dir();
+        match pi_agent_core::save_recorded_skill(&ws, &recording) {
+            Ok(path) => {
+                self.rebuild_skill_registry();
+                if let Some(sp) = self.skill_prompt.inputs.as_ref() {
+                    let (n_in, d_in) = (
+                        sp.skill_record_name_input.clone(),
+                        sp.skill_record_desc_input.clone(),
+                    );
+                    n_in.update(cx, |i, cx| i.clean(window, cx));
+                    d_in.update(cx, |i, cx| i.clean(window, cx));
+                }
+                self.skill_prompt.skill_record_open = false;
+                self.skill_prompt.skill_record_notice = format!(
+                    "{}{}",
+                    self.t().skills_notice_saved_md_prefix,
+                    path.display()
+                );
+            }
+            Err(err) => {
+                self.skill_prompt.skill_record_notice = err.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    // ── MCP Catalog & GitHub Community Registry ──────────────────────────────
+
+    pub fn install_mcp_catalog_entry(
+        &mut self,
+        entry: pi_agent_core::mcp::McpCatalogEntry,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_remote.mcp_registry_notice = format!(
+            "{}: {}",
+            self.tr("正在挂载 MCP", "Mounting MCP"),
+            entry.config.name
+        );
+        self.mount_mcp_preset(entry.config, cx);
+    }
+
+    pub fn search_github_mcp_registry(&mut self, cx: &mut Context<Self>) {
+        if self.sync_remote.mcp_registry_loading {
+            return;
+        }
+        let query = self
+            .sync_remote
+            .inputs
+            .as_ref()
+            .map(|sr| {
+                sr.mcp_registry_search_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string()
+            })
+            .unwrap_or_default();
+        let proxy = self.preferences.proxy.clone();
+        self.sync_remote.mcp_registry_loading = true;
+        self.sync_remote.mcp_registry_notice = self
+            .tr(
+                "正在搜索 GitHub 开源 MCP 仓库…",
+                "Searching GitHub MCP registry…",
+            )
+            .into();
+        let worker = self.runtime.spawn(async move {
+            pi_agent_core::mcp::fetch_github_mcp_registry(&proxy, &query).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.mcp_registry_loading = false;
+                match res {
+                    Ok(Ok(items)) => {
+                        this.sync_remote.mcp_registry_notice =
+                            format!("Found {} repositories", items.len());
+                        this.sync_remote.mcp_registry_results = items;
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.mcp_registry_notice = format!("Search failed: {err}");
+                    }
+                    Err(err) => {
+                        this.sync_remote.mcp_registry_notice = format!("Search error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── Chrome Logged-In Session Bridge (CDP) ────────────────────────────────
+
+    pub fn save_browser_cdp_url(&mut self, cx: &mut Context<Self>) {
+        let Some(sr) = self.sync_remote.inputs.as_ref() else {
+            return;
+        };
+        let url = sr.browser_cdp_url_input.read(cx).value().trim().to_string();
+        self.preferences.browser_cdp_url = url.clone();
+        self.schedule_save(cx);
+        self.sync_remote.browser_cdp_notice = if url.is_empty() {
+            self.tr(
+                "已清除默认 CDP 地址（浏览器工具将自动启动新窗口）",
+                "Cleared CDP URL (spawns standalone browser)",
+            )
+            .into()
+        } else {
+            format!("Saved default Chrome CDP: {url}")
+        };
+        cx.notify();
+    }
+
+    pub fn test_chrome_cdp_bridge(&mut self, cx: &mut Context<Self>) {
+        let url = self
+            .sync_remote
+            .inputs
+            .as_ref()
+            .map(|sr| sr.browser_cdp_url_input.read(cx).value().trim().to_string())
+            .unwrap_or_else(|| self.preferences.browser_cdp_url.trim().to_string());
+        let target = if url.is_empty() {
+            "http://127.0.0.1:9222".to_string()
+        } else {
+            url
+        };
+        self.sync_remote.browser_cdp_notice = self
+            .tr("正在探测 Chrome CDP…", "Probing Chrome CDP…")
+            .into();
+        let worker = self
+            .runtime
+            .spawn(async move { pi_agent_core::probe_chrome_cdp(&target).await });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(probe)) => {
+                        this.sync_remote.browser_cdp_notice = format!(
+                            "Connected: {} ({} open tab(s))",
+                            probe.browser_version,
+                            probe.tabs.len()
+                        );
+                        this.sync_remote.browser_cdp_probe = Some(probe);
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.browser_cdp_probe = None;
+                        this.sync_remote.browser_cdp_notice = format!("CDP probe failed: {err}");
+                    }
+                    Err(err) => {
+                        this.sync_remote.browser_cdp_notice = format!("CDP probe error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn launch_chrome_cdp_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match pi_agent_core::launch_chrome_with_debugging(9222) {
+            Ok(msg) => {
+                let endpoint = "http://127.0.0.1:9222".to_string();
+                self.preferences.browser_cdp_url = endpoint.clone();
+                if let Some(sr) = self.sync_remote.inputs.as_ref() {
+                    sr.browser_cdp_url_input
+                        .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+                }
+                self.schedule_save(cx);
+                self.sync_remote.browser_cdp_notice = msg;
+            }
+            Err(err) => {
+                self.sync_remote.browser_cdp_notice = format!("Launch failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    // ── GitHub PR AI Review, Review Submission & Issue Worktree ──────────────
+
+    pub fn trigger_pr_ai_review(
+        &mut self,
+        pr: github::GhPrSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_executing {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        self.gh.gh_loading = true;
+        self.gh.gh_error.clear();
+        let worker = self
+            .runtime
+            .spawn_blocking(move || github::fetch_pr_diff(&ws, pr.number, &proxy).map(|d| (pr, d)));
+        cx.spawn_in(window, async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.gh.gh_loading = false;
+                match res {
+                    Ok(Ok((pr, diff))) => {
+                        this.new_conversation(window, cx);
+                        this.session.title = format!("Review PR #{}", pr.number);
+                        let prompt = github::format_pr_ai_review_prompt(&pr, &diff);
+                        this.submit_prompt(prompt, cx);
+                    }
+                    Ok(Err(err)) => this.gh.gh_error = err.to_string(),
+                    Err(err) => this.gh.gh_error = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn submit_pr_review_action(
+        &mut self,
+        pr_number: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_github_inputs(window, cx);
+        let body = self
+            .gh
+            .inputs
+            .as_ref()
+            .map(|g| g.gh_review_body_input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let event = self.gh.gh_review_event;
+        let comments: Vec<github::DraftPrReviewComment> = self
+            .review
+            .comments
+            .iter()
+            .map(|c| github::DraftPrReviewComment {
+                path: c.file_path.clone(),
+                line: c.line_number.max(1),
+                body: c.body.clone(),
+            })
+            .collect();
+        if body.is_empty() && comments.is_empty() {
+            self.gh.gh_error = self
+                .tr(
+                    "请填写 Review 总结或先添加行内评论",
+                    "Enter a review summary or add inline comments first",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        self.gh.gh_loading = true;
+        self.gh.gh_error.clear();
+        let worker = self.runtime.spawn_blocking(move || {
+            github::submit_pr_review(&ws, pr_number, event, &body, &comments, &proxy)
+        });
+        if let Some(g) = self.gh.inputs.as_ref() {
+            g.gh_review_body_input
+                .update(cx, |i, cx| i.clean(window, cx));
+        }
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.gh.gh_loading = false;
+                match res {
+                    Ok(Ok(_)) => {
+                        this.review.comments.clear();
+                        this.review_ui.review_action_notice =
+                            format!("Submitted {} review to PR #{pr_number}", event.label());
+                        this.load_pr_comments_panel(pr_number, cx);
+                    }
+                    Ok(Err(err)) => this.gh.gh_error = err.to_string(),
+                    Err(err) => this.gh.gh_error = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn start_issue_worktree_task(
+        &mut self,
+        issue: github::GhIssueSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.active_workspace_dir();
+        if !pi_agent_core::worktree::is_git_repo(&ws) {
+            self.start_thread_from_issue(issue, window, cx);
+            return;
+        }
+        let new_id = format!("issue-{}-{}", issue.number, &desktop_state::new_id()[..6]);
+        let thread_id = new_id.clone();
+        let worker = self
+            .runtime
+            .spawn_blocking(move || pi_agent_core::worktree::create_thread_worktree(&ws, &new_id));
+        cx.spawn_in(window, async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(Ok(info)) => {
+                        let mut session = Session::new(
+                            thread_id.clone(),
+                            format!("#{} {}", issue.number, issue.title),
+                        );
+                        session.set_engine(this.preferences.engine);
+                        session.worktree_path = Some(info.path.display().to_string());
+                        session.worktree_branch = Some(info.branch);
+                        session.base_branch = Some(info.base_branch);
+                        this.aux_ui
+                            .session_linked_issues
+                            .insert(thread_id.clone(), issue.number);
+                        this.session_summaries.insert(
+                            thread_id.clone(),
+                            desktop_state::SessionSummary::from_session(&session),
+                        );
+                        this.session_history.insert(thread_id.clone(), session);
+                        this.conversations.insert(
+                            0,
+                            ConversationItem {
+                                id: thread_id.clone(),
+                                title: format!("#{} {}", issue.number, issue.title),
+                                is_active: false,
+                            },
+                        );
+                        this.switch_to_session(&thread_id, window, cx);
+                        this.submit_prompt(github::format_issue_task_prompt(&issue), cx);
+                        this.refresh_worktrees_panel(cx);
+                    }
+                    _ => this.start_thread_from_issue(issue, window, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ── Composer Prompt History & Undo ───────────────────────────────────────
+
+    pub fn recall_prompt_history_prev(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let len = self.preferences.prompt_history.len();
+        if len == 0 {
+            return false;
+        }
+        let next_idx = match self.skill_prompt.prompt_history_cursor {
+            None => {
+                self.skill_prompt.prompt_history_stashed_draft =
+                    self.input_state.read(cx).value().to_string();
+                len - 1
+            }
+            Some(0) => 0,
+            Some(cur) => cur - 1,
+        };
+        let entry = self.preferences.prompt_history[next_idx].clone();
+        self.skill_prompt.prompt_history_cursor = Some(next_idx);
+        self.input_state
+            .update(cx, |i, cx| i.set_value(entry, window, cx));
+        cx.notify();
+        true
+    }
+
+    pub fn recall_prompt_history_next(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(cur) = self.skill_prompt.prompt_history_cursor else {
+            return false;
+        };
+        let len = self.preferences.prompt_history.len();
+        if cur + 1 < len {
+            let next_idx = cur + 1;
+            let entry = self.preferences.prompt_history[next_idx].clone();
+            self.skill_prompt.prompt_history_cursor = Some(next_idx);
+            self.input_state
+                .update(cx, |i, cx| i.set_value(entry, window, cx));
+        } else {
+            self.skill_prompt.prompt_history_cursor = None;
+            let draft = std::mem::take(&mut self.skill_prompt.prompt_history_stashed_draft);
+            self.input_state
+                .update(cx, |i, cx| i.set_value(draft, window, cx));
+        }
+        cx.notify();
+        true
+    }
+}

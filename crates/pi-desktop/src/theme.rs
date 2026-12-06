@@ -1,11 +1,4 @@
-use serde::{Deserialize, Serialize};
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum ThemePreference {
-    Auto,
-    #[default]
-    Light,
-    Dark,
-}
+pub use pi_app::ThemePreference;
 
 #[derive(Clone, Copy)]
 pub struct ThemeColors {

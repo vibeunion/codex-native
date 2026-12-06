@@ -8,16 +8,36 @@ description = "Pi coding agent core runtime written in pure Rust"
 
 [features]
 default = ["codex-harness", "pi-native", "nsh-ui"]
-codex-harness = []
-pi-native = []
-nsh-ui = ["dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine"]
+codex-harness = [
+    "pi-protocol/codex-harness",
+    "pi-providers/codex-harness",
+    "pi-sandbox/codex-harness",
+    "pi-mcp/codex-harness",
+    "pi-tools/codex-harness",
+    "pi-policy/codex-harness",
+    "pi-integrations/codex-harness",
+]
+pi-native = [
+    "pi-protocol/pi-native",
+    "pi-providers/pi-native",
+    "pi-sandbox/pi-native",
+    "pi-mcp/pi-native",
+    "pi-tools/pi-native",
+    "pi-policy/pi-native",
+    "pi-integrations/pi-native",
+]
+codex-only = ["codex-harness", "nsh-ui"]
+pi-only = ["pi-native", "nsh-ui"]
+nsh-ui = ["pi-tools/nsh-ui"]
 
 [dependencies]
-aes-gcm = "0.11.1"
-base64 = "0.23.1"
-pbkdf2 = "0.13.0"
-rand = "0.10.4"
-sha2 = "0.11.3"
+pi-protocol = { path = "../pi-protocol", default-features = false }
+pi-providers = { path = "../pi-providers", default-features = false }
+pi-sandbox = { path = "../pi-sandbox", default-features = false }
+pi-mcp = { path = "../pi-mcp", default-features = false }
+pi-tools = { path = "../pi-tools", default-features = false }
+pi-policy = { path = "../pi-policy", default-features = false }
+pi-integrations = { path = "../pi-integrations", default-features = false }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -25,53 +45,7 @@ anyhow = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
-reqwest = { workspace = true }
 regex = { workspace = true }
-flate2 = "1.1.11"
-url = { version = "2.5.9", features = ["serde"] }
-rusqlite = { workspace = true }
-toml = "0.8.23"
-xcap = "0.9.11"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
-nsh-core = { version = "0.8.1", optional = true }
-nsh-base = { version = "0.8.1", default-features = false, features = ["plot"], optional = true }
-nsh-bundler = { version = "0.8.1", default-features = false, optional = true }
-nsh-engine = { version = "0.8.1", default-features = false, features = ["js-core"], optional = true }
 
 [dev-dependencies]
-tempfile = "3.27.0"
-
-[target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
-
-[target.'cfg(target_os = "macos")'.dependencies]
-accessibility-sys = "0.2.0"
-core-foundation-sys = "0.8"
-
-[target.'cfg(target_os = "windows")'.dependencies]
-uiautomation = "0.25.3"
-
-[[bin]]
-name = "office-cli"
-path = "src/bin/office_cli.rs"
-
-[[bin]]
-name = "calc-cli"
-path = "src/bin/calc_cli.rs"
-
-[[bin]]
-name = "sensenova-live-test"
-path = "src/bin/sensenova_live_test.rs"
-
-[[bin]]
-name = "codex-harness"
-path = "src/bin/codex_harness.rs"
-required-features = ["codex-harness"]
-
-[[bin]]
-name = "codex-exec"
-path = "src/bin/codex_exec.rs"
-
-[[bin]]
-name = "codex-cli"
-path = "src/bin/codex_cli.rs"
+tempfile = { workspace = true }

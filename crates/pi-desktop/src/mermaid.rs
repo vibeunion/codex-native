@@ -1,12 +1,12 @@
 //! Pure-Rust native Mermaid diagram parser, GPUI card renderer, and SVG exporter.
 
-use crate::generative_ui::UiAction;
 use crate::theme::ThemeColors;
-use gpui_kit::*;
+use crate::ui_action::UiAction;
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::{Icon, Sizable, StyledExt};
 use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,7 @@ pub struct MermaidDiagram {
     pub edges: Vec<FlowEdge>,
     pub participants: Vec<String>,
     pub messages: Vec<SeqMessage>,
+    pub flow_layers: Vec<Vec<FlowNode>>,
     pub raw_source: String,
 }
 
@@ -122,7 +123,9 @@ fn upsert_node(
             id.clone(),
             FlowNode {
                 id: id.clone(),
-                label: label_opt.filter(|l| !l.is_empty()).unwrap_or_else(|| id.clone()),
+                label: label_opt
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or_else(|| id.clone()),
                 shape,
             },
         );
@@ -132,7 +135,12 @@ fn upsert_node(
 
 fn parse_flow_edge_line(line: &str) -> Option<(String, String, Option<String>, bool)> {
     // Support `-- label -->`, `-. label .->`, `-->|label|`, `-->`, `-.->`, `==>`
-    for (arrow, dashed) in [("-.->", true), ("==>", false), ("-->", false), ("---", false)] {
+    for (arrow, dashed) in [
+        ("-.->", true),
+        ("==>", false),
+        ("-->", false),
+        ("---", false),
+    ] {
         if let Some(pos) = line.find(arrow) {
             let left = line[..pos].trim();
             let mut right = line[pos + arrow.len()..].trim();
@@ -203,6 +211,7 @@ pub fn parse_mermaid(source: &str) -> MermaidDiagram {
         edges: Vec::new(),
         participants: Vec::new(),
         messages: Vec::new(),
+        flow_layers: Vec::new(),
         raw_source: source.to_string(),
     };
 
@@ -300,6 +309,12 @@ pub fn parse_mermaid(source: &str) -> MermaidDiagram {
         MermaidKind::Raw => {}
     }
 
+    if matches!(diagram.kind, MermaidKind::Flowchart | MermaidKind::State)
+        && !diagram.nodes.is_empty()
+    {
+        diagram.flow_layers = compute_flow_layers(&diagram.nodes, &diagram.edges);
+    }
+
     diagram
 }
 
@@ -344,7 +359,11 @@ pub fn render_mermaid_svg(diagram: &MermaidDiagram, dark: bool) -> String {
                 let x1 = col_x.get(m.from.as_str()).copied().unwrap_or(60);
                 let x2 = col_x.get(m.to.as_str()).copied().unwrap_or(180);
                 let mid = (x1 + x2) / 2;
-                let dash = if m.dashed { " stroke-dasharray=\"5 3\"" } else { "" };
+                let dash = if m.dashed {
+                    " stroke-dasharray=\"5 3\""
+                } else {
+                    ""
+                };
                 svg.push_str(&format!(
                     "<line x1=\"{x1}\" y1=\"{y}\" x2=\"{x2}\" y2=\"{y}\" stroke=\"{accent}\" stroke-width=\"1.5\"{dash}/>\n\
                      <text x=\"{mid}\" y=\"{}\" fill=\"{text}\" font-family=\"sans-serif\" font-size=\"11\" text-anchor=\"middle\">{}</text>\n",
@@ -356,7 +375,7 @@ pub fn render_mermaid_svg(diagram: &MermaidDiagram, dark: bool) -> String {
             svg
         }
         MermaidKind::Flowchart | MermaidKind::State if !diagram.nodes.is_empty() => {
-            let layers = compute_flow_layers(&diagram.nodes, &diagram.edges);
+            let layers = &diagram.flow_layers;
             let max_cols = layers.iter().map(Vec::len).max().unwrap_or(1);
             let width = (max_cols * 200).max(320);
             let height = (layers.len() * 96 + 40).max(140);
@@ -371,8 +390,14 @@ pub fn render_mermaid_svg(diagram: &MermaidDiagram, dark: bool) -> String {
                 }
             }
             for edge in &diagram.edges {
-                if let (Some(&(x1, y1)), Some(&(x2, y2))) = (coords.get(&edge.from), coords.get(&edge.to)) {
-                    let dash = if edge.dashed { " stroke-dasharray=\"5 3\"" } else { "" };
+                if let (Some(&(x1, y1)), Some(&(x2, y2))) =
+                    (coords.get(&edge.from), coords.get(&edge.to))
+                {
+                    let dash = if edge.dashed {
+                        " stroke-dasharray=\"5 3\""
+                    } else {
+                        ""
+                    };
                     svg.push_str(&format!(
                         "<line x1=\"{x1}\" y1=\"{}\" x2=\"{x2}\" y2=\"{}\" stroke=\"{accent}\" stroke-width=\"1.5\"{dash}/>\n",
                         y1 + 18,
@@ -384,7 +409,11 @@ pub fn render_mermaid_svg(diagram: &MermaidDiagram, dark: bool) -> String {
                 if let Some(&(cx, cy)) = coords.get(&node.id) {
                     let x = cx.saturating_sub(76);
                     let y = cy.saturating_sub(18);
-                    let rx = if matches!(node.shape, FlowShape::Rounded | FlowShape::Circle) { 16 } else { 6 };
+                    let rx = if matches!(node.shape, FlowShape::Rounded | FlowShape::Circle) {
+                        16
+                    } else {
+                        6
+                    };
                     svg.push_str(&format!(
                         "<rect x=\"{x}\" y=\"{y}\" width=\"152\" height=\"36\" rx=\"{rx}\" fill=\"{box_fill}\" stroke=\"{border}\"/>\n\
                          <text x=\"{cx}\" y=\"{}\" fill=\"{text}\" font-family=\"sans-serif\" font-size=\"12\" text-anchor=\"middle\">{}</text>\n",
@@ -446,6 +475,35 @@ fn compute_flow_layers(nodes: &[FlowNode], edges: &[FlowEdge]) -> Vec<Vec<FlowNo
     layers
 }
 
+const MAX_MERMAID_PARSE_CACHE: usize = 64;
+
+pub fn parse_mermaid_cached(source: &str) -> std::sync::Arc<MermaidDiagram> {
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    type MermaidCache = Mutex<HashMap<u64, (String, Arc<MermaidDiagram>)>>;
+    static CACHE: OnceLock<MermaidCache> = OnceLock::new();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut h);
+    let key = h.finish();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((cached_src, cached_diag)) = guard.get(&key) {
+            if cached_src == source {
+                return Arc::clone(cached_diag);
+            }
+        }
+    }
+    let parsed = Arc::new(parse_mermaid(source));
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_MERMAID_PARSE_CACHE {
+            guard.clear();
+        }
+        guard.insert(key, (source.to_string(), Arc::clone(&parsed)));
+    }
+    parsed
+}
+
 pub fn render_mermaid_card<T: 'static>(
     id: &str,
     source: &str,
@@ -455,7 +513,7 @@ pub fn render_mermaid_card<T: 'static>(
     on_action: impl Fn(&UiAction, &mut T, &mut Window, &mut Context<T>) + 'static + Clone,
     cx: &mut Context<T>,
 ) -> AnyElement {
-    let diagram = parse_mermaid(source);
+    let diagram = parse_mermaid_cached(source);
     let copy_act = UiAction {
         id: format!("mermaid_copy:{id}"),
         label: "Copy".into(),
@@ -464,33 +522,19 @@ pub fn render_mermaid_card<T: 'static>(
         copy_text: Some(source.to_string()),
         payload: None,
     };
-    let svg_source = render_mermaid_svg(&diagram, is_dark);
-    let export_act = UiAction {
-        id: format!("mermaid_export_svg:{id}"),
-        label: "Export SVG".into(),
-        prompt: None,
-        url: None,
-        copy_text: None,
-        payload: Some(serde_json::json!({
-            "action": "mermaid_export_svg",
-            "id": id,
-            "svg": svg_source,
-        })),
-    };
+    let export_diagram = std::sync::Arc::clone(&diagram);
+    let export_id = id.to_string();
 
     let on_copy = on_action.clone();
     let on_export = on_action;
 
-    let body = match diagram.kind {
-        MermaidKind::Sequence if !diagram.participants.is_empty() => div()
-            .v_flex()
-            .gap(px(8.))
-            .child(
-                div()
-                    .h_flex()
-                    .flex_wrap()
-                    .gap(px(6.))
-                    .children(diagram.participants.iter().map(|p| {
+    let body =
+        match diagram.kind {
+            MermaidKind::Sequence if !diagram.participants.is_empty() => div()
+                .v_flex()
+                .gap(px(8.))
+                .child(div().h_flex().flex_wrap().gap(px(6.)).children(
+                    diagram.participants.iter().map(|p| {
                         div()
                             .px(px(10.))
                             .py(px(4.))
@@ -502,13 +546,10 @@ pub fn render_mermaid_card<T: 'static>(
                             .font_semibold()
                             .text_color(rgb(c.text_primary))
                             .child(p.clone())
-                    })),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .gap(px(4.))
-                    .children(diagram.messages.iter().enumerate().map(|(i, m)| {
+                    }),
+                ))
+                .child(div().v_flex().gap(px(4.)).children(
+                    diagram.messages.iter().enumerate().map(|(i, m)| {
                         let arrow = if m.dashed { "⇢" } else { "→" };
                         div()
                             .h_flex()
@@ -544,27 +585,23 @@ pub fn render_mermaid_card<T: 'static>(
                                         .child(format!(": {}", m.label)),
                                 )
                             })
-                    })),
-            )
-            .into_any_element(),
-        MermaidKind::Flowchart | MermaidKind::State if !diagram.nodes.is_empty() => {
-            let layers = compute_flow_layers(&diagram.nodes, &diagram.edges);
-            let horizontal = diagram.direction == "LR" || diagram.direction == "RL";
-            let layer_list = if horizontal {
-                div().h_flex().flex_wrap().items_start().gap(px(10.))
-            } else {
-                div().v_flex().gap(px(8.))
-            };
-            div()
-                .v_flex()
-                .gap(px(8.))
-                .when(!diagram.subgraphs.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .gap(px(4.))
-                            .children(diagram.subgraphs.iter().map(|s| {
+                    }),
+                ))
+                .into_any_element(),
+            MermaidKind::Flowchart | MermaidKind::State if !diagram.nodes.is_empty() => {
+                let layers = &diagram.flow_layers;
+                let horizontal = diagram.direction == "LR" || diagram.direction == "RL";
+                let layer_list = if horizontal {
+                    div().h_flex().flex_wrap().items_start().gap(px(10.))
+                } else {
+                    div().v_flex().gap(px(8.))
+                };
+                div()
+                    .v_flex()
+                    .gap(px(8.))
+                    .when(!diagram.subgraphs.is_empty(), |el| {
+                        el.child(div().h_flex().flex_wrap().gap(px(4.)).children(
+                            diagram.subgraphs.iter().map(|s| {
                                 div()
                                     .px(px(6.))
                                     .py(px(2.))
@@ -573,44 +610,40 @@ pub fn render_mermaid_card<T: 'static>(
                                     .text_size(px(11.))
                                     .text_color(rgba(c.foreground_subtle))
                                     .child(format!("Group: {s}"))
-                            })),
-                    )
-                })
-                .child(layer_list.children(layers.into_iter().map(|layer| {
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .gap(px(8.))
-                        .children(layer.into_iter().map(|node| {
-                            let radius = match node.shape {
-                                FlowShape::Circle => px(999.),
-                                FlowShape::Rounded => px(12.),
-                                FlowShape::Diamond => px(2.),
-                                FlowShape::Rect => px(6.),
-                            };
-                            div()
-                                .px(px(10.))
-                                .py(px(6.))
-                                .rounded(radius)
-                                .bg(rgba(c.card_user_bg))
-                                .border_1()
-                                .border_color(rgba(c.card_border))
-                                .text_size(px((font_size - 1.).max(11.)))
-                                .text_color(rgb(c.text_primary))
-                                .child(if matches!(node.shape, FlowShape::Diamond) {
-                                    format!("◆ {}", node.label)
-                                } else {
-                                    node.label
-                                })
-                        }))
-                })))
-                .when(!diagram.edges.is_empty(), |el| {
-                    el.child(
+                            }),
+                        ))
+                    })
+                    .child(layer_list.children(layers.iter().map(|layer| {
                         div()
                             .h_flex()
                             .flex_wrap()
-                            .gap(px(6.))
-                            .children(diagram.edges.iter().map(|e| {
+                            .gap(px(8.))
+                            .children(layer.iter().map(|node| {
+                                let radius = match node.shape {
+                                    FlowShape::Circle => px(999.),
+                                    FlowShape::Rounded => px(12.),
+                                    FlowShape::Diamond => px(2.),
+                                    FlowShape::Rect => px(6.),
+                                };
+                                div()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(radius)
+                                    .bg(rgba(c.card_user_bg))
+                                    .border_1()
+                                    .border_color(rgba(c.card_border))
+                                    .text_size(px((font_size - 1.).max(11.)))
+                                    .text_color(rgb(c.text_primary))
+                                    .child(if matches!(node.shape, FlowShape::Diamond) {
+                                        format!("◆ {}", node.label)
+                                    } else {
+                                        node.label.clone()
+                                    })
+                            }))
+                    })))
+                    .when(!diagram.edges.is_empty(), |el| {
+                        el.child(div().h_flex().flex_wrap().gap(px(6.)).children(
+                            diagram.edges.iter().map(|e| {
                                 let arrow = if e.dashed { "⇢" } else { "→" };
                                 let label = e
                                     .label
@@ -625,21 +658,21 @@ pub fn render_mermaid_card<T: 'static>(
                                     .text_size(px(11.))
                                     .text_color(rgba(c.foreground_subtle))
                                     .child(format!("{} {arrow} {}{label}", e.from, e.to))
-                            })),
-                    )
-                })
-                .into_any_element()
-        }
-        _ => div()
-            .p(px(8.))
-            .rounded(px(6.))
-            .bg(rgb(c.root_bg))
-            .font_family("monospace")
-            .text_size(px((font_size - 2.).max(11.)))
-            .text_color(rgba(c.foreground_subtle))
-            .child(source.to_string())
-            .into_any_element(),
-    };
+                            }),
+                        ))
+                    })
+                    .into_any_element()
+            }
+            _ => div()
+                .p(px(8.))
+                .rounded(px(6.))
+                .bg(rgb(c.root_bg))
+                .font_family("monospace")
+                .text_size(px((font_size - 2.).max(11.)))
+                .text_color(rgba(c.foreground_subtle))
+                .child(source.to_string())
+                .into_any_element(),
+        };
 
     div()
         .w_full()
@@ -661,7 +694,11 @@ pub fn render_mermaid_card<T: 'static>(
                         .h_flex()
                         .items_center()
                         .gap(px(6.))
-                        .child(Icon::new(Glyph::GitBranch).size(px(13.)).text_color(rgb(c.link)))
+                        .child(
+                            Icon::new(Glyph::GitBranch)
+                                .size(px(13.))
+                                .text_color(rgb(c.link)),
+                        )
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -690,6 +727,19 @@ pub fn render_mermaid_card<T: 'static>(
                                 .small()
                                 .child("Export SVG")
                                 .on_click(cx.listener(move |this, _, window, cx| {
+                                    let svg_source = render_mermaid_svg(&export_diagram, is_dark);
+                                    let export_act = UiAction {
+                                        id: format!("mermaid_export_svg:{export_id}"),
+                                        label: "Export SVG".into(),
+                                        prompt: None,
+                                        url: None,
+                                        copy_text: None,
+                                        payload: Some(serde_json::json!({
+                                            "action": "mermaid_export_svg",
+                                            "id": export_id,
+                                            "svg": svg_source,
+                                        })),
+                                    };
                                     on_export(&export_act, this, window, cx);
                                 })),
                         ),
@@ -726,5 +776,14 @@ mod tests {
         assert_eq!(st.kind, MermaidKind::State);
         assert_eq!(st.edges.len(), 2);
         assert_eq!(st.edges[1].label.as_deref(), Some("start"));
+    }
+
+    #[test]
+    fn parse_mermaid_cached_reuses_arc_on_identical_source() {
+        let src = "flowchart TD\n  Start --> Check\n  Check --> Done";
+        let a = super::parse_mermaid_cached(src);
+        let b = super::parse_mermaid_cached(src);
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert_eq!(a.flow_layers.len(), 3);
     }
 }

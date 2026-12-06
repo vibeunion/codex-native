@@ -523,8 +523,8 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
     write_wav(&input, config.sample_rate, samples)?;
 
     let result = (|| {
-        let output = Command::new(&config.binary_path)
-            .arg("--model")
+        let mut cmd = Command::new(&config.binary_path);
+        cmd.arg("--model")
             .arg(model)
             .arg("--file")
             .arg(&input)
@@ -534,18 +534,23 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
             .arg("--no-prints")
             .arg("--output-txt")
             .arg("--output-file")
-            .arg(&output_prefix)
-            .output()
-            .map_err(|error| {
-                anyhow::anyhow!("could not start {}: {error}", config.binary_path.display())
-            })?;
+            .arg(&output_prefix);
+        let output = crate::file_browser::run_std_command_bounded(
+            &mut cmd,
+            "whisper-cli",
+            Duration::from_secs(60),
+            512 * 1024,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("could not run {}: {error}", config.binary_path.display())
+        })?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             anyhow::bail!("whisper-cli failed: {}", stderr.trim());
         }
         let transcript_path = output_prefix.with_extension("txt");
         let text = if transcript_path.is_file() {
-            fs::read_to_string(&transcript_path)?
+            crate::execution::read_file_utf8_bounded(&transcript_path, 2 * 1024 * 1024)?
         } else {
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
@@ -652,42 +657,44 @@ pub fn transcribe_audio_file(
     let output_prefix = root.join("transcript");
 
     let res = (|| -> anyhow::Result<String> {
-        let converted = if ext == "wav" {
-            if cfg!(target_os = "macos") {
-                Command::new("afconvert")
-                    .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
-                    .arg(audio_path)
-                    .arg(&wav_path)
-                    .output()
-                    .map(|o| o.status.success())
-                    .unwrap_or(false)
-            } else {
-                false
-            }
-        } else if cfg!(target_os = "macos") {
-            Command::new("afconvert")
+        let converted = if cfg!(target_os = "macos") {
+            let mut af_cmd = Command::new("afconvert");
+            af_cmd
                 .args(["-f", "WAVE", "-d", "LEI16@16000", "-c", "1"])
                 .arg(audio_path)
-                .arg(&wav_path)
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
+                .arg(&wav_path);
+            crate::file_browser::run_std_command_bounded(
+                &mut af_cmd,
+                "afconvert",
+                Duration::from_secs(30),
+                256 * 1024,
+            )
+            .map(|o| o.status.success())
+            .unwrap_or(false)
         } else {
             false
         };
 
-        let input_for_whisper: PathBuf = if converted && wav_path.is_file() {
-            wav_path.clone()
-        } else if Command::new("ffmpeg")
-            .args(["-y", "-i"])
-            .arg(audio_path)
-            .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
-            .arg(&wav_path)
-            .output()
+        let ffmpeg_ok = if !converted || !wav_path.is_file() {
+            let mut ff_cmd = Command::new("ffmpeg");
+            ff_cmd
+                .args(["-y", "-i"])
+                .arg(audio_path)
+                .args(["-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le"])
+                .arg(&wav_path);
+            crate::file_browser::run_std_command_bounded(
+                &mut ff_cmd,
+                "ffmpeg",
+                Duration::from_secs(30),
+                256 * 1024,
+            )
             .map(|o| o.status.success())
             .unwrap_or(false)
-            && wav_path.is_file()
-        {
+        } else {
+            false
+        };
+
+        let input_for_whisper: PathBuf = if (converted || ffmpeg_ok) && wav_path.is_file() {
             wav_path.clone()
         } else if ext == "wav" {
             audio_path.to_path_buf()
@@ -697,7 +704,8 @@ pub fn transcribe_audio_file(
             );
         };
 
-        let output = Command::new(&whisper_bin)
+        let mut whisper_cmd = Command::new(&whisper_bin);
+        whisper_cmd
             .arg("--model")
             .arg(&model)
             .arg("--file")
@@ -708,18 +716,21 @@ pub fn transcribe_audio_file(
             .arg("--no-prints")
             .arg("--output-txt")
             .arg("--output-file")
-            .arg(&output_prefix)
-            .output()
-            .map_err(|error| {
-                anyhow::anyhow!("could not start {}: {error}", whisper_bin.display())
-            })?;
+            .arg(&output_prefix);
+        let output = crate::file_browser::run_std_command_bounded(
+            &mut whisper_cmd,
+            "whisper-cli",
+            Duration::from_secs(180),
+            512 * 1024,
+        )
+        .map_err(|error| anyhow::anyhow!("could not run {}: {error}", whisper_bin.display()))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             anyhow::bail!("whisper-cli failed: {}", stderr.trim());
         }
         let transcript_path = output_prefix.with_extension("txt");
         let raw = if transcript_path.is_file() {
-            fs::read_to_string(&transcript_path)?
+            crate::execution::read_file_utf8_bounded(&transcript_path, 2 * 1024 * 1024)?
         } else {
             String::from_utf8_lossy(&output.stdout).into_owned()
         };
@@ -731,26 +742,40 @@ pub fn transcribe_audio_file(
 }
 
 fn write_wav(path: &Path, sample_rate: u32, samples: &[f32]) -> io::Result<()> {
-    let mut file = File::create(path)?;
-    let data_len = samples.len() as u32 * 2;
-    let riff_len = 36 + data_len;
-    file.write_all(b"RIFF")?;
-    file.write_all(&riff_len.to_le_bytes())?;
-    file.write_all(b"WAVEfmt ")?;
-    file.write_all(&16u32.to_le_bytes())?;
-    file.write_all(&1u16.to_le_bytes())?;
-    file.write_all(&1u16.to_le_bytes())?;
-    file.write_all(&sample_rate.to_le_bytes())?;
-    file.write_all(&(sample_rate * 2).to_le_bytes())?;
-    file.write_all(&2u16.to_le_bytes())?;
-    file.write_all(&16u16.to_le_bytes())?;
-    file.write_all(b"data")?;
-    file.write_all(&data_len.to_le_bytes())?;
+    let data_bytes = samples
+        .len()
+        .checked_mul(2)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "audio clip exceeds WAV size limit",
+            )
+        })?;
+    let riff_len = data_bytes.checked_add(36).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "audio clip exceeds WAV RIFF limit",
+        )
+    })?;
+    let mut writer = io::BufWriter::with_capacity(64 * 1024, File::create(path)?);
+    writer.write_all(b"RIFF")?;
+    writer.write_all(&riff_len.to_le_bytes())?;
+    writer.write_all(b"WAVEfmt ")?;
+    writer.write_all(&16u32.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&1u16.to_le_bytes())?;
+    writer.write_all(&sample_rate.to_le_bytes())?;
+    writer.write_all(&(sample_rate * 2).to_le_bytes())?;
+    writer.write_all(&2u16.to_le_bytes())?;
+    writer.write_all(&16u16.to_le_bytes())?;
+    writer.write_all(b"data")?;
+    writer.write_all(&data_bytes.to_le_bytes())?;
     for sample in samples {
         let pcm = (sample.clamp(-1., 1.) * i16::MAX as f32).round() as i16;
-        file.write_all(&pcm.to_le_bytes())?;
+        writer.write_all(&pcm.to_le_bytes())?;
     }
-    Ok(())
+    writer.flush()
 }
 
 pub fn parse_transcript(raw: &str) -> String {

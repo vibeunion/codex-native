@@ -11,6 +11,7 @@ use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -43,14 +44,48 @@ pub enum WebViewEvent {
 }
 
 struct ActiveHelper {
-    stdin: ChildStdin,
-    _child: Child,
+    stdin: Option<ChildStdin>,
+    child: Child,
+}
+
+impl Drop for ActiveHelper {
+    fn drop(&mut self) {
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for NativeWebViewController {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+pub(crate) fn validate_webview_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty() && !raw.chars().any(|c| c.is_control()),
+        "WebView URL must be non-empty and free of control characters"
+    );
+    let parsed = reqwest::Url::parse(trimmed).context("Invalid WebView URL")?;
+    anyhow::ensure!(
+        matches!(parsed.scheme(), "http" | "https"),
+        "Native WebView only permits http:// and https:// URLs (got '{}')",
+        parsed.scheme()
+    );
+    anyhow::ensure!(
+        parsed.host_str().is_some(),
+        "WebView URL must contain a valid host"
+    );
+    Ok(parsed.to_string())
 }
 
 #[derive(Default)]
 pub struct NativeWebViewController {
     active: Mutex<Option<ActiveHelper>>,
     events_rx: Mutex<Option<Receiver<WebViewEvent>>>,
+    event_seq: Arc<AtomicU64>,
 }
 
 impl NativeWebViewController {
@@ -60,6 +95,10 @@ impl NativeWebViewController {
 
     pub fn is_open(&self) -> bool {
         self.active.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn event_seq(&self) -> u64 {
+        self.event_seq.load(Ordering::Acquire)
     }
 
     pub fn drain_events(&self) -> Vec<WebViewEvent> {
@@ -87,8 +126,9 @@ impl NativeWebViewController {
     }
 
     pub fn open_or_navigate(&self, url: &str, annotate: bool) -> Result<()> {
+        let safe_url = validate_webview_url(url)?;
         if self.is_open() {
-            self.send_cmd(json!({ "cmd": "navigate", "url": url }))?;
+            self.send_cmd(json!({ "cmd": "navigate", "url": safe_url }))?;
             self.send_cmd(json!({ "cmd": "set_annotate", "enabled": annotate }))?;
             return Ok(());
         }
@@ -112,7 +152,9 @@ impl NativeWebViewController {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
-                    .with_context(|| format!("Failed to launch Linux WebKit2 helper {}", script.display()))?
+                    .with_context(|| {
+                        format!("Failed to launch Linux WebKit2 helper {}", script.display())
+                    })?
             }
             #[cfg(target_os = "windows")]
             {
@@ -124,7 +166,12 @@ impl NativeWebViewController {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
-                    .with_context(|| format!("Failed to launch Windows WebView helper {}", script.display()))?
+                    .with_context(|| {
+                        format!(
+                            "Failed to launch Windows WebView helper {}",
+                            script.display()
+                        )
+                    })?
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
             {
@@ -133,8 +180,12 @@ impl NativeWebViewController {
             }
         };
         let stdin = child.stdin.take().context("WebView helper stdin missing")?;
-        let stdout = child.stdout.take().context("WebView helper stdout missing")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("WebView helper stdout missing")?;
         let (tx, rx): (Sender<WebViewEvent>, Receiver<WebViewEvent>) = mpsc::channel();
+        let event_seq = Arc::clone(&self.event_seq);
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines().map_while(Result::ok) {
@@ -143,17 +194,21 @@ impl NativeWebViewController {
                     continue;
                 }
                 if let Ok(ev) = serde_json::from_str::<WebViewEvent>(trimmed) {
-                    let _ = tx.send(ev);
+                    if tx.send(ev).is_ok() {
+                        event_seq.fetch_add(1, Ordering::Release);
+                    }
                 }
             }
-            let _ = tx.send(WebViewEvent::Closed);
+            if tx.send(WebViewEvent::Closed).is_ok() {
+                event_seq.fetch_add(1, Ordering::Release);
+            }
         });
-        *self.events_rx.lock().unwrap() = Some(rx);
-        *self.active.lock().unwrap() = Some(ActiveHelper {
-            stdin,
-            _child: child,
+        *self.events_rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+        *self.active.lock().unwrap_or_else(|e| e.into_inner()) = Some(ActiveHelper {
+            stdin: Some(stdin),
+            child,
         });
-        self.send_cmd(json!({ "cmd": "navigate", "url": url }))?;
+        self.send_cmd(json!({ "cmd": "navigate", "url": safe_url }))?;
         self.send_cmd(json!({ "cmd": "set_annotate", "enabled": annotate }))?;
         Ok(())
     }
@@ -165,6 +220,14 @@ impl NativeWebViewController {
         Ok(())
     }
 
+    pub fn set_viewport(&self, width: u32, height: u32) -> Result<()> {
+        if self.is_open() {
+            self.send_cmd(json!({ "cmd": "resize", "width": width, "height": height }))?;
+        }
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     pub fn reload(&self) -> Result<()> {
         if self.is_open() {
             self.send_cmd(json!({ "cmd": "reload" }))?;
@@ -172,6 +235,7 @@ impl NativeWebViewController {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn go_back(&self) -> Result<()> {
         if self.is_open() {
             self.send_cmd(json!({ "cmd": "back" }))?;
@@ -179,6 +243,7 @@ impl NativeWebViewController {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub fn go_forward(&self) -> Result<()> {
         if self.is_open() {
             self.send_cmd(json!({ "cmd": "forward" }))?;
@@ -189,54 +254,96 @@ impl NativeWebViewController {
     pub fn close(&self) {
         let _ = self.send_cmd(json!({ "cmd": "close" }));
         if let Ok(mut guard) = self.active.lock() {
-            if let Some(mut helper) = guard.take() {
-                let _ = helper._child.kill();
-            }
+            drop(guard.take());
         }
     }
 
     fn send_cmd(&self, cmd: serde_json::Value) -> Result<()> {
-        let mut guard = self.active.lock().map_err(|_| anyhow::anyhow!("lock poisoned"))?;
+        let mut guard = self
+            .active
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
         let Some(helper) = guard.as_mut() else {
             bail!("Native WebView is not currently open");
         };
+        let Some(stdin) = helper.stdin.as_mut() else {
+            bail!("Native WebView stdin is closed");
+        };
         let line = format!("{cmd}\n");
-        helper.stdin.write_all(line.as_bytes())?;
-        helper.stdin.flush()?;
+        stdin.write_all(line.as_bytes())?;
+        stdin.flush()?;
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
 fn ensure_macos_webview_helper() -> Result<PathBuf> {
+    static COMPILE_LOCK: Mutex<()> = Mutex::new(());
     let dir = pi_agent_core::default_managed_data_dir()
-        .unwrap_or_else(|| std::env::temp_dir().join("codex-native"))
+        .context("Managed data directory unavailable for WebView helper")?
         .join("helpers");
     std::fs::create_dir_all(&dir)?;
-    let bin_path = dir.join("codex-webview-v1");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let hash = MACOS_WEBVIEW_SWIFT
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x100000001b3)
+        });
+    let target_name = format!("codex-webview-{hash:016x}");
+    let bin_path = dir.join(&target_name);
     if bin_path.is_file() {
         return Ok(bin_path);
     }
-    let swift_path = dir.join("codex-webview-v1.swift");
+    let _compile_guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if bin_path.is_file() {
+        return Ok(bin_path);
+    }
+    let swift_path = dir.join(format!("{target_name}.swift"));
+    let tmp_bin = dir.join(format!("{target_name}.{}.tmp", std::process::id()));
     std::fs::write(&swift_path, MACOS_WEBVIEW_SWIFT)?;
-    let out = Command::new("swiftc")
-        .args([
-            "-O",
-            "-framework",
-            "Cocoa",
-            "-framework",
-            "WebKit",
-            swift_path.to_str().unwrap_or_default(),
-            "-o",
-            bin_path.to_str().unwrap_or_default(),
-        ])
-        .output()
-        .context("Failed to invoke swiftc for macOS WKWebView helper")?;
+    let mut cmd = Command::new("swiftc");
+    cmd.args([
+        "-O",
+        "-framework",
+        "Cocoa",
+        "-framework",
+        "WebKit",
+        swift_path.to_str().unwrap_or_default(),
+        "-o",
+        tmp_bin.to_str().unwrap_or_default(),
+    ]);
+    let out = crate::file_browser::run_std_command_bounded(
+        &mut cmd,
+        "swiftc",
+        std::time::Duration::from_secs(60),
+        256 * 1024,
+    )
+    .context("Failed to invoke swiftc for macOS WKWebView helper")?;
     if !out.status.success() {
+        let _ = std::fs::remove_file(&tmp_bin);
         bail!(
             "swiftc failed compiling WKWebView helper: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         );
+    }
+    if let Err(err) = std::fs::rename(&tmp_bin, &bin_path) {
+        let _ = std::fs::remove_file(&tmp_bin);
+        return Err(err.into());
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if name.starts_with("codex-webview-")
+                    && name != target_name
+                    && name != format!("{target_name}.swift")
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
     }
     Ok(bin_path)
 }
@@ -326,10 +433,13 @@ func emit(_ obj: [String: Any]) {
 
 class Bridge: NSObject, WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate {
     var webView: WKWebView!
+    var annotateEnabled = false
     func userContentController(_ uc: WKUserContentController, didReceive msg: WKScriptMessage) {
         if let dict = msg.body as? [String: Any] { emit(dict) }
     }
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        let on = annotateEnabled ? "true" : "false"
+        webView.evaluateJavaScript("window.__codexAnnotate = \(on);", completionHandler: nil)
         if let u = webView.url?.absoluteString { emit(["event": "navigated", "url": u]) }
     }
     func windowWillClose(_ notification: Notification) {
@@ -344,7 +454,7 @@ let cfg = WKWebViewConfiguration()
 let uc = WKUserContentController()
 let bridge = Bridge()
 uc.add(bridge, name: "codex")
-uc.addUserScript(WKUserScript(source: injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: false))
+uc.addUserScript(WKUserScript(source: injectedJS, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
 cfg.userContentController = uc
 
 let win = NSWindow(contentRect: NSRect(x: 120, y: 120, width: 1120, height: 760),
@@ -368,13 +478,24 @@ DispatchQueue.global().async {
         DispatchQueue.main.async {
             switch cmd {
             case "navigate":
-                if let s = json["url"] as? String, let u = URL(string: s) { wv.load(URLRequest(url: u)) }
+                if let s = json["url"] as? String,
+                   let u = URL(string: s),
+                   let scheme = u.scheme?.lowercased(),
+                   (scheme == "http" || scheme == "https"),
+                   u.host != nil {
+                    wv.load(URLRequest(url: u))
+                }
             case "reload": wv.reload()
             case "back": wv.goBack()
             case "forward": wv.goForward()
             case "set_annotate":
                 let on = (json["enabled"] as? Bool) ?? false
+                bridge.annotateEnabled = on
                 wv.evaluateJavaScript("window.__codexAnnotate = \(on ? "true" : "false");", completionHandler: nil)
+            case "resize":
+                let w = (json["width"] as? Double) ?? 1280
+                let h = (json["height"] as? Double) ?? 800
+                win.setContentSize(NSSize(width: w, height: h))
             case "close":
                 win.close()
                 NSApp.terminate(nil)
@@ -390,9 +511,15 @@ app.run()
 
 #[cfg(target_os = "linux")]
 fn ensure_linux_webview_helper() -> Result<PathBuf> {
-    let dir = pi_agent_core::default_managed_data_dir().join("helpers");
+    let dir = pi_agent_core::default_managed_data_dir()
+        .context("Managed data directory unavailable for WebView helper")?
+        .join("helpers");
     std::fs::create_dir_all(&dir)?;
-    let script_path = dir.join("codex-webview-v1.py");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let script_path = dir.join("codex-webview-v2.py");
     std::fs::write(&script_path, LINUX_WEBVIEW_PY)?;
     Ok(script_path)
 }
@@ -459,7 +586,7 @@ def emit(obj):
 
 ucm = WebKit2.UserContentManager()
 ucm.register_script_message_handler("codex")
-ucm.add_script(WebKit2.UserScript(INJECTED_JS, WebKit2.UserContentInjectedFrames.ALL_FRAMES, WebKit2.UserScriptInjectionTime.END, None, None))
+ucm.add_script(WebKit2.UserScript(INJECTED_JS, WebKit2.UserContentInjectedFrames.TOP_FRAME, WebKit2.UserScriptInjectionTime.END, None, None))
 wv = WebKit2.WebView.new_with_user_content_manager(ucm)
 
 def on_msg(_ucm, js_res):
@@ -468,8 +595,15 @@ def on_msg(_ucm, js_res):
         emit(json.loads(raw))
     except Exception:
         pass
+annotate_enabled = [False]
 ucm.connect("script-message-received::codex", on_msg)
-wv.connect("load-changed", lambda v, ev: ev == WebKit2.LoadEvent.FINISHED and v.get_uri() and emit({"event": "navigated", "url": v.get_uri()}))
+def on_load_changed(v, ev):
+    if ev == WebKit2.LoadEvent.FINISHED:
+        on_js = "true" if annotate_enabled[0] else "false"
+        v.run_javascript(f"window.__codexAnnotate = {on_js};", None, None, None)
+        if v.get_uri():
+            emit({"event": "navigated", "url": v.get_uri()})
+wv.connect("load-changed", on_load_changed)
 
 win = Gtk.Window(title="Codex Native Preview")
 win.set_default_size(1120, 760)
@@ -485,7 +619,7 @@ def reader():
             continue
         cmd = msg.get("cmd")
         def apply_cmd():
-            if cmd == "navigate" and msg.get("url"):
+            if cmd == "navigate" and isinstance(msg.get("url"), str) and msg["url"].startswith(("http://", "https://")):
                 wv.load_uri(msg["url"])
             elif cmd == "reload":
                 wv.reload()
@@ -494,8 +628,13 @@ def reader():
             elif cmd == "forward":
                 wv.go_forward()
             elif cmd == "set_annotate":
-                on = "true" if msg.get("enabled") else "false"
+                annotate_enabled[0] = bool(msg.get("enabled"))
+                on = "true" if annotate_enabled[0] else "false"
                 wv.run_javascript(f"window.__codexAnnotate = {on};", None, None, None)
+            elif cmd == "resize":
+                w = int(msg.get("width", 1280))
+                h = int(msg.get("height", 800))
+                win.resize(w, h)
             elif cmd == "close":
                 win.close()
             return False
@@ -508,9 +647,11 @@ Gtk.main()
 
 #[cfg(target_os = "windows")]
 fn ensure_windows_webview_helper() -> Result<PathBuf> {
-    let dir = pi_agent_core::default_managed_data_dir().join("helpers");
+    let dir = pi_agent_core::default_managed_data_dir()
+        .context("Managed data directory unavailable for WebView helper")?
+        .join("helpers");
     std::fs::create_dir_all(&dir)?;
-    let script_path = dir.join("codex-webview-v1.ps1");
+    let script_path = dir.join("codex-webview-v2.ps1");
     std::fs::write(&script_path, WINDOWS_WEBVIEW_PS1)?;
     Ok(script_path)
 }
@@ -520,7 +661,7 @@ const WINDOWS_WEBVIEW_PS1: &str = r##"Add-Type -AssemblyName System.Windows.Form
 $proc = $null
 while ($line = [Console]::In.ReadLine()) {
     try { $msg = $line | ConvertFrom-Json } catch { continue }
-    if ($msg.cmd -eq "navigate" -and $msg.url) {
+    if ($msg.cmd -eq "navigate" -and $msg.url -and ($msg.url -match '^https?://[^\s"''`]+$')) {
         if ($proc -and -not $proc.HasExited) { try { $proc.Kill() } catch {} }
         $edge = Get-Command msedge -ErrorAction SilentlyContinue
         if ($edge) {
@@ -544,3 +685,16 @@ while ($line = [Console]::In.ReadLine()) {
     }
 }
 "##;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn webview_url_restricts_to_http_and_https() {
+        assert!(super::validate_webview_url("http://127.0.0.1:3000/app").is_ok());
+        assert!(super::validate_webview_url("https://localhost:5173/").is_ok());
+        assert!(super::validate_webview_url("file:///etc/passwd").is_err());
+        assert!(super::validate_webview_url("javascript:alert(1)").is_err());
+        assert!(super::validate_webview_url("data:text/html,<h1>x</h1>").is_err());
+        assert!(super::validate_webview_url("https://example.com/\n").is_err());
+    }
+}

@@ -1,0 +1,51 @@
+[package]
+name = "pi-tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Native agent tools, skills, workspace context/search, codebase index, LSP, and Codex memory search"
+
+[features]
+default = ["codex-harness", "pi-native", "nsh-ui"]
+codex-harness = ["pi-protocol/codex-harness", "pi-providers/codex-harness", "pi-sandbox/codex-harness"]
+pi-native = ["pi-protocol/pi-native", "pi-providers/pi-native", "pi-sandbox/pi-native"]
+nsh-ui = ["dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine"]
+
+[dependencies]
+pi-protocol = { path = "../pi-protocol", default-features = false }
+pi-providers = { path = "../pi-providers", default-features = false }
+pi-sandbox = { path = "../pi-sandbox", default-features = false }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+base64 = { workspace = true }
+flate2 = { workspace = true }
+image = { workspace = true }
+rand = { workspace = true }
+regex = { workspace = true }
+reqwest = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+xcap = { workspace = true }
+nsh-core = { workspace = true, optional = true }
+nsh-base = { workspace = true, optional = true }
+nsh-bundler = { workspace = true, optional = true }
+nsh-engine = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+accessibility-sys = { workspace = true }
+core-foundation-sys = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+uiautomation = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

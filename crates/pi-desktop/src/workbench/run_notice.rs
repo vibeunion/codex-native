@@ -185,13 +185,19 @@ fn setup_wrapper() -> Div {
         .justify_center()
 }
 
-fn setup_message(language: Language) -> &'static str {
-    match language {
-        Language::Chinese => {
+fn setup_message(language: Language, engine: pi_agent_core::EngineKind) -> &'static str {
+    match (engine, language) {
+        (pi_agent_core::EngineKind::CodexCompatible, Language::Chinese) => {
             "内置 Codex 兼容引擎已就绪（无需安装 Codex Desktop / CLI）。请配置模型或登录账号。"
         }
-        Language::English => {
+        (pi_agent_core::EngineKind::CodexCompatible, Language::English) => {
             "Built-in Codex engine is ready (no Codex Desktop or CLI needed). Configure a model or sign in."
+        }
+        (pi_agent_core::EngineKind::PiNative, Language::Chinese) => {
+            "内置 Pi 原生引擎已就绪。请配置模型或登录账号。"
+        }
+        (pi_agent_core::EngineKind::PiNative, Language::English) => {
+            "Built-in Pi native engine is ready. Configure a model or sign in."
         }
     }
 }
@@ -404,9 +410,9 @@ impl PiDesktopApp {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let candidate = self.codex_import_candidate.as_ref()?;
+        let candidate = self.codex_import.codex_import_candidate.as_ref()?;
         if !codex_import_notice_visible(
-            self.show_onboard_banner,
+            self.native_ui.show_onboard_banner,
             &self.api_key,
             self.preferences.codex_import_prompt_dismissed,
             true,
@@ -459,13 +465,17 @@ impl PiDesktopApp {
                                         colors,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_settings = true;
-                                        this.settings_section = crate::settings::Section::Providers;
-                                        this.preferences.settings_section =
-                                            Some(crate::settings::Section::Providers.key().into());
-                                        this.settings_error.clear();
-                                        this.settings_saved = false;
-                                        this.root_focus.focus(window, cx);
+                                        this.settings_ui.show_settings = true;
+                                        this.settings_ui.settings_section =
+                                            crate::ui_primitives::SettingsSection::Providers;
+                                        this.preferences.settings_section = Some(
+                                            crate::ui_primitives::SettingsSection::Providers
+                                                .key()
+                                                .into(),
+                                        );
+                                        this.settings_ui.settings_error.clear();
+                                        this.settings_ui.settings_saved = false;
+                                        this.scroll_ui.root_focus.focus(window, cx);
                                         this.persist_active_session();
                                         cx.notify();
                                     })),
@@ -503,7 +513,7 @@ impl PiDesktopApp {
         if let Some(banner) = self.codex_import_notice(width, true, colors, cx) {
             return Some(banner);
         }
-        if !setup_notice_visible(self.show_onboard_banner, &self.api_key) {
+        if !setup_notice_visible(self.native_ui.show_onboard_banner, &self.api_key) {
             return None;
         }
         Some(
@@ -516,7 +526,7 @@ impl PiDesktopApp {
                             surface(self.ui_text(14.), colors)
                                 .child(message(
                                     ErrorBannerTone::Failure,
-                                    setup_message(self.language).into(),
+                                    setup_message(self.language, self.session.engine).into(),
                                     colors,
                                 ))
                                 .child(NoticeAction {
@@ -527,13 +537,17 @@ impl PiDesktopApp {
                                         colors,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_settings = true;
-                                        this.settings_section = crate::settings::Section::Providers;
-                                        this.preferences.settings_section =
-                                            Some(crate::settings::Section::Providers.key().into());
-                                        this.settings_error.clear();
-                                        this.settings_saved = false;
-                                        this.root_focus.focus(window, cx);
+                                        this.settings_ui.show_settings = true;
+                                        this.settings_ui.settings_section =
+                                            crate::ui_primitives::SettingsSection::Providers;
+                                        this.preferences.settings_section = Some(
+                                            crate::ui_primitives::SettingsSection::Providers
+                                                .key()
+                                                .into(),
+                                        );
+                                        this.settings_ui.settings_error.clear();
+                                        this.settings_ui.settings_saved = false;
+                                        this.scroll_ui.root_focus.focus(window, cx);
                                         this.persist_active_session();
                                         cx.notify();
                                     })),
@@ -550,8 +564,8 @@ impl PiDesktopApp {
                                         colors,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_onboard_banner = false;
-                                        this.root_focus.focus(window, cx);
+                                        this.native_ui.show_onboard_banner = false;
+                                        this.scroll_ui.root_focus.focus(window, cx);
                                         cx.notify();
                                     })),
                                     colors: *colors,
@@ -572,12 +586,15 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !powershell_upgrade_notice_visible(
-            self.show_powershell_upgrade_banner,
-            &self.powershell_info,
+            self.native_ui.show_powershell_upgrade_banner,
+            &self.native_ui.powershell_info,
         ) {
             return None;
         }
-        let text = self.powershell_info.banner_message(self.language)?;
+        let text = self
+            .native_ui
+            .powershell_info
+            .banner_message(self.language)?;
         let wrapper = if empty {
             setup_wrapper()
         } else {
@@ -606,7 +623,10 @@ impl PiDesktopApp {
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(
-                                            this.powershell_info.upgrade_command().to_string(),
+                                            this.native_ui
+                                                .powershell_info
+                                                .upgrade_command()
+                                                .to_string(),
                                         ));
                                         window.push_notification(
                                             Notification::new()
@@ -630,7 +650,7 @@ impl PiDesktopApp {
                                         colors,
                                     )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Err(err) = crate::execution::open_external_url(
+                                        if let Err(err) = crate::open_external::open_external_url(
                                             crate::installer::windows_tools::PWSH_DOWNLOAD_URL,
                                         ) {
                                             this.status_message = err.to_string();
@@ -650,8 +670,8 @@ impl PiDesktopApp {
                                         colors,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_powershell_upgrade_banner = false;
-                                        this.root_focus.focus(window, cx);
+                                        this.native_ui.show_powershell_upgrade_banner = false;
+                                        this.scroll_ui.root_focus.focus(window, cx);
                                         cx.notify();
                                     })),
                                     colors: *colors,
@@ -728,7 +748,7 @@ impl PiDesktopApp {
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     if dismiss_error(&mut this.run_error, this.is_executing) {
-                                        this.root_focus.focus(window, cx);
+                                        this.scroll_ui.root_focus.focus(window, cx);
                                         cx.notify();
                                     }
                                 },
@@ -986,12 +1006,23 @@ mod tests {
             assert!(!setup_notice_visible(show, "configured-in-memory"));
         }
         assert_eq!(
-            setup_message(Language::Chinese),
+            setup_message(
+                Language::Chinese,
+                pi_agent_core::EngineKind::CodexCompatible
+            ),
             "内置 Codex 兼容引擎已就绪（无需安装 Codex Desktop / CLI）。请配置模型或登录账号。"
         );
         assert_eq!(
-            setup_message(Language::English),
+            setup_message(Language::English, pi_agent_core::EngineKind::CodexCompatible),
             "Built-in Codex engine is ready (no Codex Desktop or CLI needed). Configure a model or sign in."
+        );
+        assert_eq!(
+            setup_message(Language::Chinese, pi_agent_core::EngineKind::PiNative),
+            "内置 Pi 原生引擎已就绪。请配置模型或登录账号。"
+        );
+        assert_eq!(
+            setup_message(Language::English, pi_agent_core::EngineKind::PiNative),
+            "Built-in Pi native engine is ready. Configure a model or sign in."
         );
     }
 

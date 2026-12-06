@@ -145,6 +145,8 @@ mod tests {
                 diff_stat: None,
                 patch_preview: None,
                 test_summary: None,
+                model_id: None,
+                worker_id: None,
             })
             .collect(),
         };

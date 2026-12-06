@@ -20,12 +20,16 @@ impl Render for ComposerView {
         } else {
             ThemeColors::light()
         };
-        let content_width = self
-            .app
-            .read(cx)
-            .composer_content_width(window);
-        self.app
-            .update(cx, |app, cx| app.composer(content_width, &colors, window, cx))
+        let content_width = self.app.read(cx).composer_content_width(window);
+        self.app.update(cx, |app, cx| {
+            if app.skill_prompt.prompt_library_open || app.skill_prompt.prompt_history_search_open {
+                app.ensure_skill_prompt_inputs(window, cx);
+            }
+            if app.overlay_ui.pending_mcp_elicitation.is_some() {
+                app.ensure_mcp_ui_inputs(window, cx);
+            }
+            app.composer(content_width, &colors, window, cx)
+        })
     }
 }
 
@@ -50,8 +54,12 @@ impl Render for TerminalDrawerView {
             ThemeColors::light()
         };
         let height = crate::panels::command_drawer_height(window.viewport_size().height);
-        self.app
-            .update(cx, |app, cx| app.terminal_drawer(&colors, height, cx))
+        self.app.update(cx, |app, cx| {
+            if app.dev_preview.agent_proc_expanded_id.is_some() {
+                app.ensure_dev_preview_inputs(window, cx);
+            }
+            app.terminal_drawer(&colors, height, cx)
+        })
     }
 }
 
@@ -68,14 +76,20 @@ impl ReviewPaneView {
 }
 
 impl Render for ReviewPaneView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = if Theme::global(cx).is_dark() {
             ThemeColors::dark()
         } else {
             ThemeColors::light()
         };
-        self.app
-            .update(cx, |app, cx| app.review_view(&colors, cx))
+        self.app.update(cx, |app, cx| {
+            match app.overlay_ui.right_panel_tab {
+                RightPanelTab::GitHub => app.ensure_github_inputs(window, cx),
+                RightPanelTab::Preview => app.ensure_dev_preview_inputs(window, cx),
+                _ => {}
+            }
+            app.review_view(&colors, cx)
+        })
     }
 }
 
@@ -123,7 +137,6 @@ impl Render for TranscriptView {
         } else {
             ThemeColors::light()
         };
-        self.app
-            .update(cx, |app, cx| app.chat(window, &colors, cx))
+        self.app.update(cx, |app, cx| app.chat(window, &colors, cx))
     }
 }

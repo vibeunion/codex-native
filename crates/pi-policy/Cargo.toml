@@ -1,0 +1,31 @@
+[package]
+name = "pi-policy"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Tool execution policies, Codex approval rules, DLP redaction, lifecycle hooks, audit logging, and output spooling"
+
+[features]
+default = ["codex-harness", "pi-native"]
+codex-harness = ["pi-protocol/codex-harness", "pi-providers/codex-harness", "pi-sandbox/codex-harness", "pi-mcp/codex-harness", "pi-tools/codex-harness"]
+pi-native = ["pi-protocol/pi-native", "pi-providers/pi-native", "pi-sandbox/pi-native", "pi-mcp/pi-native", "pi-tools/pi-native"]
+
+[dependencies]
+pi-protocol = { path = "../pi-protocol", default-features = false }
+pi-providers = { path = "../pi-providers", default-features = false }
+pi-sandbox = { path = "../pi-sandbox", default-features = false }
+pi-mcp = { path = "../pi-mcp", default-features = false }
+pi-tools = { path = "../pi-tools", default-features = false }
+anyhow = { workspace = true }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

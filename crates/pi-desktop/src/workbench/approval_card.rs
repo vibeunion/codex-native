@@ -121,9 +121,130 @@ pub(crate) fn format_approval_preview(call: &ToolCall) -> String {
                 format!("{action} ({detail})")
             }
         }
+        "apply_patch" => {
+            let lines = call
+                .arguments
+                .get("patch")
+                .or_else(|| call.arguments.get("input"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.lines().count())
+                .unwrap_or(0);
+            format!("apply_patch ({lines} lines)")
+        }
         _ => serde_json::to_string_pretty(&call.arguments)
             .unwrap_or_else(|_| call.arguments.to_string()),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DiffPreviewLineKind {
+    Context,
+    Added,
+    Removed,
+    Header,
+}
+
+pub(crate) struct CachedApprovalPreview {
+    pub call_id: String,
+    pub preview: String,
+    pub diff_lines: std::sync::Arc<Vec<(DiffPreviewLineKind, String)>>,
+}
+
+pub(crate) fn build_approval_diff_preview(call: &ToolCall) -> Vec<(DiffPreviewLineKind, String)> {
+    const MAX_DIFF_LINES: usize = 26;
+    let mut lines: Vec<(DiffPreviewLineKind, String)> = Vec::new();
+    match call.name.as_str() {
+        "edit_file" => {
+            let path = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unknown>");
+            lines.push((DiffPreviewLineKind::Header, format!("--- a/{path}")));
+            lines.push((DiffPreviewLineKind::Header, format!("+++ b/{path}")));
+            if let Some(old) = call
+                .arguments
+                .get("target_content")
+                .or_else(|| call.arguments.get("old_text"))
+                .and_then(|v| v.as_str())
+            {
+                for l in old.lines() {
+                    if lines.len() >= MAX_DIFF_LINES {
+                        break;
+                    }
+                    lines.push((DiffPreviewLineKind::Removed, format!("- {l}")));
+                }
+            }
+            if let Some(new) = call
+                .arguments
+                .get("replacement_content")
+                .or_else(|| call.arguments.get("new_text"))
+                .and_then(|v| v.as_str())
+            {
+                for l in new.lines() {
+                    if lines.len() >= MAX_DIFF_LINES {
+                        break;
+                    }
+                    lines.push((DiffPreviewLineKind::Added, format!("+ {l}")));
+                }
+            }
+        }
+        "apply_patch" => {
+            if let Some(raw) = call
+                .arguments
+                .get("patch")
+                .or_else(|| call.arguments.get("input"))
+                .and_then(|v| v.as_str())
+            {
+                for raw_line in raw.lines() {
+                    if lines.len() >= MAX_DIFF_LINES {
+                        lines.push((
+                            DiffPreviewLineKind::Context,
+                            "... (diff preview truncated)".into(),
+                        ));
+                        break;
+                    }
+                    let kind = if raw_line.starts_with("@@")
+                        || raw_line.starts_with("***")
+                        || raw_line.starts_with("--- ")
+                        || raw_line.starts_with("+++ ")
+                    {
+                        DiffPreviewLineKind::Header
+                    } else if raw_line.starts_with('+') {
+                        DiffPreviewLineKind::Added
+                    } else if raw_line.starts_with('-') {
+                        DiffPreviewLineKind::Removed
+                    } else {
+                        DiffPreviewLineKind::Context
+                    };
+                    lines.push((kind, raw_line.to_string()));
+                }
+            }
+        }
+        "write_file" => {
+            let path = call
+                .arguments
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("<unknown>");
+            lines.push((DiffPreviewLineKind::Header, format!("+++ b/{path}")));
+            if let Some(content) = call.arguments.get("content").and_then(|v| v.as_str()) {
+                for l in content.lines().take(21) {
+                    lines.push((DiffPreviewLineKind::Added, format!("+ {l}")));
+                }
+                let total = content.as_bytes().iter().filter(|&&b| b == b'\n').count()
+                    + usize::from(!content.is_empty() && !content.ends_with('\n'));
+                if total >= 22 {
+                    lines.push((
+                        DiffPreviewLineKind::Context,
+                        format!("... ({} more line(s))", total.saturating_sub(21)),
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    lines
 }
 
 impl PiDesktopApp {
@@ -138,7 +259,28 @@ impl PiDesktopApp {
         let session_id = self.session.id.clone();
         let tool_name = pending.call.name.clone();
         let reason = pending.reason.clone();
-        let preview = format_approval_preview(&pending.call);
+        let (preview, diff_lines) = {
+            let hit = self
+                .caches
+                .approval_preview_cache
+                .borrow()
+                .as_ref()
+                .filter(|c| c.call_id == pending.call.id)
+                .map(|c| (c.preview.clone(), std::sync::Arc::clone(&c.diff_lines)));
+            if let Some(pair) = hit {
+                pair
+            } else {
+                let preview = format_approval_preview(&pending.call);
+                let diff_lines = std::sync::Arc::new(build_approval_diff_preview(&pending.call));
+                *self.caches.approval_preview_cache.borrow_mut() = Some(CachedApprovalPreview {
+                    call_id: pending.call.id.clone(),
+                    preview: preview.clone(),
+                    diff_lines: std::sync::Arc::clone(&diff_lines),
+                });
+                (preview, diff_lines)
+            }
+        };
+        let has_diff_lines = !diff_lines.is_empty();
 
         let title = self.tr("需要执行审批", "Approval required");
         let allow_once_label = self.tr("允许一次", "Allow once");
@@ -236,7 +378,7 @@ impl PiDesktopApp {
                             div()
                                 .id("tool-approval-preview")
                                 .w_full()
-                                .max_h(px(120.))
+                                .max_h(px(150.))
                                 .overflow_y_scroll()
                                 .rounded(px(8.))
                                 .px(px(10.))
@@ -246,10 +388,38 @@ impl PiDesktopApp {
                                 .text_size(self.ui_text(12.))
                                 .line_height(relative(1.45))
                                 .text_color(rgb(c.text_primary))
-                                .child(gpui_kit::base::SelectableText::new(
-                                    "tool-approval-preview-text",
-                                    preview,
-                                )),
+                                .when(has_diff_lines, |box_col| {
+                                    box_col.v_flex().gap(px(1.)).children(diff_lines.iter().map(
+                                        |(kind, line)| {
+                                            let color = match *kind {
+                                                DiffPreviewLineKind::Added => {
+                                                    gpui::Hsla::from(rgb(c.accent_green))
+                                                }
+                                                DiffPreviewLineKind::Removed => {
+                                                    gpui::Hsla::from(rgb(c.workflow_error))
+                                                }
+                                                DiffPreviewLineKind::Header => {
+                                                    gpui::Hsla::from(rgb(c.link))
+                                                }
+                                                DiffPreviewLineKind::Context => {
+                                                    gpui::Hsla::from(rgba(c.foreground_subtle))
+                                                }
+                                            };
+                                            div()
+                                                .w_full()
+                                                .whitespace_nowrap()
+                                                .overflow_hidden()
+                                                .text_color(color)
+                                                .child(line.clone())
+                                        },
+                                    ))
+                                })
+                                .when(!has_diff_lines, |box_col| {
+                                    box_col.child(gpui_kit::base::SelectableText::new(
+                                        "tool-approval-preview-text",
+                                        preview,
+                                    ))
+                                }),
                         )
                         .child(
                             div()
@@ -346,7 +516,8 @@ impl PiDesktopApp {
                                                 &sid_rule,
                                                 ToolApprovalDecision::AllowWithRule {
                                                     pattern: rule_pattern.clone(),
-                                                    scope: pi_agent_core::ApprovalRuleScope::Project,
+                                                    scope:
+                                                        pi_agent_core::ApprovalRuleScope::Project,
                                                 },
                                                 cx,
                                             );
@@ -430,5 +601,43 @@ mod tests {
         };
         let preview = format_approval_preview(&office);
         assert!(preview.contains("\"action\": \"slides_gen\""));
+    }
+
+    #[test]
+    fn builds_unified_diff_preview_for_edit_write_and_apply_patch() {
+        let edit = ToolCall {
+            id: "e1".into(),
+            name: "edit_file".into(),
+            arguments: json!({
+                "path": "src/lib.rs",
+                "target_content": "old line",
+                "replacement_content": "new line"
+            }),
+        };
+        let rows = super::build_approval_diff_preview(&edit);
+        assert_eq!(
+            rows[0],
+            (
+                super::DiffPreviewLineKind::Header,
+                "--- a/src/lib.rs".into()
+            )
+        );
+        assert_eq!(
+            rows[2],
+            (super::DiffPreviewLineKind::Removed, "- old line".into())
+        );
+        assert_eq!(
+            rows[3],
+            (super::DiffPreviewLineKind::Added, "+ new line".into())
+        );
+
+        let patch = ToolCall {
+            id: "p1".into(),
+            name: "apply_patch".into(),
+            arguments: json!({"patch": "@@ -1,1 +1,1 @@\n-foo\n+bar\n"}),
+        };
+        let p_rows = super::build_approval_diff_preview(&patch);
+        assert_eq!(p_rows[1].0, super::DiffPreviewLineKind::Removed);
+        assert_eq!(p_rows[2].0, super::DiffPreviewLineKind::Added);
     }
 }

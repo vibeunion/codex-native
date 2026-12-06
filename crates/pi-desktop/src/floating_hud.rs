@@ -341,6 +341,7 @@ unsafe fn configure_windows_overlay(hwnd: isize, ignores_mouse_events: bool) {
     const WS_EX_TOOLWINDOW: isize = 0x0000_0080;
     const WS_EX_LAYERED: isize = 0x0008_0000;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    const LWA_ALPHA: u32 = 0x0000_0002;
     const HWND_TOPMOST: isize = -1;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -352,6 +353,7 @@ unsafe fn configure_windows_overlay(hwnd: isize, ignores_mouse_events: bool) {
         fn SetWindowDisplayAffinity(hwnd: isize, dw_affinity: u32) -> i32;
         fn GetWindowLongPtrW(hwnd: isize, n_index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: isize, n_index: i32, dw_new_long: isize) -> isize;
+        fn SetLayeredWindowAttributes(hwnd: isize, cr_key: u32, b_alpha: u8, dw_flags: u32) -> i32;
         fn SetWindowPos(
             hwnd: isize,
             hwnd_insert_after: isize,
@@ -371,8 +373,13 @@ unsafe fn configure_windows_overlay(hwnd: isize, ignores_mouse_events: bool) {
     ex_style |= WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
     if ignores_mouse_events {
         ex_style |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+    } else {
+        ex_style &= !WS_EX_TRANSPARENT;
     }
     let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex_style);
+    if (ex_style & WS_EX_LAYERED) != 0 {
+        let _ = SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+    }
     let _ = SetWindowPos(
         hwnd,
         HWND_TOPMOST,

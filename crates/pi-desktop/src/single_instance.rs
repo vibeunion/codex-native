@@ -14,6 +14,12 @@ pub struct CliLaunchPayload {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub settings_section: Option<String>,
+    #[serde(default)]
+    pub file_path: Option<String>,
+    #[serde(default)]
+    pub file_line: Option<usize>,
+    #[serde(default)]
+    pub pr_number: Option<u64>,
 }
 
 impl CliLaunchPayload {
@@ -24,22 +30,32 @@ impl CliLaunchPayload {
             && self.ide_context.is_none()
             && self.thread_id.is_none()
             && self.settings_section.is_none()
+            && self.file_path.is_none()
+            && self.pr_number.is_none()
     }
 }
 
+fn scoped_ipc_base_dir() -> PathBuf {
+    if let Some(home) = pi_agent_core::workspace_context::user_home_dir() {
+        return home.join(".codex-native");
+    }
+    let dir = std::env::temp_dir().join(format!("codex-native-ipc-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    dir
+}
+
 pub fn default_ipc_socket_path() -> PathBuf {
-    pi_agent_core::workspace_context::user_home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".codex-native")
-        .join("ipc.sock")
+    scoped_ipc_base_dir().join("ipc.sock")
 }
 
 #[cfg(windows)]
 fn default_windows_ipc_port_path() -> PathBuf {
-    pi_agent_core::workspace_context::user_home_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join(".codex-native")
-        .join("ipc.port")
+    scoped_ipc_base_dir().join("ipc.port")
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -75,9 +91,7 @@ pub fn parse_codex_deep_link(uri: &str) -> Option<CliLaunchPayload> {
     };
     let (path_part, query_part) = rest.split_once('?').unwrap_or((rest, ""));
     let path_trimmed = path_part.trim_matches('/');
-    let (route, tail) = path_trimmed
-        .split_once('/')
-        .unwrap_or((path_trimmed, ""));
+    let (route, tail) = path_trimmed.split_once('/').unwrap_or((path_trimmed, ""));
 
     let mut payload = CliLaunchPayload::default();
     match route.to_ascii_lowercase().as_str() {
@@ -94,6 +108,18 @@ pub fn parse_codex_deep_link(uri: &str) -> Option<CliLaunchPayload> {
                 payload.settings_section = Some(sec);
             } else {
                 payload.settings_section = Some("general".into());
+            }
+        }
+        "file" => {
+            let decoded = percent_decode(tail);
+            if !decoded.trim().is_empty() {
+                payload.file_path = Some(decoded.trim().to_string());
+            }
+        }
+        "pr" => {
+            let decoded = percent_decode(tail);
+            if let Ok(num) = decoded.trim().parse::<u64>() {
+                payload.pr_number = Some(num);
             }
         }
         _ => return None,
@@ -124,8 +150,28 @@ pub fn parse_codex_deep_link(uri: &str) -> Option<CliLaunchPayload> {
                     payload.settings_section = Some(val);
                 }
             }
+            "path" | "file" => {
+                if !val.trim().is_empty() {
+                    payload.file_path = Some(val.trim().to_string());
+                }
+            }
+            "line" => {
+                if let Ok(ln) = val.trim().parse::<usize>() {
+                    if ln > 0 {
+                        payload.file_line = Some(ln);
+                    }
+                }
+            }
+            "pr" | "number" | "id" => {
+                if route.eq_ignore_ascii_case("pr") {
+                    if let Ok(num) = val.trim().parse::<u64>() {
+                        payload.pr_number = Some(num);
+                    }
+                }
+            }
             "new_window" | "new-window" => {
-                payload.new_window = matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                payload.new_window =
+                    matches!(val.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
             }
             _ => {}
         }
@@ -179,6 +225,13 @@ pub fn parse_cli_launch_args<I: IntoIterator<Item = String>>(args: I) -> CliLaun
             }
             if payload.settings_section.is_none() {
                 payload.settings_section = deep.settings_section;
+            }
+            if payload.file_path.is_none() {
+                payload.file_path = deep.file_path;
+                payload.file_line = deep.file_line;
+            }
+            if payload.pr_number.is_none() {
+                payload.pr_number = deep.pr_number;
             }
             payload.new_window |= deep.new_window;
         } else if arg
@@ -236,7 +289,13 @@ pub fn try_forward_to_running_instance(_socket_path: &Path, payload: &CliLaunchP
         return false;
     }
     let port_file = default_windows_ipc_port_path();
-    let Ok(raw) = std::fs::read_to_string(&port_file) else {
+    let Ok(meta) = std::fs::symlink_metadata(&port_file) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return false;
+    }
+    let Ok(raw) = crate::execution::read_file_utf8_bounded(&port_file, 4096) else {
         return false;
     };
     let Ok(info) = serde_json::from_str::<WindowsIpcPortFile>(&raw) else {
@@ -279,12 +338,22 @@ pub fn start_ipc_listener(
             let Ok(listener) = UnixListener::bind(&socket_path) else {
                 return;
             };
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ =
+                    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600));
+            }
+            const MAX_IPC_PAYLOAD_BYTES: u64 = 64 * 1024;
             for stream in listener.incoming().flatten() {
-                let mut reader = stream;
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = stream.take(MAX_IPC_PAYLOAD_BYTES + 1);
                 let mut buf = Vec::new();
-                if reader.read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                if reader.read_to_end(&mut buf).is_ok()
+                    && !buf.is_empty()
+                    && (buf.len() as u64) <= MAX_IPC_PAYLOAD_BYTES
+                {
                     if let Ok(payload) = serde_json::from_slice::<CliLaunchPayload>(&buf) {
-                        let _ = sender.blocking_send(payload);
+                        let _ = sender.try_send(payload);
                     }
                 }
             }
@@ -297,8 +366,20 @@ pub fn start_ipc_listener(
     _socket_path: PathBuf,
     sender: tokio::sync::mpsc::Sender<CliLaunchPayload>,
 ) {
-    use std::io::{BufRead, BufReader};
+    use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
+
+    fn constant_time_str_eq(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut diff = 0u8;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            diff |= x ^ y;
+        }
+        diff == 0
+    }
 
     std::thread::Builder::new()
         .name("codex-native-win-ipc".into())
@@ -321,13 +402,18 @@ pub fn start_ipc_listener(
             }) {
                 let _ = std::fs::write(&port_file, json);
             }
+            const MAX_WIN_IPC_LINE_BYTES: u64 = 64 * 1024;
             for stream in listener.incoming().flatten() {
-                let mut reader = BufReader::new(stream);
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let mut reader = BufReader::new(stream.take(MAX_WIN_IPC_LINE_BYTES + 1));
                 let mut line = String::new();
-                if reader.read_line(&mut line).is_ok() && !line.trim().is_empty() {
+                if reader.read_line(&mut line).is_ok()
+                    && (line.len() as u64) <= MAX_WIN_IPC_LINE_BYTES
+                    && !line.trim().is_empty()
+                {
                     if let Ok(env) = serde_json::from_str::<WindowsIpcEnvelope>(line.trim()) {
-                        if env.token == token {
-                            let _ = sender.blocking_send(env.payload);
+                        if constant_time_str_eq(&env.token, &token) {
+                            let _ = sender.try_send(env.payload);
                         }
                     }
                 }
@@ -351,11 +437,8 @@ mod tests {
     fn parses_cli_args_and_forwards_over_unix_socket() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().to_string_lossy().into_owned();
-        let parsed = parse_cli_launch_args([
-            ws.clone(),
-            "--prompt".into(),
-            "Run cargo test".into(),
-        ]);
+        let parsed =
+            parse_cli_launch_args([ws.clone(), "--prompt".into(), "Run cargo test".into()]);
         assert!(parsed.workspace.is_some());
         assert_eq!(parsed.prompt.as_deref(), Some("Run cargo test"));
 
@@ -370,9 +453,37 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(15));
             }
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600);
+            }
             assert!(try_forward_to_running_instance(&sock, &parsed));
             let received = rx.blocking_recv().unwrap();
             assert_eq!(received.prompt.as_deref(), Some("Run cargo test"));
         }
+    }
+
+    #[test]
+    fn parses_file_and_pr_deep_links() {
+        let f = parse_codex_deep_link("codex://file?path=src%2Flib.rs&line=42").unwrap();
+        assert_eq!(f.file_path.as_deref(), Some("src/lib.rs"));
+        assert_eq!(f.file_line, Some(42));
+        assert!(!f.is_empty());
+
+        let f2 =
+            parse_codex_deep_link("codex://file/crates/pi-desktop/src/main.rs?line=7").unwrap();
+        assert_eq!(
+            f2.file_path.as_deref(),
+            Some("crates/pi-desktop/src/main.rs")
+        );
+        assert_eq!(f2.file_line, Some(7));
+
+        let pr = parse_codex_deep_link("codex://pr/123").unwrap();
+        assert_eq!(pr.pr_number, Some(123));
+        assert!(!pr.is_empty());
+
+        let pr2 = parse_codex_deep_link("codex://pr?number=456").unwrap();
+        assert_eq!(pr2.pr_number, Some(456));
     }
 }

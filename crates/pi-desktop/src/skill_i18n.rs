@@ -56,9 +56,26 @@ impl SkillTranslationCache {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        let Ok(bytes) = fs::read(path) else {
+        use std::io::Read as _;
+        const MAX_SKILL_I18N_CACHE_BYTES: usize = 4 * 1024 * 1024;
+        let Ok(meta) = fs::symlink_metadata(path) else {
             return Self::default();
         };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Self::default();
+        }
+        let Ok(file) = fs::File::open(path) else {
+            return Self::default();
+        };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_SKILL_I18N_CACHE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_SKILL_I18N_CACHE_BYTES
+        {
+            return Self::default();
+        }
         serde_json::from_slice(&bytes).unwrap_or_default()
     }
 
@@ -67,7 +84,9 @@ impl SkillTranslationCache {
     }
 
     pub fn save_to_path(&self, path: &Path) -> anyhow::Result<()> {
-        let parent = path.parent().context("skill_i18n cache path has no parent")?;
+        let parent = path
+            .parent()
+            .context("skill_i18n cache path has no parent")?;
         fs::create_dir_all(parent)?;
         #[cfg(unix)]
         {
@@ -75,7 +94,10 @@ impl SkillTranslationCache {
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
         let encoded = serde_json::to_vec_pretty(self)?;
-        let temp = parent.join(format!("skill_i18n_cache.{}.tmp", crate::desktop_state::new_id()));
+        let temp = parent.join(format!(
+            "skill_i18n_cache.{}.tmp",
+            crate::desktop_state::new_id()
+        ));
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -333,7 +355,19 @@ pub fn collect_single_target(skill: &Skill) -> Option<SkillTranslationInput> {
 }
 
 pub fn count_untranslated(skills: &[Skill], cache: &SkillTranslationCache) -> usize {
-    collect_untranslated_targets(skills, cache).len()
+    skills
+        .iter()
+        .filter(|skill| skill.needs_localization())
+        .filter(|skill| {
+            let fp = skill_fingerprint(
+                &skill.name,
+                &skill.name_en,
+                &skill.description,
+                &skill.description_en,
+            );
+            !matches!(cache.entries.get(&skill.id), Some(entry) if entry.fingerprint == fp)
+        })
+        .count()
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -370,10 +404,7 @@ Keep technical identifiers/CLI names clear, and make descriptions immediately un
 fn strip_code_fences(raw: &str) -> &str {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .split_once('\n')
-            .map(|(_, body)| body)
-            .unwrap_or(rest);
+        let after_lang = rest.split_once('\n').map(|(_, body)| body).unwrap_or(rest);
         if let Some(end) = after_lang.rfind("```") {
             return after_lang[..end].trim();
         }
@@ -437,7 +468,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let cache_path = dir.path().join("skill_i18n_cache.json");
 
-        let fp = skill_fingerprint("ui-ux-pro-max", "ui-ux-pro-max", "Design helper", "Design helper");
+        let fp = skill_fingerprint(
+            "ui-ux-pro-max",
+            "ui-ux-pro-max",
+            "Design helper",
+            "Design helper",
+        );
         let mut cache = SkillTranslationCache::default();
         cache.entries.insert(
             "workspace-ui-ux-pro-max".into(),
@@ -524,7 +560,10 @@ mod tests {
 
         cache.apply_to_disk_entries(&mut disk_entries);
         assert_eq!(disk_entries[0].localized_name(true), "安全审计");
-        assert_eq!(disk_entries[0].localized_description(true), "扫描代码并输出安全隐患检查结果。");
+        assert_eq!(
+            disk_entries[0].localized_description(true),
+            "扫描代码并输出安全隐患检查结果。"
+        );
         assert_eq!(disk_entries[1].localized_name(true), "双语技能");
         assert_eq!(disk_entries[1].localized_name(false), "Bilingual Skill");
     }
@@ -619,7 +658,9 @@ mod tests {
                 updated_at: 1,
             },
         );
-        assert!(cache.collect_mcp_targets(std::slice::from_ref(&mcp_entry)).is_empty());
+        assert!(cache
+            .collect_mcp_targets(std::slice::from_ref(&mcp_entry))
+            .is_empty());
         let (zh_name, zh_desc) = cache.lookup_or_fallback(
             "mcp:gh-qdrant-mcp",
             &mcp_entry.config.name,

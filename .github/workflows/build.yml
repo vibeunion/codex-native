@@ -81,6 +81,11 @@ jobs:
       - name: Check Without NSH UI Feature (macOS)
         run: cargo check --locked -p pi-desktop --no-default-features --features codex-harness,pi-native
 
+      - name: Check Pi-Only Single-Engine Build
+        run: |
+          cargo check --locked -p pi-desktop --no-default-features --features pi-only
+          cargo check --locked -p pi-cli --bin pi-harness --no-default-features --features pi-only
+
   build-macos:
     name: Build macOS Binary (arm64)
     needs: test

@@ -32,7 +32,7 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pending = self.agentconfig_pending_preview.is_some();
+        let pending = self.agentconfig.agentconfig_pending_preview.is_some();
         div()
             .v_flex()
             .min_w_0()
@@ -49,23 +49,30 @@ impl PiDesktopApp {
                     .child(self.agentconfig_entry(c, cx))
                     .into_any_element()
             })
-            .when(!self.agentconfig_status.is_empty(), |view| {
+            .when(!self.agentconfig.agentconfig_status.is_empty(), |view| {
                 view.child(
-                    settings_caption(self.agentconfig_status.clone(), self.ui_text(14.), c)
-                        .line_height(relative(1.5)),
+                    settings_caption(
+                        self.agentconfig.agentconfig_status.clone(),
+                        self.ui_text(14.),
+                        c,
+                    )
+                    .line_height(relative(1.5)),
                 )
             })
             .when(!pending, |view| {
                 view.child(self.agentconfig_sharing(c, cx))
                     .child(self.agentconfig_backup(c, cx))
                     .child(self.agentconfig_association(c, cx))
-                    .when(!self.agentconfig_utility_status.is_empty(), |view| {
-                        view.child(settings_caption(
-                            self.agentconfig_utility_status.clone(),
-                            self.ui_text(14.),
-                            c,
-                        ))
-                    })
+                    .when(
+                        !self.agentconfig.agentconfig_utility_status.is_empty(),
+                        |view| {
+                            view.child(settings_caption(
+                                self.agentconfig.agentconfig_utility_status.clone(),
+                                self.ui_text(14.),
+                                c,
+                            ))
+                        },
+                    )
             })
             .into_any_element()
     }
@@ -102,7 +109,7 @@ impl PiDesktopApp {
                 "配置源 URL / AgentConfig 链接",
                 "Source URL / AgentConfig link",
             ),
-            &self.agentconfig_url_input,
+            &self.agentconfig.agentconfig_url_input,
             c,
         ))
         .child(
@@ -111,7 +118,7 @@ impl PiDesktopApp {
                     SettingsCommand::new(
                         "agentconfig-import-url",
                         settings_save_button(
-                            if self.agentconfig_fetching {
+                            if self.agentconfig.agentconfig_fetching {
                                 self.tr("正在获取...", "Fetching...")
                             } else {
                                 self.tr("获取并预览", "Fetch and preview")
@@ -126,8 +133,9 @@ impl PiDesktopApp {
                         self.preferences.reduced_motion,
                     )
                     .disabled(
-                        self.agentconfig_fetching
+                        self.agentconfig.agentconfig_fetching
                             || self
+                                .agentconfig
                                 .agentconfig_url_input
                                 .read(cx)
                                 .value()
@@ -135,7 +143,7 @@ impl PiDesktopApp {
                                 .is_empty(),
                     ),
                 )
-                .when(self.agentconfig_fetching, |row| {
+                .when(self.agentconfig.agentconfig_fetching, |row| {
                     row.child(SettingsCommand::new(
                         "agentconfig-cancel-fetch",
                         settings_secondary_button(
@@ -168,7 +176,7 @@ impl PiDesktopApp {
                         c,
                         self.preferences.reduced_motion,
                     )
-                    .disabled(self.agentconfig_fetching),
+                    .disabled(self.agentconfig.agentconfig_fetching),
                 ),
         )
         .into_any_element()
@@ -176,11 +184,12 @@ impl PiDesktopApp {
 
     fn agentconfig_preview(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let preview = self
+            .agentconfig
             .agentconfig_pending_preview
             .as_ref()
             .expect("pending preview");
         section(
-            if self.agentconfig_pending_target.is_some() {
+            if self.agentconfig.agentconfig_pending_target.is_some() {
                 self.tr("配置更新预览", "Configuration update preview")
             } else {
                 self.tr("配置导入预览", "Configuration import preview")
@@ -228,7 +237,7 @@ impl PiDesktopApp {
                         c,
                     )),
             )
-            .when_some(self.agentconfig_pending_source.as_ref(), |view, source| {
+            .when_some(self.agentconfig.agentconfig_pending_source.as_ref(), |view, source| {
                 let host = reqwest::Url::parse(source).ok()
                     .and_then(|url| url.host_str().map(str::to_owned)).unwrap_or_default();
                 view.child(provider_field(
@@ -240,17 +249,17 @@ impl PiDesktopApp {
             .child(self.agentconfig_contents(c))
             .child(self.agentconfig_model(c))
             .when(
-                preview.requires_password && self.agentconfig_resolved_import.is_none(),
+                preview.requires_password && self.agentconfig.agentconfig_resolved_import.is_none(),
                 |view| {
                     view.child(self.agentconfig_field(
                         self.tr("解密密码", "Decryption password"),
-                        &self.agentconfig_password_input,
+                        &self.agentconfig.agentconfig_password_input,
                         c,
                     ))
                 },
             )
             .when_some(
-                self.agentconfig_resolved_import.as_ref(),
+                self.agentconfig.agentconfig_resolved_import.as_ref(),
                 |view, imported| view.child(self.agentconfig_changes(imported, c)),
             )
             .when(
@@ -273,6 +282,7 @@ impl PiDesktopApp {
 
     fn agentconfig_model(&self, c: &ThemeColors) -> AnyElement {
         let preview = self
+            .agentconfig
             .agentconfig_pending_preview
             .as_ref()
             .expect("pending preview");
@@ -286,7 +296,7 @@ impl PiDesktopApp {
             SettingsSelect::new(
                 "agentconfig-model",
                 settings_select(
-                    Select::new(&self.agentconfig_model_select)
+                    Select::new(&self.agentconfig.agentconfig_model_select)
                         .placeholder(self.tr("不更改当前模型", "Keep current model")),
                     self.ui_text(14.),
                     c,
@@ -344,21 +354,28 @@ impl PiDesktopApp {
     }
 
     fn agentconfig_import_actions(&self, c: &ThemeColors, cx: &mut Context<Self>) -> Div {
-        let can_apply = self.agentconfig_resolved_import.is_some();
+        let can_apply = self.agentconfig.agentconfig_resolved_import.is_some();
         let can_decrypt = self
+            .agentconfig
             .agentconfig_pending_preview
             .as_ref()
             .is_some_and(|preview| {
                 crate::agentconfig_links::can_decrypt(
                     preview,
-                    self.agentconfig_model_select
+                    self.agentconfig
+                        .agentconfig_model_select
                         .read(cx)
                         .selected_index(cx)
                         .and_then(|index| index.row.checked_sub(1)),
-                    &self.agentconfig_password_input.read(cx).unmask_value(),
+                    &self
+                        .agentconfig
+                        .agentconfig_password_input
+                        .read(cx)
+                        .unmask_value(),
                 )
             });
         let encrypted = self
+            .agentconfig
             .agentconfig_pending_preview
             .as_ref()
             .is_some_and(|preview| preview.requires_password);
@@ -369,7 +386,7 @@ impl PiDesktopApp {
                         "agentconfig-confirm",
                         settings_save_button(
                             if can_apply {
-                                if self.agentconfig_pending_target.is_some() {
+                                if self.agentconfig.agentconfig_pending_target.is_some() {
                                     self.tr("确认同步", "Confirm update")
                                 } else {
                                     self.tr("确认导入", "Confirm import")
@@ -380,7 +397,7 @@ impl PiDesktopApp {
                             self.ui_text(14.),
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
-                            if this.agentconfig_resolved_import.is_some() {
+                            if this.agentconfig.agentconfig_resolved_import.is_some() {
                                 this.apply_agentconfig(window, cx);
                             } else {
                                 this.preview_agentconfig(cx);
@@ -455,12 +472,16 @@ impl PiDesktopApp {
     }
 
     fn agentconfig_bundle_changes(&self, c: &ThemeColors) -> Div {
-        let changes = self.agentconfig_pending_raw.as_deref().map(|incoming| {
-            crate::agentconfig_sources::changes(
-                self.agentconfig_pending_original.as_deref(),
-                incoming,
-            )
-        });
+        let changes = self
+            .agentconfig
+            .agentconfig_pending_raw
+            .as_deref()
+            .map(|incoming| {
+                crate::agentconfig_sources::changes(
+                    self.agentconfig.agentconfig_pending_original.as_deref(),
+                    incoming,
+                )
+            });
         let mut view = section(
             self.tr("配置包差异", "Bundle changes"),
             self.ui_text(14.),
@@ -511,6 +532,7 @@ impl PiDesktopApp {
 
     fn agentconfig_contents(&self, c: &ThemeColors) -> Div {
         let preview = self
+            .agentconfig
             .agentconfig_pending_preview
             .as_ref()
             .expect("pending preview");
@@ -558,14 +580,14 @@ impl PiDesktopApp {
             self.ui_text(14.),
             c,
         );
-        if self.agentconfig_configurations.is_empty() {
+        if self.agentconfig.agentconfig_configurations.is_empty() {
             return view.child(settings_caption(
                 self.tr("暂无已导入配置", "No imported configurations"),
                 self.ui_text(14.),
                 c,
             ));
         }
-        for config in &self.agentconfig_configurations {
+        for config in &self.agentconfig.agentconfig_configurations {
             view = view.child(self.agentconfig_source_row(config, c, cx));
         }
         view
@@ -580,7 +602,7 @@ impl PiDesktopApp {
         let mut row = self
             .agentconfig_source_summary(config, c)
             .child(self.agentconfig_source_actions(config, c, cx));
-        if self.agentconfig_remove_target.as_deref() == Some(config.id.as_str()) {
+        if self.agentconfig.agentconfig_remove_target.as_deref() == Some(config.id.as_str()) {
             row = row.child(self.agentconfig_remove_confirmation(&config.id, c, cx));
         }
         row
@@ -654,7 +676,7 @@ impl PiDesktopApp {
                 c,
                 self.preferences.reduced_motion,
             )
-            .disabled(self.agentconfig_fetching),
+            .disabled(self.agentconfig.agentconfig_fetching),
         );
         if let Some(source) = config.source_url.clone() {
             actions =
@@ -676,7 +698,7 @@ impl PiDesktopApp {
                             c,
                             self.preferences.reduced_motion,
                         )
-                        .disabled(self.agentconfig_fetching),
+                        .disabled(self.agentconfig.agentconfig_fetching),
                     )
                     .child(SettingsCommand::new(
                         format!("agentconfig-copy-source-{}", config.id),
@@ -694,7 +716,7 @@ impl PiDesktopApp {
                     ));
         }
         let confirming_remove =
-            self.agentconfig_remove_target.as_deref() == Some(config.id.as_str());
+            self.agentconfig.agentconfig_remove_target.as_deref() == Some(config.id.as_str());
         actions.when(!confirming_remove, |actions| {
             actions.child(
                 SettingsCommand::new(
@@ -711,7 +733,7 @@ impl PiDesktopApp {
                     c,
                     self.preferences.reduced_motion,
                 )
-                .disabled(self.agentconfig_fetching),
+                .disabled(self.agentconfig.agentconfig_fetching),
             )
         })
     }
@@ -760,7 +782,7 @@ impl PiDesktopApp {
                             self.ui_text(14.),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.agentconfig_remove_target = None;
+                            this.agentconfig.agentconfig_remove_target = None;
                             cx.notify();
                         })),
                         CommandKind::Neutral,
@@ -780,7 +802,7 @@ impl PiDesktopApp {
                 settings_secondary_button(
                     "agentconfig-backup-toggle",
                     self.tr("个人备份", "Personal backup"),
-                    if self.agentconfig_backup_expanded {
+                    if self.agentconfig.agentconfig_backup_expanded {
                         Glyph::ChevronDown
                     } else {
                         Glyph::ChevronRight
@@ -789,8 +811,10 @@ impl PiDesktopApp {
                 )
                 .self_start()
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.agentconfig_backup_expanded = !this.agentconfig_backup_expanded;
-                    this.agentconfig_backup_password_input
+                    this.agentconfig.agentconfig_backup_expanded =
+                        !this.agentconfig.agentconfig_backup_expanded;
+                    this.agentconfig
+                        .agentconfig_backup_password_input
                         .update(cx, |input, cx| input.clean(window, cx));
                     cx.notify();
                 })),
@@ -798,10 +822,10 @@ impl PiDesktopApp {
                 c,
                 self.preferences.reduced_motion,
             ))
-            .when(self.agentconfig_backup_expanded, |view| {
+            .when(self.agentconfig.agentconfig_backup_expanded, |view| {
                 view.child(self.agentconfig_field(
                     self.tr("备份密码", "Backup password"),
-                    &self.agentconfig_backup_password_input,
+                    &self.agentconfig.agentconfig_backup_password_input,
                     c,
                 ))
                 .child(
@@ -822,7 +846,8 @@ impl PiDesktopApp {
                         self.preferences.reduced_motion,
                     )
                     .disabled(
-                        self.agentconfig_backup_password_input
+                        self.agentconfig
+                            .agentconfig_backup_password_input
                             .read(cx)
                             .unmask_value()
                             .trim()
