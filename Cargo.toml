@@ -41,7 +41,7 @@ base64 = "0.23.1"
 rand = "0.10.4"
 sha2 = "0.11.3"
 url = { version = "2.5.9", features = ["serde"] }
-toml = "0.8.23"
+toml = "1.2.3"
 libc = "0.2.191"
 tempfile = "3.27.0"
 pbkdf2 = "0.13.0"

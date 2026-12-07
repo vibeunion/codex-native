@@ -1302,7 +1302,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tokio",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "url",
 ]
 
@@ -1324,7 +1324,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tokio",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "url",
 ]
 
@@ -1373,7 +1373,7 @@ dependencies = [
  "sha2 0.11.3",
  "tempfile",
  "tokio",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "url",
 ]
 
