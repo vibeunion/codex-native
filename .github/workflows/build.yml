@@ -453,11 +453,13 @@ jobs:
             codex-native-windows-x64.exe > SHA256SUMS
 
       - name: Set up Bun for CTFile publishing
+        continue-on-error: true
         uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
 
       - name: Publish release assets to CTFile
+        id: ctfile
         env:
           CTFILE_SESSION: ${{ secrets.CTFILE_SESSION }}
           CTFILE_FOLDER_ID: ${{ secrets.CTFILE_FOLDER_ID }}
@@ -466,21 +468,51 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          bun scripts/publish-ctfile.ts \
+          set_ctfile_disabled() {
+            rm -f dist/ctfile-links.md
+            {
+              echo "published=false"
+              echo "body_path="
+              echo "links_file="
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          if [[ -z "${CTFILE_SESSION:-}" || -z "${CTFILE_FOLDER_ID:-}" ]]; then
+            echo "::warning::CTFILE_SESSION or CTFILE_FOLDER_ID is not configured; skipping CTFile upload and continuing GitHub Release publishing."
+            set_ctfile_disabled
+            exit 0
+          fi
+
+          if ! command -v bun >/dev/null 2>&1; then
+            echo "::warning::Bun setup failed; skipping CTFile upload and continuing GitHub Release publishing."
+            set_ctfile_disabled
+            exit 0
+          fi
+
+          if bun scripts/publish-ctfile.ts \
             --version "$GITHUB_REF_NAME" \
             --output dist/ctfile-links.md \
             --file dist/codex-native-macos-arm64.dmg \
             --file dist/codex-native-windows-x64-setup.exe \
             --file dist/codex-native-windows-x64.zip \
             --file dist/codex-native-windows-x64.exe \
-            --file dist/SHA256SUMS
+            --file dist/SHA256SUMS && [[ -s dist/ctfile-links.md ]]; then
+            {
+              echo "published=true"
+              echo "body_path=dist/ctfile-links.md"
+              echo "links_file=dist/ctfile-links.md"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::CTFile publish failed; continuing GitHub Release publishing without CTFile links."
+            set_ctfile_disabled
+          fi
 
       - name: Publish release
         uses: softprops/action-gh-release@v3
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
-          body_path: dist/ctfile-links.md
+          body_path: ${{ steps.ctfile.outputs.body_path }}
           files: |
             dist/codex-native-macos-arm64.dmg
             dist/codex-native-windows-x64-setup.exe
@@ -493,10 +525,14 @@ jobs:
             dist/ggml-base-q5_1.bin.sha256
             dist/coreutils-windows-x64.exe
             dist/coreutils-windows-x64.exe.sha256
-            dist/ctfile-links.md
+            ${{ steps.ctfile.outputs.links_file }}
 
       - name: Publish CTFile links to job summary
         shell: bash
         run: |
           set -euo pipefail
-          cat dist/ctfile-links.md >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.ctfile.outputs.published }}" == "true" && -s dist/ctfile-links.md ]]; then
+            cat dist/ctfile-links.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "CTFile upload skipped or failed; GitHub Release assets were published without CTFile links." >> "$GITHUB_STEP_SUMMARY"
+          fi
