@@ -235,8 +235,7 @@ published release; local builds remain usable via `-LocalExePath`.
   `CTFILE_FOLDER_ID` 生成目录地址。
 
 仓库管理员需要在 GitHub Actions Secrets 中配置 `CTFILE_SESSION` 和
-`CTFILE_FOLDER_ID`。CTFile 上传或回读 canonical 分享地址失败时，该 tag 的
-Release job 会失败，避免出现没有国内下载入口的半成品版本。当前仓库没有凭空写入
+`CTFILE_FOLDER_ID`。当这两项未配置或 CTFile 上传/回读失败时，流水线会输出警告并继续完成 GitHub Release 资产发布（不附带 `ctfile-links.md`）。当前仓库没有凭空写入
 具体 CTFile 文件夹 ID；配置真实公开目录后，Release notes 和 `ctfile-links.md`
 会自动显示可直接复制的文件地址。
 
