@@ -36,6 +36,7 @@ pub(crate) struct ActiveRun {
     pub steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     pub automation_source: Option<(String, String)>,
     pub live_tool_outputs: HashMap<String, String>,
+    pub reasoning_started_at: HashMap<String, std::time::Instant>,
     pub started_at: std::time::Instant,
     pub call_input_tokens: u64,
     pub call_cached_input_tokens: u64,
@@ -266,9 +267,11 @@ impl PiDesktopApp {
     }
 
     pub fn effective_reasoning_effort(&self) -> cnx_runtime::ReasoningEffort {
-        self.project_overrides
+        let raw = self
+            .project_overrides
             .reasoning_effort
-            .unwrap_or(self.preferences.reasoning_effort)
+            .unwrap_or(self.preferences.reasoning_effort);
+        self.active_model_capabilities().clamp_effort(raw)
     }
 
     pub fn effective_policy_profile_for_session(
@@ -530,6 +533,7 @@ impl PiDesktopApp {
                 steer_queue: Arc::default(),
                 automation_source: None,
                 live_tool_outputs: HashMap::new(),
+                reasoning_started_at: HashMap::new(),
                 started_at: std::time::Instant::now(),
                 call_input_tokens: 0,
                 call_cached_input_tokens: 0,
@@ -867,6 +871,7 @@ impl PiDesktopApp {
                 steer_queue: Arc::default(),
                 automation_source: None,
                 live_tool_outputs: HashMap::new(),
+                reasoning_started_at: HashMap::new(),
                 started_at: std::time::Instant::now(),
                 call_input_tokens: 0,
                 call_cached_input_tokens: 0,
@@ -907,32 +912,53 @@ impl PiDesktopApp {
         };
         run.status_message = working_label;
         let mut should_persist = false;
-        if decision == cnx_runtime::ToolApprovalDecision::AllowForSession {
-            self.session_always_approved_tools
-                .entry(session_id.to_string())
-                .or_default()
-                .insert(pending.approval_key.clone());
-        } else if let cnx_runtime::ToolApprovalDecision::AllowWithRule { ref pattern, scope } =
-            decision
-        {
-            let new_rule = cnx_runtime::ApprovalRule {
-                id: desktop_state::new_id(),
-                tool: pending.call.name.clone(),
-                pattern: pattern.clone(),
-                action: cnx_runtime::ApprovalRuleAction::Allow,
-                scope,
-                enabled: true,
-                source: cnx_runtime::ApprovalRuleSource::Local,
-            };
-            match scope {
-                cnx_runtime::ApprovalRuleScope::Global => {
-                    self.policy_hooks.approval_rules.push(new_rule)
-                }
-                cnx_runtime::ApprovalRuleScope::Project => {
-                    self.policy_hooks.project_approval_rules.push(new_rule)
+        match decision {
+            cnx_runtime::ToolApprovalDecision::AllowForSession => {
+                self.session_always_approved_tools
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .insert(pending.approval_key.clone());
+            }
+            cnx_runtime::ToolApprovalDecision::AllowAllForSession => {
+                let entry = self
+                    .session_always_approved_tools
+                    .entry(session_id.to_string())
+                    .or_default();
+                entry.insert("*".to_string());
+                entry.insert(pending.approval_key.clone());
+            }
+            cnx_runtime::ToolApprovalDecision::AllowWithRule { ref pattern, scope } => {
+                self.session_always_approved_tools
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .insert(pending.approval_key.clone());
+                let target_list = match scope {
+                    cnx_runtime::ApprovalRuleScope::Global => &mut self.policy_hooks.approval_rules,
+                    cnx_runtime::ApprovalRuleScope::Project => {
+                        &mut self.policy_hooks.project_approval_rules
+                    }
+                };
+                let exists = target_list.iter().any(|r| {
+                    r.enabled
+                        && r.action == cnx_runtime::ApprovalRuleAction::Allow
+                        && r.tool == pending.call.name
+                        && r.pattern == *pattern
+                });
+                if !exists {
+                    target_list.push(cnx_runtime::ApprovalRule {
+                        id: desktop_state::new_id(),
+                        tool: pending.call.name.clone(),
+                        pattern: pattern.clone(),
+                        action: cnx_runtime::ApprovalRuleAction::Allow,
+                        scope,
+                        enabled: true,
+                        source: cnx_runtime::ApprovalRuleSource::Local,
+                    });
+                    should_persist = true;
                 }
             }
-            should_persist = true;
+            cnx_runtime::ToolApprovalDecision::AllowOnce
+            | cnx_runtime::ToolApprovalDecision::Deny { .. } => {}
         }
         if let Some(tx) = pending.responder.take() {
             let _ = tx.send(decision);
@@ -942,6 +968,22 @@ impl PiDesktopApp {
         }
         self.sync_active_run_view();
         cx.notify();
+    }
+
+    pub(crate) fn enable_yolo_and_approve(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.preferences.policy_profile = cnx_runtime::PolicyProfile::PiUnrestricted;
+        self.status_message = self
+            .tr(
+                "已切换至 YOLO 模式并放行当前会话",
+                "Switched to YOLO mode and approved session",
+            )
+            .into();
+        self.resolve_tool_approval(
+            session_id,
+            cnx_runtime::ToolApprovalDecision::AllowAllForSession,
+            cx,
+        );
+        self.persist_active_session();
     }
 
     pub fn stop_run(&mut self, cx: &mut Context<Self>) {

@@ -39,7 +39,7 @@ pub struct Preferences {
     pub ui_font_size_px: u8,
     #[serde(default)]
     pub engine: EngineKind,
-    #[serde(default)]
+    #[serde(default = "default_policy_profile")]
     pub policy_profile: PolicyProfile,
     #[serde(default)]
     pub auth_provider: Option<AuthProvider>,
@@ -51,6 +51,8 @@ pub struct Preferences {
     pub mcp_servers: Vec<cnx_runtime::mcp::McpServerConfig>,
     #[serde(default)]
     pub reasoning_effort: cnx_runtime::ReasoningEffort,
+    #[serde(default)]
+    pub model_reasoning_efforts: HashMap<String, cnx_runtime::ReasoningEffort>,
     #[serde(default = "default_true")]
     pub desktop_notifications_enabled: bool,
     #[serde(default)]
@@ -176,6 +178,8 @@ pub struct Preferences {
     pub thread_notes: HashMap<String, String>,
     #[serde(default)]
     pub sidebar_sort_mode: SidebarSortMode,
+    #[serde(default)]
+    pub clone_parent_dir: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -297,6 +301,9 @@ fn default_voice_lang() -> String {
 fn default_true() -> bool {
     true
 }
+fn default_policy_profile() -> PolicyProfile {
+    PolicyProfile::PiUnrestricted
+}
 
 fn default_max_iterations() -> usize {
     15
@@ -330,12 +337,13 @@ impl Default for Preferences {
             settings_section: None,
             ui_font_size_px: default_ui_font_size(),
             engine: EngineKind::default(),
-            policy_profile: PolicyProfile::default(),
+            policy_profile: default_policy_profile(),
             auth_provider: None,
             codex_import_prompt_dismissed: false,
             desktop_control_enabled: false,
             mcp_servers: Vec::new(),
             reasoning_effort: cnx_runtime::ReasoningEffort::Default,
+            model_reasoning_efforts: HashMap::new(),
             desktop_notifications_enabled: true,
             sandbox_mode: cnx_runtime::SandboxMode::default(),
             sandbox_allow_network: true,
@@ -397,6 +405,7 @@ impl Default for Preferences {
             diff_word_wrap: false,
             thread_notes: HashMap::new(),
             sidebar_sort_mode: SidebarSortMode::Recent,
+            clone_parent_dir: None,
         }
     }
 }

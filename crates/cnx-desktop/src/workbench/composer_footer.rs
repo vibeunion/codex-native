@@ -1,11 +1,15 @@
 use super::*;
 
 pub(super) struct ComposerShellParams {
-    pub(super) surface_width: Pixels,
     pub(super) mode_label: &'static str,
     pub(super) model_label: String,
     pub(super) reasoning_label: &'static str,
-    pub(super) token_label: String,
+    pub(super) displayed_effort: cnx_runtime::ReasoningEffort,
+    pub(super) supported_efforts: Vec<cnx_runtime::ReasoningEffort>,
+    pub(super) default_effort: Option<cnx_runtime::ReasoningEffort>,
+    pub(super) ctx_usage: cnx_runtime::compact::ContextUsage,
+    pub(super) show_context_usage: bool,
+    pub(super) draft_meta_label: Option<String>,
     pub(super) plan_active: bool,
     pub(super) toolbar_fit: composer_toolbar::Fit,
 }
@@ -18,14 +22,19 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
         let ComposerShellParams {
-            surface_width,
             mode_label,
             model_label,
             reasoning_label,
-            token_label,
+            displayed_effort,
+            supported_efforts,
+            default_effort,
+            ctx_usage,
+            show_context_usage,
+            draft_meta_label,
             plan_active,
             toolbar_fit,
         } = params;
+        let show_reasoning_picker = !supported_efforts.is_empty();
         let is_zh = self.language == Language::Chinese;
         let attached_images = self.active_draft_images().to_vec();
         let attached_pasted = self.active_draft_pasted_snippets().to_vec();
@@ -49,6 +58,9 @@ impl PiDesktopApp {
         } else {
             self.tr("语音输入", "Voice input")
         };
+        let drag_border = rgb(c.link);
+        let drag_bg = rgba(c.card_user_bg);
+        let smart_paste_app = cx.entity().downgrade();
         let surface =
                         composer_input_surface(c)
                             .id("composer-shell")
@@ -56,6 +68,15 @@ impl PiDesktopApp {
                             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                                 let modifiers = event.keystroke.modifiers;
                                 let key = event.keystroke.key.as_str();
+                                if this.is_executing
+                                    && key == "enter"
+                                    && (modifiers.platform || modifiers.control || modifiers.alt)
+                                    && !modifiers.shift
+                                {
+                                    this.steer_active_run(window, cx);
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 if modifiers.alt && key == "up" {
                                     if this.recall_prompt_history_prev(window, cx) {
                                         cx.stop_propagation();
@@ -76,8 +97,13 @@ impl PiDesktopApp {
                                         || current.rfind('@').is_some_and(|idx| !current[idx + 1..].contains(char::is_whitespace));
                                     if is_single_line && !popover_open {
                                         let handled = if key == "up"
-                                            && (current.is_empty()
-                                                || this.skill_prompt.prompt_history_cursor.is_some())
+                                            && current.is_empty()
+                                            && this.skill_prompt.prompt_history_cursor.is_none()
+                                        {
+                                            this.recall_last_queued_item_to_composer(window, cx)
+                                                || this.recall_prompt_history_prev(window, cx)
+                                        } else if key == "up"
+                                            && this.skill_prompt.prompt_history_cursor.is_some()
                                         {
                                             this.recall_prompt_history_prev(window, cx)
                                         } else if key == "down"
@@ -114,9 +140,12 @@ impl PiDesktopApp {
                             }))
                             .on_drop::<gpui::ExternalPaths>(cx.listener(
                                 |this, paths: &gpui::ExternalPaths, _, cx| {
-                                    this.attach_dropped_paths(paths.paths(), cx);
+                                    this.attach_external_paths(paths.paths(), cx);
                                 },
                             ))
+                            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                                style.border_color(drag_border).bg(drag_bg)
+                            })
                             .hover(|style| style.border_color(rgba(c.dock_border_active)))
                             .focus(|style| {
                                 style
@@ -292,6 +321,47 @@ impl PiDesktopApp {
                             })
             ;
         let surface = self.append_composer_attachments(surface, c, cx);
+        let tier_str = self.preferences.service_tier.trim();
+        let tier_mode: &'static str = match tier_str {
+            "priority" => "priority",
+            "flex" => "flex",
+            _ => "",
+        };
+        let tier_active = !tier_mode.is_empty();
+        let tier_lbl = match tier_mode {
+            "priority" => self.tr("⚡ Fast", "⚡ Fast"),
+            "flex" => self.tr("Flex", "Flex"),
+            _ => self.tr("Auto", "Auto"),
+        };
+        let eff_sandbox = self.effective_sandbox_config();
+        let sb_label = if is_zh {
+            eff_sandbox.mode.label_zh()
+        } else {
+            eff_sandbox.mode.label_en()
+        };
+        let has_custom_options = plan_active
+            || self.preferences.reasoning_effort != cnx_runtime::ReasoningEffort::Default
+            || tier_active
+            || eff_sandbox.mode != cnx_runtime::SandboxMode::WorkspaceWrite
+            || !eff_sandbox.allow_network
+            || self.aux_ui.best_of_n > 1;
+        let has_active_strip = plan_active
+            || tier_active
+            || self.aux_ui.best_of_n > 1
+            || self.aux_ui.audio_transcribing;
+        let mut run_options_tip = if is_zh {
+            format!("运行选项 · 思考: {reasoning_label} · 通道: {tier_lbl} · 沙箱: {sb_label}")
+        } else {
+            format!(
+                "Run options · Reasoning: {reasoning_label} · Tier: {tier_lbl} · Sandbox: {sb_label}"
+            )
+        };
+        if self.aux_ui.best_of_n > 1 {
+            run_options_tip.push_str(&format!(" · ×{}", self.aux_ui.best_of_n));
+        }
+        if plan_active {
+            run_options_tip.push_str(self.tr(" · 计划模式", " · Plan Mode"));
+        }
         surface
                             .child(
                                 Textarea::new(&self.input_state)
@@ -300,821 +370,1114 @@ impl PiDesktopApp {
                                     .min_h(px(28.))
                                     .max_h(px(160.))
                                     .text_size(self.ui_text(14.))
-                                    .line_height(px(20.)),
+                                    .line_height(px(20.))
+                                    .on_paste(move |item, _, cx| {
+                                        smart_paste_app
+                                            .update(cx, |this, cx| {
+                                                this.handle_composer_clipboard_paste(item, cx)
+                                            })
+                                            .unwrap_or(false)
+                                    }),
                             )
                             .child(
-                                composer_toolbar::row()
-                                    .child(
-                                        composer_toolbar::leading()
-                                            .child(composer_toolbar::leading_content()
-                                            .child(
-                                                composer_toolbar::icon_button("composer-actions", Glyph::Plus)
-                                                    .ghost()
-                                                    .tooltip(self.tr("更多操作", "More actions"))
-                                                    .accessibility_label(self.tr("更多操作", "More actions"))
-                                                    .dropdown_menu_with_anchor(Anchor::BottomLeft, {
-                                                        let app = cx.entity().downgrade();
-                                                        let skills_label = self.tr("技能", "Skills");
-                                                        let files_label =
-                                                            self.tr("变更文件", "Changed files");
-                                                        let compact_label = self.tr(
-                                                            "压缩上下文 (/compact)",
-                                                            "Compact context (/compact)",
-                                                        );
-                                                        let fork_label = self.tr(
-                                                            "分叉会话 (/fork)",
-                                                            "Fork session (/fork)",
-                                                        );
-                                                        let paste_img_label = self.tr(
-                                                            "粘贴剪贴板图片 (⌘⇧V)",
-                                                            "Paste image from clipboard",
-                                                        );
-                                                        let paste_chip_label = self.tr(
-                                                            "粘贴长文本为附件芯片",
-                                                            "Paste text as snippet chip",
-                                                        );
-                                                        let capture_img_label = self.tr(
-                                                            "框选屏幕截图",
-                                                            "Capture region screenshot",
-                                                        );
-                                                        let worktree_label = self.tr(
-                                                            "新建 Worktree 隔离线程 (/worktree)",
-                                                            "New Worktree thread (/worktree)",
-                                                        );
-                                                        let busy = self.is_executing;
-                                                        move |menu, _, _| {
-                                                            let skills_app = app.clone();
-                                                            let files_app = app.clone();
-                                                            let paste_app = app.clone();
-                                                            let paste_chip_app = app.clone();
-                                                            let capture_app = app.clone();
-                                                            let wt_app = app.clone();
-                                                            let compact_app = app.clone();
-                                                            let fork_app = app.clone();
-                                                            menu.item(
-                                                                PopupMenuItem::new(skills_label).on_click(
-                                                                    move |_, _, cx| {
-                                                                        let _ = skills_app.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.sidebar.selected_nav =
-                                                                                    "skills";
-                                                                                cx.notify();
-                                                                            },
-                                                                        );
-                                                                    },
-                                                                ),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(files_label).on_click(
-                                                                    move |_, window, cx| {
-                                                                        let _ = files_app.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.toggle_review(window, cx)
-                                                                            },
-                                                                        );
-                                                                    },
-                                                                ),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(paste_img_label)
-                                                                    .disabled(busy)
-                                                                    .on_click(move |_, _, cx| {
-                                                                        let _ = paste_app.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.paste_image_from_clipboard(cx);
-                                                                            },
-                                                                        );
-                                                                    }),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(paste_chip_label)
-                                                                    .disabled(busy)
-                                                                    .on_click(move |_, window, cx| {
-                                                                        let _ = paste_chip_app.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.paste_text_chip_from_clipboard(window, cx);
-                                                                            },
-                                                                        );
-                                                                    }),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(capture_img_label)
-                                                                    .disabled(busy)
-                                                                    .on_click(move |_, _, cx| {
-                                                                        let _ = capture_app.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.capture_region_screenshot_to_composer(cx);
-                                                                            },
-                                                                        );
-                                                                    }),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(worktree_label)
-                                                                    .on_click(move |_, window, cx| {
-                                                                        let _ = wt_app.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.new_worktree_conversation(window, cx);
-                                                                            },
-                                                                        );
-                                                                    }),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(compact_label)
-                                                                    .disabled(busy)
-                                                                    .on_click(move |_, _, cx| {
-                                                                        let _ = compact_app.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.compact_active_session(
-                                                                                    None, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    }),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(fork_label)
-                                                                    .disabled(busy)
-                                                                    .on_click(
-                                                                        move |_, window, cx| {
-                                                                            let _ = fork_app.update(
-                                                                                cx,
-                                                                                |this, cx| {
-                                                                                    this.fork_active_conversation(
-                                                                                        window, cx,
-                                                                                    );
-                                                                                },
-                                                                            );
-                                                                        },
-                                                                    ),
-                                                            )
-                                                        }
-                                                    }),
-                                            )
-                                            .child(
-                                                composer_toolbar::icon_button("voice-input", voice_icon)
-                                                    .ghost()
-                                                    .when(voice_recording, |button| button.secondary())
-                                                    .disabled(voice_transcribing || self.aux_ui.audio_transcribing)
-                                                    .tooltip(voice_label)
-                                                    .accessibility_label(voice_label)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.toggle_voice_input(window, cx)
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                composer_toolbar::button("audio-file-transcribe")
-                                                    .ghost()
-                                                    .disabled(self.aux_ui.audio_transcribing)
-                                                    .tooltip(self.tr(
-                                                        "离线转写音频文件 (.wav/.m4a/.mp3)",
-                                                        "Transcribe audio file offline (.wav/.m4a/.mp3)",
-                                                    ))
-                                                    .child(if self.aux_ui.audio_transcribing {
-                                                        self.tr("转写中...", "Transcribing...")
-                                                    } else {
-                                                        self.tr("音频转写", "Audio→Text")
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.transcribe_audio_file_action(
-                                                                window, cx,
-                                                            )
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                composer_toolbar::button("composer-approval")
-                                                    .ghost()
-                                                    .when(toolbar_fit.mode_compact, |button| {
-                                                        button.w(px(28.)).p_0()
-                                                    })
-                                                    .child(composer_toolbar::mode_content(
-                                                        mode_label, toolbar_fit.mode_compact,
-                                                        self.ui_text(14.), c,
-                                                    ))
-                                                    .accessibility_label(mode_label)
-                                                    .tooltip(mode_label)
-                                                    .disabled(self.is_executing)
-                                                    .dropdown_menu_with_anchor(
-                                                        Anchor::BottomLeft,
-                                                        {
-                                                            let app = cx.entity().downgrade();
-                                                            let current =
-                                                                self.preferences.policy_profile;
-                                                            let is_zh =
-                                                                self.language == Language::Chinese;
-                                                            move |mut menu, _, _| {
-                                                                for profile in [
-                                                                    cnx_runtime::PolicyProfile::CodexStrict,
-                                                                    cnx_runtime::PolicyProfile::PiBalanced,
-                                                                    cnx_runtime::PolicyProfile::PiUnrestricted,
-                                                                ] {
-                                                                    let app = app.clone();
-                                                                    let label = policy_mode_label(
-                                                                        profile, is_zh,
-                                                                    );
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(label)
-                                                                            .checked(
-                                                                                current == profile,
-                                                                            )
-                                                                            .on_click(
-                                                                                move |_, _, cx| {
-                                                                                    let _ = app
-                                                                                        .update(
-                                                                                            cx,
-                                                                                            |this,
-                                                                                             cx| {
-                                                                                                this.set_policy_profile(profile, cx);
-                                                                                            },
-                                                                                        );
-                                                                                },
-                                                                            ),
-                                                                    );
-                                                                }
-                                                                menu
-                                                            }
-                                                        },
-                                                    ),
-                                            )
-                                            .child(
-                                                composer_toolbar::button("composer-plan-mode")
-                                                    .ghost()
-                                                    .when(plan_active, |b| {
-                                                        b.border_color(rgb(c.link))
+                                composer_toolbar::container()
+                                    .when(has_active_strip, |container| {
+                                        container.child(
+                                            composer_toolbar::options_row()
+                                                .when(plan_active, |row| {
+                                                    row.child(
+                                                        composer_toolbar::option_button("composer-plan-mode")
+                                                            .ghost()
+                                                            .border_color(rgb(c.link))
                                                             .bg(rgba(c.card_user_bg))
-                                                    })
-                                                    .tooltip(self.tr(
-                                                        "计划模式（只读分析，先出方案再执行）⌘⇧P",
-                                                        "Plan Mode (read-only analysis before execution)",
-                                                    ))
-                                                    .disabled(self.is_executing)
-                                                    .child(
-                                                        div()
-                                                            .h_flex()
-                                                            .items_center()
-                                                            .gap(px(4.))
-                                                            .text_size(self.ui_text(12.))
-                                                            .text_color(if plan_active {
-                                                                gpui::Hsla::from(rgb(c.link))
-                                                            } else {
-                                                                gpui::Hsla::from(rgba(c.foreground_subtle))
-                                                            })
-                                                            .child(
-                                                                Icon::new(Glyph::FileText)
-                                                                    .size(px(14.)),
-                                                            )
-                                                            .when(
-                                                                toolbar_mode_extra_fits(
-                                                                    surface_width,
-                                                                ),
-                                                                |d| {
-                                                                    d.child(self.tr("计划", "Plan"))
-                                                                },
-                                                            ),
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_plan_mode(cx);
-                                                    })),
-                                            )
-                                            .child(
-                                                composer_toolbar::button("reasoning-effort-picker")
-                                                    .ghost()
-                                                    .tooltip(self.tr(
-                                                        "思考深度 (Reasoning Effort)",
-                                                        "Reasoning Effort",
-                                                    ))
-                                                    .disabled(self.is_executing)
-                                                    .child(
-                                                        div()
-                                                            .h_flex()
-                                                            .items_center()
-                                                            .gap(px(4.))
-                                                            .text_size(self.ui_text(12.))
-                                                            .text_color(rgba(c.foreground_subtle))
-                                                            .child(
-                                                                Icon::new(Glyph::Brain)
-                                                                    .size(px(14.)),
-                                                            )
-                                                            .when(
-                                                                toolbar_mode_extra_fits(
-                                                                    surface_width,
-                                                                ),
-                                                                |d| d.child(reasoning_label),
-                                                            ),
-                                                    )
-                                                    .dropdown_menu_with_anchor(
-                                                        Anchor::BottomLeft,
-                                                        {
-                                                            let app = cx.entity().downgrade();
-                                                            let current =
-                                                                self.preferences.reasoning_effort;
-                                                            move |mut menu, _, _| {
-                                                                for effort in cnx_runtime::ReasoningEffort::ALL {
-                                                                    let app = app.clone();
-                                                                    let label = if is_zh {
-                                                                        effort.label_zh()
-                                                                    } else {
-                                                                        effort.label_en()
-                                                                    };
-                                                                    menu = menu.item(
-                                                                        PopupMenuItem::new(label)
-                                                                            .checked(
-                                                                                current == effort,
-                                                                            )
-                                                                            .on_click(
-                                                                                move |_, _, cx| {
-                                                                                    let _ = app.update(cx, |this, cx| {
-                                                                                        this.set_reasoning_effort(effort, cx);
-                                                                                    });
-                                                                                },
-                                                                            ),
-                                                                    );
-                                                                }
-                                                                menu
-                                                            }
-                                                        },
-                                                    ),
-                                            )
-                                            .child({
-                                                let tier = self.preferences.service_tier.trim();
-                                                let tier_active = tier == "priority" || tier == "flex";
-                                                let tier_lbl = match tier {
-                                                    "priority" => self.tr("⚡ Fast", "⚡ Fast"),
-                                                    "flex" => self.tr("Flex", "Flex"),
-                                                    _ => self.tr("Auto", "Auto"),
-                                                };
-                                                composer_toolbar::button("composer-fast-tier")
-                                                    .ghost()
-                                                    .when(tier == "priority", |b| {
-                                                        b.border_color(rgb(c.link))
-                                                            .bg(rgba(c.card_user_bg))
-                                                    })
-                                                    .tooltip(self.tr(
-                                                        "推理通道：点击切换 Auto / Fast (priority) / Flex (/fast)",
-                                                        "Service tier: click to cycle Auto / Fast (priority) / Flex (/fast)",
-                                                    ))
-                                                    .disabled(self.is_executing)
-                                                    .child(
-                                                        div()
-                                                            .text_size(self.ui_text(11.))
-                                                            .text_color(if tier_active {
-                                                                gpui::Hsla::from(rgb(c.link))
-                                                            } else {
-                                                                gpui::Hsla::from(rgba(c.foreground_subtle))
-                                                            })
-                                                            .child(tier_lbl),
-                                                    )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.cycle_service_tier(cx);
-                                                    }))
-                                            })
-                                            .child({
-                                                let eff_sandbox = self.effective_sandbox_config();
-                                                let sb_label = if is_zh {
-                                                    eff_sandbox.mode.label_zh()
-                                                } else {
-                                                    eff_sandbox.mode.label_en()
-                                                };
-                                                let app = cx.entity().downgrade();
-                                                let net_lbl = if eff_sandbox.allow_network {
-                                                    self.tr("联网: 开", "Net: On")
-                                                } else {
-                                                    self.tr("联网: 关", "Net: Off")
-                                                };
-                                                composer_toolbar::button("composer-sandbox-mode")
-                                                    .ghost()
-                                                    .tooltip(self.tr("沙箱执行策略 (OS Sandbox)", "Execution Sandbox"))
-                                                    .disabled(self.is_executing)
-                                                    .child(
-                                                        div()
-                                                            .h_flex()
-                                                            .items_center()
-                                                            .gap(px(4.))
-                                                            .text_size(self.ui_text(11.))
-                                                            .text_color(rgba(c.foreground_subtle))
-                                                            .child(sb_label),
-                                                    )
-                                                    .dropdown_menu_with_anchor(
-                                                        Anchor::BottomLeft,
-                                                        move |mut menu, _, _| {
-                                                            for mode in cnx_runtime::SandboxMode::ALL {
-                                                                let app = app.clone();
-                                                                let lbl = if is_zh {
-                                                                    mode.label_zh()
-                                                                } else {
-                                                                    mode.label_en()
-                                                                };
-                                                                menu = menu.item(
-                                                                    PopupMenuItem::new(lbl)
-                                                                        .checked(eff_sandbox.mode == mode)
-                                                                        .on_click(move |_, _, cx| {
-                                                                            let _ = app.update(cx, |this, cx| {
-                                                                                this.set_sandbox_mode(mode, cx);
-                                                                            });
-                                                                        }),
-                                                                );
-                                                            }
-                                                            let app_net = app.clone();
-                                                            let next_net = !eff_sandbox.allow_network;
-                                                            menu.item(
-                                                                PopupMenuItem::new(net_lbl)
-                                                                    .checked(eff_sandbox.allow_network)
-                                                                    .on_click(move |_, _, cx| {
-                                                                        let _ = app_net.update(cx, |this, cx| {
-                                                                            this.set_sandbox_allow_network(next_net, cx);
-                                                                        });
-                                                                    }),
-                                                            )
-                                                        },
-                                                    )
-                                            }))
-                                            .child(
-                                                composer_toolbar::button("composer-best-of-n")
-                                                    .ghost()
-                                                    .selected(self.aux_ui.best_of_n > 1)
-                                                    .disabled(self.is_executing)
-                                                    .tooltip(self.tr(
-                                                        "切换 Best-of-N 并行 Worktree 多方案竞技 (1x/2x/3x/4x)",
-                                                        "Cycle Best-of-N parallel worktree arena (1x/2x/3x/4x)",
-                                                    ))
-                                                    .child(format!("×{}", self.aux_ui.best_of_n))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.aux_ui.best_of_n = match this.aux_ui.best_of_n {
-                                                            1 => 2,
-                                                            2 => 3,
-                                                            3 => 4,
-                                                            _ => 1,
-                                                        };
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                            .when(self.aux_ui.best_of_n > 1, |row| {
-                                                row.child(
-                                                    div().w(px(160.)).child(
-                                                        Input::new(&self.aux_ui.arena_models_input).h(px(26.)),
-                                                    ),
-                                                )
-                                            })
-                                            .child(
-                                                composer_toolbar::button("composer-prompt-library")
-                                                    .ghost()
-                                                    .selected(self.skill_prompt.prompt_library_open)
-                                                    .tooltip(self.tr(
-                                                        "团队提示词库 (.codex/prompts/*.md) 与 {{var}} 动态填槽",
-                                                        "Team Prompt Library (.codex/prompts/*.md) & {{var}} fill",
-                                                    ))
-                                                    .child(self.tr("模板库", "Prompts"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_prompt_library(cx);
-                                                    })),
-                                            ),
-                                    )
-                                    .child(
-                                        composer_toolbar::trailing()
-                                            .child(
-                                                composer_toolbar::button("model-picker")
-                                                    .ghost()
-                                                    .pl(px(8.))
-                                                    .pr(px(6.))
-                                                    .when(toolbar_fit.model_compact, |button| {
-                                                        button.px(px(6.))
-                                                    })
-                                                    .accessibility_label(
-                                                        self.tr("选择模型", "Select model"),
-                                                    )
-                                                    .tooltip(model_label.clone())
-                                                    .child(composer_toolbar::model_content(
-                                                        model_label.clone(), toolbar_fit.model_compact,
-                                                        self.ui_text(14.), c,
-                                                    ))
-                                                    .w(toolbar_fit.model_width)
-                                                    .min_w_0()
-                                                    .disabled(self.is_executing)
-                                                    .dropdown_menu_with_anchor(
-                                                        Anchor::BottomCenter,
-                                                        {
-                                                            let app = cx.entity().downgrade();
-                                                            move |mut menu, _, cx| {
-                                                                let snapshot = app.upgrade().map(|app| {
-                                                                    let read = app.read(cx);
-                                                                    let active_key = read
-                                                                        .provider_ui
-                                                                        .provider_registry
-                                                                        .active_model()
-                                                                        .map(|m| m.key.clone());
-                                                                    let enabled_models = read
-                                                                        .provider_ui
-                                                                        .provider_registry
-                                                                        .enabled_models();
-                                                                    let existing_ids: std::collections::HashSet<String> = if !enabled_models.is_empty() {
-                                                                        enabled_models
-                                                                            .iter()
-                                                                            .map(|m| m.model_id.clone())
-                                                                            .collect()
-                                                                    } else {
-                                                                        MODELS
-                                                                            .iter()
-                                                                            .map(|(_, id)| (*id).to_string())
-                                                                            .collect()
-                                                                    };
-                                                                    let items: Vec<(String, String)> = enabled_models
-                                                                        .into_iter()
-                                                                        .map(|m| {
-                                                                            let src = read
-                                                                                .provider_ui
-                                                                                .provider_registry
-                                                                                .source_label(&m.source);
-                                                                            (
-                                                                                m.key.clone(),
-                                                                                format!("{} · {src}", m.display_name),
-                                                                            )
-                                                                        })
-                                                                        .collect();
-                                                                    let catalog_models: Vec<(String, String)> = read
-                                                                        .codex_eco
-                                                                        .codex_model_catalog
-                                                                        .iter()
-                                                                        .filter(|m| m.visibility.as_deref() != Some("hide"))
-                                                                        .filter(|m| !existing_ids.contains(&m.slug))
-                                                                        .take(24)
-                                                                        .map(|m| (m.display_name.clone(), m.slug.clone()))
-                                                                        .collect();
-                                                                    (active_key, read.model_identifier.clone(), items, catalog_models)
-                                                                });
-                                                                if let Some((active_key, fallback_id, items, catalog_models)) = snapshot {
-                                                                    if !items.is_empty() {
-                                                                        for (key, label) in items {
-                                                                            let app = app.clone();
-                                                                            let checked = active_key.as_deref() == Some(key.as_str());
-                                                                            menu = menu.item(
-                                                                                PopupMenuItem::new(label)
-                                                                                    .checked(checked)
-                                                                                    .on_click(move |_, window, cx| {
-                                                                                        let key = key.clone();
-                                                                                        let _ = app.update(cx, |this, cx| {
-                                                                                            this.select_managed_model(&key, window, cx);
-                                                                                        });
-                                                                                    }),
-                                                                            );
-                                                                        }
-                                                                        if !catalog_models.is_empty() {
-                                                                            menu = menu.item(PopupMenuItem::separator());
-                                                                            for (name, id) in catalog_models {
-                                                                                let app = app.clone();
-                                                                                let model = id.clone();
-                                                                                let display = name.clone();
-                                                                                menu = menu.item(
-                                                                                    PopupMenuItem::new(format!("{name} · Codex"))
-                                                                                        .checked(fallback_id == id)
-                                                                                        .on_click(move |_, window, cx| {
-                                                                                            let _ = app.update(cx, |this, cx| {
-                                                                                                this.select_codex_catalog_model(
-                                                                                                    &model,
-                                                                                                    &display,
-                                                                                                    window,
-                                                                                                    cx,
-                                                                                                );
-                                                                                            });
-                                                                                        }),
-                                                                                );
-                                                                            }
-                                                                        }
-                                                                    } else {
-                                                                        for (name, id) in MODELS {
-                                                                            let app = app.clone();
-                                                                            let model = id.to_string();
-                                                                            menu = menu.item(
-                                                                                PopupMenuItem::new(*name)
-                                                                                    .checked(fallback_id == *id)
-                                                                                    .on_click(move |_, window, cx| {
-                                                                                        let _ = app.update(cx, |this, cx| {
-                                                                                            if this.is_executing { return; }
-                                                                                            this.model_identifier = model.clone();
-                                                                                            this.preferences.model = model.clone();
-                                                                                            this.persist_active_session();
-                                                                                            this.settings_ui.settings_saved = false;
-                                                                                            this.settings_ui.settings_model_input.update(cx, |input, cx| {
-                                                                                                input.set_value(model.clone(), window, cx);
-                                                                                            });
-                                                                                            cx.notify();
-                                                                                        });
-                                                                                    }),
-                                                                            );
-                                                                        }
-                                                                        for (name, id) in catalog_models {
-                                                                            let app = app.clone();
-                                                                            let model = id.clone();
-                                                                            let display = name.clone();
-                                                                            menu = menu.item(
-                                                                                PopupMenuItem::new(format!("{name} (Codex)"))
-                                                                                    .checked(fallback_id == id)
-                                                                                    .on_click(move |_, window, cx| {
-                                                                                        let _ = app.update(cx, |this, cx| {
-                                                                                            this.select_codex_catalog_model(
-                                                                                                &model,
-                                                                                                &display,
-                                                                                                window,
-                                                                                                cx,
-                                                                                            );
-                                                                                        });
-                                                                                    }),
-                                                                            );
-                                                                        }
-                                                                    }
-                                                                }
-                                                                menu
-                                                            }
-                                                        },
-                                                    ),
-                                            )
-                                            .child({
-                                                let eff_model = self.effective_model_id();
-                                                let ctx_usage = self.cached_context_usage(&eff_model);
-                                                let pct = ctx_usage.usage_pct;
-                                                let warn = pct >= 75;
-                                                let bar_color = if warn {
-                                                    rgb(c.workflow_error)
-                                                } else {
-                                                    rgb(c.link)
-                                                };
-                                                let fill_w = px(32. * (f32::from(pct) / 100.0).max(0.05));
-                                                let tip = format!(
-                                                    "{} / {} tokens ({pct}%) · ~${:.4} ({})",
-                                                    compact_token_count(ctx_usage.estimated_tokens),
-                                                    compact_token_count(ctx_usage.context_window),
-                                                    ctx_usage.estimated_cost_usd,
-                                                    self.tr("点击压缩", "Click to compact")
-                                                );
-                                                let _ = &token_label;
-                                                Button::new("composer-context-usage")
-                                                    .ghost()
-                                                    .small()
-                                                    .h(px(24.))
-                                                    .px(px(6.))
-                                                    .disabled(self.is_executing)
-                                                    .tooltip(tip)
-                                                    .child(
-                                                        div()
-                                                            .h_flex()
-                                                            .items_center()
-                                                            .gap(px(5.))
+                                                            .tooltip(self.tr(
+                                                                "计划模式已开启（点击退出）⌘⇧P",
+                                                                "Plan Mode active (click to exit)",
+                                                            ))
+                                                            .disabled(self.is_executing)
                                                             .child(
                                                                 div()
-                                                                    .w(px(32.))
-                                                                    .h(px(5.))
-                                                                    .rounded_full()
-                                                                    .bg(rgba(c.card_border))
-                                                                    .overflow_hidden()
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
+                                                                    .whitespace_nowrap()
+                                                                    .text_size(self.ui_text(11.))
+                                                                    .text_color(rgb(c.link))
                                                                     .child(
-                                                                        div()
-                                                                            .w(fill_w)
-                                                                            .h_full()
-                                                                            .bg(bar_color),
-                                                                    ),
+                                                                        Icon::new(Glyph::FileText)
+                                                                            .size(px(12.))
+                                                                            .flex_shrink_0(),
+                                                                    )
+                                                                    .child(self.tr("计划 ×", "Plan ×")),
                                                             )
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.set_plan_mode(false, cx);
+                                                            })),
+                                                    )
+                                                })
+                                                .when(tier_active, |row| {
+                                                    let chip_label = match tier_mode {
+                                                        "priority" => self.tr("⚡ Fast ×", "⚡ Fast ×"),
+                                                        _ => self.tr("Flex ×", "Flex ×"),
+                                                    };
+                                                    row.child(
+                                                        composer_toolbar::option_button("composer-fast-tier")
+                                                            .ghost()
+                                                            .border_color(rgb(c.link))
+                                                            .bg(rgba(c.card_user_bg))
+                                                            .tooltip(self.tr(
+                                                                "点击恢复默认推理通道 (Auto)",
+                                                                "Click to reset service tier to Auto",
+                                                            ))
+                                                            .disabled(self.is_executing)
+                                                            .child(
+                                                                div()
+                                                                    .whitespace_nowrap()
+                                                                    .text_size(self.ui_text(11.))
+                                                                    .text_color(rgb(c.link))
+                                                                    .child(chip_label),
+                                                            )
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.set_service_tier_mode("", cx);
+                                                            })),
+                                                    )
+                                                })
+                                                .when(self.aux_ui.best_of_n > 1, |row| {
+                                                    row.child(
+                                                        composer_toolbar::option_button("composer-best-of-n")
+                                                            .ghost()
+                                                            .border_color(rgb(c.link))
+                                                            .bg(rgba(c.card_user_bg))
+                                                            .disabled(self.is_executing)
+                                                            .tooltip(self.tr(
+                                                                "点击切换 Best-of-N 方案数 (2x/3x/4x/1x)",
+                                                                "Cycle Best-of-N count (2x/3x/4x/1x)",
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .whitespace_nowrap()
+                                                                    .text_size(self.ui_text(11.))
+                                                                    .text_color(rgb(c.link))
+                                                                    .child(format!("×{}", self.aux_ui.best_of_n)),
+                                                            )
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.aux_ui.best_of_n = match this.aux_ui.best_of_n {
+                                                                    2 => 3,
+                                                                    3 => 4,
+                                                                    _ => 1,
+                                                                };
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div().w(px(160.)).max_w_full().flex_shrink_0().child(
+                                                            Input::new(&self.aux_ui.arena_models_input)
+                                                                .h(composer_toolbar::OPTION_HEIGHT),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        composer_toolbar::option_button("composer-best-of-n-reset")
+                                                            .ghost()
+                                                            .px(px(6.))
+                                                            .disabled(self.is_executing)
+                                                            .tooltip(self.tr("关闭多方案竞技", "Disable Best-of-N"))
                                                             .child(
                                                                 div()
                                                                     .text_size(self.ui_text(11.))
-                                                                    .text_color(if warn {
-                                                                        gpui::Hsla::from(rgb(c.workflow_error))
-                                                                    } else {
-                                                                        gpui::Hsla::from(rgba(c.foreground_subtle))
+                                                                    .text_color(rgba(c.foreground_subtle))
+                                                                    .child("×"),
+                                                            )
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.aux_ui.best_of_n = 1;
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                })
+                                                .when(self.aux_ui.audio_transcribing, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .h(composer_toolbar::OPTION_HEIGHT)
+                                                            .px(px(7.))
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .rounded(px(7.))
+                                                            .bg(rgba(c.card_user_bg))
+                                                            .text_size(self.ui_text(11.))
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .child(self.tr("音频转写中...", "Transcribing audio...")),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                                    .child(
+                                        composer_toolbar::row()
+                                            .child(
+                                                composer_toolbar::leading()
+                                                    .child(
+                                                        composer_toolbar::leading_content()
+                                                            .child(
+                                                                composer_toolbar::icon_button("composer-actions", Glyph::Plus)
+                                                                    .ghost()
+                                                                    .tooltip(self.tr("更多操作", "More actions"))
+                                                                    .accessibility_label(self.tr("更多操作", "More actions"))
+                                                                    .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+                                                                        let app = cx.entity().downgrade();
+                                                                        let attach_files_label = self.tr(
+                                                                            "添加文件或图片…",
+                                                                            "Attach files or images…",
+                                                                        );
+                                                                        let paste_img_label = self.tr(
+                                                                            "粘贴剪贴板图片 (⌘⇧V)",
+                                                                            "Paste image from clipboard",
+                                                                        );
+                                                                        let paste_chip_label = self.tr(
+                                                                            "粘贴长文本为附件芯片",
+                                                                            "Paste text as snippet chip",
+                                                                        );
+                                                                        let capture_img_label = self.tr(
+                                                                            "框选屏幕截图",
+                                                                            "Capture region screenshot",
+                                                                        );
+                                                                        let audio_label = if self.aux_ui.audio_transcribing {
+                                                                            self.tr("音频转写中...", "Transcribing audio...")
+                                                                        } else {
+                                                                            self.tr("音频文件转写…", "Transcribe audio file…")
+                                                                        };
+                                                                        let prompt_lib_label = self.tr(
+                                                                            "提示词模板库",
+                                                                            "Prompt Library",
+                                                                        );
+                                                                        let skills_label = self.tr("技能", "Skills");
+                                                                        let files_label =
+                                                                            self.tr("变更文件", "Changed files");
+                                                                        let xray_label = self.tr(
+                                                                            "上下文透视",
+                                                                            "Context X-Ray",
+                                                                        );
+                                                                        let compact_label = self.tr(
+                                                                            "压缩上下文 (/compact)",
+                                                                            "Compact context (/compact)",
+                                                                        );
+                                                                        let fork_label = self.tr(
+                                                                            "分叉会话 (/fork)",
+                                                                            "Fork session (/fork)",
+                                                                        );
+                                                                        let worktree_label = self.tr(
+                                                                            "新建 Worktree 隔离线程 (/worktree)",
+                                                                            "New Worktree thread (/worktree)",
+                                                                        );
+                                                                        let busy = self.is_executing;
+                                                                        let audio_busy = self.aux_ui.audio_transcribing;
+                                                                        let prompt_lib_open = self.skill_prompt.prompt_library_open;
+                                                                        let xray_open = self.aux_ui.context_xray_open;
+                                                                        move |menu, _, _| {
+                                                                            let attach_app = app.clone();
+                                                                            let paste_app = app.clone();
+                                                                            let paste_chip_app = app.clone();
+                                                                            let capture_app = app.clone();
+                                                                            let audio_app = app.clone();
+                                                                            let prompt_lib_app = app.clone();
+                                                                            let skills_app = app.clone();
+                                                                            let files_app = app.clone();
+                                                                            let xray_app = app.clone();
+                                                                            let compact_app = app.clone();
+                                                                            let fork_app = app.clone();
+                                                                            let wt_app = app.clone();
+                                                                            menu.item(
+                                                                                PopupMenuItem::new(attach_files_label)
+                                                                                    .disabled(busy)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = attach_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.pick_composer_attachments_action(cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(paste_img_label)
+                                                                                    .disabled(busy)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = paste_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.paste_image_from_clipboard(cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(paste_chip_label)
+                                                                                    .disabled(busy)
+                                                                                    .on_click(move |_, window, cx| {
+                                                                                        let _ = paste_chip_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.paste_text_chip_from_clipboard(window, cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(capture_img_label)
+                                                                                    .disabled(busy)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = capture_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.capture_region_screenshot_to_composer(cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(audio_label)
+                                                                                    .disabled(audio_busy)
+                                                                                    .on_click(move |_, window, cx| {
+                                                                                        let _ = audio_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.transcribe_audio_file_action(window, cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .separator()
+                                                                            .item(
+                                                                                PopupMenuItem::new(prompt_lib_label)
+                                                                                    .checked(prompt_lib_open)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = prompt_lib_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.toggle_prompt_library(cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(skills_label).on_click(
+                                                                                    move |_, _, cx| {
+                                                                                        let _ = skills_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.sidebar.selected_nav =
+                                                                                                    "skills";
+                                                                                                cx.notify();
+                                                                                            },
+                                                                                        );
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(files_label).on_click(
+                                                                                    move |_, window, cx| {
+                                                                                        let _ = files_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.toggle_review(window, cx)
+                                                                                            },
+                                                                                        );
+                                                                                    },
+                                                                                ),
+                                                                            )
+                                                                            .separator()
+                                                                            .item(
+                                                                                PopupMenuItem::new(xray_label)
+                                                                                    .checked(xray_open)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = xray_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.toggle_context_xray_action(cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(compact_label)
+                                                                                    .disabled(busy)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = compact_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.compact_active_session(
+                                                                                                    None, cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(fork_label)
+                                                                                    .disabled(busy)
+                                                                                    .on_click(
+                                                                                        move |_, window, cx| {
+                                                                                            let _ = fork_app.update(
+                                                                                                cx,
+                                                                                                |this, cx| {
+                                                                                                    this.fork_active_conversation(
+                                                                                                        window, cx,
+                                                                                                    );
+                                                                                                },
+                                                                                            );
+                                                                                        },
+                                                                                    ),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(worktree_label)
+                                                                                    .on_click(move |_, window, cx| {
+                                                                                        let _ = wt_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.new_worktree_conversation(window, cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                        }
+                                                                    }),
+                                                            )
+                                                            .child(
+                                                                composer_toolbar::icon_button("voice-input", voice_icon)
+                                                                    .ghost()
+                                                                    .when(voice_recording, |button| button.secondary())
+                                                                    .disabled(voice_transcribing || self.aux_ui.audio_transcribing)
+                                                                    .tooltip(voice_label)
+                                                                    .accessibility_label(voice_label)
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, window, cx| {
+                                                                            this.toggle_voice_input(window, cx)
+                                                                        },
+                                                                    )),
+                                                            )
+                                                            .child(
+                                                                composer_toolbar::button("composer-approval")
+                                                                    .ghost()
+                                                                    .flex_shrink_0()
+                                                                    .when(toolbar_fit.mode_compact, |button| {
+                                                                        button.w(px(28.)).p_0()
                                                                     })
-                                                                    .child(format!("{pct}%")),
+                                                                    .child(composer_toolbar::mode_content(
+                                                                        mode_label,
+                                                                        toolbar_fit.mode_compact,
+                                                                        self.ui_text(14.),
+                                                                        c,
+                                                                    ))
+                                                                    .accessibility_label(mode_label)
+                                                                    .tooltip(if self.preferences.policy_profile == cnx_runtime::PolicyProfile::PiUnrestricted {
+                                                                        self.tr(
+                                                                            "YOLO 模式：常规编辑与命令自动放行，仅高危破坏性命令需确认",
+                                                                            "YOLO mode: auto-approves normal edits & commands; guards destructive commands",
+                                                                        )
+                                                                    } else {
+                                                                        mode_label
+                                                                    })
+                                                                    .disabled(self.is_executing)
+                                                                    .dropdown_menu_with_anchor(
+                                                                        Anchor::BottomLeft,
+                                                                        {
+                                                                            let app = cx.entity().downgrade();
+                                                                            let current =
+                                                                                self.preferences.policy_profile;
+                                                                            let is_zh =
+                                                                                self.language == Language::Chinese;
+                                                                            move |mut menu, _, _| {
+                                                                                for profile in [
+                                                                                    cnx_runtime::PolicyProfile::PiUnrestricted,
+                                                                                    cnx_runtime::PolicyProfile::PiBalanced,
+                                                                                    cnx_runtime::PolicyProfile::CodexStrict,
+                                                                                ] {
+                                                                                    let app = app.clone();
+                                                                                    let label = policy_mode_label(
+                                                                                        profile, is_zh,
+                                                                                    );
+                                                                                    menu = menu.item(
+                                                                                        PopupMenuItem::new(label)
+                                                                                            .checked(
+                                                                                                current == profile,
+                                                                                            )
+                                                                                            .on_click(
+                                                                                                move |_, _, cx| {
+                                                                                                    let _ = app
+                                                                                                        .update(
+                                                                                                            cx,
+                                                                                                            |this,
+                                                                                                             cx| {
+                                                                                                                this.set_policy_profile(profile, cx);
+                                                                                                            },
+                                                                                                        );
+                                                                                                },
+                                                                                            ),
+                                                                                    );
+                                                                                }
+                                                                                menu
+                                                                            }
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .child(
+                                                                composer_toolbar::button("composer-run-options")
+                                                                    .ghost()
+                                                                    .w(composer_toolbar::ACTION_SIZE)
+                                                                    .p_0()
+                                                                    .flex_shrink_0()
+                                                                    .when(has_custom_options, |b| {
+                                                                        b.border_color(rgb(c.link))
+                                                                            .bg(rgba(c.card_user_bg))
+                                                                    })
+                                                                    .tooltip(run_options_tip)
+                                                                    .accessibility_label(self.tr("运行选项", "Run options"))
+                                                                    .disabled(self.is_executing)
+                                                                    .child(
+                                                                        Icon::new(Glyph::SlidersHorizontal)
+                                                                            .size(px(15.))
+                                                                            .flex_shrink_0()
+                                                                            .text_color(if has_custom_options {
+                                                                                gpui::Hsla::from(rgb(c.link))
+                                                                            } else {
+                                                                                gpui::Hsla::from(rgba(c.foreground_subtle))
+                                                                            }),
+                                                                    )
+                                                                    .dropdown_menu_with_anchor(
+                                                                        Anchor::BottomLeft,
+                                                                        {
+                                                                            let app = cx.entity().downgrade();
+                                                                            let current_effort = displayed_effort;
+                                                                            let sub_efforts = supported_efforts.clone();
+                                                                            let sub_default_effort = default_effort;
+                                                                            let current_tier = tier_mode;
+                                                                            let current_sandbox = eff_sandbox.mode;
+                                                                            let current_net = eff_sandbox.allow_network;
+                                                                            let current_best_of_n = self.aux_ui.best_of_n;
+                                                                            let xray_open = self.aux_ui.context_xray_open;
+                                                                            let plan_lbl = self.tr(
+                                                                                "计划模式（只读分析）⌘⇧P",
+                                                                                "Plan Mode (read-only) ⌘⇧P",
+                                                                            );
+                                                                            let reasoning_sub_lbl = format!(
+                                                                                "{}: {}",
+                                                                                self.tr("思考深度", "Reasoning"),
+                                                                                reasoning_label
+                                                                            );
+                                                                            let tier_sub_lbl = format!(
+                                                                                "{}: {}",
+                                                                                self.tr("推理通道", "Service tier"),
+                                                                                tier_lbl
+                                                                            );
+                                                                            let sandbox_sub_lbl = format!(
+                                                                                "{}: {}",
+                                                                                self.tr("执行沙箱", "Sandbox"),
+                                                                                sb_label
+                                                                            );
+                                                                            let net_lbl = if current_net {
+                                                                                self.tr("沙箱联网: 开", "Sandbox Network: On")
+                                                                            } else {
+                                                                                self.tr("沙箱联网: 关", "Sandbox Network: Off")
+                                                                            };
+                                                                            let arena_sub_lbl = format!(
+                                                                                "{}: ×{}",
+                                                                                self.tr("多方案竞技", "Best-of-N"),
+                                                                                current_best_of_n
+                                                                            );
+                                                                            let xray_lbl = self.tr(
+                                                                                "上下文透视",
+                                                                                "Context X-Ray",
+                                                                            );
+                                                                            move |menu, window, cx| {
+                                                                                let plan_app = app.clone();
+                                                                                let effort_app = app.clone();
+                                                                                let tier_app = app.clone();
+                                                                                let sandbox_app = app.clone();
+                                                                                let arena_app = app.clone();
+                                                                                let xray_app = app.clone();
+                                                                                menu.item(
+                                                                                    PopupMenuItem::new(plan_lbl)
+                                                                                        .checked(plan_active)
+                                                                                        .on_click(move |_, _, cx| {
+                                                                                            let _ = plan_app.update(cx, |this, cx| {
+                                                                                                this.toggle_plan_mode(cx);
+                                                                                            });
+                                                                                        }),
+                                                                                )
+                                                                                .separator()
+                                                                                .when(!sub_efforts.is_empty(), |menu| {
+                                                                                    let efforts_for_sub = sub_efforts.clone();
+                                                                                    menu.submenu(
+                                                                                        reasoning_sub_lbl.clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                        move |mut sub, _, _| {
+                                                                                            for effort in efforts_for_sub.iter().copied() {
+                                                                                                let effort_app = effort_app.clone();
+                                                                                                let base_lbl = if is_zh {
+                                                                                                    effort.label_zh()
+                                                                                                } else {
+                                                                                                    effort.label_en()
+                                                                                                };
+                                                                                                let lbl = if sub_default_effort == Some(effort) {
+                                                                                                    if is_zh {
+                                                                                                        format!("{base_lbl} (默认)")
+                                                                                                    } else {
+                                                                                                        format!("{base_lbl} (Default)")
+                                                                                                    }
+                                                                                                } else {
+                                                                                                    base_lbl.to_string()
+                                                                                                };
+                                                                                                sub = sub.item(
+                                                                                                    PopupMenuItem::new(lbl)
+                                                                                                        .checked(current_effort == effort)
+                                                                                                        .on_click(move |_, _, cx| {
+                                                                                                            let _ = effort_app.update(cx, |this, cx| {
+                                                                                                                this.set_reasoning_effort(effort, cx);
+                                                                                                            });
+                                                                                                        }),
+                                                                                                );
+                                                                                            }
+                                                                                            sub
+                                                                                        },
+                                                                                    )
+                                                                                })
+                                                                                .submenu(
+                                                                                    tier_sub_lbl.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                    move |mut sub, _, _| {
+                                                                                        for (val, lbl) in [
+                                                                                            ("", "Auto"),
+                                                                                            ("priority", "⚡ Fast (priority)"),
+                                                                                            ("flex", "Flex"),
+                                                                                        ] {
+                                                                                            let tier_app = tier_app.clone();
+                                                                                            sub = sub.item(
+                                                                                                PopupMenuItem::new(lbl)
+                                                                                                    .checked(current_tier == val)
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        let _ = tier_app.update(cx, |this, cx| {
+                                                                                                            this.set_service_tier_mode(val, cx);
+                                                                                                        });
+                                                                                                    }),
+                                                                                            );
+                                                                                        }
+                                                                                        sub
+                                                                                    },
+                                                                                )
+                                                                                .submenu(
+                                                                                    sandbox_sub_lbl.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                    move |mut sub, _, _| {
+                                                                                        for mode in cnx_runtime::SandboxMode::ALL {
+                                                                                            let sandbox_app = sandbox_app.clone();
+                                                                                            let lbl = if is_zh {
+                                                                                                mode.label_zh()
+                                                                                            } else {
+                                                                                                mode.label_en()
+                                                                                            };
+                                                                                            sub = sub.item(
+                                                                                                PopupMenuItem::new(lbl)
+                                                                                                    .checked(current_sandbox == mode)
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        let _ = sandbox_app.update(cx, |this, cx| {
+                                                                                                            this.set_sandbox_mode(mode, cx);
+                                                                                                        });
+                                                                                                    }),
+                                                                                            );
+                                                                                        }
+                                                                                        let sandbox_net_app = sandbox_app.clone();
+                                                                                        let next_net = !current_net;
+                                                                                        sub.separator().item(
+                                                                                            PopupMenuItem::new(net_lbl)
+                                                                                                .checked(current_net)
+                                                                                                .on_click(move |_, _, cx| {
+                                                                                                    let _ = sandbox_net_app.update(cx, |this, cx| {
+                                                                                                        this.set_sandbox_allow_network(next_net, cx);
+                                                                                                    });
+                                                                                                }),
+                                                                                        )
+                                                                                    },
+                                                                                )
+                                                                                .submenu(
+                                                                                    arena_sub_lbl.clone(),
+                                                                                    window,
+                                                                                    cx,
+                                                                                    move |mut sub, _, _| {
+                                                                                        for n in 1usize..=4 {
+                                                                                            let arena_app = arena_app.clone();
+                                                                                            let lbl = if n == 1 {
+                                                                                                if is_zh {
+                                                                                                    "×1 (关闭)".to_string()
+                                                                                                } else {
+                                                                                                    "×1 (Off)".to_string()
+                                                                                                }
+                                                                                            } else {
+                                                                                                format!("×{n}")
+                                                                                            };
+                                                                                            sub = sub.item(
+                                                                                                PopupMenuItem::new(lbl)
+                                                                                                    .checked(current_best_of_n == n)
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        let _ = arena_app.update(cx, |this, cx| {
+                                                                                                            this.aux_ui.best_of_n = n;
+                                                                                                            cx.notify();
+                                                                                                        });
+                                                                                                    }),
+                                                                                            );
+                                                                                        }
+                                                                                        sub
+                                                                                    },
+                                                                                )
+                                                                                .separator()
+                                                                                .item(
+                                                                                    PopupMenuItem::new(xray_lbl)
+                                                                                        .checked(xray_open)
+                                                                                        .on_click(move |_, _, cx| {
+                                                                                            let _ = xray_app.update(cx, |this, cx| {
+                                                                                                this.toggle_context_xray_action(cx);
+                                                                                            });
+                                                                                        }),
+                                                                                )
+                                                                            }
+                                                                        },
+                                                                    ),
+                                                            ),
+                                                    ),
+                                            )
+                                            .child(
+                                                composer_toolbar::trailing()
+                                                    .child(
+                                                        composer_toolbar::button("model-picker")
+                                                            .ghost()
+                                                            .pl(px(8.))
+                                                            .pr(px(6.))
+                                                            .when(toolbar_fit.model_compact, |button| {
+                                                                button.px(px(6.)).w(toolbar_fit.model_width)
+                                                            })
+                                                            .when(!toolbar_fit.model_compact, |button| {
+                                                                button.max_w(toolbar_fit.model_width)
+                                                            })
+                                                            .min_w_0()
+                                                            .accessibility_label(
+                                                                self.tr("选择模型", "Select model"),
+                                                            )
+                                                            .tooltip(model_label.clone())
+                                                            .child(composer_toolbar::model_content(
+                                                                model_label.clone(),
+                                                                toolbar_fit.model_compact,
+                                                                self.ui_text(14.),
+                                                                c,
+                                                            ))
+                                                            .disabled(self.is_executing)
+                                                            .dropdown_menu_with_anchor(
+                                                                Anchor::BottomCenter,
+                                                                {
+                                                                    let app = cx.entity().downgrade();
+                                                                    move |mut menu, _, cx| {
+                                                                        let snapshot = app.upgrade().map(|app| {
+                                                                            let read = app.read(cx);
+                                                                            let active_key = read
+                                                                                .provider_ui
+                                                                                .provider_registry
+                                                                                .active_model()
+                                                                                .map(|m| m.key.clone());
+                                                                            let enabled_models = read
+                                                                                .provider_ui
+                                                                                .provider_registry
+                                                                                .enabled_models();
+                                                                            let existing_ids: std::collections::HashSet<String> = if !enabled_models.is_empty() {
+                                                                                enabled_models
+                                                                                    .iter()
+                                                                                    .map(|m| m.model_id.clone())
+                                                                                    .collect()
+                                                                            } else {
+                                                                                MODELS
+                                                                                    .iter()
+                                                                                    .map(|(_, id)| (*id).to_string())
+                                                                                    .collect()
+                                                                            };
+                                                                            let items: Vec<(String, String)> = enabled_models
+                                                                                .into_iter()
+                                                                                .map(|m| {
+                                                                                    let src = read
+                                                                                        .provider_ui
+                                                                                        .provider_registry
+                                                                                        .source_label(&m.source);
+                                                                                    let vision_mark = if read
+                                                                                        .model_capabilities_for(&m.model_id, Some(m))
+                                                                                        .vision
+                                                                                        .is_supported()
+                                                                                    {
+                                                                                        " 👁"
+                                                                                    } else {
+                                                                                        ""
+                                                                                    };
+                                                                                    (
+                                                                                        m.key.clone(),
+                                                                                        format!("{}{} · {src}", m.display_name, vision_mark),
+                                                                                    )
+                                                                                })
+                                                                                .collect();
+                                                                            let catalog_models: Vec<(String, String, bool)> = read
+                                                                                .codex_eco
+                                                                                .codex_model_catalog
+                                                                                .iter()
+                                                                                .filter(|m| m.visibility.as_deref() != Some("hide"))
+                                                                                .filter(|m| !existing_ids.contains(&m.slug))
+                                                                                .take(24)
+                                                                                .map(|m| {
+                                                                                    let has_vision = read
+                                                                                        .model_capabilities_for(&m.slug, None)
+                                                                                        .vision
+                                                                                        .is_supported();
+                                                                                    (m.display_name.clone(), m.slug.clone(), has_vision)
+                                                                                })
+                                                                                .collect();
+                                                                            (active_key, read.model_identifier.clone(), items, catalog_models)
+                                                                        });
+                                                                        if let Some((active_key, fallback_id, items, catalog_models)) = snapshot {
+                                                                            if !items.is_empty() {
+                                                                                for (key, label) in items {
+                                                                                    let app = app.clone();
+                                                                                    let checked = active_key.as_deref() == Some(key.as_str());
+                                                                                    menu = menu.item(
+                                                                                        PopupMenuItem::new(label)
+                                                                                            .checked(checked)
+                                                                                            .on_click(move |_, window, cx| {
+                                                                                                let key = key.clone();
+                                                                                                let _ = app.update(cx, |this, cx| {
+                                                                                                    this.select_managed_model(&key, window, cx);
+                                                                                                });
+                                                                                            }),
+                                                                                    );
+                                                                                }
+                                                                                if !catalog_models.is_empty() {
+                                                                                    menu = menu.item(PopupMenuItem::separator());
+                                                                                    for (name, id, has_vision) in catalog_models {
+                                                                                        let app = app.clone();
+                                                                                        let model = id.clone();
+                                                                                        let display = name.clone();
+                                                                                        let vision_mark = if has_vision { " 👁" } else { "" };
+                                                                                        menu = menu.item(
+                                                                                            PopupMenuItem::new(format!("{name}{vision_mark} · Codex"))
+                                                                                                .checked(fallback_id == id)
+                                                                                                .on_click(move |_, window, cx| {
+                                                                                                    let _ = app.update(cx, |this, cx| {
+                                                                                                        this.select_codex_catalog_model(
+                                                                                                            &model,
+                                                                                                            &display,
+                                                                                                            window,
+                                                                                                            cx,
+                                                                                                        );
+                                                                                                    });
+                                                                                                }),
+                                                                                        );
+                                                                                    }
+                                                                                }
+                                                                            } else {
+                                                                                for (name, id) in MODELS {
+                                                                                    let app = app.clone();
+                                                                                    let model = id.to_string();
+                                                                                    menu = menu.item(
+                                                                                        PopupMenuItem::new(*name)
+                                                                                            .checked(fallback_id == *id)
+                                                                                            .on_click(move |_, window, cx| {
+                                                                                                let _ = app.update(cx, |this, cx| {
+                                                                                                    if this.is_executing { return; }
+                                                                                                    this.model_identifier = model.clone();
+                                                                                                    this.preferences.model = model.clone();
+                                                                                                    this.apply_reasoning_effort_for_model(&model);
+                                                                                                    this.persist_active_session();
+                                                                                                    this.settings_ui.settings_saved = false;
+                                                                                                    this.settings_ui.settings_model_input.update(cx, |input, cx| {
+                                                                                                        input.set_value(model.clone(), window, cx);
+                                                                                                    });
+                                                                                                    cx.notify();
+                                                                                                });
+                                                                                            }),
+                                                                                    );
+                                                                                }
+                                                                                for (name, id, has_vision) in catalog_models {
+                                                                                    let app = app.clone();
+                                                                                    let model = id.clone();
+                                                                                    let display = name.clone();
+                                                                                    let vision_mark = if has_vision { " 👁" } else { "" };
+                                                                                    menu = menu.item(
+                                                                                        PopupMenuItem::new(format!("{name}{vision_mark} (Codex)"))
+                                                                                            .checked(fallback_id == id)
+                                                                                            .on_click(move |_, window, cx| {
+                                                                                                let _ = app.update(cx, |this, cx| {
+                                                                                                    this.select_codex_catalog_model(
+                                                                                                        &model,
+                                                                                                        &display,
+                                                                                                        window,
+                                                                                                        cx,
+                                                                                                    );
+                                                                                                });
+                                                                                            }),
+                                                                                    );
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                        menu
+                                                                    }
+                                                                },
                                                             ),
                                                     )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.compact_active_session(None, cx);
-                                                    }))
-                                            })
-                                            .child({
-                                                let draft_val = self.input_state.read(cx).value();
-                                                let draft_tok = estimate_draft_tokens(draft_val.as_ref());
-                                                let draft_lines = if draft_val.is_empty() {
-                                                    0usize
-                                                } else {
-                                                    draft_val.lines().count().max(1)
-                                                };
-                                                div()
-                                                    .when(draft_tok > 0, |d| {
-                                                        d.px(px(4.))
-                                                            .text_size(self.ui_text(10.5))
-                                                            .text_color(rgba(c.foreground_subtlest))
-                                                            .child(format!(
-                                                                "~{} · {}L",
-                                                                compact_token_count(draft_tok),
-                                                                draft_lines
-                                                            ))
-                                                    })
-                                            })
-                                            .when(self.is_executing, |row| {
-                                                let input_empty = self
-                                                    .input_state
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .is_empty();
-                                                row.child(
-                                                    Button::new("steer-run")
-                                                        .ghost()
-                                                        .small()
-                                                        .h(px(28.))
-                                                        .px(px(8.))
-                                                        .rounded(px(8.))
-                                                        .disabled(input_empty)
-                                                        .tooltip(self.tr(
-                                                            "中途纠偏：立即注入当前运行循环",
-                                                            "Steer: inject instruction into current turn",
-                                                        ))
-                                                        .child(
-                                                            div()
-                                                                .h_flex()
-                                                                .items_center()
-                                                                .gap(px(4.))
-                                                                .text_size(self.ui_text(12.))
-                                                                .child(Icon::new(Glyph::ArrowUp).size(px(13.)))
-                                                                .child(self.tr("纠偏", "Steer")),
+                                                    .when(show_reasoning_picker, |row| {
+                                                        let pill_efforts = supported_efforts.clone();
+                                                        let pill_default = default_effort;
+                                                        let pill_current = displayed_effort;
+                                                        let app = cx.entity().downgrade();
+                                                        row.child(
+                                                            composer_toolbar::button("reasoning-effort-picker")
+                                                                .ghost()
+                                                                .pl(px(8.))
+                                                                .pr(px(6.))
+                                                                .flex_shrink_0()
+                                                                .disabled(self.is_executing)
+                                                                .tooltip(self.tr("思考强度", "Reasoning effort"))
+                                                                .accessibility_label(self.tr("选择思考强度", "Select reasoning effort"))
+                                                                .child(
+                                                                    div()
+                                                                        .h_flex()
+                                                                        .items_center()
+                                                                        .gap(composer_toolbar::CONTROL_GAP)
+                                                                        .text_size(self.ui_text(13.))
+                                                                        .line_height(relative(1.5))
+                                                                        .whitespace_nowrap()
+                                                                        .text_color(rgba(c.foreground_subtle))
+                                                                        .child(reasoning_label)
+                                                                        .child(
+                                                                            Icon::new(Glyph::ChevronDown)
+                                                                                .size(px(13.))
+                                                                                .flex_shrink_0()
+                                                                                .text_color(rgba(c.foreground_subtlest)),
+                                                                        ),
+                                                                )
+                                                                .dropdown_menu_with_anchor(
+                                                                    Anchor::BottomCenter,
+                                                                    move |mut menu, _, _| {
+                                                                        if pill_default.is_none() {
+                                                                            let effort_app = app.clone();
+                                                                            let def_lbl = if is_zh {
+                                                                                cnx_runtime::ReasoningEffort::Default.label_zh()
+                                                                            } else {
+                                                                                cnx_runtime::ReasoningEffort::Default.label_en()
+                                                                            };
+                                                                            menu = menu.item(
+                                                                                PopupMenuItem::new(def_lbl)
+                                                                                    .checked(pill_current == cnx_runtime::ReasoningEffort::Default)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = effort_app.update(cx, |this, cx| {
+                                                                                            this.set_reasoning_effort(cnx_runtime::ReasoningEffort::Default, cx);
+                                                                                        });
+                                                                                    }),
+                                                                            );
+                                                                        }
+                                                                        for effort in pill_efforts.iter().copied() {
+                                                                            let effort_app = app.clone();
+                                                                            let base_lbl = if is_zh {
+                                                                                effort.label_zh()
+                                                                            } else {
+                                                                                effort.label_en()
+                                                                            };
+                                                                            let lbl = if pill_default == Some(effort) {
+                                                                                if is_zh {
+                                                                                    format!("{base_lbl} (默认)")
+                                                                                } else {
+                                                                                    format!("{base_lbl} (Default)")
+                                                                                }
+                                                                            } else {
+                                                                                base_lbl.to_string()
+                                                                            };
+                                                                            menu = menu.item(
+                                                                                PopupMenuItem::new(lbl)
+                                                                                    .checked(pill_current == effort)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = effort_app.update(cx, |this, cx| {
+                                                                                            this.set_reasoning_effort(effort, cx);
+                                                                                        });
+                                                                                    }),
+                                                                            );
+                                                                        }
+                                                                        menu
+                                                                    },
+                                                                ),
                                                         )
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.steer_active_run(window, cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    composer_toolbar::icon_button(
-                                                        "enqueue",
-                                                        Glyph::Plus,
-                                                    )
-                                                    .ghost()
-                                                    .accessibility_label(self.tr("加入队列", "Queue message"))
-                                                    .tooltip(self.tr("加入队列", "Queue message"))
-                                                    .disabled(
-                                                        input_empty
-                                                            && attached_images.is_empty()
-                                                            && attached_pasted.is_empty(),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.enqueue_follow_up_prompt(
-                                                                desktop_state::QueuedPromptMode::AfterTurn,
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        },
-                                                    )),
-                                                )
-                                            })
-                                            .child(if self.is_executing {
-                                                composer_toolbar::icon_button("stop", Glyph::Square)
-                                                    .secondary()
-                                                    .accessibility_label(self.tr("停止", "Stop"))
-                                                    .tooltip(self.tr("停止", "Stop"))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.stop_run(cx)
-                                                    }))
-                                            } else {
-                                                let dark = Theme::global(cx).is_dark();
-                                                let brand_btn = if dark {
-                                                    ButtonCustomVariant::new(cx)
-                                                        .color(rgb(0xffffff).into())
-                                                        .foreground(rgb(0x000000).into())
-                                                        .hover(rgba(0xffffffcc).into())
-                                                        .active(rgba(0xffffffe6).into())
-                                                } else {
-                                                    ButtonCustomVariant::new(cx)
-                                                        .color(rgb(0x000000).into())
-                                                        .foreground(rgb(0xffffff).into())
-                                                        .hover(rgba(0x000000cc).into())
-                                                        .active(rgba(0x000000e6).into())
-                                                };
-                                                composer_toolbar::icon_button("send", Glyph::ArrowUp)
-                                                    .custom(brand_btn)
-                                                    .accessibility_label(self.t().send_btn)
-                                                    .tooltip(self.t().send_btn)
-                                                    .disabled(
-                                                        self.input_state
+                                                    })
+                                                    .when(show_context_usage, |row| {
+                                                        let pct = ctx_usage.usage_pct;
+                                                        let warn = pct >= 75;
+                                                        let bar_color = if warn {
+                                                            rgb(c.workflow_error)
+                                                        } else {
+                                                            rgb(c.link)
+                                                        };
+                                                        let fill_w = px(20. * (f32::from(pct) / 100.0).max(0.05));
+                                                        let tip = format!(
+                                                            "{} / {} tokens ({pct}%) · ~${:.4} ({})",
+                                                            compact_token_count(ctx_usage.estimated_tokens),
+                                                            compact_token_count(ctx_usage.context_window),
+                                                            ctx_usage.estimated_cost_usd,
+                                                            self.tr("点击展开上下文透视", "Click to inspect context")
+                                                        );
+                                                        row.child(
+                                                            Button::new("composer-context-usage")
+                                                                .ghost()
+                                                                .small()
+                                                                .h(px(28.))
+                                                                .px(px(6.))
+                                                                .flex_shrink_0()
+                                                                .tooltip(tip)
+                                                                .child(
+                                                                    div()
+                                                                        .h_flex()
+                                                                        .items_center()
+                                                                        .gap(px(5.))
+                                                                        .whitespace_nowrap()
+                                                                        .child(
+                                                                            div()
+                                                                                .w(px(20.))
+                                                                                .h(px(5.))
+                                                                                .rounded_full()
+                                                                                .bg(rgba(c.card_border))
+                                                                                .overflow_hidden()
+                                                                                .child(
+                                                                                    div()
+                                                                                        .w(fill_w)
+                                                                                        .h_full()
+                                                                                        .bg(bar_color),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .text_size(self.ui_text(11.))
+                                                                                .text_color(if warn {
+                                                                                    gpui::Hsla::from(rgb(c.workflow_error))
+                                                                                } else {
+                                                                                    gpui::Hsla::from(rgba(c.foreground_subtle))
+                                                                                })
+                                                                                .child(format!("{pct}%")),
+                                                                        ),
+                                                                )
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.toggle_context_xray_action(cx);
+                                                                })),
+                                                        )
+                                                    })
+                                                    .when_some(draft_meta_label, |row, label| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .whitespace_nowrap()
+                                                                .px(px(4.))
+                                                                .text_size(self.ui_text(10.5))
+                                                                .text_color(rgba(c.foreground_subtlest))
+                                                                .child(label),
+                                                        )
+                                                    })
+                                                    .when(self.is_executing, |row| {
+                                                        let input_empty = self
+                                                            .input_state
                                                             .read(cx)
                                                             .value()
                                                             .trim()
-                                                            .is_empty()
-                                                            && attached_images.is_empty()
-                                                            && attached_pasted.is_empty(),
-                                                    )
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.trigger_send(window, cx)
-                                                        },
-                                                    ))
-                                            }),
+                                                            .is_empty();
+                                                        row.child(
+                                                            Button::new("steer-run")
+                                                                .ghost()
+                                                                .small()
+                                                                .h(px(28.))
+                                                                .px(px(8.))
+                                                                .rounded(px(8.))
+                                                                .flex_shrink_0()
+                                                                .disabled(input_empty)
+                                                                .tooltip(self.tr(
+                                                                    "中途纠偏 (⌘↵ / Alt+↵)：立即注入当前运行循环",
+                                                                    "Steer (Cmd+Enter / Alt+Enter): inject into current turn",
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .h_flex()
+                                                                        .items_center()
+                                                                        .gap(px(4.))
+                                                                        .whitespace_nowrap()
+                                                                        .text_size(self.ui_text(12.))
+                                                                        .child(Icon::new(Glyph::ArrowUp).size(px(13.)).flex_shrink_0())
+                                                                        .child(self.tr("纠偏", "Steer")),
+                                                                )
+                                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                                    this.steer_active_run(window, cx);
+                                                                })),
+                                                        )
+                                                        .child(
+                                                            composer_toolbar::icon_button(
+                                                                "enqueue",
+                                                                Glyph::Plus,
+                                                            )
+                                                            .ghost()
+                                                            .accessibility_label(self.tr("加入待执行队列 (↵)", "Queue follow-up (Enter)"))
+                                                            .tooltip(self.tr("加入待执行队列 (↵)", "Queue follow-up (Enter)"))
+                                                            .disabled(
+                                                                input_empty
+                                                                    && attached_images.is_empty()
+                                                                    && attached_pasted.is_empty(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.enqueue_follow_up_prompt(
+                                                                        desktop_state::QueuedPromptMode::AfterTurn,
+                                                                        window,
+                                                                        cx,
+                                                                    )
+                                                                },
+                                                            )),
+                                                        )
+                                                    })
+                                                    .child(if self.is_executing {
+                                                        composer_toolbar::icon_button("stop", Glyph::Square)
+                                                            .secondary()
+                                                            .accessibility_label(self.tr("停止", "Stop"))
+                                                            .tooltip(self.tr("停止", "Stop"))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.stop_run(cx)
+                                                            }))
+                                                    } else {
+                                                        let dark = Theme::global(cx).is_dark();
+                                                        let brand_btn = if dark {
+                                                            ButtonCustomVariant::new(cx)
+                                                                .color(rgb(0xffffff).into())
+                                                                .foreground(rgb(0x000000).into())
+                                                                .hover(rgba(0xffffffcc).into())
+                                                                .active(rgba(0xffffffe6).into())
+                                                        } else {
+                                                            ButtonCustomVariant::new(cx)
+                                                                .color(rgb(0x000000).into())
+                                                                .foreground(rgb(0xffffff).into())
+                                                                .hover(rgba(0x000000cc).into())
+                                                                .active(rgba(0x000000e6).into())
+                                                        };
+                                                        composer_toolbar::icon_button("send", Glyph::ArrowUp)
+                                                            .custom(brand_btn)
+                                                            .accessibility_label(self.t().send_btn)
+                                                            .tooltip(self.t().send_btn)
+                                                            .disabled(
+                                                                self.input_state
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .trim()
+                                                                    .is_empty()
+                                                                    && attached_images.is_empty()
+                                                                    && attached_pasted.is_empty(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.trigger_send(window, cx)
+                                                                },
+                                                            ))
+                                                    }),
+                                            ),
                                     ),
                             )
     }

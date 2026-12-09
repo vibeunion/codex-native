@@ -97,7 +97,7 @@ mod tests {
         );
         assert_eq!(
             Preferences::default().policy_profile,
-            cnx_runtime::PolicyProfile::default()
+            cnx_runtime::PolicyProfile::PiUnrestricted
         );
         for json in ["{}", r#"{"preferences":{}}"#] {
             let saved: SavedDesktop = serde_json::from_str(json).unwrap();
@@ -666,6 +666,8 @@ mod tests {
                 supported_reasoning_levels: vec![],
                 visibility: None,
                 priority: Some(10),
+                input_modalities: Vec::new(),
+                supports_vision: None,
             });
         let raw3 = serde_json::to_string(&managed_saved).unwrap();
         let decoded3: super::SavedDesktop = serde_json::from_str(&raw3).unwrap();
@@ -1207,5 +1209,30 @@ mod tests {
         assert!(!orphan_jsonl.exists());
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn queued_prompt_item_deserializes_legacy_json_and_formats_preview() {
+        let legacy: QueuedPromptItem =
+            serde_json::from_str(r#"{"id":"q1","text":"  run tests  ","mode":"after_turn"}"#)
+                .expect("legacy queue item should deserialize");
+        assert!(!legacy.has_attachments());
+        assert_eq!(legacy.display_preview(), "run tests");
+
+        let img_only = QueuedPromptItem {
+            id: "q2".into(),
+            text: String::new(),
+            mode: QueuedPromptMode::AfterTurn,
+            skills: vec![],
+            files: vec!["a.rs".into()],
+            images: vec![cnx_runtime::ImageAttachment {
+                mime_type: "image/png".into(),
+                data_base64: "AAAA".into(),
+                width: None,
+                height: None,
+            }],
+        };
+        assert!(img_only.has_attachments());
+        assert_eq!(img_only.display_preview(), "[1 image(s)]");
     }
 }

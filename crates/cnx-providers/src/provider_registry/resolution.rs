@@ -101,6 +101,8 @@ impl ProviderRegistry {
             source,
             enabled: true,
             origin: ModelOrigin::Imported,
+            supports_vision: None,
+            detected_vision: None,
         });
         self.active_model_key = Some(key.clone());
         Some(key)

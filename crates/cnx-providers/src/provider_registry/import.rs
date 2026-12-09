@@ -190,9 +190,10 @@ impl ProviderRegistry {
 
     pub fn migrate_from_legacy(
         &mut self,
-        legacy_api_base: &str,
+        legacy_api_base: Option<&str>,
         legacy_model: &str,
         legacy_auth_provider: Option<AuthProvider>,
+        has_env_api_key: bool,
         creds: &CredentialStore,
         builtin_models: &[(&str, &str)],
     ) {
@@ -233,7 +234,48 @@ impl ProviderRegistry {
             }
         }
 
-        let norm_base = normalize_base_url(legacy_api_base);
+        let stored_api_key = creds
+            .load_api_key()
+            .ok()
+            .flatten()
+            .filter(|k| !k.api_key.trim().is_empty());
+        let explicit_base = legacy_api_base
+            .map(normalize_base_url)
+            .filter(|s| !s.is_empty());
+        let trimmed_model = legacy_model.trim();
+
+        if stored_api_key.is_none() && explicit_base.is_none() && !has_env_api_key {
+            if !trimmed_model.is_empty() {
+                if let Some(provider) =
+                    legacy_auth_provider.filter(|p| p.supplies_model_credential())
+                {
+                    let pool_source = ModelSource::ProviderPool { provider };
+                    if let Some(existing) = self
+                        .models
+                        .iter()
+                        .find(|m| m.source == pool_source && m.model_id == trimmed_model)
+                    {
+                        self.active_model_key = Some(existing.key.clone());
+                    } else if let Some(key) =
+                        self.add_custom_model(pool_source, trimmed_model, None)
+                    {
+                        self.active_model_key = Some(key);
+                    }
+                }
+            }
+            self.ensure_active_model_valid();
+            return;
+        }
+
+        let norm_base = explicit_base
+            .or_else(|| {
+                stored_api_key
+                    .as_ref()
+                    .and_then(|k| k.api_base.as_deref())
+                    .map(normalize_base_url)
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| "https://token.sensenova.cn/v1".into());
         let channel_name = if norm_base.contains("sensenova") {
             "SenseNova"
         } else if norm_base.contains("deepseek") {
@@ -247,11 +289,7 @@ impl ProviderRegistry {
             ChannelProfile {
                 id: String::new(),
                 name: channel_name.into(),
-                base_url: if norm_base.is_empty() {
-                    "https://token.sensenova.cn/v1".into()
-                } else {
-                    norm_base.clone()
-                },
+                base_url: norm_base.clone(),
                 wire_api: WireApi::ChatCompletions,
                 enabled: true,
                 source: ChannelSource::Legacy,
@@ -259,7 +297,7 @@ impl ProviderRegistry {
             },
             &[],
         );
-        if let Ok(Some(stored)) = creds.load_api_key() {
+        if let Some(stored) = stored_api_key {
             if stored.matches_api_base(&norm_base) || stored.api_base.is_none() {
                 let _ = creds.save_channel_key(&channel_id, stored);
             }
@@ -277,9 +315,10 @@ impl ProviderRegistry {
                 source: channel_source.clone(),
                 enabled: true,
                 origin: ModelOrigin::Builtin,
+                supports_vision: None,
+                detected_vision: None,
             });
         }
-        let trimmed_model = legacy_model.trim();
         if !trimmed_model.is_empty() {
             if let Some(provider) = legacy_auth_provider.filter(|p| p.supplies_model_credential()) {
                 let pool_source = ModelSource::ProviderPool { provider };

@@ -211,8 +211,8 @@ pub(super) fn register_windows_uninstall(info: &InstallInfo) -> Result<()> {
         )
         .with_context(|| format!("写入卸载注册表值失败: {}", name))?;
         if !output.status.success() {
-            let err = String::from_utf8_lossy(&output.stderr);
-            let out = String::from_utf8_lossy(&output.stdout);
+            let err = cnx_runtime::decode_process_output(&output.stderr);
+            let out = cnx_runtime::decode_process_output(&output.stdout);
             anyhow::bail!(
                 "写入卸载注册表值失败: {} ({}): {} {}",
                 name,
@@ -248,7 +248,7 @@ if ([Microsoft.Win32.Registry]::CurrentUser.GetSubKeyNames() -contains 'Software
         anyhow::bail!(
             "Uninstall registry removal failed ({}): {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr)
+            cnx_runtime::decode_process_output(&output.stderr)
         );
     }
     Ok(())
@@ -281,7 +281,7 @@ pub(super) fn register_windows_agentconfig_protocol(executable: &Path) -> Result
             anyhow::bail!(
                 "AgentConfig protocol registration failed ({}): {}",
                 output.status,
-                String::from_utf8_lossy(&output.stderr).trim()
+                cnx_runtime::decode_process_output(&output.stderr).trim()
             );
         }
     }
@@ -338,8 +338,8 @@ pub(super) fn setup_bundled_coreutils(install_dir: &Path) -> Result<()> {
         anyhow::bail!(
             "Coreutils hardlink setup failed ({}): {} {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr).trim(),
-            String::from_utf8_lossy(&output.stdout).trim()
+            cnx_runtime::decode_process_output(&output.stderr).trim(),
+            cnx_runtime::decode_process_output(&output.stdout).trim()
         );
     }
     let bin_dir = coreutils_dir.join(super::windows_tools::COREUTILS_BIN_DIR);
@@ -411,10 +411,10 @@ fn run_powershell_with_env(
         anyhow::bail!(
             "Windows integration failed ({}): {}",
             output.status,
-            String::from_utf8_lossy(&output.stderr)
+            cnx_runtime::decode_process_output(&output.stderr)
         );
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(cnx_runtime::decode_process_output(&output.stdout))
 }
 
 #[cfg(test)]

@@ -352,6 +352,7 @@ pub(crate) struct SyncRemoteInputs {
 pub(crate) struct SyncRemoteState {
     pub(crate) inputs: Option<SyncRemoteInputs>,
     pub(crate) proxy_notice: String,
+    pub(crate) proxy_probing: bool,
     pub(crate) gist_sync_busy: bool,
     pub(crate) gist_sync_status: String,
     pub(crate) gist_poll_task: Option<Task<()>>,
@@ -648,6 +649,11 @@ pub(crate) struct WorkspaceOpsState {
     pub(crate) clone_repo_open: bool,
     pub(crate) clone_repo_busy: bool,
     pub(crate) clone_repo_notice: String,
+    pub(crate) clone_repo_dest_parent: PathBuf,
+    pub(crate) clone_repo_selecting_dir: bool,
+    pub(crate) clone_repo_dir_task: Option<gpui::Task<()>>,
+    pub(crate) clone_repo_prefilled_from_clipboard: bool,
+    pub(crate) clone_repo_error: bool,
 }
 
 pub(crate) struct DevPreviewInputs {

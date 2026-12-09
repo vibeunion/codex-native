@@ -98,24 +98,62 @@ pub async fn install_plugin_package(
             url_trimmed.starts_with("https://"),
             "Plugin download URL must use https://"
         );
-        let client = proxy.build_reqwest_client(60)?;
-        let url = proxy.rewrite_github_url(url_trimmed);
-        let resp = client
-            .get(&url)
-            .send()
-            .await
-            .context("Download plugin package")?;
-        if !resp.status().is_success() {
-            bail!("Plugin download failed with HTTP {}", resp.status());
-        }
+        let client = proxy.build_reqwest_client_with_connect_timeout(60, 8)?;
+        let candidates = proxy.github_url_candidates_prioritized(url_trimmed);
         let out_path = dir.join("package.bin");
-        let staged =
-            stream_response_to_staged_file(resp, &dir, "package.bin", 1, 512 * 1024 * 1024).await?;
-        anyhow::ensure!(
-            staged.sha256_hex.eq_ignore_ascii_case(expected_sha),
-            "Plugin SHA-256 verification failed"
-        );
-        staged.commit(&out_path).await?;
+        let mut errors = Vec::new();
+        let mut downloaded = false;
+        for url in &candidates {
+            match client.get(url).send().await {
+                Ok(resp) => {
+                    if !resp.status().is_success() {
+                        cnx_providers::proxy::record_candidate_outcome(url_trimmed, url, false);
+                        errors.push(format!("{url}: HTTP {}", resp.status()));
+                        continue;
+                    }
+                    match stream_response_to_staged_file(
+                        resp,
+                        &dir,
+                        "package.bin",
+                        1,
+                        512 * 1024 * 1024,
+                    )
+                    .await
+                    {
+                        Ok(staged) => {
+                            if !staged.sha256_hex.eq_ignore_ascii_case(expected_sha) {
+                                cnx_providers::proxy::record_candidate_outcome(
+                                    url_trimmed,
+                                    url,
+                                    false,
+                                );
+                                errors.push(format!("{url}: SHA-256 verification failed"));
+                                continue;
+                            }
+                            staged.commit(&out_path).await?;
+                            cnx_providers::proxy::record_candidate_outcome(url_trimmed, url, true);
+                            downloaded = true;
+                            break;
+                        }
+                        Err(err) => {
+                            cnx_providers::proxy::record_candidate_outcome(url_trimmed, url, false);
+                            errors.push(format!("{url}: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    cnx_providers::proxy::record_candidate_outcome(url_trimmed, url, false);
+                    errors.push(format!("{url}: {err}"));
+                }
+            }
+        }
+        if !downloaded {
+            bail!(
+                "Download plugin package failed across {} endpoint(s): {}",
+                candidates.len(),
+                errors.join(" | ")
+            );
+        }
     }
 
     let now = SystemTime::now()

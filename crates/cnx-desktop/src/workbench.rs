@@ -12,6 +12,7 @@ use gpui_kit::prelude::FluentBuilder;
 mod approval_card;
 mod automations_view;
 mod chat;
+mod clone_modal;
 mod composer;
 mod composer_attachments;
 mod composer_banners;
@@ -194,10 +195,6 @@ pub enum TaskFilter {
     WithErrors,
 }
 
-pub(crate) fn toolbar_mode_extra_fits(surface_width: Pixels) -> bool {
-    surface_width >= px(480.)
-}
-
 pub(crate) fn task_matches_filter(
     filter: TaskFilter,
     state: Option<&crate::task_state::TaskState>,
@@ -242,8 +239,8 @@ pub(crate) fn policy_mode_label(
         (cnx_runtime::PolicyProfile::CodexStrict, false) => "Confirm before edit",
         (cnx_runtime::PolicyProfile::PiBalanced, true) => "均衡模式",
         (cnx_runtime::PolicyProfile::PiBalanced, false) => "Balanced",
-        (cnx_runtime::PolicyProfile::PiUnrestricted, true) => "自动放行",
-        (cnx_runtime::PolicyProfile::PiUnrestricted, false) => "Unrestricted",
+        (cnx_runtime::PolicyProfile::PiUnrestricted, true) => "YOLO 模式",
+        (cnx_runtime::PolicyProfile::PiUnrestricted, false) => "YOLO (Auto)",
     }
 }
 
@@ -1469,6 +1466,10 @@ impl Render for PiDesktopApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.ws_ops.clone_repo_open {
+                    this.close_clone_repo_modal(window, cx);
+                    return;
+                }
                 if this.aux_ui.shortcuts_modal_open {
                     this.aux_ui.shortcuts_modal_open = false;
                     this.focus_composer(window, cx);
@@ -1658,6 +1659,9 @@ impl Render for PiDesktopApp {
             })
             .when(self.aux_ui.shortcuts_modal_open, |root| {
                 root.child(self.shortcuts_modal_overlay(&colors, cx))
+            })
+            .when(self.ws_ops.clone_repo_open, |root| {
+                root.child(self.clone_repo_modal_overlay(&colors, cx))
             })
             .when(
                 self.native_ui.floating_hud_window.is_none()
@@ -1908,15 +1912,16 @@ mod tests {
         assistant_heading_size, assistant_heading_weight, assistant_message_is_streaming,
         assistant_stream_motion, assistant_table_frame, assistant_table_header_weight,
         automation_grid_columns, automation_schedule_label, chat_content_width, civil_day_number,
-        compact_header_actions_width, compact_header_controls_fit, compact_token_count,
-        compute_transcript_window, conversation_composer_width, empty_greeting, error_banner_tone,
-        execute_command_key, execute_command_limit, execute_command_overflows,
-        execute_command_text_width, format_message_time, gradient_glyph_alphas,
-        gradient_text_alpha, greeting_slot, header_uses_compact_navigation, message_action_fade_ms,
-        message_actions_are_revealed, next_greeting_delay_ms, parse_slash_command,
-        raw_tool_output_font_size, raw_tool_output_presentation, reasoning_follow_after_wheel,
-        reasoning_roll_enter, reasoning_roll_exit, reasoning_scroll_at_bottom,
-        reasoning_scroll_mask, reasoning_streaming_summary_is_shown,
+        clean_reasoning_line, compact_header_actions_width, compact_header_controls_fit,
+        compact_token_count, compute_transcript_window, conversation_composer_width,
+        empty_greeting, error_banner_tone, execute_command_key, execute_command_limit,
+        execute_command_overflows, execute_command_text_width, extract_live_reasoning_preview,
+        extract_reasoning_digest, format_message_time, format_reasoning_duration,
+        gradient_glyph_alphas, gradient_text_alpha, greeting_slot, header_uses_compact_navigation,
+        message_action_fade_ms, message_actions_are_revealed, next_greeting_delay_ms,
+        parse_slash_command, raw_tool_output_font_size, raw_tool_output_presentation,
+        reasoning_follow_after_wheel, reasoning_roll_enter, reasoning_roll_exit,
+        reasoning_scroll_at_bottom, reasoning_scroll_mask, reasoning_streaming_summary_is_shown,
         reasoning_streaming_summary_line, reasoning_summary_is_overflowing,
         reasoning_summary_is_streaming, reasoning_summary_row_width, reasoning_summary_scroll_left,
         reasoning_summary_text_budget, replace_reasoning_roll, resolve_greeting_font_size,
@@ -2538,6 +2543,29 @@ mod tests {
         assert!(gradient_glyph_alphas("Thinking", 0.5)
             .iter()
             .all(|alpha| *alpha == 1.0));
+    }
+
+    #[test]
+    fn reasoning_duration_digest_and_live_preview_format_cleanly() {
+        assert_eq!(format_reasoning_duration(None, true), "持续了几秒");
+        assert_eq!(format_reasoning_duration(Some(420), true), "<1 秒");
+        assert_eq!(format_reasoning_duration(Some(3240), true), "3.2 秒");
+        assert_eq!(format_reasoning_duration(Some(14_600), false), "15s");
+        assert_eq!(format_reasoning_duration(Some(75_000), true), "1 分 15 秒");
+
+        assert_eq!(
+            clean_reasoning_line("### **Inspecting `desktop` files**"),
+            "Inspecting desktop files"
+        );
+        assert_eq!(
+            extract_reasoning_digest("first line\n**Checking directory**\nmore details", 48)
+                .as_deref(),
+            Some("Checking directory")
+        );
+        assert_eq!(
+            extract_live_reasoning_preview("a\n\n- **b**\nc\nd", 3),
+            "b\nc\nd"
+        );
     }
 
     #[test]
@@ -3355,7 +3383,7 @@ mod tests {
         );
         assert_eq!(
             super::policy_mode_label(cnx_runtime::PolicyProfile::PiUnrestricted, false),
-            "Unrestricted"
+            "YOLO (Auto)"
         );
     }
 

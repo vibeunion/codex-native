@@ -60,6 +60,7 @@ impl PiDesktopApp {
                 }
             }
             AgentEvent::TextDelta(text) => {
+                self.finalize_active_reasoning_durations(session_id);
                 if let Some(target) = self.session_mut(session_id) {
                     if target.messages.last().is_none_or(|m| {
                         m.role != cnx_runtime::Role::Assistant || m.tool_calls.is_some()
@@ -70,19 +71,23 @@ impl PiDesktopApp {
                 }
             }
             AgentEvent::Thought(text) => {
+                let mut msg_id = None;
                 if let Some(target) = self.session_mut(session_id) {
                     if target.messages.last().is_none_or(|m| {
                         m.role != cnx_runtime::Role::Assistant || m.tool_calls.is_some()
                     }) {
                         target.messages.push(Message::assistant(""));
                     }
-                    target
-                        .messages
-                        .last_mut()
-                        .unwrap()
-                        .reasoning
-                        .get_or_insert_default()
-                        .push_str(&text);
+                    let last = target.messages.last_mut().unwrap();
+                    last.reasoning.get_or_insert_default().push_str(&text);
+                    msg_id = Some(last.id.clone());
+                }
+                if let Some(id) = msg_id {
+                    if let Some(run) = self.active_runs.get_mut(session_id) {
+                        run.reasoning_started_at
+                            .entry(id)
+                            .or_insert_with(std::time::Instant::now);
+                    }
                 }
             }
             AgentEvent::ToolCallStarted {
@@ -90,6 +95,7 @@ impl PiDesktopApp {
                 name,
                 arguments,
             } => {
+                self.finalize_active_reasoning_durations(session_id);
                 let status = format!("{}: {name}", self.tr("运行工具", "Running tool"));
                 if let Some(run) = self.active_runs.get_mut(session_id) {
                     run.status_message = status.clone();
@@ -451,7 +457,28 @@ impl PiDesktopApp {
             }
         }
     }
+    fn finalize_active_reasoning_durations(&mut self, session_id: &str) {
+        let drained: Vec<(String, std::time::Instant)> = self
+            .active_runs
+            .get_mut(session_id)
+            .map(|run| run.reasoning_started_at.drain().collect())
+            .unwrap_or_default();
+        if drained.is_empty() {
+            return;
+        }
+        if let Some(target) = self.session_mut(session_id) {
+            for (msg_id, started_at) in drained {
+                if let Some(msg) = target.messages.iter_mut().rev().find(|m| m.id == msg_id) {
+                    if msg.reasoning_duration_ms.is_none() {
+                        msg.reasoning_duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn finish_run_for_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.finalize_active_reasoning_durations(session_id);
         let finished_run = self.active_runs.remove(session_id);
         let was_stopped = finished_run.as_ref().is_some_and(|r| r.stopped);
         let automation_source = finished_run.and_then(|r| r.automation_source);
@@ -472,8 +499,25 @@ impl PiDesktopApp {
             .task_states
             .get(session_id)
             .and_then(|s| s.error.clone());
+        let has_pending_queue = self
+            .follow_up_queues
+            .get(session_id)
+            .is_some_and(|q| !q.is_empty())
+            || self
+                .task_states
+                .get(session_id)
+                .is_some_and(|s| !s.queue.is_empty());
         let status_text: String = if was_stopped {
-            self.tr("已停止", "Stopped").into()
+            if has_pending_queue {
+                self.task_states
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .queue_paused = true;
+                self.tr("已停止（队列已自动暂停）", "Stopped (queue paused)")
+                    .into()
+            } else {
+                self.tr("已停止", "Stopped").into()
+            }
         } else if let Some(error) = existing_error.clone() {
             self.task_states
                 .entry(session_id.to_string())
@@ -725,31 +769,13 @@ impl PiDesktopApp {
         }
         self.persist_active_session();
         cx.emit(projects::ProjectEvent::RefreshTree);
-        if self
-            .task_states
-            .get(session_id)
-            .is_some_and(|s| s.error.is_none() && !s.queue_paused)
+        if !was_stopped
+            && self
+                .task_states
+                .get(session_id)
+                .is_some_and(|s| s.error.is_none() && !s.queue_paused)
         {
-            let next_follow_up = self.follow_up_queues.get_mut(session_id).and_then(|q| {
-                q.iter()
-                    .position(|item| item.mode == desktop_state::QueuedPromptMode::AfterTurn)
-                    .map(|idx| q.remove(idx).text)
-            });
-            if let Some(prompt) = next_follow_up.or_else(|| {
-                self.task_states
-                    .entry(session_id.to_string())
-                    .or_default()
-                    .next_prompt()
-            }) {
-                self.submit_prompt_for_session(
-                    session_id.to_string(),
-                    prompt,
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    cx,
-                );
-            }
+            self.drain_next_queued_prompt(session_id, cx);
         }
         if self.review_ui.review_visible && self.session.id == session_id {
             self.refresh_review(cx);

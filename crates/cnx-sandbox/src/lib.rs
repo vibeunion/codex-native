@@ -4,6 +4,7 @@ compile_error!("Enable at least one runtime feature: codex-harness or cnx-native
 pub mod command_guard;
 pub mod container_runtime;
 pub mod devcontainer;
+pub mod encoding;
 pub mod network_guard;
 pub mod process_manager;
 pub mod remote_sandbox;
@@ -11,6 +12,7 @@ pub mod sandbox;
 pub mod ssh_bridge;
 
 pub use command_guard::{analyze_command_safety, CommandRiskFinding, CommandRiskLevel};
+pub use encoding::{decode_process_output, StreamingOutputDecoder};
 pub use network_guard::{domain_matches_allowlist, DomainFilterProxy};
 pub use process_manager::{ExecCommandOutput, ProcessManager, ProcessSnapshot};
 pub use remote_sandbox::{

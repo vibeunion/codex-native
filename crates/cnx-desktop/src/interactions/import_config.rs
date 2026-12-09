@@ -333,7 +333,7 @@ impl PiDesktopApp {
         // A shared link must not send an existing provider's key to a new endpoint.
         self.api_base = config.api_base.unwrap_or_default();
         self.api_key = config.api_key.unwrap_or_default();
-        let ch_id = self.provider_ui.provider_registry.add_channel(
+        let (ch_id, _) = self.provider_ui.provider_registry.upsert_channel(
             cnx_runtime::provider_registry::ChannelProfile {
                 id: String::new(),
                 name: format!("AgentConfig ({})", self.model_identifier),

@@ -3,7 +3,7 @@ use cnx_runtime::{ToolApprovalDecision, ToolCall};
 
 pub(crate) fn format_approval_preview(call: &ToolCall) -> String {
     match call.name.as_str() {
-        "bash" | "execute" | "shell" => call
+        "bash" | "exec_command" | "execute" | "shell" => call
             .arguments
             .get("command")
             .and_then(|v| v.as_str())
@@ -288,7 +288,7 @@ impl PiDesktopApp {
         let deny_label = self.tr("拒绝", "Deny");
 
         let rule_pattern = match pending.call.name.as_str() {
-            "bash" | "execute" | "shell" => pending
+            "bash" | "exec_command" | "execute" | "shell" => pending
                 .call
                 .arguments
                 .get("command")
@@ -311,9 +311,20 @@ impl PiDesktopApp {
             rule_pattern.chars().take(24).collect::<String>()
         );
 
+        let rule_scope = if self.is_workspace_trusted(&self.workspace_dir) {
+            cnx_runtime::ApprovalRuleScope::Project
+        } else {
+            cnx_runtime::ApprovalRuleScope::Global
+        };
+        let show_yolo_switch = self.preferences.policy_profile
+            != cnx_runtime::PolicyProfile::PiUnrestricted
+            && !pending.approval_key.starts_with("danger:");
+        let yolo_label = self.tr("切换 YOLO 模式", "Switch to YOLO");
+
         let sid_once = session_id.clone();
         let sid_session = session_id.clone();
         let sid_rule = session_id.clone();
+        let sid_yolo = session_id.clone();
         let sid_deny = session_id;
 
         Some(
@@ -485,7 +496,7 @@ impl PiDesktopApp {
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.resolve_tool_approval(
                                                 &sid_session,
-                                                ToolApprovalDecision::AllowForSession,
+                                                ToolApprovalDecision::AllowAllForSession,
                                                 cx,
                                             );
                                         })),
@@ -516,12 +527,44 @@ impl PiDesktopApp {
                                                 &sid_rule,
                                                 ToolApprovalDecision::AllowWithRule {
                                                     pattern: rule_pattern.clone(),
-                                                    scope: cnx_runtime::ApprovalRuleScope::Project,
+                                                    scope: rule_scope,
                                                 },
                                                 cx,
                                             );
                                         })),
                                 )
+                                .when(show_yolo_switch, |row| {
+                                    row.child(
+                                        Button::new("approval-switch-yolo")
+                                            .ghost()
+                                            .small()
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(rgb(c.workflow_active))
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        Icon::new(Glyph::WandSparkles)
+                                                            .size(px(14.))
+                                                            .text_color(rgb(c.workflow_active)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(self.ui_text(12.))
+                                                            .text_color(rgb(c.workflow_active))
+                                                            .child(yolo_label),
+                                                    ),
+                                            )
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.enable_yolo_and_approve(&sid_yolo, cx);
+                                            })),
+                                    )
+                                })
                                 .child(
                                     Button::new("approval-allow-once")
                                         .secondary()

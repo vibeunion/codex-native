@@ -156,6 +156,7 @@ impl BashTool {
             let Some(ref mut reader) = pipe else {
                 return buf;
             };
+            let mut decoder = cnx_sandbox::encoding::StreamingOutputDecoder::new();
             let mut chunk = [0u8; 4096];
             loop {
                 match reader.read(&mut chunk).await {
@@ -171,17 +172,28 @@ impl BashTool {
                             truncated = true;
                         }
                         if let Some(ref sender) = tx {
-                            let text = String::from_utf8_lossy(&chunk[..n]);
+                            let text = decoder.push(&chunk[..n]);
                             if !text.is_empty() {
                                 let formatted = if is_err {
                                     format!("[stderr] {text}")
                                 } else {
-                                    text.into_owned()
+                                    text
                                 };
                                 let _ = sender.try_send(formatted);
                             }
                         }
                     }
+                }
+            }
+            if let Some(ref sender) = tx {
+                let tail = decoder.finish();
+                if !tail.is_empty() {
+                    let formatted = if is_err {
+                        format!("[stderr] {tail}")
+                    } else {
+                        tail
+                    };
+                    let _ = sender.try_send(formatted);
                 }
             }
             if truncated {
@@ -211,8 +223,8 @@ impl BashTool {
                 Err(_) => bail!("Command timed out after {} seconds", timeout_secs),
             };
 
-        let stdout = String::from_utf8_lossy(&stdout_bytes);
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        let stdout = cnx_sandbox::encoding::decode_process_output(&stdout_bytes);
+        let stderr = cnx_sandbox::encoding::decode_process_output(&stderr_bytes);
 
         let mut res = String::new();
         if !stdout.is_empty() {

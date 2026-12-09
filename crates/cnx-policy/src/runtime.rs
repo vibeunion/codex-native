@@ -129,6 +129,7 @@ pub struct ApprovalRule {
 pub enum ToolApprovalDecision {
     AllowOnce,
     AllowForSession,
+    AllowAllForSession,
     AllowWithRule {
         pattern: String,
         scope: ApprovalRuleScope,
@@ -225,15 +226,83 @@ fn rule_matches_target(pattern: &str, target: &str) -> bool {
     target == pat
 }
 
+fn is_benign_fd_merge_at(bytes: &[u8], i: usize) -> Option<usize> {
+    const MERGES: &[&[u8]] = &[b"2>&1", b"1>&2", b">&2", b">&1"];
+    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
+    if !prev_ok {
+        return None;
+    }
+    for pat in MERGES {
+        if bytes[i..].starts_with(pat) {
+            let end = i + pat.len();
+            if end == bytes.len() || bytes[end].is_ascii_whitespace() {
+                return Some(end);
+            }
+        }
+    }
+    None
+}
+
 fn has_shell_chaining_or_redirection(target: &str) -> bool {
-    if target.contains(['\n', '\r', '\0', ';', '|', '`', '>', '<'])
-        || target.contains("$(")
-        || target.contains("${")
-    {
+    if target.contains(['\n', '\r', '\0']) {
         return true;
     }
-    // Block standalone `&` (background) and `&&` (command chaining).
-    target.as_bytes().contains(&b'&')
+    let bytes = target.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if b == b'`'
+                || (b == b'$'
+                    && i + 1 < bytes.len()
+                    && (bytes[i + 1] == b'(' || bytes[i + 1] == b'{'))
+            {
+                return true;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_single = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            i += 1;
+            continue;
+        }
+        if let Some(next_i) = is_benign_fd_merge_at(bytes, i) {
+            i = next_i;
+            continue;
+        }
+        if matches!(b, b';' | b'|' | b'`' | b'>' | b'<' | b'&')
+            || (b == b'$' && i + 1 < bytes.len() && (bytes[i + 1] == b'(' || bytes[i + 1] == b'{'))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 pub fn match_approval_rule<'a>(
@@ -544,18 +613,26 @@ pub fn evaluate_tool_policy_with_options(
     ToolPolicyVerdict::Allow
 }
 
+fn strip_benign_fd_merges(s: &str) -> String {
+    s.split_whitespace()
+        .filter(|tok| !matches!(*tok, "2>&1" | "1>&2" | ">&2" | ">&1"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn is_safe_readonly_bash(raw: &str, normalized: &str) -> bool {
-    if raw.contains('\n')
-        || raw.contains('\r')
-        || raw.contains('\0')
-        || normalized.is_empty()
-        || normalized.contains(';')
-        || normalized.contains('&')
-        || normalized.contains('|')
-        || normalized.contains('>')
-        || normalized.contains('<')
-        || normalized.contains("$(")
-        || normalized.contains('`')
+    if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') || normalized.is_empty() {
+        return false;
+    }
+    let cleaned = strip_benign_fd_merges(normalized);
+    if cleaned.is_empty()
+        || cleaned.contains(';')
+        || cleaned.contains('&')
+        || cleaned.contains('|')
+        || cleaned.contains('>')
+        || cleaned.contains('<')
+        || cleaned.contains("$(")
+        || cleaned.contains('`')
     {
         return false;
     }
@@ -578,8 +655,8 @@ fn is_safe_readonly_bash(raw: &str, normalized: &str) -> bool {
     ];
 
     let matches_prefix = SAFE_PREFIXES.iter().any(|prefix| {
-        normalized == *prefix
-            || normalized
+        cleaned == *prefix
+            || cleaned
                 .strip_prefix(prefix)
                 .is_some_and(|rest| rest.starts_with(' '))
     });
@@ -587,7 +664,7 @@ fn is_safe_readonly_bash(raw: &str, normalized: &str) -> bool {
         return false;
     }
 
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
     if tokens.first() == Some(&"find")
         && tokens.iter().skip(1).any(|t| {
             matches!(*t, "-delete" | "-ok" | "-okdir" | "-fls")
@@ -1068,5 +1145,64 @@ mod tests {
                 "expected RequireApproval for {cmd:?}"
             );
         }
+    }
+
+    #[test]
+    fn quote_aware_shell_rules_allow_python_inline_and_fd_merge() {
+        let rules = vec![ApprovalRule {
+            id: "allow-python".into(),
+            tool: "bash".into(),
+            pattern: "python *".into(),
+            action: ApprovalRuleAction::Allow,
+            scope: ApprovalRuleScope::Project,
+            enabled: true,
+            source: ApprovalRuleSource::Local,
+        }];
+
+        assert_eq!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::CodexStrict,
+                "bash",
+                &json!({
+                    "command": "python -c \"import os; p=r'C:\\Users\\27852\\Desktop\\xigu-fa-交接'; print(p)\" 2>&1"
+                }),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::WorkspaceWrite,
+                &rules
+            ),
+            ToolPolicyVerdict::Allow
+        );
+
+        // Chaining outside quotes or command substitution inside double quotes must still require approval.
+        assert!(matches!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::CodexStrict,
+                "bash",
+                &json!({"command": "python -c \"$(whoami)\""}),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::WorkspaceWrite,
+                &rules
+            ),
+            ToolPolicyVerdict::RequireApproval { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::CodexStrict,
+                "bash",
+                &json!({"command": "python -c \"print(1)\" && whoami"}),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::WorkspaceWrite,
+                &rules
+            ),
+            ToolPolicyVerdict::RequireApproval { .. }
+        ));
+        assert_eq!(
+            evaluate_tool_policy(
+                PolicyProfile::CodexStrict,
+                "bash",
+                &json!({"command": "ls -la \"foo\" 2>&1"})
+            ),
+            ToolPolicyVerdict::Allow
+        );
     }
 }

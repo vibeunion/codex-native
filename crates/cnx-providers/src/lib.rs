@@ -5,6 +5,7 @@ pub mod auth;
 pub mod codex_config;
 pub mod keychain;
 pub mod local_llm;
+pub mod model_capabilities;
 pub mod provider;
 pub mod provider_registry;
 pub mod proxy;
@@ -18,9 +19,13 @@ pub use codex_config::{
 };
 pub use keychain::CredentialProtectionLevel;
 pub use local_llm::{DiscoveredLocalModel, DiscoveredLocalProvider};
+pub use model_capabilities::{
+    builtin_model_capabilities, parse_reasoning_effort_token, resolve_model_capabilities,
+    ModelCapabilities, VisionSupport,
+};
 pub use provider::{
-    resolve_wire_provider, ChatRequestContext, LlmClient, RetryPolicy, WireProvider,
-    WireStreamDecoder,
+    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, RetryPolicy,
+    WireProvider, WireStreamDecoder,
 };
 pub use provider_registry::{
     ChannelProfile, ChannelSource, ProviderRegistry, ProviderRegistryStore, ResolvedModelTarget,

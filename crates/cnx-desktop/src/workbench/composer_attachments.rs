@@ -558,7 +558,100 @@ impl PiDesktopApp {
         let composer_remove_file_label = self.tr("移除文件", "Remove file");
         let composer_remove_image_label = self.tr("移除图片", "Remove image");
         let composer_busy = self.is_executing;
+        let show_vision_guard =
+            !attached_images.is_empty() && self.active_model_capabilities().vision.is_unsupported();
+        let active_model_for_guard = self.effective_model_id();
+        let fallback_vision_model = show_vision_guard
+            .then(|| self.first_enabled_vision_model_key())
+            .flatten();
         surface
+            .when(show_vision_guard, |surface| {
+                let msg = if self.language == Language::Chinese {
+                    format!(
+                        "当前模型 ({}) 不支持图像输入，继续发送可能报错或被忽略。",
+                        active_model_for_guard
+                    )
+                } else {
+                    format!(
+                        "Current model ({}) does not support image input.",
+                        active_model_for_guard
+                    )
+                };
+                surface.child(
+                    div()
+                        .id("composer-vision-warning")
+                        .w_full()
+                        .min_w_0()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(c.workflow_error))
+                        .bg(rgba(c.card_user_bg))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    Icon::new(Glyph::Info)
+                                        .size(px(13.))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(c.workflow_error)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_size(self.ui_text(11.5))
+                                        .text_color(rgb(c.text_primary))
+                                        .child(msg),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(4.))
+                                .when_some(fallback_vision_model.clone(), |row, (v_key, v_name)| {
+                                    let btn_lbl = if self.language == Language::Chinese {
+                                        format!("切换 {v_name}")
+                                    } else {
+                                        format!("Switch to {v_name}")
+                                    };
+                                    row.child(
+                                        Button::new("composer-vision-switch-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .disabled(composer_busy)
+                                            .child(btn_lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.select_managed_model(&v_key, window, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("composer-vision-clear-imgs")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(composer_busy)
+                                        .child(self.tr("移除图片", "Remove images"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.draft_state.draft_images.remove(&this.session.id);
+                                            this.notify_composer(cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
                             .when(
                                 !attached_skills.is_empty()
                                     || !attached_files.is_empty()
@@ -819,7 +912,12 @@ impl PiDesktopApp {
                                                 let cid_toggle = chip.id.clone();
                                                 let cid_rm = chip.id.clone();
                                                 let is_open = self.draft_state.expanded_pasted_snippet_id.as_deref() == Some(chip.id.as_str());
-                                                let label = format!("Pasted · {}L · {}", chip.line_count, chip.title);
+                                                let is_file_chip = chip.id.starts_with("file-");
+                                                let label = if is_file_chip {
+                                                    format!("{} · {}L", chip.title, chip.line_count)
+                                                } else {
+                                                    format!("Pasted · {}L · {}", chip.line_count, chip.title)
+                                                };
                                                 div()
                                                     .id(format!("composer-pasted-chip-{idx}"))
                                                     .h(px(24.))
@@ -847,11 +945,28 @@ impl PiDesktopApp {
                                                             .min_w_0()
                                                             .child(
                                                                 div()
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
                                                                     .min_w_0()
-                                                                    .truncate()
-                                                                    .text_size(self.ui_text(11.5))
-                                                                    .text_color(rgb(c.text_primary))
-                                                                    .child(label),
+                                                                    .when(is_file_chip, |row| {
+                                                                        row.child(
+                                                                            Icon::new(Glyph::FileText)
+                                                                                .size(px(12.))
+                                                                                .flex_shrink_0()
+                                                                                .text_color(rgba(
+                                                                                    c.foreground_subtle,
+                                                                                )),
+                                                                        )
+                                                                    })
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .text_size(self.ui_text(11.5))
+                                                                            .text_color(rgb(c.text_primary))
+                                                                            .child(label),
+                                                                    ),
                                                             )
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 this.draft_state.expanded_pasted_snippet_id =
@@ -953,5 +1068,66 @@ impl PiDesktopApp {
                                     },
                                 )
                             })
+                            .when_some(
+                                self.draft_state.attachment_notice.clone(),
+                                |surface, notice| {
+                                    surface.child(
+                                        div()
+                                            .id("composer-attachment-notice")
+                                            .w_full()
+                                            .min_w_0()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .px(px(8.))
+                                            .py(px(4.))
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(rgba(c.dock_border))
+                                            .bg(rgba(c.card_user_bg))
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .child(
+                                                        Icon::new(Glyph::Info)
+                                                            .size(px(13.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgba(c.foreground_subtle)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .flex_1()
+                                                            .truncate()
+                                                            .text_size(self.ui_text(11.5))
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .child(notice),
+                                                    ),
+                                            )
+                                            .child(
+                                                Button::new("composer-attachment-notice-close")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .h(px(18.))
+                                                    .w(px(18.))
+                                                    .p_0()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        Icon::new(Glyph::X)
+                                                            .size(px(11.))
+                                                            .text_color(rgba(c.foreground_subtle)),
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.clear_attachment_notice(cx);
+                                                    })),
+                                            ),
+                                    )
+                                },
+                            )
     }
 }

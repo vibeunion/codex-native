@@ -91,15 +91,20 @@ impl PiDesktopApp {
                             let preview = lines[start..].join("\n");
                             view = view.child(
                                 div()
+                                    .id(format!("live-tool-output-{}", call.id))
                                     .w_full()
                                     .mt(px(4.))
                                     .px_3()
                                     .py_2()
+                                    .max_h(px(180.))
+                                    .overflow_y_scroll()
                                     .rounded(px(8.))
                                     .border_1()
                                     .border_color(rgba(c.card_border))
                                     .bg(rgba(c.card_user_bg))
+                                    .font_family(cx.theme().mono_font_family.clone())
                                     .text_size(self.ui_text(11.5))
+                                    .line_height(relative(1.45))
                                     .text_color(rgba(c.foreground_subtle))
                                     .whitespace_normal()
                                     .child(preview),

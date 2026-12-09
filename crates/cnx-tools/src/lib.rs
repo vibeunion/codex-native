@@ -17,8 +17,8 @@ pub use skill_recorder::{
     RecordedStep, SkillRecording,
 };
 pub use skills::{
-    discover_github_repo_skills, install_github_skill, CliExample, GitHubSkillEntry, Skill,
-    SkillCategory, SkillRegistry,
+    discover_github_repo_skills, import_skills_from_local_dir, install_github_skill, CliExample,
+    GitHubSkillEntry, Skill, SkillCategory, SkillRegistry,
 };
 pub use tools::{Tool, ToolExecutionOutput, ToolRegistry, WorkspacePath};
 pub use workspace_context::{

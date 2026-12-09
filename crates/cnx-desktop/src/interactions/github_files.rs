@@ -1507,144 +1507,10 @@ impl PiDesktopApp {
     pub fn handle_dropped_external_paths(
         &mut self,
         paths: &[std::path::PathBuf],
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.is_session_executing(&self.session.id) || paths.is_empty() {
-            return;
-        }
-        enum DroppedPathItem {
-            Image {
-                bytes: Vec<u8>,
-                fmt: String,
-            },
-            DraftFile(String),
-            Snippet {
-                display_name: String,
-                snippet: String,
-            },
-        }
-
-        let ws = self.active_workspace_dir();
-        let paths_owned = paths.to_vec();
-        let target_session_id = self.session.id.clone();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let items = cx
-                .background_executor()
-                .spawn(async move {
-                    let canon_ws = std::fs::canonicalize(&ws).ok();
-                    let mut out = Vec::new();
-                    for path in &paths_owned {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(str::to_lowercase)
-                            .unwrap_or_default();
-                        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif") {
-                            let within_limit = std::fs::metadata(path)
-                                .ok()
-                                .is_some_and(|m| m.is_file() && m.len() <= 20 * 1024 * 1024);
-                            if within_limit {
-                                if let Ok(bytes) = crate::execution::read_file_bytes_bounded(
-                                    path,
-                                    20 * 1024 * 1024,
-                                ) {
-                                    let fmt = if ext == "jpg" {
-                                        "jpeg".to_string()
-                                    } else {
-                                        ext
-                                    };
-                                    out.push(DroppedPathItem::Image { bytes, fmt });
-                                }
-                            }
-                            continue;
-                        }
-                        if let (Some(root), Ok(canon_file)) =
-                            (&canon_ws, std::fs::canonicalize(path))
-                        {
-                            if let Ok(rel) = canon_file.strip_prefix(root) {
-                                let rel_str = rel.to_string_lossy().replace('\\', "/");
-                                out.push(DroppedPathItem::DraftFile(rel_str));
-                                continue;
-                            }
-                        }
-                        let display_name = path
-                            .file_name()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("dropped-file")
-                            .to_string();
-                        if let Ok(file) = std::fs::File::open(path) {
-                            use std::io::Read;
-                            let mut buf = Vec::new();
-                            if file.take(64 * 1024).read_to_end(&mut buf).is_ok()
-                                && !buf.contains(&0)
-                            {
-                                let text = String::from_utf8_lossy(&buf);
-                                let snippet: String = text.chars().take(6000).collect();
-                                out.push(DroppedPathItem::Snippet {
-                                    display_name,
-                                    snippet,
-                                });
-                            }
-                        }
-                    }
-                    out
-                })
-                .await;
-
-            if items.is_empty() {
-                return;
-            }
-            let _ = this.update_in(cx, |this, window, cx| {
-                if this.session.id != target_session_id {
-                    return;
-                }
-                let mut attached_count = 0usize;
-                let mut dropped_blocks = String::new();
-                for item in items {
-                    match item {
-                        DroppedPathItem::Image { bytes, fmt } => {
-                            if this.attach_image_bytes(&bytes, &fmt, cx) {
-                                attached_count += 1;
-                            }
-                        }
-                        DroppedPathItem::DraftFile(rel_str) => {
-                            this.attach_draft_file(rel_str, cx);
-                            attached_count += 1;
-                        }
-                        DroppedPathItem::Snippet {
-                            display_name,
-                            snippet,
-                        } => {
-                            dropped_blocks.push_str(&format!(
-                                "\n\n### Dropped File: `{display_name}`\n```\n{snippet}\n```\n"
-                            ));
-                            attached_count += 1;
-                        }
-                    }
-                }
-                if !dropped_blocks.is_empty() {
-                    let cur = this.input_state.read(cx).value().to_string();
-                    let next = format!("{cur}{dropped_blocks}");
-                    this.input_state
-                        .update(cx, |i, cx| i.set_value(next.clone(), window, cx));
-                    this.draft_state
-                        .drafts
-                        .insert(this.session.id.clone(), next);
-                }
-                if attached_count > 0 {
-                    this.status_message = if this.language == Language::Chinese {
-                        format!("已添加 {attached_count} 个拖拽附件")
-                    } else {
-                        format!("Attached {attached_count} dropped item(s)")
-                    };
-                }
-                this.notify_composer(cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.attach_external_paths(paths, cx);
     }
 
     // ── Network & GitHub Proxy ──────────────────────────────────────────────
@@ -1663,6 +1529,7 @@ impl PiDesktopApp {
         self.preferences.proxy.all_proxy = all_proxy;
         self.preferences.proxy.gh_clone_proxy = gh_clone_proxy;
         self.preferences.proxy.github_api_proxy = github_api_proxy;
+        cnx_runtime::clear_mirror_health_cache();
         self.schedule_save(cx);
         self.sync_remote.proxy_notice = self
             .tr(
@@ -1675,6 +1542,7 @@ impl PiDesktopApp {
 
     pub fn clear_proxy_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preferences.proxy = cnx_runtime::ProxyConfig::default();
+        cnx_runtime::clear_mirror_health_cache();
         if let Some(sr) = self.sync_remote.inputs.as_ref() {
             let inputs = [
                 sr.proxy_http_input.clone(),
@@ -1690,6 +1558,135 @@ impl PiDesktopApp {
         self.schedule_save(cx);
         self.sync_remote.proxy_notice = self.tr("已清空代理设置", "Cleared proxy settings").into();
         cx.notify();
+    }
+
+    pub fn toggle_builtin_gh_mirrors(&mut self, cx: &mut Context<Self>) {
+        self.preferences.proxy.enable_builtin_gh_mirrors =
+            !self.preferences.proxy.enable_builtin_gh_mirrors;
+        cnx_runtime::clear_mirror_health_cache();
+        self.schedule_save(cx);
+        self.sync_remote.proxy_notice = if self.preferences.proxy.enable_builtin_gh_mirrors {
+            self.tr(
+                "已启用内置 gh-proxy 与 HuggingFace 镜像自动回退",
+                "Enabled built-in gh-proxy and HuggingFace mirror fallback",
+            )
+            .into()
+        } else {
+            self.tr(
+                "已关闭内置 gh-proxy 镜像自动回退",
+                "Disabled built-in gh-proxy mirror fallback",
+            )
+            .into()
+        };
+        cx.notify();
+    }
+
+    pub fn probe_and_select_fastest_github_mirror(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_remote.proxy_probing {
+            return;
+        }
+        let mut proxy = self.preferences.proxy.clone();
+        if let Some(sr) = self.sync_remote.inputs.as_ref() {
+            proxy.http_proxy = sr.proxy_http_input.read(cx).value().trim().to_string();
+            proxy.https_proxy = sr.proxy_https_input.read(cx).value().trim().to_string();
+            proxy.all_proxy = sr.proxy_all_input.read(cx).value().trim().to_string();
+            proxy.gh_clone_proxy = sr.proxy_gh_clone_input.read(cx).value().trim().to_string();
+            proxy.github_api_proxy = sr.proxy_gh_api_input.read(cx).value().trim().to_string();
+        }
+        self.sync_remote.proxy_probing = true;
+        self.sync_remote.proxy_notice = self
+            .tr(
+                "正在并发测试 GitHub 直连与 gh-proxy 镜像节点...",
+                "Probing direct GitHub and gh-proxy mirrors...",
+            )
+            .into();
+        cx.notify();
+
+        let worker = self
+            .runtime
+            .spawn(async move { cnx_runtime::probe_github_mirrors(&proxy).await });
+        let win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_remote.proxy_probing = false;
+                    match res {
+                        Ok(results) => {
+                            let is_zh = this.language == Language::Chinese;
+                            let summary = results
+                                .iter()
+                                .map(|r| {
+                                    if let Some(ms) = r.latency_ms {
+                                        format!("{}: {ms}ms", r.label)
+                                    } else {
+                                        format!("{}: {}", r.label, if is_zh { "不可用" } else { "failed" })
+                                    }
+                                })
+                                .collect::<Vec<_>>()
+                                .join(" | ");
+                            let direct_ok = results
+                                .iter()
+                                .any(|r| r.mirror_prefix.is_none() && r.reachable);
+                            let best_mirror = results
+                                .iter()
+                                .find(|r| r.reachable && r.mirror_prefix.is_some())
+                                .and_then(|r| r.mirror_prefix.clone());
+                            if !direct_ok {
+                                if let Some(prefix) = best_mirror {
+                                    this.preferences.proxy.enable_builtin_gh_mirrors = true;
+                                    this.preferences.proxy.gh_clone_proxy = prefix.clone();
+                                    if let Some(sr) = this.sync_remote.inputs.as_ref() {
+                                        sr.proxy_gh_clone_input
+                                            .update(cx, |i, cx| i.set_value(prefix.clone(), window, cx));
+                                    }
+                                    this.schedule_save(cx);
+                                    this.sync_remote.proxy_notice = if is_zh {
+                                        format!("直连不可用，已自动启用镜像回退并选用 {prefix}（{summary}）")
+                                    } else {
+                                        format!("Direct unreachable; auto-enabled mirrors and selected {prefix} ({summary})")
+                                    };
+                                } else {
+                                    this.sync_remote.proxy_notice = if is_zh {
+                                        format!("所有节点均不可用，请检查 HTTP/SOCKS 代理或网络（{summary}）")
+                                    } else {
+                                        format!("All endpoints unreachable; check HTTP/SOCKS proxy ({summary})")
+                                    };
+                                }
+                            } else {
+                                this.sync_remote.proxy_notice = if is_zh {
+                                    format!("GitHub 直连正常（{summary}）")
+                                } else {
+                                    format!("Direct GitHub reachable ({summary})")
+                                };
+                            }
+                        }
+                        Err(err) => {
+                            this.sync_remote.proxy_notice = format!("Mirror probe failed: {err}");
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn gh_proxy_recovery_hint(&self) -> &'static str {
+        if !self.preferences.proxy.enable_builtin_gh_mirrors
+            && self.preferences.proxy.gh_clone_proxy.trim().is_empty()
+        {
+            self.tr(
+                "（提示：若直连 GitHub 受限，可在「设置 → 网络与 GitHub 代理」开启内置 gh-proxy 镜像回退或点击测速）",
+                " (Tip: Enable built-in gh-proxy mirror fallback in Settings -> Network & GitHub Proxy if GitHub is blocked.)",
+            )
+        } else {
+            ""
+        }
     }
 
     // ── Private GitHub Gist E2E Session Sync ────────────────────────────────

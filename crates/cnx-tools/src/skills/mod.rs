@@ -1085,6 +1085,188 @@ pub fn install_skills_from_github(
     )
 }
 
+fn clone_github_repo_to_temp_dir(
+    raw_clone_url: &str,
+    tmp_dir: &std::path::Path,
+    proxy: &cnx_providers::proxy::ProxyConfig,
+    timeout_secs: u64,
+) -> anyhow::Result<String> {
+    let candidates = proxy.github_url_candidates_prioritized(raw_clone_url);
+    let mut errors = Vec::new();
+    for clone_url in &candidates {
+        let _ = std::fs::remove_dir_all(tmp_dir);
+        let mut cmd = std::process::Command::new("git");
+        cmd.args(["clone", "--depth", "1", "--", clone_url])
+            .arg(tmp_dir)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+            .env("GIT_HTTP_LOW_SPEED_TIME", "10")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        proxy.apply_to_command(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                cnx_providers::proxy::record_candidate_outcome(raw_clone_url, clone_url, false);
+                errors.push(format!("{clone_url}: {err}"));
+                continue;
+            }
+        };
+        let stderr_pipe = child.stderr.take();
+        let stderr_handle = std::thread::spawn(move || {
+            use std::io::Read;
+            let mut out = Vec::new();
+            if let Some(mut p) = stderr_pipe {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = p.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    if out.len() < 128 * 1024 {
+                        let keep = n.min(128 * 1024 - out.len());
+                        out.extend_from_slice(&buf[..keep]);
+                    }
+                }
+            }
+            out
+        });
+        let started = std::time::Instant::now();
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break Some(st);
+            }
+            if started.elapsed() >= std::time::Duration::from_secs(timeout_secs) {
+                let _ = child.kill();
+                let _ = child.wait();
+                timed_out = true;
+                break None;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        if timed_out {
+            cnx_providers::proxy::record_candidate_outcome(raw_clone_url, clone_url, false);
+            errors.push(format!("{clone_url}: timed out after {timeout_secs}s"));
+            continue;
+        }
+        if status.is_some_and(|st| st.success()) {
+            cnx_providers::proxy::record_candidate_outcome(raw_clone_url, clone_url, true);
+            return Ok(clone_url.clone());
+        }
+        cnx_providers::proxy::record_candidate_outcome(raw_clone_url, clone_url, false);
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        errors.push(format!("{clone_url}: {stderr}"));
+    }
+    let _ = std::fs::remove_dir_all(tmp_dir);
+    anyhow::bail!(
+        "git clone failed across {} endpoint(s): {}",
+        candidates.len(),
+        errors.join(" | ")
+    );
+}
+
+fn install_skills_from_directory_tree(
+    src_root: &std::path::Path,
+    dest_root: &std::path::Path,
+    fallback_name: &str,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    let mut installed = Vec::new();
+    let mut stack = vec![src_root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited > 4096 {
+            break;
+        }
+        let skill_md = dir.join("SKILL.md");
+        if std::fs::symlink_metadata(&skill_md)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
+            let folder_name = dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.starts_with("codex-skill-install-"))
+                .unwrap_or(fallback_name);
+            let clean = slugify_skill_id(folder_name);
+            let target_dir = dest_root.join(&clean);
+            std::fs::create_dir_all(&target_dir)?;
+            let target_file = target_dir.join("SKILL.md");
+            std::fs::copy(&skill_md, &target_file)?;
+            installed.push(target_file);
+            continue;
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    Ok(installed)
+}
+
+/// Import one `SKILL.md` / `.md` file or scan a local folder for `SKILL.md` skills into `dest_root`.
+pub fn import_skills_from_local_dir(
+    src_path: &std::path::Path,
+    dest_root: &std::path::Path,
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
+    if src_path.is_file() {
+        let is_md = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+        anyhow::ensure!(
+            is_md,
+            "Selected file '{}' must be a Markdown skill file (.md / SKILL.md)",
+            src_path.display()
+        );
+        let is_skill_md = src_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("SKILL.md"));
+        let raw_name = if is_skill_md {
+            src_path
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .unwrap_or("local-skill")
+        } else {
+            src_path
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or("local-skill")
+        };
+        let clean = slugify_skill_id(raw_name);
+        let target_dir = dest_root.join(&clean);
+        std::fs::create_dir_all(&target_dir)?;
+        let target_file = target_dir.join("SKILL.md");
+        std::fs::copy(src_path, &target_file)?;
+        return Ok(vec![target_file]);
+    }
+
+    anyhow::ensure!(
+        src_path.is_dir(),
+        "Local skill path does not exist: {}",
+        src_path.display()
+    );
+    let fallback_name = src_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("local-skill");
+    let installed = install_skills_from_directory_tree(src_path, dest_root, fallback_name)?;
+    if installed.is_empty() {
+        anyhow::bail!("No SKILL.md found under '{}'", src_path.display());
+    }
+    Ok(installed)
+}
+
 pub fn install_skills_from_github_with_proxy(
     repo_url_or_slug: &str,
     dest_root: &std::path::Path,
@@ -1107,7 +1289,6 @@ pub fn install_skills_from_github_with_proxy(
             "Only GitHub URLs (https://github.com/owner/repo) or 'owner/repo' slugs are supported"
         );
     };
-    let clone_url = proxy.rewrite_github_url(&raw_clone_url);
 
     struct TempDirGuard(std::path::PathBuf);
     impl Drop for TempDirGuard {
@@ -1124,91 +1305,11 @@ pub fn install_skills_from_github_with_proxy(
             .as_nanos()
     ));
     let _tmp_guard = TempDirGuard(tmp_dir.clone());
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let mut cmd = std::process::Command::new("git");
-    cmd.args(["clone", "--depth", "1", "--", &clone_url])
-        .arg(&tmp_dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped());
-    proxy.apply_to_command(&mut cmd);
-    let mut child = cmd.spawn()?;
-    let stderr_pipe = child.stderr.take();
-    let stderr_handle = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut out = Vec::new();
-        if let Some(mut p) = stderr_pipe {
-            let mut buf = [0u8; 4096];
-            while let Ok(n) = p.read(&mut buf) {
-                if n == 0 {
-                    break;
-                }
-                if out.len() < 128 * 1024 {
-                    let keep = n.min(128 * 1024 - out.len());
-                    out.extend_from_slice(&buf[..keep]);
-                }
-            }
-        }
-        out
-    });
-    let started = std::time::Instant::now();
-    let status = loop {
-        if let Some(st) = child.try_wait()? {
-            break st;
-        }
-        if started.elapsed() >= std::time::Duration::from_secs(60) {
-            let _ = child.kill();
-            let _ = child.wait();
-            anyhow::bail!("git clone timed out after 60s for '{clone_url}'");
-        }
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    };
-    let stderr_bytes = stderr_handle.join().unwrap_or_default();
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
-        anyhow::bail!("git clone failed: {stderr}");
-    }
+    let used_url = clone_github_repo_to_temp_dir(&raw_clone_url, &tmp_dir, proxy, 60)?;
 
-    let mut installed = Vec::new();
-    let mut stack = vec![tmp_dir.clone()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        visited += 1;
-        if visited > 4096 {
-            break;
-        }
-        let skill_md = dir.join("SKILL.md");
-        if std::fs::symlink_metadata(&skill_md)
-            .map(|m| m.file_type().is_file())
-            .unwrap_or(false)
-        {
-            let folder_name = dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .filter(|s| !s.starts_with("codex-skill-install-"))
-                .unwrap_or("github-skill");
-            let clean = slugify_skill_id(folder_name);
-            let target_dir = dest_root.join(&clean);
-            std::fs::create_dir_all(&target_dir)?;
-            let target_file = target_dir.join("SKILL.md");
-            std::fs::copy(&skill_md, &target_file)?;
-            installed.push(target_file);
-            continue;
-        }
-        if let Ok(rd) = std::fs::read_dir(&dir) {
-            for entry in rd.flatten() {
-                if entry.file_name() == ".git" {
-                    continue;
-                }
-                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
-                    stack.push(entry.path());
-                }
-            }
-        }
-    }
+    let installed = install_skills_from_directory_tree(&tmp_dir, dest_root, "github-skill")?;
     if installed.is_empty() {
-        anyhow::bail!("No SKILL.md found in repository '{clone_url}'");
+        anyhow::bail!("No SKILL.md found in repository '{used_url}'");
     }
     Ok(installed)
 }
@@ -1435,15 +1536,14 @@ pub fn parse_github_repo_slug(raw: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-pub async fn discover_github_repo_skills(
-    repo_or_url: &str,
+async fn discover_github_repo_skills_via_api(
+    slug: &str,
     proxy: &cnx_providers::proxy::ProxyConfig,
 ) -> anyhow::Result<Vec<GitHubSkillEntry>> {
     use anyhow::Context as _;
-    let slug = parse_github_repo_slug(repo_or_url)
-        .ok_or_else(|| anyhow::anyhow!("Invalid GitHub repo '{repo_or_url}' (expected owner/repo or https://github.com/owner/repo)"))?;
-    let client = proxy.build_reqwest_client(15)?;
-    let repo_meta_url = format!("https://api.github.com/repos/{slug}");
+    let client = proxy.build_reqwest_client_with_connect_timeout(12, 5)?;
+    let api_base = proxy.github_api_base();
+    let repo_meta_url = format!("{api_base}/repos/{slug}");
     let meta: serde_json::Value = client
         .get(&repo_meta_url)
         .header("User-Agent", "codex-native")
@@ -1457,7 +1557,7 @@ pub async fn discover_github_repo_skills(
         .get("default_branch")
         .and_then(|v| v.as_str())
         .unwrap_or("main");
-    let tree_url = format!("https://api.github.com/repos/{slug}/git/trees/{branch}?recursive=1");
+    let tree_url = format!("{api_base}/repos/{slug}/git/trees/{branch}?recursive=1");
     let tree: serde_json::Value = client
         .get(&tree_url)
         .header("User-Agent", "codex-native")
@@ -1486,12 +1586,126 @@ pub async fn discover_github_repo_skills(
                     name: parent_name.to_string(),
                     path: path.to_string(),
                     download_url,
-                    repo: slug.clone(),
+                    repo: slug.to_string(),
                 });
             }
         }
     }
     Ok(found)
+}
+
+fn discover_github_repo_skills_via_git(
+    slug: &str,
+    proxy: &cnx_providers::proxy::ProxyConfig,
+) -> anyhow::Result<Vec<GitHubSkillEntry>> {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "codex-skill-scan-{:x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _guard = TempDirGuard(tmp_dir.clone());
+    let raw_clone_url = format!("https://github.com/{slug}.git");
+    clone_github_repo_to_temp_dir(&raw_clone_url, &tmp_dir, proxy, 35)?;
+
+    let branch = std::process::Command::new("git")
+        .current_dir(&tmp_dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|b| !b.is_empty() && b != "HEAD")
+        .unwrap_or_else(|| "main".to_string());
+
+    let mut found = Vec::new();
+    let mut stack = vec![tmp_dir.clone()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        visited += 1;
+        if visited > 4096 {
+            break;
+        }
+        let skill_md = dir.join("SKILL.md");
+        if std::fs::symlink_metadata(&skill_md)
+            .map(|m| m.file_type().is_file())
+            .unwrap_or(false)
+        {
+            if let Ok(rel) = skill_md.strip_prefix(&tmp_dir) {
+                let rel_posix = rel
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let parent_name = rel_posix
+                    .strip_suffix("/SKILL.md")
+                    .and_then(|p| p.rsplit('/').next())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| slug.rsplit('/').next().unwrap_or("skill"));
+                let download_url =
+                    format!("https://raw.githubusercontent.com/{slug}/{branch}/{rel_posix}");
+                found.push(GitHubSkillEntry {
+                    name: parent_name.to_string(),
+                    path: rel_posix,
+                    download_url,
+                    repo: slug.to_string(),
+                });
+            }
+            continue;
+        }
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for entry in rd.flatten() {
+                if entry.file_name() == ".git" {
+                    continue;
+                }
+                if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+pub async fn discover_github_repo_skills(
+    repo_or_url: &str,
+    proxy: &cnx_providers::proxy::ProxyConfig,
+) -> anyhow::Result<Vec<GitHubSkillEntry>> {
+    let slug = parse_github_repo_slug(repo_or_url).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Invalid GitHub repo '{repo_or_url}' (expected owner/repo or https://github.com/owner/repo)"
+        )
+    })?;
+
+    match discover_github_repo_skills_via_api(&slug, proxy).await {
+        Ok(found) => Ok(found),
+        Err(api_err) => {
+            let slug_clone = slug.clone();
+            let proxy_clone = proxy.clone();
+            match tokio::task::spawn_blocking(move || {
+                discover_github_repo_skills_via_git(&slug_clone, &proxy_clone)
+            })
+            .await
+            {
+                Ok(Ok(found)) => Ok(found),
+                Ok(Err(git_err)) => Err(anyhow::anyhow!(
+                    "GitHub API failed ({api_err}) and git clone fallback failed ({git_err})"
+                )),
+                Err(join_err) => Err(anyhow::anyhow!(
+                    "GitHub API failed ({api_err}) and git clone fallback panicked ({join_err})"
+                )),
+            }
+        }
+    }
 }
 
 pub async fn install_github_skill(
@@ -1500,7 +1714,7 @@ pub async fn install_github_skill(
     proxy: &cnx_providers::proxy::ProxyConfig,
 ) -> anyhow::Result<std::path::PathBuf> {
     let client = proxy.build_reqwest_client_with_connect_timeout(15, 6)?;
-    let candidates = proxy.github_url_candidates(&entry.download_url);
+    let candidates = proxy.github_url_candidates_prioritized(&entry.download_url);
     let mut errors = Vec::new();
     let mut downloaded: Option<String> = None;
     for url in &candidates {
@@ -1514,17 +1728,23 @@ pub async fn install_github_skill(
                 let body = cnx_providers::proxy::read_response_text_bounded(resp, 1024 * 1024)
                     .await
                     .unwrap_or_default();
-                let head: String = body.trim_start().chars().take(64).collect();
-                let lower = head.to_ascii_lowercase();
-                if lower.starts_with("<!doctype html") || lower.starts_with("<html") {
+                if cnx_providers::proxy::looks_like_html_error_page(&body) {
+                    cnx_providers::proxy::record_candidate_outcome(&entry.download_url, url, false);
                     errors.push(format!("{url}: returned HTML instead of SKILL.md"));
                     continue;
                 }
+                cnx_providers::proxy::record_candidate_outcome(&entry.download_url, url, true);
                 downloaded = Some(body);
                 break;
             }
-            Ok(resp) => errors.push(format!("{url}: HTTP {}", resp.status())),
-            Err(err) => errors.push(format!("{url}: {err}")),
+            Ok(resp) => {
+                cnx_providers::proxy::record_candidate_outcome(&entry.download_url, url, false);
+                errors.push(format!("{url}: HTTP {}", resp.status()));
+            }
+            Err(err) => {
+                cnx_providers::proxy::record_candidate_outcome(&entry.download_url, url, false);
+                errors.push(format!("{url}: {err}"));
+            }
         }
     }
     let raw = downloaded.ok_or_else(|| {
@@ -1558,5 +1778,38 @@ mod github_skill_tests {
             Some("openai/codex-skills")
         );
         assert!(parse_github_repo_slug("not a valid repo").is_none());
+    }
+
+    #[test]
+    fn imports_skills_from_local_file_and_directory() {
+        let src = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+
+        // Single markdown file import
+        let single_md = src.path().join("my-helper.md");
+        std::fs::write(&single_md, "---\nname: My Helper\n---\nBody\n").unwrap();
+        let imported_single = import_skills_from_local_dir(&single_md, dest.path()).unwrap();
+        assert_eq!(imported_single.len(), 1);
+        assert!(dest.path().join("my-helper/SKILL.md").is_file());
+
+        // Multi-skill directory import (skipping .git)
+        let bundle = src.path().join("bundle");
+        std::fs::create_dir_all(bundle.join("alpha-skill")).unwrap();
+        std::fs::create_dir_all(bundle.join("nested/beta-skill")).unwrap();
+        std::fs::create_dir_all(bundle.join(".git/ignored")).unwrap();
+        std::fs::write(bundle.join("alpha-skill/SKILL.md"), "# Alpha").unwrap();
+        std::fs::write(bundle.join("nested/beta-skill/SKILL.md"), "# Beta").unwrap();
+        std::fs::write(bundle.join(".git/ignored/SKILL.md"), "# Ignored").unwrap();
+
+        let imported_dir = import_skills_from_local_dir(&bundle, dest.path()).unwrap();
+        assert_eq!(imported_dir.len(), 2);
+        assert!(dest.path().join("alpha-skill/SKILL.md").is_file());
+        assert!(dest.path().join("beta-skill/SKILL.md").is_file());
+        assert!(!dest.path().join("ignored/SKILL.md").exists());
+
+        // Empty folder fails cleanly
+        let empty = src.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(import_skills_from_local_dir(&empty, dest.path()).is_err());
     }
 }

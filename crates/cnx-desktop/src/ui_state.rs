@@ -307,6 +307,8 @@ pub(crate) struct DraftState {
     pub(crate) draft_pasted_snippets: HashMap<String, Vec<PastedSnippetChip>>,
     pub(crate) pasted_snippet_seq: u64,
     pub(crate) expanded_pasted_snippet_id: Option<String>,
+    pub(crate) attachment_notice: Option<String>,
+    pub(crate) attachment_notice_seq: u64,
 }
 
 pub(crate) struct ActivityState {

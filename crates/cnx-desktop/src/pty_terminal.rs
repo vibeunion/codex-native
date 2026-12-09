@@ -212,14 +212,14 @@ impl IncrementalAnsiParser {
         while i < bytes.len() {
             match bytes[i] {
                 b'\n' => {
-                    let seg = String::from_utf8_lossy(&bytes[chunk_start..i]);
+                    let seg = cnx_runtime::decode_process_output(&bytes[chunk_start..i]);
                     self.push_text(&seg);
                     self.push_newline();
                     i += 1;
                     chunk_start = i;
                 }
                 b'\r' => {
-                    let seg = String::from_utf8_lossy(&bytes[chunk_start..i]);
+                    let seg = cnx_runtime::decode_process_output(&bytes[chunk_start..i]);
                     self.push_text(&seg);
                     if i + 1 < bytes.len() {
                         if bytes[i + 1] == b'\n' {
@@ -248,7 +248,7 @@ impl IncrementalAnsiParser {
                     }
                 }
                 0x1b => {
-                    let seg = String::from_utf8_lossy(&bytes[chunk_start..i]);
+                    let seg = cnx_runtime::decode_process_output(&bytes[chunk_start..i]);
                     self.push_text(&seg);
                     if i + 1 >= bytes.len() {
                         if !flush_eof {
@@ -415,7 +415,7 @@ impl IncrementalAnsiParser {
                 }
                 0x08 => {
                     // Backspace
-                    let seg = String::from_utf8_lossy(&bytes[chunk_start..i]);
+                    let seg = cnx_runtime::decode_process_output(&bytes[chunk_start..i]);
                     self.push_text(&seg);
                     self.mark_last_dirty();
                     if let Some(cur) = self.lines.back_mut() {
@@ -435,23 +435,33 @@ impl IncrementalAnsiParser {
 
         if chunk_start < bytes.len() {
             if !flush_eof {
-                if let Err(err) = std::str::from_utf8(&bytes[chunk_start..]) {
+                let tail = &bytes[chunk_start..];
+                if let Err(err) = std::str::from_utf8(tail) {
                     if err.error_len().is_none() {
                         let valid = err.valid_up_to();
                         if valid > 0 {
-                            if let Ok(ok_str) =
-                                std::str::from_utf8(&bytes[chunk_start..chunk_start + valid])
-                            {
+                            if let Ok(ok_str) = std::str::from_utf8(&tail[..valid]) {
                                 self.push_text(ok_str);
                             }
                         }
-                        self.pending
-                            .extend_from_slice(&bytes[chunk_start + valid..]);
+                        self.pending.extend_from_slice(&tail[valid..]);
+                        return;
+                    }
+                    // Hold back a lone trailing GBK/GB18030 lead byte so multi-byte
+                    // characters do not split across read buffers.
+                    let trailing_high = tail.iter().rev().take_while(|&&b| b >= 0x80).count();
+                    if trailing_high % 2 == 1 && *tail.last().unwrap_or(&0) >= 0x81 {
+                        let cut = tail.len() - 1;
+                        if cut > 0 {
+                            let seg = cnx_runtime::decode_process_output(&tail[..cut]);
+                            self.push_text(&seg);
+                        }
+                        self.pending.push(tail[cut]);
                         return;
                     }
                 }
             }
-            let seg = String::from_utf8_lossy(&bytes[chunk_start..]);
+            let seg = cnx_runtime::decode_process_output(&bytes[chunk_start..]);
             self.push_text(&seg);
         }
     }

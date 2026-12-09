@@ -29,6 +29,7 @@ pub enum PaletteAction {
     OpenMoreGitHubTools,
     OpenEngineeringTools,
     ToggleMoreFileTools,
+    CloneGitHubRepo,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +41,7 @@ pub enum PaletteItemKind {
     SlashCommand { cmd: String },
     Prompt { name: String },
     Skill { id: String },
+    CloneGitHub { url: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +273,17 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
             kind: PaletteItemKind::Action(PaletteAction::OpenInNewWindow),
         },
         PaletteItem {
+            id: "act-clone-github-repo".into(),
+            title: tr("从 GitHub 克隆项目", "Clone GitHub Repository").into(),
+            subtitle: tr(
+                "克隆远程 GitHub 仓库并作为项目打开",
+                "Clone a remote GitHub repo and open as project",
+            )
+            .into(),
+            badge: "GitHub".into(),
+            kind: PaletteItemKind::Action(PaletteAction::CloneGitHubRepo),
+        },
+        PaletteItem {
             id: "act-fast-mode".into(),
             title: tr(
                 "切换 Fast Mode (优先级加速通道)",
@@ -462,6 +475,24 @@ pub fn search_palette_items_extended(
     let q = query.trim();
     let q_lower = q.to_lowercase();
     let mut scored: Vec<(i32, PaletteItem)> = Vec::new();
+
+    if let Some((url, slug)) = crate::github::detect_github_clone_url(q) {
+        let title = if is_zh {
+            format!("从 GitHub 克隆 {slug}")
+        } else {
+            format!("Clone {slug} from GitHub")
+        };
+        scored.push((
+            10_000,
+            PaletteItem {
+                id: format!("gh-clone-{slug}"),
+                title,
+                subtitle: url.clone(),
+                badge: "GitHub".into(),
+                kind: PaletteItemKind::CloneGitHub { url },
+            },
+        ));
+    }
 
     for item in builtin_palette_actions(is_zh) {
         let score = if item.subtitle.is_empty() {
@@ -816,5 +847,35 @@ mod tests {
         let hits = search_palette_items("feat/item", false, &[], &branches, &[], &HashMap::new());
         assert_eq!(hits.len(), 24);
         assert_eq!(hits[0].title, "Checkout: feat/item-00");
+    }
+
+    #[test]
+    fn palette_finds_clone_action_and_surfaces_pasted_github_url_first() {
+        let zh_hits = search_palette_items("克隆", true, &[], &[], &[], &HashMap::new());
+        assert!(zh_hits.iter().any(|item| matches!(
+            item.kind,
+            PaletteItemKind::Action(PaletteAction::CloneGitHubRepo)
+        )));
+
+        let en_hits = search_palette_items("clone", false, &[], &[], &[], &HashMap::new());
+        assert!(en_hits.iter().any(|item| matches!(
+            item.kind,
+            PaletteItemKind::Action(PaletteAction::CloneGitHubRepo)
+        )));
+
+        let url_hits = search_palette_items(
+            "https://github.com/rust-lang/rust",
+            false,
+            &[],
+            &[],
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            url_hits.first().map(|item| &item.kind),
+            Some(&PaletteItemKind::CloneGitHub {
+                url: "https://github.com/rust-lang/rust.git".into()
+            })
+        );
     }
 }

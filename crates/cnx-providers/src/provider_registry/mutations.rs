@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::auth::AuthProvider;
+use crate::auth::{AuthProvider, StoredApiKey};
 
 use super::{
     default_endpoint_for_provider, default_models_for_provider, model_key_for, normalize_base_url,
-    random_suffix, unix_now, AccountProfile, ChannelProfile, ManagedModel, ModelOrigin,
-    ModelSource, ProviderRegistry, WireApi,
+    random_suffix, unix_now, AccountProfile, ChannelProfile, ChannelSource, ManagedModel,
+    ModelOrigin, ModelSource, ProviderRegistry, WireApi,
 };
 
 impl ProviderRegistry {
@@ -64,6 +64,8 @@ impl ProviderRegistry {
                     source: source.clone(),
                     enabled: true,
                     origin: ModelOrigin::Builtin,
+                    supports_vision: None,
+                    detected_vision: None,
                 });
                 if self.active_model_key.is_none() {
                     self.active_model_key = Some(key);
@@ -166,6 +168,8 @@ impl ProviderRegistry {
                     source: source.clone(),
                     enabled: true,
                     origin: ModelOrigin::Builtin,
+                    supports_vision: None,
+                    detected_vision: None,
                 });
                 if self.active_model_key.is_none() {
                     self.active_model_key = Some(key);
@@ -173,6 +177,200 @@ impl ProviderRegistry {
             }
         }
         id
+    }
+
+    pub fn find_matching_channel_id(
+        &self,
+        name: &str,
+        base_url: &str,
+        wire_api: WireApi,
+    ) -> Option<String> {
+        let clean_name = name.trim();
+        let clean_base = normalize_base_url(base_url);
+        self.channels
+            .iter()
+            .find(|c| {
+                c.name.trim().eq_ignore_ascii_case(clean_name)
+                    && normalize_base_url(&c.base_url) == clean_base
+                    && c.wire_api == wire_api
+            })
+            .map(|c| c.id.clone())
+    }
+
+    pub fn upsert_channel(
+        &mut self,
+        profile: ChannelProfile,
+        initial_models: &[(&str, &str)],
+    ) -> (String, bool) {
+        if let Some(existing_id) =
+            self.find_matching_channel_id(&profile.name, &profile.base_url, profile.wire_api)
+        {
+            if let Some(existing) = self.channels.iter_mut().find(|c| c.id == existing_id) {
+                existing.enabled = true;
+            }
+            let source = ModelSource::Channel {
+                channel_id: existing_id.clone(),
+            };
+            for (display, model_id) in initial_models {
+                let clean_id = model_id.trim();
+                if clean_id.is_empty() {
+                    continue;
+                }
+                let key = model_key_for(&source, clean_id);
+                if !self.models.iter().any(|m| m.key == key) {
+                    let display_name = if display.trim().is_empty() {
+                        clean_id.to_string()
+                    } else {
+                        display.trim().to_string()
+                    };
+                    self.models.push(ManagedModel {
+                        key: key.clone(),
+                        model_id: clean_id.to_string(),
+                        display_name,
+                        source: source.clone(),
+                        enabled: true,
+                        origin: ModelOrigin::Builtin,
+                        supports_vision: None,
+                        detected_vision: None,
+                    });
+                    if self.active_model_key.is_none() {
+                        self.active_model_key = Some(key);
+                    }
+                }
+            }
+            return (existing_id, false);
+        }
+        let id = self.add_channel(profile, initial_models);
+        (id, true)
+    }
+
+    pub fn deduplicate_channels(&mut self, channel_keys: &HashMap<String, StoredApiKey>) -> usize {
+        let mut groups: HashMap<(String, String, WireApi), Vec<usize>> = HashMap::new();
+        for (idx, channel) in self.channels.iter().enumerate() {
+            let sig = (
+                channel.name.trim().to_ascii_lowercase(),
+                normalize_base_url(&channel.base_url),
+                channel.wire_api,
+            );
+            groups.entry(sig).or_default().push(idx);
+        }
+
+        let mut dup_to_primary: HashMap<String, String> = HashMap::new();
+        for indices in groups.into_values() {
+            if indices.len() <= 1 {
+                continue;
+            }
+            let has_key = |idx: usize| {
+                channel_keys
+                    .get(&self.channels[idx].id)
+                    .is_some_and(|k| !k.api_key.trim().is_empty())
+            };
+            let primary_idx = indices
+                .iter()
+                .copied()
+                .find(|&idx| has_key(idx) && self.channels[idx].enabled)
+                .or_else(|| indices.iter().copied().find(|&idx| has_key(idx)))
+                .or_else(|| {
+                    indices
+                        .iter()
+                        .copied()
+                        .find(|&idx| self.channels[idx].enabled)
+                })
+                .unwrap_or(indices[0]);
+            let primary_id = self.channels[primary_idx].id.clone();
+            let primary_secret = channel_keys
+                .get(&primary_id)
+                .map(|k| k.api_key.trim())
+                .filter(|s| !s.is_empty());
+
+            for &idx in &indices {
+                if idx == primary_idx {
+                    continue;
+                }
+                let dup_id = &self.channels[idx].id;
+                let dup_secret = channel_keys
+                    .get(dup_id)
+                    .map(|k| k.api_key.trim())
+                    .filter(|s| !s.is_empty());
+                if dup_secret.is_none() || dup_secret == primary_secret {
+                    dup_to_primary.insert(dup_id.clone(), primary_id.clone());
+                }
+            }
+        }
+
+        if dup_to_primary.is_empty() {
+            return 0;
+        }
+
+        let mut existing_keys: HashSet<String> =
+            self.models.iter().map(|m| m.key.clone()).collect();
+        let old_models = std::mem::take(&mut self.models);
+        let mut migrated = Vec::with_capacity(old_models.len());
+        for mut model in old_models {
+            if let ModelSource::Channel { channel_id } = &model.source {
+                if let Some(primary_id) = dup_to_primary.get(channel_id) {
+                    let new_source = ModelSource::Channel {
+                        channel_id: primary_id.clone(),
+                    };
+                    let new_key = model_key_for(&new_source, &model.model_id);
+                    if self.active_model_key.as_deref() == Some(model.key.as_str()) {
+                        self.active_model_key = Some(new_key.clone());
+                    }
+                    if existing_keys.insert(new_key.clone()) {
+                        model.key = new_key;
+                        model.source = new_source;
+                        migrated.push(model);
+                    }
+                    continue;
+                }
+            }
+            migrated.push(model);
+        }
+        self.models = migrated;
+
+        let removed = dup_to_primary.len();
+        self.channels
+            .retain(|c| !dup_to_primary.contains_key(&c.id));
+        self.ensure_active_model_valid();
+        removed
+    }
+
+    pub fn prune_unconfigured_legacy_default_channel(
+        &mut self,
+        channel_keys: &HashMap<String, StoredApiKey>,
+        has_legacy_or_env_sensenova_key: bool,
+    ) -> bool {
+        if has_legacy_or_env_sensenova_key {
+            return false;
+        }
+        let to_remove: Vec<String> = self
+            .channels
+            .iter()
+            .filter(|c| {
+                c.source == ChannelSource::Legacy
+                    && c.name == "SenseNova"
+                    && normalize_base_url(&c.base_url) == "https://token.sensenova.cn/v1"
+                    && !channel_keys
+                        .get(&c.id)
+                        .is_some_and(|k| !k.api_key.trim().is_empty())
+                    && self
+                        .models
+                        .iter()
+                        .filter(|m| {
+                            matches!(&m.source, ModelSource::Channel { channel_id } if channel_id == &c.id)
+                        })
+                        .all(|m| m.origin == ModelOrigin::Builtin)
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        if to_remove.is_empty() {
+            return false;
+        }
+        let mut removed_any = false;
+        for id in to_remove {
+            removed_any |= self.remove_channel(&id);
+        }
+        removed_any
     }
 
     pub fn update_channel(
@@ -219,19 +417,44 @@ impl ProviderRegistry {
         model_ids: &[String],
         enable_new: bool,
     ) -> usize {
-        let mut existing_keys: HashSet<String> =
-            self.models.iter().map(|m| m.key.clone()).collect();
+        let fetched: Vec<crate::provider::FetchedModelInfo> = model_ids
+            .iter()
+            .map(|id| crate::provider::FetchedModelInfo {
+                id: id.clone(),
+                supports_vision: None,
+                context_window: None,
+            })
+            .collect();
+        self.merge_fetched_models_with_metadata(source, &fetched, enable_new)
+    }
+
+    pub fn merge_fetched_models_with_metadata(
+        &mut self,
+        source: ModelSource,
+        fetched: &[crate::provider::FetchedModelInfo],
+        enable_new: bool,
+    ) -> usize {
+        let mut key_to_idx: HashMap<String, usize> = self
+            .models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (m.key.clone(), i))
+            .collect();
         let mut added = 0usize;
-        for raw_id in model_ids {
-            let clean_id = raw_id.trim();
+        for info in fetched {
+            let clean_id = info.id.trim();
             if clean_id.is_empty() {
                 continue;
             }
             let key = model_key_for(&source, clean_id);
-            if existing_keys.contains(&key) {
+            if let Some(&idx) = key_to_idx.get(&key) {
+                if let Some(detected) = info.supports_vision {
+                    self.models[idx].detected_vision = Some(detected);
+                }
                 continue;
             }
-            existing_keys.insert(key.clone());
+            let new_idx = self.models.len();
+            key_to_idx.insert(key.clone(), new_idx);
             self.models.push(ManagedModel {
                 key: key.clone(),
                 model_id: clean_id.to_string(),
@@ -239,6 +462,8 @@ impl ProviderRegistry {
                 source: source.clone(),
                 enabled: enable_new,
                 origin: ModelOrigin::Fetched,
+                supports_vision: None,
+                detected_vision: info.supports_vision,
             });
             if enable_new && self.active_model_key.is_none() {
                 self.active_model_key = Some(key);
@@ -246,6 +471,14 @@ impl ProviderRegistry {
             added += 1;
         }
         added
+    }
+
+    pub fn set_model_vision_override(&mut self, key: &str, supports_vision: Option<bool>) -> bool {
+        let Some(model) = self.models.iter_mut().find(|m| m.key == key) else {
+            return false;
+        };
+        model.supports_vision = supports_vision;
+        true
     }
 
     pub fn add_custom_model(
@@ -278,6 +511,8 @@ impl ProviderRegistry {
             source,
             enabled: true,
             origin: ModelOrigin::Manual,
+            supports_vision: None,
+            detected_vision: None,
         });
         if self.active_model_key.is_none() {
             self.active_model_key = Some(key.clone());

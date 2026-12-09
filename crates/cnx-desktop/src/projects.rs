@@ -116,12 +116,20 @@ fn menu_row_height(font_size: Pixels) -> Pixels {
     (font_size * 1.5 + px(12.)).max(px(28.))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ProjectMenuSelection {
+    LocalPath(PathBuf),
+    CloneGitHub(String),
+}
+
 pub(super) struct ProjectList {
     roots: Vec<PathBuf>,
     visible: Vec<PathBuf>,
     current: PathBuf,
     empty_label: &'static str,
     current_label: &'static str,
+    detected_clone: Option<(String, String)>,
+    clone_prefix_label: &'static str,
 }
 
 impl ProjectList {
@@ -132,10 +140,13 @@ impl ProjectList {
             current,
             empty_label: "No matching projects",
             current_label: "Current project",
+            detected_clone: None,
+            clone_prefix_label: "Clone from GitHub: ",
         }
     }
 
     fn filter(&mut self, query: &str) {
+        self.detected_clone = crate::github::detect_github_clone_url(query);
         let query = query.trim().to_lowercase();
         self.visible = self
             .roots
@@ -145,10 +156,36 @@ impl ProjectList {
             .collect();
     }
 
+    pub(super) fn selection_at(&self, index: IndexPath) -> Option<ProjectMenuSelection> {
+        if index.section != 0 {
+            return None;
+        }
+        if let Some((url, _)) = &self.detected_clone {
+            if index.row == 0 {
+                return Some(ProjectMenuSelection::CloneGitHub(url.clone()));
+            }
+            return self
+                .visible
+                .get(index.row - 1)
+                .cloned()
+                .map(ProjectMenuSelection::LocalPath);
+        }
+        self.visible
+            .get(index.row)
+            .cloned()
+            .map(ProjectMenuSelection::LocalPath)
+    }
+
     pub(super) fn path_at(&self, index: IndexPath) -> Option<&PathBuf> {
-        (index.section == 0)
-            .then(|| self.visible.get(index.row))
-            .flatten()
+        if index.section != 0 {
+            return None;
+        }
+        let row = if self.detected_clone.is_some() {
+            index.row.checked_sub(1)?
+        } else {
+            index.row
+        };
+        self.visible.get(row)
     }
 }
 
@@ -156,7 +193,7 @@ impl ListDelegate for ProjectList {
     type Item = ListItem;
 
     fn items_count(&self, _: usize, _: &App) -> usize {
-        self.visible.len()
+        self.visible.len() + usize::from(self.detected_clone.is_some())
     }
 
     fn perform_search(
@@ -184,6 +221,39 @@ impl ListDelegate for ProjectList {
         _: &mut Window,
         cx: &mut Context<ListState<Self>>,
     ) -> Option<Self::Item> {
+        if index.section == 0 && index.row == 0 {
+            if let Some((url, slug)) = &self.detected_clone {
+                let row_label = format!("{}{}", self.clone_prefix_label, slug);
+                let tooltip_url = url.clone();
+                return Some(
+                    ListItem::new("project-detected-clone")
+                        .h(menu_row_height(cx.theme().font_size))
+                        .px(px(8.))
+                        .py(px(6.))
+                        .gap(px(8.))
+                        .rounded(px(6.))
+                        .line_height(relative(1.5))
+                        .accessibility_label(row_label.clone())
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(8.))
+                                .child(
+                                    Icon::new(Glyph::GitBranch)
+                                        .size(px(16.))
+                                        .flex_shrink_0()
+                                        .text_color(cx.theme().primary),
+                                )
+                                .child(div().min_w_0().text_ellipsis().child(row_label)),
+                        )
+                        .tooltip(move |window, cx| {
+                            Tooltip::new(tooltip_url.clone()).build(window, cx)
+                        })
+                        .text_size(cx.theme().font_size),
+                );
+            }
+        }
         let path = self.path_at(index)?;
         let current = path == &self.current;
         Some(
@@ -258,19 +328,24 @@ impl PiDesktopApp {
         let weak = cx.entity().downgrade();
         let list = self.project_nav.project_menu.clone();
         let footer_owner = weak.clone();
+        let clone_owner = weak.clone();
         let import_owner = weak.clone();
         let footer_label = self.tr("打开文件夹...", "Open Folder...");
+        let clone_label = self.tr("从 GitHub 克隆...", "Clone from GitHub...");
         let import_label = self.tr("从 Codex 导入...", "Import from Codex...");
+        let clone_prefix_label = self.tr("从 GitHub 克隆：", "Clone from GitHub: ");
         let placeholder = self.tr("搜索项目...", "Search projects...");
         let error = self.project_nav.project_error.clone();
         let busy = self.project_nav.project_selecting || self.any_session_executing();
         let import_disabled = busy || self.codex_import.codex_import_running;
+        let clone_busy = self.ws_ops.clone_repo_busy;
         let empty_label = self.tr("未找到项目", "No matching projects");
         let current_label = self.tr("当前项目", "Current project");
         let font_size = self.ui_text(14.);
         self.project_nav.project_menu.update(cx, |list, _| {
             list.delegate_mut().empty_label = empty_label;
             list.delegate_mut().current_label = current_label;
+            list.delegate_mut().clone_prefix_label = clone_prefix_label;
         });
         Popover::new("composer-project-menu")
             .p_0()
@@ -346,6 +421,35 @@ impl PiDesktopApp {
                                         move |_, window, cx| {
                                             let _ = owner.update(cx, |this, cx| {
                                                 this.select_project(None, window, cx);
+                                            });
+                                        }
+                                    }),
+                            )
+                            .child(
+                                Button::new("project-clone-github")
+                                    .ghost()
+                                    .h((font_size * 1.625 + px(8.)).max(px(28.)))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap(px(8.))
+                                            .text_size(font_size)
+                                            .line_height(relative(1.625))
+                                            .child(Icon::new(Glyph::GitBranch).size(px(16.)))
+                                            .child(clone_label),
+                                    )
+                                    .accessibility_label(clone_label)
+                                    .disabled(clone_busy)
+                                    .on_click({
+                                        let owner = clone_owner.clone();
+                                        move |_, window, cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.project_nav.project_menu_open = false;
+                                                this.open_clone_repo_modal(None, window, cx);
                                             });
                                         }
                                     }),
@@ -1265,5 +1369,45 @@ mod tests {
             lru.retain(|item| item != p);
         }
         assert_eq!(lru.len(), 4);
+    }
+
+    #[test]
+    fn project_list_detects_pasted_github_url_without_matching_normal_queries() {
+        let alpha = PathBuf::from("/tmp/alpha");
+        let beta = PathBuf::from("/tmp/beta");
+        let mut list = ProjectList::new(vec![alpha.clone(), beta], alpha.clone());
+
+        list.filter("alpha");
+        assert!(list.detected_clone.is_none());
+        assert_eq!(
+            list.selection_at(IndexPath::new(0)),
+            Some(super::ProjectMenuSelection::LocalPath(alpha.clone()))
+        );
+
+        list.filter("openai/codex");
+        assert!(list.detected_clone.is_none());
+
+        list.filter("https://github.com/rust-lang/rust/tree/main");
+        assert_eq!(
+            list.detected_clone,
+            Some((
+                "https://github.com/rust-lang/rust.git".into(),
+                "rust-lang/rust".into()
+            ))
+        );
+        assert_eq!(
+            list.selection_at(IndexPath::new(0)),
+            Some(super::ProjectMenuSelection::CloneGitHub(
+                "https://github.com/rust-lang/rust.git".into()
+            ))
+        );
+        assert!(list.path_at(IndexPath::new(0)).is_none());
+
+        list.filter("");
+        assert!(list.detected_clone.is_none());
+        assert_eq!(
+            list.selection_at(IndexPath::new(0)),
+            Some(super::ProjectMenuSelection::LocalPath(alpha))
+        );
     }
 }

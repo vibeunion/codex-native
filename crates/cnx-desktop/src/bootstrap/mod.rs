@@ -1,6 +1,7 @@
 use super::*;
 
 mod caches;
+mod provider_init;
 mod startup_tasks;
 mod state_init;
 mod subscriptions;

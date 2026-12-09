@@ -453,12 +453,122 @@ pub fn mark_pr_ready(
     run_gh(workspace, &["pr", "ready", &num], proxy)
 }
 
+fn is_valid_github_ident(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+}
+
+fn is_reserved_github_owner(owner: &str) -> bool {
+    matches!(
+        owner.to_ascii_lowercase().as_str(),
+        "settings"
+            | "notifications"
+            | "explore"
+            | "marketplace"
+            | "issues"
+            | "pulls"
+            | "login"
+            | "signup"
+            | "orgs"
+            | "topics"
+            | "trending"
+            | "collections"
+            | "events"
+            | "sponsors"
+            | "about"
+            | "pricing"
+            | "features"
+            | "enterprise"
+            | "team"
+            | "security"
+            | "customer-stories"
+            | "search"
+            | "new"
+            | "account"
+            | "sessions"
+    )
+}
+
+pub fn detect_github_clone_url(input: &str) -> Option<(String, String)> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("git@github.com:") {
+        let path = rest.trim_end_matches('/');
+        let mut parts = path.split('/');
+        let owner = parts.next()?;
+        let raw_repo = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+        if !is_valid_github_ident(owner)
+            || !is_valid_github_ident(repo)
+            || is_reserved_github_owner(owner)
+        {
+            return None;
+        }
+        return Some((
+            format!("git@github.com:{owner}/{repo}.git"),
+            format!("{owner}/{repo}"),
+        ));
+    }
+
+    let without_scheme = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let lower = without_scheme.to_ascii_lowercase();
+    let rest = if lower.starts_with("www.github.com/") {
+        &without_scheme["www.github.com/".len()..]
+    } else if lower.starts_with("github.com/") {
+        &without_scheme["github.com/".len()..]
+    } else {
+        return None;
+    };
+
+    let path_only = rest.split(['?', '#']).next().unwrap_or("");
+    let mut parts = path_only.split('/').filter(|s| !s.is_empty());
+    let owner = parts.next()?;
+    let raw_repo = parts.next()?;
+    let repo = raw_repo.strip_suffix(".git").unwrap_or(raw_repo);
+    if !is_valid_github_ident(owner)
+        || !is_valid_github_ident(repo)
+        || is_reserved_github_owner(owner)
+    {
+        return None;
+    }
+    Some((
+        format!("https://github.com/{owner}/{repo}.git"),
+        format!("{owner}/{repo}"),
+    ))
+}
+
 pub fn normalize_github_clone_url(input: &str) -> Result<(String, String)> {
     let trimmed = input.trim().trim_end_matches('/');
     anyhow::ensure!(
         !trimmed.is_empty(),
         "Repository URL or owner/repo must not be empty"
     );
+    if let Some((clone_url, slug)) = detect_github_clone_url(trimmed) {
+        let tail = slug.rsplit('/').next().unwrap_or("repo");
+        let clean_name: String = tail
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
+            .collect();
+        let repo_name = if clean_name.is_empty() {
+            "cloned-repo".into()
+        } else {
+            clean_name
+        };
+        return Ok((clone_url, repo_name));
+    }
     let full_url = if trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("git@")
@@ -492,29 +602,50 @@ pub fn clone_github_repo_with_proxy(
     proxy: &cnx_providers::ProxyConfig,
 ) -> Result<std::path::PathBuf> {
     let (raw_url, repo_name) = normalize_github_clone_url(repo_input)?;
-    let target_url = proxy.rewrite_github_url(&raw_url);
+    let candidates = proxy.github_url_candidates_prioritized(&raw_url);
     std::fs::create_dir_all(dest_parent)?;
     let dest = dest_parent.join(&repo_name);
     if dest.exists() {
         bail!("Target directory already exists: {}", dest.display());
     }
-    let mut cmd = Command::new("git");
-    cmd.args(["clone", "--depth", "1", &target_url])
-        .arg(&dest)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    proxy.apply_to_command(&mut cmd);
-    let out = crate::file_browser::run_std_command_bounded(
-        &mut cmd,
-        "git clone",
-        std::time::Duration::from_secs(120),
-        512 * 1024,
-    )
-    .context("Failed to execute git clone")?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        bail!("git clone failed: {stderr}");
+    let mut errors = Vec::new();
+    for target_url in &candidates {
+        let _ = std::fs::remove_dir_all(&dest);
+        let mut cmd = Command::new("git");
+        cmd.args(["clone", "--depth", "1", "--", target_url])
+            .arg(&dest)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_HTTP_LOW_SPEED_LIMIT", "1000")
+            .env("GIT_HTTP_LOW_SPEED_TIME", "10");
+        proxy.apply_to_command(&mut cmd);
+        match crate::file_browser::run_std_command_bounded(
+            &mut cmd,
+            "git clone",
+            std::time::Duration::from_secs(120),
+            512 * 1024,
+        ) {
+            Ok(out) if out.status.success() => {
+                cnx_providers::proxy::record_candidate_outcome(&raw_url, target_url, true);
+                return Ok(dest);
+            }
+            Ok(out) => {
+                let _ = std::fs::remove_dir_all(&dest);
+                cnx_providers::proxy::record_candidate_outcome(&raw_url, target_url, false);
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                errors.push(format!("{target_url}: {stderr}"));
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dest);
+                cnx_providers::proxy::record_candidate_outcome(&raw_url, target_url, false);
+                errors.push(format!("{target_url}: {err}"));
+            }
+        }
     }
-    Ok(dest)
+    bail!(
+        "git clone failed across {} endpoint(s): {}",
+        candidates.len(),
+        errors.join(" | ")
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

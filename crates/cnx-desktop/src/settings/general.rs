@@ -1395,6 +1395,21 @@ impl PiDesktopApp {
                                     self.preferences.reduced_motion,
                                 )))
                                 .child(
+                                    Button::new("proxy-probe-mirrors-btn")
+                                        .secondary()
+                                        .small()
+                                        .h(px(32.))
+                                        .disabled(self.sync_remote.proxy_probing)
+                                        .child(if self.sync_remote.proxy_probing {
+                                            self.tr("测速中...", "Probing...")
+                                        } else {
+                                            self.tr("测速并选用最快镜像", "Probe Fastest Mirror")
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.probe_and_select_fastest_github_mirror(window, cx);
+                                        })),
+                                )
+                                .child(
                                     Button::new("proxy-save-btn")
                                         .primary()
                                         .small()
@@ -1404,6 +1419,48 @@ impl PiDesktopApp {
                                             this.save_proxy_settings(cx);
                                         })),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .pt(px(4.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .v_flex()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(13.))
+                                                .text_color(rgb(c.text_primary))
+                                                .child(self.tr(
+                                                    "自动启用内置 gh-proxy / HuggingFace 镜像回退",
+                                                    "Auto-fallback to built-in gh-proxy & HuggingFace mirrors",
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(self.tr(
+                                                    "直连失败时自动尝试 gh-proxy.com / ghfast.top / ghproxy.net 与 hf-mirror.com，并记忆最快节点。",
+                                                    "Falls back to gh-proxy.com / ghfast.top / ghproxy.net and hf-mirror.com on direct failure.",
+                                                )),
+                                        ),
+                                )
+                                .child(SettingsSwitch::new(
+                                    "proxy-builtin-mirrors-toggle",
+                                    self.preferences.proxy.enable_builtin_gh_mirrors,
+                                    self.preferences.reduced_motion,
+                                    self.tr("内置镜像回退", "Built-in mirror fallback").into(),
+                                    cx.listener(|this, _, _, cx| {
+                                        this.toggle_builtin_gh_mirrors(cx);
+                                    }),
+                                )),
                         )
                     })
                     .when(!self.sync_remote.proxy_notice.is_empty(), |col| {

@@ -88,6 +88,31 @@ pub struct QueuedPromptItem {
     pub id: String,
     pub text: String,
     pub mode: QueuedPromptMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<cnx_runtime::ImageAttachment>,
+}
+
+impl QueuedPromptItem {
+    pub fn has_attachments(&self) -> bool {
+        !self.skills.is_empty() || !self.files.is_empty() || !self.images.is_empty()
+    }
+
+    pub fn display_preview(&self) -> String {
+        if let Some(line) = self.text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_string();
+        }
+        if !self.images.is_empty() {
+            return format!("[{} image(s)]", self.images.len());
+        }
+        if !self.files.is_empty() || !self.skills.is_empty() {
+            return "[Attachments]".to_string();
+        }
+        String::new()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

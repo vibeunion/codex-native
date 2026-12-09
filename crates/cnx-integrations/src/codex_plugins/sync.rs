@@ -44,7 +44,7 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     copy_inner(src, dst, 0, &mut count)
 }
 
-fn normalize_git_clone_urls(raw: &str, proxy: &ProxyConfig) -> Result<Vec<String>> {
+fn normalize_git_clone_urls(raw: &str, proxy: &ProxyConfig) -> Result<(String, Vec<String>)> {
     let trimmed = raw.trim();
     anyhow::ensure!(!trimmed.is_empty(), "Marketplace Git URL must not be empty");
     let raw_url = if trimmed.starts_with("https://")
@@ -59,7 +59,8 @@ fn normalize_git_clone_urls(raw: &str, proxy: &ProxyConfig) -> Result<Vec<String
     } else {
         bail!("Unsupported Git marketplace URL: {trimmed}");
     };
-    Ok(proxy.github_url_candidates(&raw_url))
+    let candidates = proxy.github_url_candidates_prioritized(&raw_url);
+    Ok((raw_url, candidates))
 }
 
 pub fn sync_git_marketplace(
@@ -159,7 +160,7 @@ fn sync_git_marketplace_into_cache_dir(
         );
     }
 
-    let clone_candidates = normalize_git_clone_urls(&mp.source, proxy)?;
+    let (raw_clone_url, clone_candidates) = normalize_git_clone_urls(&mp.source, proxy)?;
     for candidate in &clone_candidates {
         validate_git_arg_token(candidate, "Marketplace clone URL", true)?;
     }
@@ -206,14 +207,17 @@ fn sync_git_marketplace_into_cache_dir(
             256 * 1024,
         ) {
             Ok(out) if out.status.success() => {
+                cnx_providers::proxy::record_candidate_outcome(&raw_clone_url, clone_url, true);
                 cloned = true;
                 break;
             }
             Ok(out) => {
+                cnx_providers::proxy::record_candidate_outcome(&raw_clone_url, clone_url, false);
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 clone_errors.push(format!("{clone_url}: {stderr}"));
             }
             Err(err) => {
+                cnx_providers::proxy::record_candidate_outcome(&raw_clone_url, clone_url, false);
                 clone_errors.push(format!("{clone_url}: {err}"));
             }
         }
@@ -259,9 +263,26 @@ fn sync_git_marketplace_into_cache_dir(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mp_seg = validate_plugin_segment(&mp.name, "marketplace")?;
+    let installed_plugins =
+        install_plugins_from_dir_into_cache(&tmp_dir, cache_root, &mp.name, &mp.source)?;
+
+    let _ = fs::remove_dir_all(&tmp_dir);
+    Ok(MarketplaceSyncOutcome {
+        marketplace_name: mp.name.clone(),
+        revision,
+        installed_plugins,
+    })
+}
+
+fn install_plugins_from_dir_into_cache(
+    source_dir: &Path,
+    cache_root: &Path,
+    mp_name: &str,
+    source_label: &str,
+) -> Result<Vec<String>> {
+    let mp_seg = validate_plugin_segment(mp_name, "marketplace")?;
     let mut installed_plugins = Vec::new();
-    let mut stack = vec![tmp_dir.clone()];
+    let mut stack = vec![source_dir.to_path_buf()];
     let mut visited_dirs = 0usize;
     while let Some(dir) = stack.pop() {
         visited_dirs += 1;
@@ -308,17 +329,74 @@ fn sync_git_marketplace_into_cache_dir(
         }
     }
 
-    let _ = fs::remove_dir_all(&tmp_dir);
     if installed_plugins.is_empty() {
         bail!(
-            "No Codex plugins (.codex-plugin/plugin.json) found in marketplace '{}'",
-            mp.source
+            "No Codex plugins (.codex-plugin/plugin.json) found in '{}'",
+            source_label
         );
     }
     installed_plugins.sort();
+    Ok(installed_plugins)
+}
+
+/// Offline import: install one local Codex plugin folder or a folder of plugins into managed storage.
+pub fn install_local_plugins_to_managed(
+    managed_plugins_root: &Path,
+    name_opt: Option<&str>,
+    local_dir: &Path,
+) -> Result<MarketplaceSyncOutcome> {
+    anyhow::ensure!(
+        local_dir.is_dir(),
+        "Local plugin folder does not exist: {}",
+        local_dir.display()
+    );
+    let mp_name = name_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(slugify)
+        .unwrap_or_else(|| {
+            let tail = local_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("local-plugins");
+            slugify(tail)
+        });
+    let label = local_dir.display().to_string();
+    let installed_plugins = install_plugins_from_dir_into_cache(
+        local_dir,
+        &managed_plugins_root.join("cache"),
+        &mp_name,
+        &label,
+    )?;
+
+    let mut state = load_managed_plugins_state(managed_plugins_root);
+    let updated_mp = CodexMarketplaceConfig {
+        name: mp_name.clone(),
+        source_type: CodexMarketplaceSourceType::Local,
+        source: label,
+        git_ref: None,
+        sparse_paths: Vec::new(),
+        last_updated: None,
+        last_revision: None,
+        source_origin: CodexPluginSource::ManagedLocal,
+    };
+    if let Some(existing) = state
+        .marketplaces
+        .iter_mut()
+        .find(|m| m.name == updated_mp.name)
+    {
+        *existing = updated_mp;
+    } else {
+        state.marketplaces.push(updated_mp);
+    }
+    for pid in &installed_plugins {
+        state.enabled.entry(pid.clone()).or_insert(true);
+    }
+    save_managed_plugins_state(managed_plugins_root, &state)?;
+
     Ok(MarketplaceSyncOutcome {
-        marketplace_name: mp.name.clone(),
-        revision,
+        marketplace_name: mp_name,
+        revision: None,
         installed_plugins,
     })
 }

@@ -499,12 +499,12 @@ async fn run_single_hook(
     match tokio::time::timeout(Duration::from_secs(timeout_secs), io_and_wait).await {
         Ok((Ok(status), out_bytes, stdout_truncated, err_bytes)) => {
             let code = status.code().unwrap_or(-1);
-            let stdout: String = String::from_utf8_lossy(&out_bytes)
+            let stdout: String = cnx_sandbox::decode_process_output(&out_bytes)
                 .trim()
                 .chars()
                 .take(4096)
                 .collect();
-            let stderr: String = String::from_utf8_lossy(&err_bytes)
+            let stderr: String = cnx_sandbox::decode_process_output(&err_bytes)
                 .trim()
                 .chars()
                 .take(4096)

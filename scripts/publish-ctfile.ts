@@ -310,6 +310,7 @@ function folderUrl(folderId: string, configured?: string): string {
 function platformLabel(path: string): string {
   const name = basename(path).toLowerCase();
   if (name.includes("macos")) return "macOS arm64";
+  if (name.includes("windows") && name.includes("setup") && name.endsWith(".exe")) return "Windows x64 installer";
   if (name.includes("windows") && name.endsWith(".exe")) return "Windows x64 executable";
   if (name.includes("windows")) return "Windows x64 bundle";
   if (name.endsWith(".sha256") || name === "sha256sums") return "Checksums";

@@ -160,82 +160,18 @@ impl PiDesktopApp {
         }
         if !preferences.engine.is_compiled() {
             preferences.engine = EngineKind::default();
-            preferences.policy_profile = PolicyProfile::default();
+            preferences.policy_profile = PolicyProfile::PiUnrestricted;
         }
         let language = preferences.language;
         let t = language.text();
-        let initial_api_base = std::env::var("OPENAI_BASE_URL")
-            .ok()
-            .or(preferences.api_base.clone())
-            .unwrap_or_else(|| "https://token.sensenova.cn/v1".into());
-        let credential_store = CredentialStore::new(CredentialStore::default_path());
-        let oauth_token = preferences
-            .auth_provider
-            .filter(|provider| provider.supplies_model_credential())
-            .and_then(|provider| {
-                credential_store
-                    .load()
-                    .ok()
-                    .and_then(|records| records.get(&provider).cloned())
-                    .map(|record| record.access_token)
-            });
-        let stored_api_key = if preferences.auth_provider.is_none() {
-            credential_store
-                .load_api_key()
-                .ok()
-                .flatten()
-                .filter(|record| record.matches_api_base(&initial_api_base))
-                .map(|record| record.api_key)
-        } else {
-            None
-        };
-        let initial_api_key = runtime_key.unwrap_or_else(|| {
-            let configured = preferences.startup_api_key(
-                std::env::var("SENSENOVA_API_KEY")
-                    .or_else(|_| std::env::var("OPENAI_API_KEY"))
-                    .ok(),
-            );
-            if !configured.trim().is_empty() {
-                configured
-            } else if let Some(stored) = stored_api_key.filter(|key| !key.trim().is_empty()) {
-                stored
-            } else {
-                oauth_token.unwrap_or_default()
-            }
-        });
-        let need_codex_import_probe =
-            initial_api_key.trim().is_empty() && !preferences.codex_import_prompt_dismissed;
-        let mut model_identifier = preferences.model.clone();
-        let mut api_base = initial_api_base;
-        let mut api_key = initial_api_key;
-        let provider_registry_store =
-            cnx_runtime::provider_registry::ProviderRegistryStore::for_root(
-                desktop_state::state_root(),
-            );
-        let mut provider_registry = provider_registry_store.load().unwrap_or_default();
-        if provider_registry.accounts.is_empty()
-            && provider_registry.channels.is_empty()
-            && provider_registry.models.is_empty()
-        {
-            provider_registry.migrate_from_legacy(
-                &api_base,
-                &model_identifier,
-                preferences.auth_provider,
-                &credential_store,
-                MODELS,
-            );
-            let _ = provider_registry_store.save(&provider_registry);
-        }
-        if let Some(target) = provider_registry.resolve_active_target(
-            &credential_store,
-            (!api_key.trim().is_empty()).then_some(api_key.as_str()),
-        ) {
-            model_identifier = target.model_id;
-            api_base = target.base_url;
-            if let Some(token) = target.bearer_token.filter(|tok| !tok.trim().is_empty()) {
-                api_key = token;
-            }
-        }
+        let provider_init::BootstrappedProviderState {
+            provider_registry_store,
+            provider_registry,
+            model_identifier,
+            api_base,
+            api_key,
+            need_codex_import_probe,
+        } = provider_init::bootstrap_provider_state(&preferences, runtime_key);
         let agent = Arc::new(PiAgent::new(workspace_dir.clone(), ModelConfig::default()));
         let input_state = cx.new(|cx| {
             TextareaState::new(window, cx)
@@ -293,7 +229,6 @@ impl PiDesktopApp {
         }
         if preferences.engine != session.engine {
             preferences.engine = session.engine;
-            preferences.policy_profile = PolicyProfile::default_for_engine(session.engine);
         }
         session_history.insert(session.id.clone(), session.clone());
         session_summaries.insert(
@@ -391,6 +326,8 @@ impl PiDesktopApp {
             draft_pasted_snippets: HashMap::new(),
             pasted_snippet_seq: 0,
             expanded_pasted_snippet_id: None,
+            attachment_notice: None,
+            attachment_notice_seq: 0,
         };
         let activity = ui_state::ActivityState {
             activity_events: std::collections::VecDeque::new(),

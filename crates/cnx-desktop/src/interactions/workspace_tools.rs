@@ -182,7 +182,10 @@ impl PiDesktopApp {
                         this.sync_remote.update_info = Some(info);
                     }
                     Ok(Err(err)) => {
-                        this.sync_remote.update_notice = format!("Update check failed: {err}")
+                        this.sync_remote.update_notice = format!(
+                            "Update check failed: {err}{}",
+                            this.gh_proxy_recovery_hint()
+                        )
                     }
                     Err(err) => {
                         this.sync_remote.update_notice = format!("Update task error: {err}")
@@ -235,7 +238,8 @@ impl PiDesktopApp {
                         this.sync_remote.update_downloaded_path = Some(path);
                     }
                     Ok(Err(err)) => {
-                        this.sync_remote.update_notice = format!("Download failed: {err}")
+                        this.sync_remote.update_notice =
+                            format!("Download failed: {err}{}", this.gh_proxy_recovery_hint())
                     }
                     Err(err) => this.sync_remote.update_notice = format!("Download error: {err}"),
                 }
@@ -1471,7 +1475,112 @@ impl PiDesktopApp {
         );
     }
 
-    // ── Clone GitHub Repository into Sidebar ────────────────────────────────
+    // ── Clone GitHub Repository Modal ───────────────────────────────────────
+
+    pub fn open_clone_repo_modal(
+        &mut self,
+        initial_repo: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.project_nav.project_menu_open = false;
+        self.overlay_ui.palette_open = false;
+
+        if !self.ws_ops.clone_repo_busy {
+            let default_parent = self
+                .preferences
+                .clone_parent_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+                .unwrap_or_else(|| {
+                    self.workspace_dir
+                        .parent()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| self.workspace_dir.clone())
+                });
+            self.ws_ops.clone_repo_dest_parent = default_parent;
+        }
+
+        if let Some(repo) = initial_repo {
+            self.ws_ops
+                .clone_repo_input
+                .update(cx, |i, cx| i.set_value(repo, window, cx));
+            self.ws_ops.clone_repo_prefilled_from_clipboard = false;
+            self.ws_ops.clone_repo_notice.clear();
+            self.ws_ops.clone_repo_error = false;
+        } else if !self.ws_ops.clone_repo_busy
+            && self
+                .ws_ops
+                .clone_repo_input
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty()
+        {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                if let Some((detected_url, _)) = crate::github::detect_github_clone_url(&text) {
+                    self.ws_ops
+                        .clone_repo_input
+                        .update(cx, |i, cx| i.set_value(detected_url, window, cx));
+                    self.ws_ops.clone_repo_prefilled_from_clipboard = true;
+                    self.ws_ops.clone_repo_notice.clear();
+                    self.ws_ops.clone_repo_error = false;
+                }
+            }
+        }
+
+        self.ws_ops.clone_repo_open = true;
+        self.ws_ops
+            .clone_repo_input
+            .update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
+    pub fn close_clone_repo_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ws_ops.clone_repo_open = false;
+        self.ws_ops.clone_repo_prefilled_from_clipboard = false;
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    pub fn pick_clone_repo_dest_dir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.ws_ops.clone_repo_selecting_dir || self.ws_ops.clone_repo_busy {
+            return;
+        }
+        self.ws_ops.clone_repo_selecting_dir = true;
+        cx.notify();
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                self.tr("选择克隆保存目录", "Select clone destination folder")
+                    .into(),
+            ),
+        });
+        let win = window.window_handle();
+        self.ws_ops.clone_repo_dir_task = Some(cx.spawn(async move |this, cx| {
+            let picked = receiver
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten()
+                .and_then(|paths| paths.into_iter().next())
+                .filter(|p| p.is_dir());
+            let _ = cx.update_window(win, |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.ws_ops.clone_repo_selecting_dir = false;
+                    if let Some(dir) = picked {
+                        this.ws_ops.clone_repo_dest_parent = dir.clone();
+                        this.preferences.clone_parent_dir = Some(dir.display().to_string());
+                        this.schedule_save(cx);
+                    }
+                    cx.notify();
+                });
+            });
+        }));
+    }
 
     pub fn clone_github_repo_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.ws_ops.clone_repo_busy {
@@ -1487,13 +1596,27 @@ impl PiDesktopApp {
         if repo_input.is_empty() {
             return;
         }
-        let dest_parent = self
-            .workspace_dir
-            .parent()
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.workspace_dir.clone());
+        if let Err(err) = crate::github::normalize_github_clone_url(&repo_input) {
+            self.ws_ops.clone_repo_error = true;
+            self.ws_ops.clone_repo_notice = err.to_string();
+            cx.notify();
+            return;
+        }
+        let dest_parent = if self.ws_ops.clone_repo_dest_parent.as_os_str().is_empty() {
+            self.workspace_dir
+                .parent()
+                .map(PathBuf::from)
+                .unwrap_or_else(|| self.workspace_dir.clone())
+        } else {
+            self.ws_ops.clone_repo_dest_parent.clone()
+        };
+        self.preferences.clone_parent_dir = Some(dest_parent.display().to_string());
+        self.schedule_save(cx);
+
         let proxy = self.preferences.proxy.clone();
         self.ws_ops.clone_repo_busy = true;
+        self.ws_ops.clone_repo_error = false;
+        self.ws_ops.clone_repo_prefilled_from_clipboard = false;
         self.ws_ops.clone_repo_notice = self
             .tr(
                 "正在克隆仓库（应用 Proxy/镜像）...",
@@ -1514,14 +1637,39 @@ impl PiDesktopApp {
                             this.ws_ops
                                 .clone_repo_input
                                 .update(cx, |i, cx| i.set_value("", window, cx));
-                            this.ws_ops.clone_repo_notice =
-                                format!("Cloned: {}", cloned_dir.display());
+                            this.ws_ops.clone_repo_notice.clear();
+                            this.ws_ops.clone_repo_error = false;
+                            this.ws_ops.clone_repo_open = false;
+                            this.status_message = match this.language {
+                                Language::Chinese => {
+                                    format!("已克隆并打开：{}", cloned_dir.display())
+                                }
+                                Language::English => {
+                                    format!("Cloned and opened: {}", cloned_dir.display())
+                                }
+                            };
                             this.open_project_thread(cloned_dir, None, true, false, cx);
                         }
                         Ok(Err(err)) => {
-                            this.ws_ops.clone_repo_notice = format!("Clone failed: {err}")
+                            this.ws_ops.clone_repo_error = true;
+                            this.ws_ops.clone_repo_notice = match this.language {
+                                Language::Chinese => format!("克隆失败：{err}"),
+                                Language::English => format!("Clone failed: {err}"),
+                            };
+                            if !this.ws_ops.clone_repo_open {
+                                this.run_error = Some(this.ws_ops.clone_repo_notice.clone());
+                            }
                         }
-                        Err(err) => this.ws_ops.clone_repo_notice = format!("Clone error: {err}"),
+                        Err(err) => {
+                            this.ws_ops.clone_repo_error = true;
+                            this.ws_ops.clone_repo_notice = match this.language {
+                                Language::Chinese => format!("克隆出错：{err}"),
+                                Language::English => format!("Clone error: {err}"),
+                            };
+                            if !this.ws_ops.clone_repo_open {
+                                this.run_error = Some(this.ws_ops.clone_repo_notice.clone());
+                            }
+                        }
                     }
                     cx.notify();
                 });
