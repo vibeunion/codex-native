@@ -134,7 +134,7 @@ jobs:
 
       - name: Cache Whisper base model
         id: whisper-model-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/whisper-model
           key: whisper-base-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
@@ -204,7 +204,7 @@ jobs:
 
       - name: Cache Whisper base model
         id: whisper-model-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/whisper-model
           key: whisper-base-q5_1-${{ env.WHISPER_MODEL_SHA256 }}
@@ -232,7 +232,7 @@ jobs:
 
       - name: Cache Microsoft Coreutils
         id: coreutils-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/coreutils
           key: microsoft-coreutils-x64-${{ env.COREUTILS_EXE_SHA256 }}
