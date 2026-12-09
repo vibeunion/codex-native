@@ -501,14 +501,18 @@ fn build_process_command(
             c.arg("-c").arg(command_str).current_dir(cwd);
             c
         }
-        #[cfg(not(unix))]
+        #[cfg(target_os = "windows")]
         {
-            let mut c = Command::new("cmd");
-            c.arg("/C")
-                .arg(command_str)
-                .current_dir(cwd)
+            let mut c = crate::sandbox::build_windows_cmd_command(command_str);
+            c.current_dir(cwd)
                 .env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8");
+            c
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            let mut c = Command::new("sh");
+            c.arg("-c").arg(command_str).current_dir(cwd);
             c
         }
     };

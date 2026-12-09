@@ -165,7 +165,7 @@ Codex Native 在 Windows 上提供了标准的 **Inno Setup 6 图形化安装向
 
 本地也可以直接使用 Inno Setup 6 编译安装包（需先准备 `dist\windows\` 目录）：
 ```powershell
-iscc /DAppVersion=0.4.0 /DSourceDir=dist\windows /DOutputDir=dist scripts\installer.iss
+iscc /DAppVersion=0.4.1 /DSourceDir=dist\windows /DOutputDir=dist scripts\installer.iss
 ```
 
 ### 2. 命令行 / 便携运行（便携压缩包）

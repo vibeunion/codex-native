@@ -1,5 +1,124 @@
 use super::*;
 
+enum TurnLoopAction {
+    Batch(Vec<AgentEvent>),
+    Checkpoint(Vec<AgentEvent>, cnx_runtime::agent::ToolCheckpoint),
+    Approval(Vec<AgentEvent>, cnx_runtime::ToolApprovalRequest),
+    Question(Vec<AgentEvent>, cnx_runtime::UserQuestionRequest),
+}
+
+async fn drive_turn_event_loop<FSchedule, FAction>(
+    mut rx: tokio::sync::mpsc::Receiver<AgentEvent>,
+    mut checkpoints: tokio::sync::mpsc::Receiver<cnx_runtime::agent::ToolCheckpoint>,
+    mut approvals: tokio::sync::mpsc::Receiver<cnx_runtime::ToolApprovalRequest>,
+    mut questions: tokio::sync::mpsc::UnboundedReceiver<cnx_runtime::UserQuestionRequest>,
+    mut schedule_flush: FSchedule,
+    mut on_action: FAction,
+) -> bool
+where
+    FSchedule: FnMut() -> tokio::sync::oneshot::Receiver<()>,
+    FAction: FnMut(TurnLoopAction) -> bool,
+{
+    let mut pending_deltas: Vec<AgentEvent> = Vec::with_capacity(32);
+    let mut flush_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+    let mut rx_open = true;
+    let mut checkpoints_open = true;
+    let mut approvals_open = true;
+    let mut questions_open = true;
+
+    while rx_open || checkpoints_open || approvals_open || questions_open {
+        tokio::select! {
+            maybe_event = rx.recv(), if rx_open => {
+                let Some(event) = maybe_event else {
+                    rx_open = false;
+                    continue;
+                };
+                let start_len = pending_deltas.len();
+                pending_deltas.push(event);
+                let mut pulled = 1usize;
+                while pulled < 64 {
+                    match rx.try_recv() {
+                        Ok(ev) => {
+                            pending_deltas.push(ev);
+                            pulled += 1;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let all_deltas = pending_deltas[start_len..]
+                    .iter()
+                    .all(|e| matches!(e, AgentEvent::TextDelta(_) | AgentEvent::Thought(_)));
+                if all_deltas && pending_deltas.len() < 128 {
+                    if flush_rx.is_none() {
+                        flush_rx = Some(schedule_flush());
+                    }
+                } else {
+                    flush_rx = None;
+                    let batch = std::mem::take(&mut pending_deltas);
+                    if !on_action(TurnLoopAction::Batch(batch)) {
+                        return false;
+                    }
+                }
+            }
+            _ = async {
+                if let Some(frx) = flush_rx.as_mut() {
+                    let _ = frx.await;
+                }
+            }, if flush_rx.is_some() => {
+                flush_rx = None;
+                if !pending_deltas.is_empty() {
+                    let batch = std::mem::take(&mut pending_deltas);
+                    if !on_action(TurnLoopAction::Batch(batch)) {
+                        return false;
+                    }
+                }
+            }
+            maybe_checkpoint = checkpoints.recv(), if checkpoints_open => {
+                let Some(checkpoint) = maybe_checkpoint else {
+                    checkpoints_open = false;
+                    continue;
+                };
+                flush_rx = None;
+                let mut pending_events = std::mem::take(&mut pending_deltas);
+                while let Ok(event) = rx.try_recv() {
+                    pending_events.push(event);
+                }
+                let _ = on_action(TurnLoopAction::Checkpoint(pending_events, checkpoint));
+            }
+            maybe_request = approvals.recv(), if approvals_open => {
+                let Some(request) = maybe_request else {
+                    approvals_open = false;
+                    continue;
+                };
+                flush_rx = None;
+                let mut pending_events = std::mem::take(&mut pending_deltas);
+                while let Ok(event) = rx.try_recv() {
+                    pending_events.push(event);
+                }
+                let _ = on_action(TurnLoopAction::Approval(pending_events, request));
+            }
+            maybe_q_req = questions.recv(), if questions_open => {
+                let Some(q_req) = maybe_q_req else {
+                    questions_open = false;
+                    continue;
+                };
+                flush_rx = None;
+                let mut pending_events = std::mem::take(&mut pending_deltas);
+                while let Ok(event) = rx.try_recv() {
+                    pending_events.push(event);
+                }
+                let _ = on_action(TurnLoopAction::Question(pending_events, q_req));
+            }
+        }
+    }
+
+    if !pending_deltas.is_empty() {
+        let batch = std::mem::take(&mut pending_deltas);
+        let _ = on_action(TurnLoopAction::Batch(batch));
+    }
+    true
+}
+
 impl PiDesktopApp {
     pub(super) fn start_agent_turn_for_session(
         &mut self,
@@ -11,10 +130,10 @@ impl PiDesktopApp {
             .session_ref(&session_id)
             .map(|s| s.messages.clone())
             .unwrap_or_default();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
-        let (checkpoint_tx, mut checkpoints) = tokio::sync::mpsc::channel(1);
-        let (approval_tx, mut approvals) = tokio::sync::mpsc::channel(1);
-        let (question_tx, mut questions) =
+        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let (checkpoint_tx, checkpoints) = tokio::sync::mpsc::channel(1);
+        let (approval_tx, approvals) = tokio::sync::mpsc::channel(1);
+        let (question_tx, questions) =
             tokio::sync::mpsc::unbounded_channel::<cnx_runtime::UserQuestionRequest>();
 
         let creds = CredentialStore::new(CredentialStore::default_path());
@@ -422,176 +541,143 @@ impl PiDesktopApp {
             }
         }
         cx.spawn(async move |this, cx| {
-            let mut pending_deltas: Vec<AgentEvent> = Vec::with_capacity(32);
-            let mut flush_scheduled = false;
-            let mut flush_seq: u64 = 0;
-            let (flush_tx, mut flush_rx) = tokio::sync::mpsc::channel::<u64>(4);
-            loop {
-                tokio::select! {
-                    Some(event) = rx.recv() => {
-                        let start_len = pending_deltas.len();
-                        pending_deltas.push(event);
-                        let mut pulled = 1usize;
-                        while pulled < 64 {
-                            match rx.try_recv() {
-                                Ok(ev) => {
-                                    pending_deltas.push(ev);
-                                    pulled += 1;
-                                }
-                                Err(_) => break,
-                            }
-                        }
-                        let all_deltas = pending_deltas[start_len..]
-                            .iter()
-                            .all(|e| matches!(e, AgentEvent::TextDelta(_) | AgentEvent::Thought(_)));
-                        if all_deltas && pending_deltas.len() < 128 {
-                            if !flush_scheduled {
-                                flush_scheduled = true;
-                                flush_seq = flush_seq.wrapping_add(1);
-                                let seq = flush_seq;
-                                let ftx = flush_tx.clone();
-                                let bg = cx.background_executor().clone();
-                                let bg_timer = bg.clone();
-                                bg.spawn(async move {
-                                    bg_timer
-                                        .timer(std::time::Duration::from_millis(24))
-                                        .await;
-                                    let _ = ftx.try_send(seq);
-                                })
-                                .detach();
-                            }
-                        } else {
-                            flush_scheduled = false;
-                            flush_seq = flush_seq.wrapping_add(1);
-                            let batch = std::mem::take(&mut pending_deltas);
-                            if this.update(cx, |this, cx| {
-                                if this.active_runs.get(&session_id).is_some_and(|r| r.generation == generation) {
-                                    this.apply_agent_event_batch_for_session(&session_id, batch, cx);
-                                }
-                            }).is_err() {
-                                worker.abort();
-                                break;
-                            }
-                        }
-                    }
-                    Some(seq) = flush_rx.recv() => {
-                        if flush_scheduled && seq == flush_seq {
-                            flush_scheduled = false;
-                            if !pending_deltas.is_empty() {
-                                let batch = std::mem::take(&mut pending_deltas);
-                                if this.update(cx, |this, cx| {
-                                    if this.active_runs.get(&session_id).is_some_and(|r| r.generation == generation) {
-                                        this.apply_agent_event_batch_for_session(&session_id, batch, cx);
-                                    }
-                                }).is_err() {
-                                    worker.abort();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Some(checkpoint) = checkpoints.recv() => {
-                        // The start event precedes this request; drain it and earlier results
-                        // so the saved history preserves their execution order.
-                        flush_scheduled = false;
-                        flush_seq = flush_seq.wrapping_add(1);
-                        let mut pending_events = std::mem::take(&mut pending_deltas);
-                        while let Ok(event) = rx.try_recv() {
-                            pending_events.push(event);
-                        }
-                        let saved = this.update(cx, |this, cx| {
-                            let Some(stopped) = this
+            let bg = cx.background_executor().clone();
+            let completed = drive_turn_event_loop(
+                rx,
+                checkpoints,
+                approvals,
+                questions,
+                move || {
+                    let (ftx, frx) = tokio::sync::oneshot::channel::<()>();
+                    let bg_timer = bg.clone();
+                    bg.spawn(async move {
+                        bg_timer
+                            .timer(std::time::Duration::from_millis(24))
+                            .await;
+                        let _ = ftx.send(());
+                    })
+                    .detach();
+                    frx
+                },
+                |action| match action {
+                    TurnLoopAction::Batch(batch) => this
+                        .update(cx, |this, cx| {
+                            if this
                                 .active_runs
                                 .get(&session_id)
-                                .filter(|r| r.generation == generation)
-                                .map(|r| r.stopped)
-                            else {
-                                anyhow::bail!("Run is no longer active");
-                            };
-                            this.apply_agent_event_batch_for_session(&session_id, pending_events, cx);
-                            if stopped {
-                                anyhow::bail!("Run was stopped");
+                                .is_some_and(|r| r.generation == generation)
+                            {
+                                this.apply_agent_event_batch_for_session(&session_id, batch, cx);
                             }
-                            this.capture_tool_baseline_for_session(&session_id, &checkpoint.call);
-                            this.persist_active_session_sync();
-                            if !this.persistence.storage_error.is_empty() {
-                                anyhow::bail!("{}", this.persistence.storage_error);
-                            }
-                            Ok(())
-                        }).unwrap_or_else(Err);
+                        })
+                        .is_ok(),
+                    TurnLoopAction::Checkpoint(pending_events, checkpoint) => {
+                        let saved = this
+                            .update(cx, |this, cx| {
+                                let Some(stopped) = this
+                                    .active_runs
+                                    .get(&session_id)
+                                    .filter(|r| r.generation == generation)
+                                    .map(|r| r.stopped)
+                                else {
+                                    anyhow::bail!("Run is no longer active");
+                                };
+                                this.apply_agent_event_batch_for_session(
+                                    &session_id,
+                                    pending_events,
+                                    cx,
+                                );
+                                if stopped {
+                                    anyhow::bail!("Run was stopped");
+                                }
+                                this.capture_tool_baseline_for_session(&session_id, &checkpoint.call);
+                                this.persist_active_session_sync();
+                                if !this.persistence.storage_error.is_empty() {
+                                    anyhow::bail!("{}", this.persistence.storage_error);
+                                }
+                                Ok(())
+                            })
+                            .unwrap_or_else(Err);
                         let _ = checkpoint.acknowledgement.send(saved);
+                        true
                     }
-                    Some(request) = approvals.recv() => {
-                        flush_scheduled = false;
-                        flush_seq = flush_seq.wrapping_add(1);
-                        let mut pending_events = std::mem::take(&mut pending_deltas);
-                        while let Ok(event) = rx.try_recv() {
-                            pending_events.push(event);
-                        }
-                        let waiting_label: String = this.update(cx, |this, _| {
-                            this.tr("等待审批", "Awaiting approval").to_string()
-                        }).unwrap_or_else(|_| "Awaiting approval".to_string());
+                    TurnLoopAction::Approval(pending_events, request) => {
+                        let waiting_label: String = this
+                            .update(cx, |this, _| {
+                                this.tr("等待审批", "Awaiting approval").to_string()
+                            })
+                            .unwrap_or_else(|_| "Awaiting approval".to_string());
                         let mut decision_opt = Some(request.decision);
                         let call = request.call;
                         let reason = request.reason;
                         let approval_key = request.approval_key;
-                        let accepted = this.update(cx, |this, cx| {
-                            let is_current = this
-                                .active_runs
-                                .get(&session_id)
-                                .is_some_and(|r| r.generation == generation && !r.stopped);
-                            if !is_current {
-                                return false;
-                            }
-                            this.apply_agent_event_batch_for_session(&session_id, pending_events, cx);
-                            if let Some(run) = this.active_runs.get_mut(&session_id) {
-                                if run.generation == generation && !run.stopped {
-                                    run.status_message = waiting_label;
-                                    run.pending_approval = Some(PendingApproval {
-                                        call: call.clone(),
-                                        reason: reason.clone(),
-                                        approval_key: approval_key.clone(),
-                                        responder: decision_opt.take(),
-                                    });
-                                    if this.preferences.desktop_notifications_enabled {
-                                        let title = this.tr("需要工具审批", "Approval required");
-                                        let body = format!("{}: {}", call.name, reason);
-                                        crate::notifications::send_desktop_notification(title, &body);
-                                    }
-                                    if this.preferences.sound_chime_enabled {
-                                        crate::notifications::play_notification_chime(
-                                            crate::notifications::NotificationSoundKind::NeedsApproval,
-                                        );
-                                    }
-                                    crate::notifications::write_tray_status_snapshot(
-                                        this.active_runs.len(),
-                                        this.active_runs
-                                            .values()
-                                            .filter(|r| r.pending_approval.is_some())
-                                            .count(),
-                                        this.auto_state.automation_inbox
-                                            .iter()
-                                            .filter(|i| i.unread && i.status == "failed")
-                                            .count(),
-                                        this.sync_remote.update_info
-                                            .as_ref()
-                                            .filter(|u| u.has_update)
-                                            .map(|u| u.latest_version.as_str()),
-                                    );
-                                    this.native_ui.native_tray.update_status(
-                                        this.active_runs.len(),
-                                        this.active_runs
-                                            .values()
-                                            .filter(|r| r.pending_approval.is_some())
-                                            .count(),
-                                    );
-                                    this.sync_active_run_view();
-                                    cx.notify();
-                                    return true;
+                        let accepted = this
+                            .update(cx, |this, cx| {
+                                let is_current = this
+                                    .active_runs
+                                    .get(&session_id)
+                                    .is_some_and(|r| r.generation == generation && !r.stopped);
+                                if !is_current {
+                                    return false;
                                 }
-                            }
-                            false
-                        }).unwrap_or(false);
+                                this.apply_agent_event_batch_for_session(
+                                    &session_id,
+                                    pending_events,
+                                    cx,
+                                );
+                                if let Some(run) = this.active_runs.get_mut(&session_id) {
+                                    if run.generation == generation && !run.stopped {
+                                        run.status_message = waiting_label;
+                                        run.pending_approval = Some(PendingApproval {
+                                            call: call.clone(),
+                                            reason: reason.clone(),
+                                            approval_key: approval_key.clone(),
+                                            responder: decision_opt.take(),
+                                        });
+                                        if this.preferences.desktop_notifications_enabled {
+                                            let title = this.tr("需要工具审批", "Approval required");
+                                            let body = format!("{}: {}", call.name, reason);
+                                            crate::notifications::send_desktop_notification(
+                                                title, &body,
+                                            );
+                                        }
+                                        if this.preferences.sound_chime_enabled {
+                                            crate::notifications::play_notification_chime(
+                                                crate::notifications::NotificationSoundKind::NeedsApproval,
+                                            );
+                                        }
+                                        crate::notifications::write_tray_status_snapshot(
+                                            this.active_runs.len(),
+                                            this.active_runs
+                                                .values()
+                                                .filter(|r| r.pending_approval.is_some())
+                                                .count(),
+                                            this.auto_state
+                                                .automation_inbox
+                                                .iter()
+                                                .filter(|i| i.unread && i.status == "failed")
+                                                .count(),
+                                            this.sync_remote
+                                                .update_info
+                                                .as_ref()
+                                                .filter(|u| u.has_update)
+                                                .map(|u| u.latest_version.as_str()),
+                                        );
+                                        this.native_ui.native_tray.update_status(
+                                            this.active_runs.len(),
+                                            this.active_runs
+                                                .values()
+                                                .filter(|r| r.pending_approval.is_some())
+                                                .count(),
+                                        );
+                                        this.sync_active_run_view();
+                                        cx.notify();
+                                        return true;
+                                    }
+                                }
+                                false
+                            })
+                            .unwrap_or(false);
                         if !accepted {
                             if let Some(decision_tx) = decision_opt.take() {
                                 let _ = decision_tx.send(cnx_runtime::ToolApprovalDecision::Deny {
@@ -599,52 +685,57 @@ impl PiDesktopApp {
                                 });
                             }
                         }
+                        true
                     }
-                    Some(q_req) = questions.recv() => {
-                        flush_scheduled = false;
-                        flush_seq = flush_seq.wrapping_add(1);
-                        let mut pending_events = std::mem::take(&mut pending_deltas);
-                        while let Ok(event) = rx.try_recv() {
-                            pending_events.push(event);
-                        }
-                        let waiting_q_label: String = this.update(cx, |this, _| {
-                            this.tr("等待选择回答", "Awaiting answer").to_string()
-                        }).unwrap_or_else(|_| "Awaiting answer".to_string());
+                    TurnLoopAction::Question(pending_events, q_req) => {
+                        let waiting_q_label: String = this
+                            .update(cx, |this, _| {
+                                this.tr("等待选择回答", "Awaiting answer").to_string()
+                            })
+                            .unwrap_or_else(|_| "Awaiting answer".to_string());
                         let mut answer_opt = Some(q_req.answer_tx);
                         let req_id = q_req.id;
                         let q_items = q_req.questions;
-                        let accepted = this.update(cx, |this, cx| {
-                            let is_current = this
-                                .active_runs
-                                .get(&session_id)
-                                .is_some_and(|r| r.generation == generation && !r.stopped);
-                            if !is_current {
-                                return false;
-                            }
-                            this.apply_agent_event_batch_for_session(&session_id, pending_events, cx);
-                            if let Some(run) = this.active_runs.get_mut(&session_id) {
-                                run.status_message = waiting_q_label;
-                                let selections = vec![HashSet::new(); q_items.len()];
-                                run.pending_question = Some(PendingUserQuestion {
-                                    id: req_id,
-                                    questions: q_items.clone(),
-                                    selections,
-                                    responder: answer_opt.take(),
-                                });
-                                if this.preferences.desktop_notifications_enabled {
-                                    let title = this.tr("需要确认选择", "Clarification needed");
-                                    let body = q_items
-                                        .first()
-                                        .map(|q| q.question.as_str())
-                                        .unwrap_or("");
-                                    crate::notifications::send_desktop_notification(title, body);
+                        let accepted = this
+                            .update(cx, |this, cx| {
+                                let is_current = this
+                                    .active_runs
+                                    .get(&session_id)
+                                    .is_some_and(|r| r.generation == generation && !r.stopped);
+                                if !is_current {
+                                    return false;
                                 }
-                                this.sync_active_run_view();
-                                cx.notify();
-                                return true;
-                            }
-                            false
-                        }).unwrap_or(false);
+                                this.apply_agent_event_batch_for_session(
+                                    &session_id,
+                                    pending_events,
+                                    cx,
+                                );
+                                if let Some(run) = this.active_runs.get_mut(&session_id) {
+                                    run.status_message = waiting_q_label;
+                                    let selections = vec![HashSet::new(); q_items.len()];
+                                    run.pending_question = Some(PendingUserQuestion {
+                                        id: req_id,
+                                        questions: q_items.clone(),
+                                        selections,
+                                        responder: answer_opt.take(),
+                                    });
+                                    if this.preferences.desktop_notifications_enabled {
+                                        let title = this.tr("需要确认选择", "Clarification needed");
+                                        let body = q_items
+                                            .first()
+                                            .map(|q| q.question.as_str())
+                                            .unwrap_or("");
+                                        crate::notifications::send_desktop_notification(
+                                            title, body,
+                                        );
+                                    }
+                                    this.sync_active_run_view();
+                                    cx.notify();
+                                    return true;
+                                }
+                                false
+                            })
+                            .unwrap_or(false);
                         if !accepted {
                             if let Some(ans_tx) = answer_opt.take() {
                                 let _ = ans_tx.send(cnx_runtime::UserQuestionResponse {
@@ -653,21 +744,15 @@ impl PiDesktopApp {
                                 });
                             }
                         }
+                        true
                     }
-                    else => break,
-                }
+                },
+            )
+            .await;
+            if !completed {
+                worker.abort();
+                return;
             }
-            if !pending_deltas.is_empty() {
-                let batch = std::mem::take(&mut pending_deltas);
-                let _ = this.update(cx, |this, cx| {
-                    if this.active_runs.get(&session_id).is_some_and(|r| r.generation == generation) {
-                        this.apply_agent_event_batch_for_session(&session_id, batch, cx);
-                    }
-                });
-            }
-            drop(approvals);
-            drop(checkpoints);
-            drop(rx);
             let outcome = worker.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(run_stopped) = this
@@ -714,5 +799,212 @@ impl PiDesktopApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn turn_event_loop_exits_when_worker_channels_close_after_non_delta_event() {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (checkpoint_tx, checkpoints) = tokio::sync::mpsc::channel(1);
+        let (approval_tx, approvals) = tokio::sync::mpsc::channel(1);
+        let (question_tx, questions) = tokio::sync::mpsc::unbounded_channel();
+
+        tx.send(AgentEvent::ToolCallStarted {
+            id: "tc-1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "C:\\Users\\27852\\Desktop\\test.md"}),
+        })
+        .await
+        .unwrap();
+        tx.send(AgentEvent::ToolCallFinished {
+            id: "tc-1".into(),
+            name: "read_file".into(),
+            output: "Error: Path escapes the workspace".into(),
+            is_error: true,
+            images: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        drop(tx);
+        drop(checkpoint_tx);
+        drop(approval_tx);
+        drop(question_tx);
+
+        let mut recorded_events = Vec::new();
+        let completed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_turn_event_loop(
+                rx,
+                checkpoints,
+                approvals,
+                questions,
+                || {
+                    let (_ftx, frx) = tokio::sync::oneshot::channel();
+                    frx
+                },
+                |action| {
+                    if let TurnLoopAction::Batch(batch) = action {
+                        recorded_events.extend(batch);
+                    }
+                    true
+                },
+            ),
+        )
+        .await
+        .expect("event loop should exit cleanly instead of deadlocking on flush_rx");
+
+        assert!(completed);
+        assert_eq!(recorded_events.len(), 2);
+        assert!(matches!(
+            &recorded_events[0],
+            AgentEvent::ToolCallStarted { name, .. } if name == "read_file"
+        ));
+        assert!(matches!(
+            &recorded_events[1],
+            AgentEvent::ToolCallFinished { is_error: true, .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn turn_event_loop_exits_and_flushes_pending_deltas_even_with_pending_flush_timer() {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (checkpoint_tx, checkpoints) = tokio::sync::mpsc::channel(1);
+        let (approval_tx, approvals) = tokio::sync::mpsc::channel(1);
+        let (question_tx, questions) = tokio::sync::mpsc::unbounded_channel();
+
+        tx.send(AgentEvent::TextDelta("partial ".into()))
+            .await
+            .unwrap();
+        tx.send(AgentEvent::TextDelta("reply".into()))
+            .await
+            .unwrap();
+
+        drop(tx);
+        drop(checkpoint_tx);
+        drop(approval_tx);
+        drop(question_tx);
+
+        // Hold the flush sender without firing so the timer remains pending when worker drops.
+        let mut held_flush_senders = Vec::new();
+        let mut flushed_batches = Vec::new();
+
+        let completed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_turn_event_loop(
+                rx,
+                checkpoints,
+                approvals,
+                questions,
+                || {
+                    let (ftx, frx) = tokio::sync::oneshot::channel();
+                    held_flush_senders.push(ftx);
+                    frx
+                },
+                |action| {
+                    if let TurnLoopAction::Batch(batch) = action {
+                        flushed_batches.push(batch);
+                    }
+                    true
+                },
+            ),
+        )
+        .await
+        .expect("event loop must exit immediately when worker channels close");
+
+        assert!(completed);
+        let combined: String = flushed_batches
+            .into_iter()
+            .flatten()
+            .filter_map(|e| match e {
+                AgentEvent::TextDelta(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(combined, "partial reply");
+    }
+
+    #[tokio::test]
+    async fn turn_event_loop_coalesces_deltas_and_preserves_order_before_checkpoint() {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        let (checkpoint_tx, checkpoints) = tokio::sync::mpsc::channel(1);
+        let (approval_tx, approvals) = tokio::sync::mpsc::channel(1);
+        let (question_tx, questions) = tokio::sync::mpsc::unbounded_channel();
+
+        let worker = tokio::spawn(async move {
+            let _keep_approval = approval_tx;
+            let _keep_question = question_tx;
+            tx.send(AgentEvent::Thought("thinking...".into()))
+                .await
+                .unwrap();
+            tx.send(AgentEvent::ToolCallStarted {
+                id: "tc-2".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "echo hi"}),
+            })
+            .await
+            .unwrap();
+            let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+            checkpoint_tx
+                .send(cnx_runtime::agent::ToolCheckpoint {
+                    call: cnx_runtime::ToolCall {
+                        id: "tc-2".into(),
+                        name: "bash".into(),
+                        arguments: serde_json::json!({"command": "echo hi"}),
+                    },
+                    acknowledgement: ack_tx,
+                })
+                .await
+                .unwrap();
+            ack_rx.await.unwrap().unwrap();
+        });
+
+        let mut seen = Vec::new();
+        let completed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            drive_turn_event_loop(
+                rx,
+                checkpoints,
+                approvals,
+                questions,
+                || {
+                    let (_ftx, frx) = tokio::sync::oneshot::channel();
+                    frx
+                },
+                |action| {
+                    match action {
+                        TurnLoopAction::Batch(batch) => {
+                            for ev in batch {
+                                seen.push(format!("batch:{ev:?}"));
+                            }
+                        }
+                        TurnLoopAction::Checkpoint(pending, cp) => {
+                            for ev in pending {
+                                seen.push(format!("cp-pending:{ev:?}"));
+                            }
+                            seen.push(format!("checkpoint:{}", cp.call.id));
+                            let _ = cp.acknowledgement.send(Ok(()));
+                        }
+                        TurnLoopAction::Approval(_, _) | TurnLoopAction::Question(_, _) => {}
+                    }
+                    true
+                },
+            ),
+        )
+        .await
+        .expect("event loop should exit cleanly after checkpoint");
+
+        worker.await.unwrap();
+        assert!(completed);
+        let cp_pos = seen
+            .iter()
+            .position(|entry| entry == "checkpoint:tc-2")
+            .expect("checkpoint recorded");
+        assert!(seen[..cp_pos].iter().any(|e| e.contains("Thought")));
+        assert!(seen[..cp_pos].iter().any(|e| e.contains("ToolCallStarted")));
     }
 }
