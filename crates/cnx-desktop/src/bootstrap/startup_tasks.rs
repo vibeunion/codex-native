@@ -289,9 +289,10 @@ impl PiDesktopApp {
             let has_external_codex_dir = ext_codex_home.as_deref().is_some_and(|p| p.is_dir());
             let cached_docs =
                 cnx_runtime::doc_cache::list_cached_docs(&cnx_runtime::default_docs_cache_dir());
-            let marketplace_index = cnx_runtime::marketplace::load_cached_index(
+            let (marketplace_index, _) = cnx_runtime::marketplace::load_cached_or_builtin_index(
                 &desktop_state::state_root().join("marketplace_cache.json"),
             );
+            let marketplace_index = Some(marketplace_index);
             let multi_root_statuses =
                 cnx_runtime::multi_root::inspect_additional_repos(&probe_extra_roots);
             let local_memories =

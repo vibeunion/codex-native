@@ -479,6 +479,46 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn attach_external_file_chip(
+        &mut self,
+        display_name: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if content.trim().is_empty() {
+            return false;
+        }
+        let line_count = content.lines().count().max(1);
+        let byte_len = content.len();
+        self.draft_state.pasted_snippet_seq += 1;
+        let id = format!("file-{}", self.draft_state.pasted_snippet_seq);
+        let trimmed_name = display_name.trim();
+        let title: String = if trimmed_name.is_empty() {
+            "dropped-file".to_string()
+        } else {
+            trimmed_name.chars().take(36).collect()
+        };
+        let chip = PastedSnippetChip {
+            id,
+            title,
+            line_count,
+            byte_len,
+            content,
+        };
+        let list = self
+            .draft_state
+            .draft_pasted_snippets
+            .entry(self.session.id.clone())
+            .or_default();
+        if list.len() >= 8 {
+            list.remove(0);
+        }
+        list.push(chip);
+        self.notify_composer(cx);
+        cx.notify();
+        true
+    }
+
     pub fn paste_text_chip_from_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;

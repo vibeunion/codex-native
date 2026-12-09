@@ -1,5 +1,173 @@
 use super::*;
 
+const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+const MAX_EXTERNAL_TEXT_READ_BYTES: u64 = 128 * 1024;
+const MAX_EXTERNAL_TEXT_CHARS: usize = 24_000;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClassifiedAttachment {
+    Image {
+        bytes: Vec<u8>,
+        fmt: String,
+    },
+    WorkspaceFile(String),
+    ExternalTextChip {
+        display_name: String,
+        content: String,
+    },
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct AttachmentBatch {
+    pub(crate) items: Vec<ClassifiedAttachment>,
+    pub(crate) skipped_directories: usize,
+    pub(crate) skipped_oversized_images: usize,
+    pub(crate) skipped_unsupported: usize,
+}
+
+pub(crate) fn classify_attachment_paths(
+    ws: &std::path::Path,
+    paths: &[PathBuf],
+) -> AttachmentBatch {
+    let canonical_ws = fs::canonicalize(ws).ok();
+    let mut batch = AttachmentBatch::default();
+    for path in paths {
+        let Ok(meta) = fs::metadata(path) else {
+            batch.skipped_unsupported += 1;
+            continue;
+        };
+        if meta.is_dir() {
+            batch.skipped_directories += 1;
+            continue;
+        }
+        if !meta.is_file() {
+            batch.skipped_unsupported += 1;
+            continue;
+        }
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
+        ) {
+            if meta.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+                batch.skipped_oversized_images += 1;
+                continue;
+            }
+            if let Ok(bytes) =
+                crate::execution::read_file_bytes_bounded(path, MAX_IMAGE_ATTACHMENT_BYTES as usize)
+            {
+                if !bytes.is_empty() {
+                    let fmt = if ext == "jpg" {
+                        "jpeg".to_string()
+                    } else {
+                        ext
+                    };
+                    batch.items.push(ClassifiedAttachment::Image { bytes, fmt });
+                    continue;
+                }
+            }
+            batch.skipped_unsupported += 1;
+            continue;
+        }
+        if let (Some(ws_root), Ok(canon)) = (canonical_ws.as_ref(), fs::canonicalize(path)) {
+            if let Ok(rel) = canon.strip_prefix(ws_root) {
+                batch.items.push(ClassifiedAttachment::WorkspaceFile(
+                    rel.to_string_lossy().replace('\\', "/"),
+                ));
+                continue;
+            }
+        }
+        let display_name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("dropped-file")
+            .to_string();
+        if let Ok(file) = fs::File::open(path) {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            if file
+                .take(MAX_EXTERNAL_TEXT_READ_BYTES)
+                .read_to_end(&mut buf)
+                .is_ok()
+                && !buf.is_empty()
+                && !buf.contains(&0)
+            {
+                let text = String::from_utf8_lossy(&buf);
+                if !text.trim().is_empty() {
+                    let char_count = text.chars().count();
+                    let mut content: String = text.chars().take(MAX_EXTERNAL_TEXT_CHARS).collect();
+                    if char_count > MAX_EXTERNAL_TEXT_CHARS
+                        || meta.len() > MAX_EXTERNAL_TEXT_READ_BYTES
+                    {
+                        content.push_str("\n... [truncated]");
+                    }
+                    batch.items.push(ClassifiedAttachment::ExternalTextChip {
+                        display_name,
+                        content,
+                    });
+                    continue;
+                }
+            }
+        }
+        batch.skipped_unsupported += 1;
+    }
+    batch
+}
+
+pub(crate) fn format_attachment_feedback(
+    attached: usize,
+    skipped_dirs: usize,
+    skipped_oversized: usize,
+    skipped_unsupported: usize,
+    is_zh: bool,
+) -> Option<String> {
+    if skipped_dirs + skipped_oversized + skipped_unsupported == 0 {
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if skipped_dirs > 0 {
+        reasons.push(if is_zh {
+            format!("{skipped_dirs} 个文件夹（暂不支持直接附加文件夹，请选择具体文件）")
+        } else {
+            format!(
+                "{skipped_dirs} folder(s) (folders cannot be attached directly; select individual files)"
+            )
+        });
+    }
+    if skipped_oversized > 0 {
+        reasons.push(if is_zh {
+            format!("{skipped_oversized} 张图片超过 20 MB 限制")
+        } else {
+            format!("{skipped_oversized} image(s) exceeded the 20 MB limit")
+        });
+    }
+    if skipped_unsupported > 0 {
+        reasons.push(if is_zh {
+            format!("{skipped_unsupported} 个不支持的二进制或空文件（支持图片及文本/代码文件）")
+        } else {
+            format!(
+                "{skipped_unsupported} unsupported binary or empty file(s) (images and text/code files are supported)"
+            )
+        });
+    }
+    let detail = reasons.join(if is_zh { "；" } else { "; " });
+    Some(if attached > 0 {
+        if is_zh {
+            format!("已添加 {attached} 个附件，已跳过：{detail}")
+        } else {
+            format!("Attached {attached} item(s); skipped: {detail}")
+        }
+    } else if is_zh {
+        format!("未添加附件：{detail}")
+    } else {
+        format!("No attachments added: {detail}")
+    })
+}
+
 impl PiDesktopApp {
     pub fn focus_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.settings_ui.show_settings = false;
@@ -422,6 +590,10 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.preferences.reasoning_effort = effort;
+        let model_id = self.effective_model_id();
+        self.preferences
+            .model_reasoning_efforts
+            .insert(model_id, effort);
         self.persist_active_session();
         cx.notify();
     }
@@ -549,109 +721,176 @@ impl PiDesktopApp {
         true
     }
 
-    pub(crate) fn paste_image_from_clipboard(&mut self, cx: &mut Context<Self>) {
-        let Some(item) = cx.read_from_clipboard() else {
-            return;
-        };
-        let mut attached = false;
-        for entry in item.entries() {
-            match entry {
-                gpui::ClipboardEntry::Image(img) => {
-                    if self.attach_image_bytes(&img.bytes, img.format.extension(), cx) {
-                        attached = true;
-                    }
+    pub(crate) fn set_attachment_notice(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
+        self.draft_state.attachment_notice_seq += 1;
+        let seq = self.draft_state.attachment_notice_seq;
+        self.draft_state.attachment_notice = Some(msg.into());
+        self.notify_composer(cx);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.draft_state.attachment_notice_seq == seq {
+                    this.draft_state.attachment_notice = None;
+                    this.notify_composer(cx);
+                    cx.notify();
                 }
-                gpui::ClipboardEntry::ExternalPaths(ext) => {
-                    if self.attach_dropped_paths(ext.paths(), cx) {
-                        attached = true;
-                    }
-                }
-                gpui::ClipboardEntry::String(_) => {}
-            }
-        }
-        if !attached && self.run_error.is_none() {
-            self.status_message = self
-                .tr("剪贴板中未检测到图片。", "No image found in clipboard.")
-                .into();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn clear_attachment_notice(&mut self, cx: &mut Context<Self>) {
+        self.draft_state.attachment_notice_seq += 1;
+        if self.draft_state.attachment_notice.take().is_some() {
+            self.notify_composer(cx);
             cx.notify();
         }
     }
 
-    pub(crate) fn attach_dropped_paths(
+    pub(crate) fn handle_composer_clipboard_paste(
+        &mut self,
+        item: &gpui::ClipboardItem,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.is_session_executing(&self.session.id) {
+            return false;
+        }
+        let has_media_or_paths = item.entries().iter().any(|entry| match entry {
+            gpui::ClipboardEntry::Image(_) => true,
+            gpui::ClipboardEntry::ExternalPaths(ext) => !ext.paths().is_empty(),
+            gpui::ClipboardEntry::String(_) => false,
+        });
+        if !has_media_or_paths {
+            return false;
+        }
+        let mut attached_image = false;
+        for entry in item.entries() {
+            match entry {
+                gpui::ClipboardEntry::Image(img) => {
+                    if self.attach_image_bytes(&img.bytes, img.format.extension(), cx) {
+                        attached_image = true;
+                    }
+                }
+                gpui::ClipboardEntry::ExternalPaths(ext) => {
+                    let _ = self.attach_external_paths(ext.paths(), cx);
+                }
+                gpui::ClipboardEntry::String(_) => {}
+            }
+        }
+        if attached_image {
+            self.clear_attachment_notice(cx);
+        }
+        true
+    }
+
+    pub(crate) fn paste_image_from_clipboard(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let handled = self.handle_composer_clipboard_paste(&item, cx);
+        if !handled && self.run_error.is_none() {
+            let msg = self
+                .tr("剪贴板中未检测到图片。", "No image found in clipboard.")
+                .to_string();
+            self.status_message = msg.clone();
+            self.set_attachment_notice(msg, cx);
+        }
+    }
+
+    pub(crate) fn pick_composer_attachments_action(&mut self, cx: &mut Context<Self>) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some(
+                self.tr("选择要附加的文件或图片", "Select files or images to attach")
+                    .into(),
+            ),
+        });
+        let target_session_id = self.session.id.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = receiver.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.session.id == target_session_id {
+                    this.attach_external_paths(&paths, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn attach_external_paths(
         &mut self,
         paths: &[PathBuf],
         cx: &mut Context<Self>,
     ) -> bool {
-        if paths.is_empty() {
+        if self.is_session_executing(&self.session.id) || paths.is_empty() {
             return false;
-        }
-        enum DroppedAttachment {
-            Image(Vec<u8>, String),
-            WorkspaceFile(String),
         }
         let ws = self.active_workspace_dir();
         let owned_paths = paths.to_vec();
+        let target_session_id = self.session.id.clone();
         let rt = self.runtime;
         cx.spawn(async move |this, cx| {
-            let items = rt
-                .spawn_blocking(move || {
-                    let canonical_ws = fs::canonicalize(&ws).ok();
-                    let mut out = Vec::new();
-                    for path in owned_paths {
-                        let ext = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.to_ascii_lowercase());
-                        let is_image = matches!(
-                            ext.as_deref(),
-                            Some("png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif")
-                        );
-                        if is_image {
-                            if let Ok(bytes) =
-                                crate::execution::read_file_bytes_bounded(&path, 20 * 1024 * 1024)
-                            {
-                                let fmt = ext.as_deref().unwrap_or("png").to_string();
-                                out.push(DroppedAttachment::Image(bytes, fmt));
-                            }
-                            continue;
-                        }
-                        if path.is_file() {
-                            if let Some(ws_root) = canonical_ws.as_ref() {
-                                if let Ok(canon) = fs::canonicalize(&path) {
-                                    if let Ok(rel) = canon.strip_prefix(ws_root) {
-                                        out.push(DroppedAttachment::WorkspaceFile(
-                                            rel.to_string_lossy().replace('\\', "/"),
-                                        ));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    out
-                })
+            let batch = rt
+                .spawn_blocking(move || classify_attachment_paths(&ws, &owned_paths))
                 .await
                 .unwrap_or_default();
-            if items.is_empty() {
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
-                let mut attached = false;
-                for item in items {
+                if this.session.id != target_session_id {
+                    return;
+                }
+                let mut attached = 0usize;
+                for item in batch.items {
                     match item {
-                        DroppedAttachment::Image(bytes, fmt) => {
+                        ClassifiedAttachment::Image { bytes, fmt } => {
                             if this.attach_image_bytes(&bytes, &fmt, cx) {
-                                attached = true;
+                                attached += 1;
                             }
                         }
-                        DroppedAttachment::WorkspaceFile(rel_str) => {
+                        ClassifiedAttachment::WorkspaceFile(rel_str) => {
                             this.attach_draft_file(rel_str, cx);
-                            attached = true;
+                            attached += 1;
+                        }
+                        ClassifiedAttachment::ExternalTextChip {
+                            display_name,
+                            content,
+                        } => {
+                            if this.attach_external_file_chip(display_name, content, cx) {
+                                attached += 1;
+                            }
                         }
                     }
                 }
-                if attached {
-                    cx.notify();
+                let is_zh = this.language == Language::Chinese;
+                if let Some(feedback) = format_attachment_feedback(
+                    attached,
+                    batch.skipped_directories,
+                    batch.skipped_oversized_images,
+                    batch.skipped_unsupported,
+                    is_zh,
+                ) {
+                    this.status_message = feedback.clone();
+                    this.set_attachment_notice(feedback, cx);
+                } else if attached > 0 {
+                    this.clear_attachment_notice(cx);
+                    this.status_message = if is_zh {
+                        format!("已添加 {attached} 个附件")
+                    } else {
+                        format!("Attached {attached} item(s)")
+                    };
                 }
+                this.notify_composer(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1739,6 +1978,10 @@ impl PiDesktopApp {
                     self.dev_tools.file_more_tools_open = !self.dev_tools.file_more_tools_open;
                     self.notify_review(cx);
                 }
+                command_palette::PaletteAction::CloneGitHubRepo => {
+                    self.open_clone_repo_modal(None, window, cx);
+                    return;
+                }
             },
             command_palette::PaletteItemKind::Model { key } => {
                 self.select_managed_model(&key, window, cx);
@@ -1802,6 +2045,10 @@ impl PiDesktopApp {
                 self.draft_state
                     .drafts
                     .insert(self.session.id.clone(), next);
+            }
+            command_palette::PaletteItemKind::CloneGitHub { url } => {
+                self.open_clone_repo_modal(Some(url), window, cx);
+                return;
             }
         }
         self.focus_composer(window, cx);
@@ -2102,5 +2349,95 @@ impl PiDesktopApp {
             });
         })
         .detach();
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::{
+        classify_attachment_paths, format_attachment_feedback, fs, ClassifiedAttachment,
+        MAX_IMAGE_ATTACHMENT_BYTES,
+    };
+
+    #[test]
+    fn classify_handles_workspace_file_external_text_image_dir_and_binary() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let ext = tempfile::tempdir().expect("ext tempdir");
+
+        let sub = ws.path().join("sub");
+        fs::create_dir_all(&sub).expect("create sub");
+        let ws_file = sub.join("hello.rs");
+        fs::write(&ws_file, "fn main() {}\n").expect("write ws file");
+
+        let ext_txt = ext.path().join("notes.log");
+        fs::write(&ext_txt, "line 1\nline 2\n").expect("write ext txt");
+
+        let ext_img = ext.path().join("shot.jpg");
+        fs::write(&ext_img, b"fake-jpeg-bytes").expect("write ext img");
+
+        let ext_bmp = ext.path().join("icon.BMP");
+        fs::write(&ext_bmp, b"fake-bmp-bytes").expect("write ext bmp");
+
+        let ext_big_img = ext.path().join("huge.png");
+        fs::File::create(&ext_big_img)
+            .expect("create big img")
+            .set_len(MAX_IMAGE_ATTACHMENT_BYTES + 1)
+            .expect("set_len");
+
+        let ext_pdf = ext.path().join("doc.pdf");
+        fs::write(&ext_pdf, b"%PDF-1.7\x00binary").expect("write ext pdf");
+
+        let ext_dir = ext.path().join("folder");
+        fs::create_dir_all(&ext_dir).expect("create folder");
+
+        let batch = classify_attachment_paths(
+            ws.path(),
+            &[
+                ws_file,
+                ext_txt,
+                ext_img,
+                ext_bmp,
+                ext_big_img,
+                ext_pdf,
+                ext_dir,
+            ],
+        );
+        assert_eq!(batch.skipped_directories, 1);
+        assert_eq!(batch.skipped_oversized_images, 1);
+        assert_eq!(batch.skipped_unsupported, 1);
+        assert_eq!(
+            batch.items,
+            vec![
+                ClassifiedAttachment::WorkspaceFile("sub/hello.rs".to_string()),
+                ClassifiedAttachment::ExternalTextChip {
+                    display_name: "notes.log".to_string(),
+                    content: "line 1\nline 2\n".to_string(),
+                },
+                ClassifiedAttachment::Image {
+                    bytes: b"fake-jpeg-bytes".to_vec(),
+                    fmt: "jpeg".to_string(),
+                },
+                ClassifiedAttachment::Image {
+                    bytes: b"fake-bmp-bytes".to_vec(),
+                    fmt: "bmp".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn format_attachment_feedback_silent_when_clean_and_explains_skips() {
+        assert_eq!(format_attachment_feedback(3, 0, 0, 0, true), None);
+        assert_eq!(format_attachment_feedback(0, 0, 0, 0, false), None);
+
+        let partial = format_attachment_feedback(2, 1, 1, 1, true).expect("partial notice");
+        assert!(partial.contains("已添加 2 个附件"));
+        assert!(partial.contains("1 个文件夹"));
+        assert!(partial.contains("1 张图片超过 20 MB"));
+        assert!(partial.contains("1 个不支持的二进制或空文件"));
+
+        let none_added = format_attachment_feedback(0, 0, 0, 2, false).expect("skip notice");
+        assert!(none_added.starts_with("No attachments added:"));
+        assert!(none_added.contains("2 unsupported binary or empty file(s)"));
     }
 }

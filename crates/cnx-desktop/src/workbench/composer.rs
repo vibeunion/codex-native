@@ -21,12 +21,6 @@ impl PiDesktopApp {
         } else {
             conversation_composer_width(content_width)
         };
-        let compact = content_width < px(680.);
-        let token_label = if compact {
-            compact_token_count(self.tokens_used)
-        } else {
-            format!("{} tokens", self.tokens_used)
-        };
         let mode_label = policy_mode_label(
             self.preferences.policy_profile,
             self.language == Language::Chinese,
@@ -231,7 +225,9 @@ impl PiDesktopApp {
                 Some(arc)
             }
         };
-        let model_label = if empty && self.model_identifier.is_empty() {
+        let model_label = if self.provider_ui.provider_registry.active_model().is_none()
+            && self.api_key.trim().is_empty()
+        {
             self.tr("管理模型", "Manage Models").to_string()
         } else {
             self.current_model()
@@ -243,10 +239,27 @@ impl PiDesktopApp {
             target_width - px(32.)
         };
         let is_zh = self.language == Language::Chinese;
+        let active_caps = self.active_model_capabilities();
+        let show_reasoning_picker = active_caps.supports_reasoning();
+        let displayed_effort =
+            active_caps.effective_display_effort(self.effective_reasoning_effort());
         let reasoning_label = if is_zh {
-            self.preferences.reasoning_effort.label_zh()
+            displayed_effort.label_zh()
         } else {
-            self.preferences.reasoning_effort.label_en()
+            displayed_effort.label_en()
+        };
+        let reasoning_picker_width = if show_reasoning_picker {
+            shaped_text_width(
+                window,
+                reasoning_label,
+                self.ui_text(13.),
+                gpui::FontWeight::NORMAL,
+            )
+            .ceil()
+                + px(34.)
+                + composer_toolbar::CONTROL_GAP
+        } else {
+            px(0.)
         };
         let plan_active = self.is_plan_mode_active();
         let show_plan_approve_bar = plan_active
@@ -256,13 +269,55 @@ impl PiDesktopApp {
                 .messages
                 .iter()
                 .any(|m| m.role == cnx_runtime::Role::Assistant);
-        let plan_pill_width = if toolbar_mode_extra_fits(surface_width) {
-            px(148.)
+        let show_context_usage = !empty;
+        let ctx_usage = self.cached_context_usage(&self.effective_model_id());
+        let pct_label = format!("{}%", ctx_usage.usage_pct);
+        let draft_tok = estimate_draft_tokens(&draft_text);
+        let draft_lines = if draft_text.is_empty() {
+            0usize
         } else {
-            px(64.)
+            draft_text.lines().count().max(1)
         };
+        let draft_meta_label = (draft_tok >= 200 || draft_lines >= 4)
+            .then(|| format!("~{} · {}L", compact_token_count(draft_tok), draft_lines));
+        let context_usage_width = if show_context_usage {
+            px(43.)
+                + shaped_text_width(
+                    window,
+                    &pct_label,
+                    self.ui_text(11.),
+                    gpui::FontWeight::NORMAL,
+                )
+                .ceil()
+                + composer_toolbar::CONTROL_GAP
+        } else {
+            px(0.)
+        };
+        let draft_meta_width = draft_meta_label.as_ref().map_or(px(0.), |lbl| {
+            shaped_text_width(window, lbl, self.ui_text(10.5), gpui::FontWeight::NORMAL).ceil()
+                + px(10.)
+                + composer_toolbar::CONTROL_GAP
+        });
+        let executing_extra_width = if self.is_executing {
+            let steer_label = self.tr("纠偏", "Steer");
+            px(37.)
+                + shaped_text_width(
+                    window,
+                    steer_label,
+                    self.ui_text(12.),
+                    gpui::FontWeight::NORMAL,
+                )
+                .ceil()
+                + composer_toolbar::CONTROL_GAP
+                + composer_toolbar::ACTION_SIZE
+                + composer_toolbar::CONTROL_GAP
+        } else {
+            px(0.)
+        };
+        let trailing_extras_width =
+            reasoning_picker_width + context_usage_width + draft_meta_width + executing_extra_width;
         let toolbar_fit = composer_toolbar::fit(
-            (surface_width - px(26.) - plan_pill_width).max(px(0.)),
+            (surface_width - px(26.)).max(px(0.)),
             shaped_text_width(
                 window,
                 mode_label,
@@ -275,15 +330,7 @@ impl PiDesktopApp {
                 self.ui_text(14.),
                 gpui::FontWeight::NORMAL,
             ),
-            (self.tokens_used > 0).then(|| {
-                shaped_text_width(
-                    window,
-                    &token_label,
-                    self.ui_text(12.),
-                    gpui::FontWeight::NORMAL,
-                )
-            }),
-            self.is_executing,
+            trailing_extras_width,
         );
         let dock = composer_dock(empty)
             .children(self.approval_card(target_width, empty, c, cx))
@@ -301,11 +348,15 @@ impl PiDesktopApp {
         );
         let shell = self.composer_input_shell(
             composer_footer::ComposerShellParams {
-                surface_width,
                 mode_label,
                 model_label,
                 reasoning_label,
-                token_label,
+                displayed_effort,
+                supported_efforts: active_caps.supported_reasoning_efforts,
+                default_effort: active_caps.default_reasoning_effort,
+                ctx_usage,
+                show_context_usage,
+                draft_meta_label,
                 plan_active,
                 toolbar_fit,
             },

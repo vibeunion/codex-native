@@ -477,8 +477,10 @@ impl PiDesktopApp {
                         this.skill_prompt.github_skill_results = list;
                     }
                     Ok(Err(err)) => {
-                        this.skill_prompt.github_skill_notice =
-                            format!("GitHub scan failed: {err:#}");
+                        this.skill_prompt.github_skill_notice = format!(
+                            "GitHub scan failed: {err:#}{}",
+                            this.gh_proxy_recovery_hint()
+                        );
                     }
                     Err(err) => {
                         this.skill_prompt.github_skill_notice = format!("Scan task error: {err}");

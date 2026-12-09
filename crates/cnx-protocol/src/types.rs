@@ -45,7 +45,7 @@ impl AutomationTriggerKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WireApi {
     #[default]
@@ -130,7 +130,7 @@ impl Default for SessionSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningEffort {
     #[default]
@@ -181,7 +181,7 @@ impl ReasoningEffort {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentPersonality {
     #[default]
@@ -314,6 +314,8 @@ pub struct Message {
     pub reasoning_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub encrypted_reasoning: Option<Vec<serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_duration_ms: Option<u64>,
     pub timestamp: i64,
 }
 
@@ -332,6 +334,7 @@ impl Message {
             pinned: false,
             reasoning_signature: None,
             encrypted_reasoning: None,
+            reasoning_duration_ms: None,
             timestamp: now_ms(),
         }
     }
@@ -350,6 +353,7 @@ impl Message {
             pinned: false,
             reasoning_signature: None,
             encrypted_reasoning: None,
+            reasoning_duration_ms: None,
             timestamp: now_ms(),
         }
     }
@@ -398,6 +402,7 @@ impl Message {
             pinned: false,
             reasoning_signature: None,
             encrypted_reasoning: None,
+            reasoning_duration_ms: None,
             timestamp: now_ms(),
         }
     }
@@ -416,6 +421,7 @@ impl Message {
             pinned: false,
             reasoning_signature: None,
             encrypted_reasoning: None,
+            reasoning_duration_ms: None,
             timestamp: now_ms(),
         }
     }
@@ -456,6 +462,7 @@ impl Message {
             pinned: false,
             reasoning_signature: None,
             encrypted_reasoning: None,
+            reasoning_duration_ms: None,
             timestamp: now_ms(),
         }
     }

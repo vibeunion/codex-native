@@ -71,6 +71,8 @@ impl PiDesktopApp {
         {
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
+            let effective = self.effective_model_id();
+            self.apply_reasoning_effort_for_model(&effective);
             self.persist_active_session();
             cx.notify();
         }
@@ -105,8 +107,113 @@ impl PiDesktopApp {
                     input.set_value(model_owned, window, cx);
                 });
         }
+        let effective = self.effective_model_id();
+        self.apply_reasoning_effort_for_model(&effective);
         self.persist_active_session();
         cx.notify();
+    }
+
+    pub(crate) fn model_capabilities_for(
+        &self,
+        model_id: &str,
+        managed: Option<&cnx_runtime::provider_registry::ManagedModel>,
+    ) -> cnx_runtime::ModelCapabilities {
+        let catalog_entry = self
+            .codex_eco
+            .codex_model_catalog
+            .iter()
+            .find(|e| e.slug.eq_ignore_ascii_case(model_id.trim()));
+        cnx_runtime::resolve_model_capabilities(
+            model_id,
+            managed.and_then(|m| m.supports_vision),
+            managed.and_then(|m| m.detected_vision),
+            catalog_entry,
+        )
+    }
+
+    pub(crate) fn active_model_capabilities(&self) -> cnx_runtime::ModelCapabilities {
+        let effective = self.effective_model_id();
+        let active_managed = self
+            .provider_ui
+            .provider_registry
+            .active_model()
+            .filter(|m| m.model_id.eq_ignore_ascii_case(effective.trim()));
+        self.model_capabilities_for(&effective, active_managed)
+    }
+
+    pub(crate) fn apply_reasoning_effort_for_model(&mut self, model_id: &str) {
+        let managed = self
+            .provider_ui
+            .provider_registry
+            .active_model()
+            .filter(|m| m.model_id.eq_ignore_ascii_case(model_id.trim()));
+        let caps = self.model_capabilities_for(model_id, managed);
+        if !caps.supports_reasoning() {
+            self.preferences.reasoning_effort = cnx_runtime::ReasoningEffort::Default;
+            return;
+        }
+        if let Some(&remembered) = self.preferences.model_reasoning_efforts.get(model_id) {
+            self.preferences.reasoning_effort = caps.clamp_effort(remembered);
+        } else if let Some(default_effort) = caps.default_reasoning_effort {
+            self.preferences.reasoning_effort = default_effort;
+        } else {
+            self.preferences.reasoning_effort =
+                caps.clamp_effort(self.preferences.reasoning_effort);
+        }
+    }
+
+    pub(crate) fn cycle_managed_model_vision_override(
+        &mut self,
+        key: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .provider_ui
+            .provider_registry
+            .models
+            .iter()
+            .find(|m| m.key == key)
+            .and_then(|m| m.supports_vision);
+        let next = match current {
+            None => Some(true),
+            Some(true) => Some(false),
+            Some(false) => None,
+        };
+        if self
+            .provider_ui
+            .provider_registry
+            .set_model_vision_override(key, next)
+        {
+            self.save_provider_registry();
+            self.status_message = match next {
+                Some(true) => self
+                    .tr("已标记该模型支持视觉输入", "Marked model as vision-capable")
+                    .into(),
+                Some(false) => self
+                    .tr("已标记该模型仅支持文本", "Marked model as text-only")
+                    .into(),
+                None => self
+                    .tr(
+                        "已恢复模型视觉能力自动识别",
+                        "Reset model vision detection to Auto",
+                    )
+                    .into(),
+            };
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn first_enabled_vision_model_key(&self) -> Option<(String, String)> {
+        self.provider_ui
+            .provider_registry
+            .enabled_models()
+            .into_iter()
+            .find(|m| {
+                self.model_capabilities_for(&m.model_id, Some(m))
+                    .vision
+                    .is_supported()
+            })
+            .map(|m| (m.key.clone(), m.display_name.clone()))
     }
 
     pub(crate) fn selected_oauth_provider_for_add(&self, cx: &App) -> Option<AuthProvider> {
@@ -242,18 +349,22 @@ impl PiDesktopApp {
                                     Err(err) => errors.push(err.to_string()),
                                 }
                             } else if let Some(key) = parsed.api_key {
-                                let ch_id = this.provider_ui.provider_registry.add_channel(
-                                    ChannelProfile {
-                                        id: String::new(),
-                                        name: file_label.unwrap_or_else(|| "Codex Key".into()),
-                                        base_url: "https://api.openai.com/v1".into(),
-                                        wire_api: WireApi::Responses,
-                                        enabled: true,
-                                        source: ChannelSource::CodexConfig,
-                                        created_at: desktop_state::now(),
-                                    },
-                                    &[("GPT-5.4", "gpt-5.4"), ("GPT-5.3 Codex", "gpt-5.3-codex")],
-                                );
+                                let (ch_id, is_new) =
+                                    this.provider_ui.provider_registry.upsert_channel(
+                                        ChannelProfile {
+                                            id: String::new(),
+                                            name: file_label.unwrap_or_else(|| "Codex Key".into()),
+                                            base_url: "https://api.openai.com/v1".into(),
+                                            wire_api: WireApi::Responses,
+                                            enabled: true,
+                                            source: ChannelSource::CodexConfig,
+                                            created_at: desktop_state::now(),
+                                        },
+                                        &[
+                                            ("GPT-5.4", "gpt-5.4"),
+                                            ("GPT-5.3 Codex", "gpt-5.3-codex"),
+                                        ],
+                                    );
                                 let _ = creds.save_channel_key(
                                     &ch_id,
                                     StoredApiKey {
@@ -261,7 +372,11 @@ impl PiDesktopApp {
                                         api_base: Some("https://api.openai.com/v1".into()),
                                     },
                                 );
-                                added += 1;
+                                if is_new {
+                                    added += 1;
+                                } else {
+                                    updated += 1;
+                                }
                             } else {
                                 errors.push(
                                     this.tr(
@@ -390,7 +505,11 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.provider_ui.channel_form_open = true;
-        self.provider_ui.channel_editing_id = None;
+        self.provider_ui.channel_editing_id = preset.and_then(|p| {
+            self.provider_ui
+                .provider_registry
+                .find_matching_channel_id(p.name, p.base_url, p.wire_api)
+        });
         self.settings_ui.channel_advanced_open = preset.is_none();
         self.settings_ui.oauth_panel_open = false;
         self.settings_ui.settings_error.clear();
@@ -468,7 +587,28 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn close_channel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.provider_ui.channel_form_open = false;
+        self.provider_ui.channel_editing_id = None;
+        self.settings_ui.channel_advanced_open = false;
+        self.provider_ui
+            .channel_name_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.provider_ui
+            .channel_base_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.provider_ui
+            .channel_models_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.provider_ui
+            .channel_key_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
     pub(crate) fn save_channel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.provider_ui.channel_form_open {
+            return;
+        }
         let name = self
             .provider_ui
             .channel_name_input
@@ -503,38 +643,40 @@ impl PiDesktopApp {
         }
 
         let creds = CredentialStore::new(CredentialStore::default_path());
-        let channel_id = if let Some(editing_id) = self.provider_ui.channel_editing_id.clone() {
-            self.provider_ui.provider_registry.update_channel(
-                &editing_id,
-                name,
-                base_url.clone(),
-                self.provider_ui.channel_wire_api,
-            );
-            editing_id
-        } else {
-            let model_ids: Vec<(String, String)> = models_raw
-                .split([',', '\n', '，'])
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|id| (id.to_string(), id.to_string()))
-                .collect();
-            let model_refs: Vec<(&str, &str)> = model_ids
-                .iter()
-                .map(|(a, b)| (a.as_str(), b.as_str()))
-                .collect();
-            self.provider_ui.provider_registry.add_channel(
-                ChannelProfile {
-                    id: String::new(),
+        let was_editing = self.provider_ui.channel_editing_id.is_some();
+        let (channel_id, created_new_channel) =
+            if let Some(editing_id) = self.provider_ui.channel_editing_id.clone() {
+                self.provider_ui.provider_registry.update_channel(
+                    &editing_id,
                     name,
-                    base_url: base_url.clone(),
-                    wire_api: self.provider_ui.channel_wire_api,
-                    enabled: true,
-                    source: ChannelSource::Manual,
-                    created_at: desktop_state::now(),
-                },
-                &model_refs,
-            )
-        };
+                    base_url.clone(),
+                    self.provider_ui.channel_wire_api,
+                );
+                (editing_id, false)
+            } else {
+                let model_ids: Vec<(String, String)> = models_raw
+                    .split([',', '\n', '，'])
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|id| (id.to_string(), id.to_string()))
+                    .collect();
+                let model_refs: Vec<(&str, &str)> = model_ids
+                    .iter()
+                    .map(|(a, b)| (a.as_str(), b.as_str()))
+                    .collect();
+                self.provider_ui.provider_registry.upsert_channel(
+                    ChannelProfile {
+                        id: String::new(),
+                        name,
+                        base_url: base_url.clone(),
+                        wire_api: self.provider_ui.channel_wire_api,
+                        enabled: true,
+                        source: ChannelSource::Manual,
+                        created_at: desktop_state::now(),
+                    },
+                    &model_refs,
+                )
+            };
 
         if !api_key.is_empty() {
             if let Err(err) = creds.save_channel_key(
@@ -544,6 +686,11 @@ impl PiDesktopApp {
                     api_base: Some(base_url),
                 },
             ) {
+                if created_new_channel {
+                    self.provider_ui
+                        .provider_registry
+                        .remove_channel(&channel_id);
+                }
                 self.settings_ui.settings_error = format!("{err:#}");
                 cx.notify();
                 return;
@@ -557,7 +704,7 @@ impl PiDesktopApp {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .collect();
-        if !extra_models.is_empty() && self.provider_ui.channel_editing_id.is_some() {
+        if !extra_models.is_empty() && (was_editing || !created_new_channel) {
             self.provider_ui.provider_registry.merge_fetched_models(
                 ModelSource::Channel {
                     channel_id: channel_id.clone(),
@@ -567,8 +714,7 @@ impl PiDesktopApp {
             );
         }
 
-        let is_new_channel = self.provider_ui.channel_editing_id.is_none();
-        if is_new_channel
+        if (created_new_channel || !api_key.is_empty())
             && (self.provider_ui.provider_registry.active_model().is_none()
                 || !self.has_active_model_credential())
         {
@@ -591,12 +737,7 @@ impl PiDesktopApp {
         self.save_provider_registry();
         self.sync_active_target_to_fields(window, cx);
         self.persist_active_session();
-        self.provider_ui.channel_form_open = false;
-        self.provider_ui.channel_editing_id = None;
-        self.settings_ui.channel_advanced_open = false;
-        self.provider_ui
-            .channel_key_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
+        self.close_channel_form(window, cx);
         self.settings_ui.settings_error.clear();
         self.status_message = self.tr("渠道已保存", "Channel saved").into();
         cx.notify();
@@ -670,7 +811,7 @@ impl PiDesktopApp {
 
         let worker = self.runtime.spawn(async move {
             cnx_runtime::LlmClient::new()
-                .fetch_models(&channel.base_url, key.as_deref())
+                .fetch_models_with_metadata(&channel.base_url, key.as_deref())
                 .await
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -680,13 +821,16 @@ impl PiDesktopApp {
                 match result {
                     Ok(Ok(models)) => {
                         let total = models.len();
-                        let added = this.provider_ui.provider_registry.merge_fetched_models(
-                            ModelSource::Channel {
-                                channel_id: channel_id.clone(),
-                            },
-                            &models,
-                            true,
-                        );
+                        let added = this
+                            .provider_ui
+                            .provider_registry
+                            .merge_fetched_models_with_metadata(
+                                ModelSource::Channel {
+                                    channel_id: channel_id.clone(),
+                                },
+                                &models,
+                                true,
+                            );
                         this.save_provider_registry();
                         this.sync_active_target_to_fields(window, cx);
                         this.status_message = match this.language {

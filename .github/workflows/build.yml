@@ -357,14 +357,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Windows Executable
-        uses: actions/upload-artifact@v7
-        with:
-          name: codex-native-windows-x64-exe
-          path: target/release/codex-native.exe
-          if-no-files-found: error
-          retention-days: 14
-
       - name: Upload Windows Zip Package
         uses: actions/upload-artifact@v7
         with:
@@ -406,12 +398,6 @@ jobs:
           name: codex-native-macos-arm64
           path: dist
 
-      - name: Download Windows executable artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: codex-native-windows-x64-exe
-          path: dist
-
       - name: Download Windows Inno Setup installer
         uses: actions/download-artifact@v8
         with:
@@ -439,18 +425,38 @@ jobs:
       - name: Prepare release assets
         shell: bash
         run: |
-          mv dist/codex-native.exe dist/codex-native-windows-x64.exe
           mv dist/coreutils.exe dist/coreutils-windows-x64.exe
           cd dist
-          sha256sum codex-native-windows-x64.exe > codex-native-windows-x64.exe.sha256
           sha256sum codex-native-windows-x64-setup.exe > codex-native-windows-x64-setup.exe.sha256
           sha256sum ggml-base-q5_1.bin > ggml-base-q5_1.bin.sha256
           sha256sum coreutils-windows-x64.exe > coreutils-windows-x64.exe.sha256
           sha256sum \
             codex-native-macos-arm64.dmg \
             codex-native-windows-x64-setup.exe \
-            codex-native-windows-x64.zip \
-            codex-native-windows-x64.exe > SHA256SUMS
+            codex-native-windows-x64.zip > SHA256SUMS
+          python3 - <<'PY'
+          import datetime, json, os
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["GITHUB_REF_NAME"]
+          assets = []
+          for name in sorted(os.listdir(".")):
+              if name == "latest.json" or not os.path.isfile(name):
+                  continue
+              assets.append({
+                  "name": name,
+                  "size": os.path.getsize(name),
+                  "browser_download_url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+              })
+          manifest = {
+              "tag_name": tag,
+              "html_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "body": "",
+              "assets": assets,
+          }
+          with open("latest.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+          PY
 
       - name: Set up Bun for CTFile publishing
         continue-on-error: true
@@ -495,7 +501,6 @@ jobs:
             --file dist/codex-native-macos-arm64.dmg \
             --file dist/codex-native-windows-x64-setup.exe \
             --file dist/codex-native-windows-x64.zip \
-            --file dist/codex-native-windows-x64.exe \
             --file dist/SHA256SUMS && [[ -s dist/ctfile-links.md ]]; then
             {
               echo "published=true"
@@ -514,13 +519,12 @@ jobs:
           generate_release_notes: true
           body_path: ${{ steps.ctfile.outputs.body_path }}
           files: |
+            dist/latest.json
             dist/codex-native-macos-arm64.dmg
             dist/codex-native-windows-x64-setup.exe
             dist/codex-native-windows-x64-setup.exe.sha256
             dist/codex-native-windows-x64.zip
             dist/SHA256SUMS
-            dist/codex-native-windows-x64.exe
-            dist/codex-native-windows-x64.exe.sha256
             dist/ggml-base-q5_1.bin
             dist/ggml-base-q5_1.bin.sha256
             dist/coreutils-windows-x64.exe

@@ -94,8 +94,9 @@ pub use discovery::{
 };
 pub use migration::{migrate_codex_plugins_to_managed, CodexPluginMigrationReport};
 pub use sync::{
-    install_marketplace_from_url, install_marketplace_from_url_to_managed, sync_git_marketplace,
-    sync_git_marketplace_to_managed, MarketplaceSyncOutcome,
+    install_local_plugins_to_managed, install_marketplace_from_url,
+    install_marketplace_from_url_to_managed, sync_git_marketplace, sync_git_marketplace_to_managed,
+    MarketplaceSyncOutcome,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -586,5 +587,37 @@ source = "https://github.com/example/curated.git"
         assert!(resolve_contained_plugin_subpath(&plugin_root, "../../etc/passwd").is_none());
         assert!(resolve_contained_plugin_subpath(&plugin_root, ".git/config").is_none());
         assert!(resolve_contained_plugin_subpath(&plugin_root, "skills").is_some());
+    }
+
+    #[test]
+    fn installs_local_plugin_directory_without_git_or_external_codex() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("offline-bundle");
+        let plugin_dir = src.join("local-helper");
+        fs::create_dir_all(plugin_dir.join(".codex-plugin")).unwrap();
+        fs::create_dir_all(plugin_dir.join("skills/lint")).unwrap();
+        fs::write(
+            plugin_dir.join(".codex-plugin/plugin.json"),
+            r#"{"name":"local-helper","version":"0.2.0","description":"Offline plugin"}"#,
+        )
+        .unwrap();
+        fs::write(plugin_dir.join("skills/lint/SKILL.md"), "# Lint\n").unwrap();
+
+        let managed_root = tmp.path().join("managed");
+        let missing_codex = tmp.path().join("no-codex");
+        let outcome =
+            install_local_plugins_to_managed(&managed_root, Some("local-pack"), &src).unwrap();
+        assert_eq!(outcome.marketplace_name, "local-pack");
+        assert_eq!(outcome.installed_plugins, vec!["local-helper@local-pack"]);
+
+        let snap = discover_managed_and_external_codex_plugins(
+            Some(&managed_root),
+            Some(&missing_codex),
+            true,
+        );
+        assert_eq!(snap.plugins.len(), 1);
+        assert_eq!(snap.plugins[0].name, "local-helper");
+        assert_eq!(snap.plugins[0].skills.len(), 1);
+        assert!(snap.plugins[0].enabled_in_codex_config);
     }
 }

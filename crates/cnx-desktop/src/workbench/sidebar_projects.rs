@@ -35,19 +35,66 @@ impl PiDesktopApp {
                                         .text_color(rgba(c.foreground_subtle))
                                         .child(self.tr("项目", "Projects")),
                                 )
-                                .child(
-                                    icon_button(
-                                        "new-project",
-                                        self.tr("打开项目目录", "Open project folder"),
-                                        Glyph::Plus,
-                                    )
-                                    .disabled(self.project_nav.project_selecting)
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            this.select_project(None, window, cx);
-                                        },
-                                    )),
-                                ),
+                                .child({
+                                    let app_add = cx.entity().downgrade();
+                                    let open_folder_lbl =
+                                        self.tr("打开本地文件夹...", "Open Local Folder...");
+                                    let clone_gh_lbl =
+                                        self.tr("从 GitHub 克隆...", "Clone from GitHub...");
+                                    let import_codex_lbl =
+                                        self.tr("从 Codex 导入...", "Import from Codex...");
+                                    Button::new("new-project")
+                                        .ghost()
+                                        .small()
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .p_0()
+                                        .flex_shrink_0()
+                                        .icon(Glyph::Plus)
+                                        .tooltip(self.tr("添加项目", "Add Project"))
+                                        .disabled(self.project_nav.project_selecting)
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomRight,
+                                            move |menu, _, _| {
+                                                let app1 = app_add.clone();
+                                                let app2 = app_add.clone();
+                                                let app3 = app_add.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(open_folder_lbl).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = app1.update(cx, |this, cx| {
+                                                                this.select_project(
+                                                                    None, window, cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    ),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(clone_gh_lbl).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = app2.update(cx, |this, cx| {
+                                                                this.open_clone_repo_modal(
+                                                                    None, window, cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    ),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(import_codex_lbl).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = app3.update(cx, |this, cx| {
+                                                                this.open_codex_import_wizard(
+                                                                    window, cx,
+                                                                );
+                                                            });
+                                                        },
+                                                    ),
+                                                )
+                                            },
+                                        )
+                                }),
                         )
                         .when(
                             self.project_nav.project_tree_groups.is_empty() && !visible_conversations.is_empty(),
@@ -682,105 +729,6 @@ impl PiDesktopApp {
                                         ),
                                 )
                             },
-                        )
-                        .child(
-                            div()
-                                .mx_2()
-                                .mt_2()
-                                .when(self.ws_ops.clone_repo_open || self.ws_ops.clone_repo_busy, |card_div| {
-                                    card_div
-                                        .p(px(8.))
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(rgba(c.settings_border))
-                                        .bg(rgb(c.card_bg))
-                                })
-                                .v_flex()
-                                .gap(px(4.))
-                                .child(
-                                    Button::new("sidebar-clone-repo-toggle")
-                                        .ghost()
-                                        .small()
-                                        .w_full()
-                                        .h(px(26.))
-                                        .rounded(SIDEBAR_NAV_RADIUS)
-                                        .justify_start()
-                                        .px(px(6.))
-                                        .child(
-                                            h_flex()
-                                                .w_full()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    Icon::new(
-                                                        if self.ws_ops.clone_repo_open
-                                                            || self.ws_ops.clone_repo_busy
-                                                        {
-                                                            Glyph::ChevronDown
-                                                        } else {
-                                                            Glyph::ChevronRight
-                                                        },
-                                                    )
-                                                    .size(px(12.))
-                                                    .text_color(rgba(c.foreground_subtle))
-                                                    .flex_shrink_0(),
-                                                )
-                                                .child(
-                                                    Icon::new(Glyph::Download)
-                                                        .size(px(12.))
-                                                        .text_color(rgba(c.foreground_subtle))
-                                                        .flex_shrink_0(),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .font_medium()
-                                                        .text_color(rgba(c.foreground_subtle))
-                                                        .truncate()
-                                                        .child(self.tr(
-                                                            "从 GitHub 克隆项目",
-                                                            "Clone GitHub Repo",
-                                                        )),
-                                                ),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.ws_ops.clone_repo_open = !this.ws_ops.clone_repo_open;
-                                            this.notify_sidebar(cx);
-                                        })),
-                                )
-                                .when(self.ws_ops.clone_repo_open || self.ws_ops.clone_repo_busy, |body| {
-                                    body.child(
-                                        div()
-                                            .h_flex()
-                                            .gap(px(4.))
-                                            .child(
-                                                div().flex_1().child(
-                                                    Input::new(&self.ws_ops.clone_repo_input).h(px(26.)),
-                                                ),
-                                            )
-                                            .child(
-                                                Button::new("sidebar-clone-repo-btn")
-                                                    .secondary()
-                                                    .xsmall()
-                                                    .disabled(self.ws_ops.clone_repo_busy)
-                                                    .child(self.tr("克隆", "Clone"))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.clone_github_repo_from_input(
-                                                            window, cx,
-                                                        );
-                                                    })),
-                                            ),
-                                    )
-                                    .when(!self.ws_ops.clone_repo_notice.is_empty(), |box_div| {
-                                        box_div.child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .truncate()
-                                                .child(self.ws_ops.clone_repo_notice.clone()),
-                                        )
-                                    })
-                                }),
                         ),
             )
             .child(
@@ -1089,7 +1037,8 @@ impl PiDesktopApp {
                 .automation_inbox
                 .iter()
                 .any(|i| !i.archived && i.unread && i.session_id == entry.id);
-        let row_queued = self.task_states.get(&entry.id).map_or(0, |s| s.queue.len());
+        let row_queued = self.follow_up_queues.get(&entry.id).map_or(0, Vec::len)
+            + self.task_states.get(&entry.id).map_or(0, |s| s.queue.len());
         let row_workflows = self
             .task_states
             .get(&entry.id)

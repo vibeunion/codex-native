@@ -165,11 +165,11 @@ Codex Native 在 Windows 上提供了标准的 **Inno Setup 6 图形化安装向
 
 本地也可以直接使用 Inno Setup 6 编译安装包（需先准备 `dist\windows\` 目录）：
 ```powershell
-iscc /DAppVersion=0.3.0 /DSourceDir=dist\windows /DOutputDir=dist scripts\installer.iss
+iscc /DAppVersion=0.4.0 /DSourceDir=dist\windows /DOutputDir=dist scripts\installer.iss
 ```
 
-### 2. 命令行 / 便携运行（单文件或压缩包）
-若下载便携压缩包 `codex-native-windows-x64.zip` 或单文件 `codex-native.exe`，可直接双击便携启动，或通过 CLI 参数完成安装与维护：
+### 2. 命令行 / 便携运行（便携压缩包）
+若下载便携压缩包 `codex-native-windows-x64.zip`，解压后可直接双击 `codex-native.exe` 便携启动，或通过 CLI 参数完成安装与维护：
 ```powershell
 # 注册用户目录安装、桌面/开始菜单快捷方式与用户环境变量 PATH
 .\codex-native.exe --install

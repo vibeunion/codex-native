@@ -106,6 +106,88 @@ fn shared_llm_http_client() -> reqwest::Client {
         .clone()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedModelInfo {
+    pub id: String,
+    pub supports_vision: Option<bool>,
+    pub context_window: Option<usize>,
+}
+
+fn parse_vision_from_modalities_array(arr: &[Value]) -> Option<bool> {
+    if arr.is_empty() {
+        return None;
+    }
+    Some(arr.iter().any(|v| {
+        v.as_str().is_some_and(|s| {
+            matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "image" | "images" | "vision" | "multimodal"
+            )
+        })
+    }))
+}
+
+pub fn parse_fetched_model_info(item: &Value) -> Option<FetchedModelInfo> {
+    let id = item
+        .as_str()
+        .or_else(|| item.get("id").and_then(Value::as_str))
+        .or_else(|| item.get("name").and_then(Value::as_str))?
+        .trim()
+        .to_string();
+    if id.is_empty() {
+        return None;
+    }
+
+    let supports_vision = item
+        .get("supports_vision")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.get("capabilities")
+                .and_then(|c| c.get("vision"))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            item.get("architecture")
+                .and_then(|a| a.get("input_modalities"))
+                .or_else(|| item.get("input_modalities"))
+                .or_else(|| item.get("modalities"))
+                .and_then(Value::as_array)
+                .and_then(|arr| parse_vision_from_modalities_array(arr))
+        })
+        .or_else(|| {
+            item.get("architecture")
+                .and_then(|a| a.get("modality"))
+                .and_then(Value::as_str)
+                .and_then(|raw| {
+                    let lower = raw.trim().to_ascii_lowercase();
+                    if lower.contains("image")
+                        || lower.contains("vision")
+                        || lower.contains("multimodal")
+                    {
+                        Some(true)
+                    } else if lower == "text->text" || lower == "text" {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                })
+        });
+
+    let context_window = item
+        .get("context_length")
+        .or_else(|| item.get("context_window"))
+        .or_else(|| item.get("max_context_length"))
+        .or_else(|| item.get("input_token_limit"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok());
+
+    Some(FetchedModelInfo {
+        id,
+        supports_vision,
+        context_window,
+    })
+}
+
 impl LlmClient {
     pub fn new() -> Self {
         let mut s = Self::with_timeouts(RequestTimeouts::default());
@@ -187,6 +269,15 @@ impl LlmClient {
     }
 
     pub async fn fetch_models(&self, api_base: &str, api_key: Option<&str>) -> Result<Vec<String>> {
+        let infos = self.fetch_models_with_metadata(api_base, api_key).await?;
+        Ok(infos.into_iter().map(|m| m.id).collect())
+    }
+
+    pub async fn fetch_models_with_metadata(
+        &self,
+        api_base: &str,
+        api_key: Option<&str>,
+    ) -> Result<Vec<FetchedModelInfo>> {
         let mut url = reqwest::Url::parse(api_base.trim()).context("Invalid provider Base URL")?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
@@ -232,32 +323,29 @@ impl LlmClient {
         .context("Reading /models body timed out")??;
         let payload: Value =
             serde_json::from_str(&raw).context("Provider /models returned invalid JSON")?;
-        let mut ids = Vec::new();
-        if let Some(items) = payload.get("data").and_then(Value::as_array) {
+        let mut out: Vec<FetchedModelInfo> = Vec::new();
+        let items_opt = payload
+            .get("data")
+            .and_then(Value::as_array)
+            .or_else(|| payload.as_array());
+        if let Some(items) = items_opt {
             for item in items {
-                if let Some(id) = item.get("id").and_then(Value::as_str) {
-                    let trimmed = id.trim();
-                    if !trimmed.is_empty() {
-                        ids.push(trimmed.to_string());
-                    }
-                }
-            }
-        } else if let Some(items) = payload.as_array() {
-            for item in items {
-                if let Some(id) = item
-                    .as_str()
-                    .or_else(|| item.get("id").and_then(Value::as_str))
-                {
-                    let trimmed = id.trim();
-                    if !trimmed.is_empty() {
-                        ids.push(trimmed.to_string());
+                if let Some(info) = parse_fetched_model_info(item) {
+                    if let Some(existing) = out.iter_mut().find(|m| m.id == info.id) {
+                        if existing.supports_vision.is_none() {
+                            existing.supports_vision = info.supports_vision;
+                        }
+                        if existing.context_window.is_none() {
+                            existing.context_window = info.context_window;
+                        }
+                    } else {
+                        out.push(info);
                     }
                 }
             }
         }
-        ids.sort();
-        ids.dedup();
-        Ok(ids)
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(out)
     }
 
     pub async fn stream_chat(

@@ -953,6 +953,10 @@ pub struct CodexModelCatalogEntry {
     pub supported_reasoning_levels: Vec<String>,
     pub visibility: Option<String>,
     pub priority: Option<i64>,
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
 }
 
 pub fn load_shell_environment_policy(codex_home: &Path) -> CodexShellEnvPolicy {
@@ -1106,6 +1110,35 @@ pub fn load_model_catalog(codex_home: &Path) -> Vec<CodexModelCatalogEntry> {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         let priority = item.get("priority").and_then(Value::as_i64);
+        let input_modalities: Vec<String> = item
+            .get("input_modalities")
+            .or_else(|| item.get("modalities"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let supports_vision = item
+            .get("supports_vision")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                item.get("capabilities")
+                    .and_then(|c| c.get("vision"))
+                    .and_then(Value::as_bool)
+            })
+            .or_else(|| {
+                (!input_modalities.is_empty()).then(|| {
+                    input_modalities.iter().any(|m| {
+                        matches!(
+                            m.to_ascii_lowercase().as_str(),
+                            "image" | "images" | "vision" | "multimodal"
+                        )
+                    })
+                })
+            });
 
         out.push(CodexModelCatalogEntry {
             slug,
@@ -1117,6 +1150,8 @@ pub fn load_model_catalog(codex_home: &Path) -> Vec<CodexModelCatalogEntry> {
             supported_reasoning_levels,
             visibility,
             priority,
+            input_modalities,
+            supports_vision,
         });
     }
 
@@ -1425,5 +1460,43 @@ mod project_config_tests {
             std::fs::read_to_string(home.path().join("config.toml")).unwrap(),
             bad_toml
         );
+    }
+
+    #[test]
+    fn loads_model_catalog_vision_and_input_modalities() {
+        let home = tempfile::tempdir().unwrap();
+        let catalog_json = r#"{
+            "models": [
+                {
+                    "slug": "gpt-5.3-codex",
+                    "display_name": "GPT 5.3 Codex",
+                    "input_modalities": ["text", "image"],
+                    "default_reasoning_level": "medium",
+                    "supported_reasoning_levels": [{"effort": "low"}, {"effort": "high"}]
+                },
+                {
+                    "slug": "text-only-model",
+                    "display_name": "Text Only",
+                    "input_modalities": ["text"]
+                }
+            ]
+        }"#;
+        std::fs::write(home.path().join("models_catalog.json"), catalog_json).unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model_catalog_json = \"models_catalog.json\"\n",
+        )
+        .unwrap();
+
+        let entries = load_model_catalog(home.path());
+        assert_eq!(entries.len(), 2);
+        let codex = entries.iter().find(|e| e.slug == "gpt-5.3-codex").unwrap();
+        assert_eq!(codex.supports_vision, Some(true));
+        assert_eq!(codex.input_modalities, vec!["text", "image"]);
+        let text_only = entries
+            .iter()
+            .find(|e| e.slug == "text-only-model")
+            .unwrap();
+        assert_eq!(text_only.supports_vision, Some(false));
     }
 }

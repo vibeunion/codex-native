@@ -42,20 +42,9 @@ pub fn infer_model_capabilities(model_id: &str) -> (bool, bool) {
     ]
     .iter()
     .any(|kw| lower.contains(kw));
-    let vision = [
-        "-vl",
-        "vl-",
-        "vision",
-        "llava",
-        "minicpm-v",
-        "pixtral",
-        "gemma3",
-        "qwen2.5vl",
-        "qwen3-vl",
-        "moondream",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw));
+    let vision = crate::model_capabilities::builtin_model_capabilities(model_id)
+        .vision
+        .is_supported();
     (tools, vision)
 }
 

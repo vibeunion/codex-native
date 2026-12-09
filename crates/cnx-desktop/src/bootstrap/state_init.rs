@@ -586,6 +586,7 @@ pub(super) fn init_sync_remote_state() -> app_state::SyncRemoteState {
     app_state::SyncRemoteState {
         inputs: None,
         proxy_notice: String::new(),
+        proxy_probing: false,
         gist_sync_busy: false,
         gist_sync_status: String::new(),
         gist_poll_task: None,
@@ -875,6 +876,14 @@ pub(super) fn init_workspace_ops_state(
         clone_repo_open: false,
         clone_repo_busy: false,
         clone_repo_notice: String::new(),
+        clone_repo_dest_parent: workspace_dir
+            .parent()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| workspace_dir.to_path_buf()),
+        clone_repo_selecting_dir: false,
+        clone_repo_dir_task: None,
+        clone_repo_prefilled_from_clipboard: false,
+        clone_repo_error: false,
     }
 }
 

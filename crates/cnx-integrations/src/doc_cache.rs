@@ -1,4 +1,4 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use cnx_providers::proxy::{read_response_text_bounded, ProxyConfig};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -289,17 +289,61 @@ pub async fn fetch_and_cache_doc(
     cache_dir: &Path,
     proxy: &ProxyConfig,
 ) -> Result<CachedDocEntry> {
-    let parsed = cnx_providers::proxy::validate_public_http_url(url)
+    let trimmed = url.trim();
+    let parsed = cnx_providers::proxy::validate_public_http_url(trimmed)
         .context("Documentation URL blocked or invalid")?;
-    let fetch_url = proxy.rewrite_github_url(url.trim());
-    let (_final_url, resp) =
-        cnx_providers::proxy::fetch_public_url_guarded(&fetch_url, Some(proxy), 30, 10)
-            .await
-            .with_context(|| format!("Failed to fetch documentation {fetch_url}"))?;
-    if !resp.status().is_success() {
-        bail!("Documentation fetch returned HTTP {}", resp.status());
+    let candidates = proxy.github_url_candidates_prioritized(trimmed);
+    let reject_raw_html = trimmed.starts_with("https://raw.githubusercontent.com/");
+
+    let mut errors = Vec::new();
+    let mut fetched_body: Option<String> = None;
+    for fetch_url in &candidates {
+        match cnx_providers::proxy::fetch_public_url_guarded(fetch_url, Some(proxy), 25, 8).await {
+            Ok((_final_url, resp)) => {
+                let status = resp.status();
+                if !status.is_success() {
+                    cnx_providers::proxy::record_candidate_outcome(trimmed, fetch_url, false);
+                    errors.push(format!("{fetch_url}: HTTP {status}"));
+                    continue;
+                }
+                match read_response_text_bounded(resp, 2 * 1024 * 1024).await {
+                    Ok(body) => {
+                        if reject_raw_html
+                            && cnx_providers::proxy::looks_like_html_error_page(&body)
+                        {
+                            cnx_providers::proxy::record_candidate_outcome(
+                                trimmed, fetch_url, false,
+                            );
+                            errors.push(format!(
+                                "{fetch_url}: returned HTML error page instead of raw document"
+                            ));
+                            continue;
+                        }
+                        cnx_providers::proxy::record_candidate_outcome(trimmed, fetch_url, true);
+                        fetched_body = Some(body);
+                        break;
+                    }
+                    Err(err) => {
+                        cnx_providers::proxy::record_candidate_outcome(trimmed, fetch_url, false);
+                        errors.push(format!("{fetch_url}: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                cnx_providers::proxy::record_candidate_outcome(trimmed, fetch_url, false);
+                errors.push(format!("{fetch_url}: {err}"));
+            }
+        }
     }
-    let body = read_response_text_bounded(resp, 2 * 1024 * 1024).await?;
+
+    let body = fetched_body.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Failed to fetch documentation {} from {} endpoint(s): {}",
+            trimmed,
+            candidates.len(),
+            errors.join(" | ")
+        )
+    })?;
     let body_bytes = body.as_bytes();
     let (title, clean_text) = if find_ascii_ci(body_bytes, b"<html").is_some()
         || find_ascii_ci(body_bytes, b"<body").is_some()
@@ -318,7 +362,7 @@ pub async fn fetch_and_cache_doc(
             .to_string();
         (title, body)
     };
-    save_cached_doc_raw(cache_dir, url.trim(), slug_hint, &title, &clean_text)
+    save_cached_doc_raw(cache_dir, trimmed, slug_hint, &title, &clean_text)
 }
 
 pub fn list_cached_docs(cache_dir: &Path) -> Vec<CachedDocEntry> {

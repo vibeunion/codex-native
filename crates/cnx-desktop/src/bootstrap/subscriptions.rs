@@ -66,9 +66,16 @@ impl PiDesktopApp {
                 use gpui_kit::component::list::ListEvent;
                 match event {
                     ListEvent::Confirm(index) => {
-                        let path = list.read(cx).delegate().path_at(*index).cloned();
-                        if let Some(path) = path {
-                            this.select_project(Some(path), window, cx);
+                        let selection = list.read(cx).delegate().selection_at(*index);
+                        match selection {
+                            Some(projects::ProjectMenuSelection::LocalPath(path)) => {
+                                this.select_project(Some(path), window, cx);
+                            }
+                            Some(projects::ProjectMenuSelection::CloneGitHub(url)) => {
+                                this.project_nav.project_menu_open = false;
+                                this.open_clone_repo_modal(Some(url), window, cx);
+                            }
+                            None => {}
                         }
                     }
                     ListEvent::Cancel => {
@@ -372,6 +379,35 @@ impl PiDesktopApp {
                 }
                 InputEvent::PressEnter { .. } => {
                     this.activate_selected_palette_item(window, cx);
+                }
+                _ => {}
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &self.ws_ops.clone_repo_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    if this.ws_ops.clone_repo_error {
+                        this.ws_ops.clone_repo_error = false;
+                        this.ws_ops.clone_repo_notice.clear();
+                    }
+                    if this
+                        .ws_ops
+                        .clone_repo_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .is_empty()
+                    {
+                        this.ws_ops.clone_repo_prefilled_from_clipboard = false;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. }
+                    if this.ws_ops.clone_repo_open && !this.ws_ops.clone_repo_busy =>
+                {
+                    this.clone_github_repo_from_input(window, cx);
                 }
                 _ => {}
             },

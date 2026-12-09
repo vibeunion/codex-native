@@ -7,11 +7,17 @@
     No Administrator (UAC) permissions required!
 .EXAMPLE
     irm https://raw.githubusercontent.com/vibeunion/codex-native/main/scripts/install.ps1 | iex
+.EXAMPLE
+    irm https://gh-proxy.com/https://raw.githubusercontent.com/vibeunion/codex-native/main/scripts/install.ps1 | iex
+    # Or pass -GhProxy explicitly:
+    .\install.ps1 -GhProxy https://gh-proxy.com/
 #>
 
 [CmdletBinding()]
 param(
     [string]$Version = "latest",
+    [string]$GhProxy = "",
+    [switch]$NoMirrorFallback = $false,
     [switch]$NoDesktopShortcut = $false,
     [switch]$NoStartMenuShortcut = $false,
     [switch]$NoPath = $false,
@@ -22,6 +28,171 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$DefaultGhProxies = @("https://gh-proxy.com/", "https://ghfast.top/", "https://ghproxy.net/")
+$EnableMirrorFallback = -not $NoMirrorFallback
+
+function Get-GitHubCandidateUrls {
+    param(
+        [Parameter(Mandatory = $true)][string]$RawUrl,
+        [string]$CustomGhProxy = "",
+        [bool]$UseBuiltinFallback = $true
+    )
+    $trimmed = $RawUrl.Trim()
+    $isGitHub = $trimmed -match '^https?://(?:github\.com|raw\.githubusercontent\.com)/'
+    if (-not $isGitHub) {
+        return @($trimmed)
+    }
+    $list = New-Object System.Collections.Generic.List[string]
+    $addUnique = {
+        param([string]$u)
+        if (-not [string]::IsNullOrWhiteSpace($u) -and -not $list.Contains($u)) {
+            $list.Add($u)
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($CustomGhProxy)) {
+        $p = $CustomGhProxy.Trim().TrimEnd('/')
+        & $addUnique "$p/$trimmed"
+    }
+    & $addUnique $trimmed
+    if ($UseBuiltinFallback) {
+        foreach ($mirror in $DefaultGhProxies) {
+            $m = $mirror.Trim().TrimEnd('/')
+            & $addUnique "$m/$trimmed"
+        }
+    }
+    return $list.ToArray()
+}
+
+function Test-FileLooksLikeHtml {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    $bytes = New-Object byte[] 64
+    $fs = [System.IO.File]::OpenRead($Path)
+    try {
+        $read = $fs.Read($bytes, 0, $bytes.Length)
+    } finally {
+        $fs.Dispose()
+    }
+    if ($read -le 0) { return $false }
+    $head = [System.Text.Encoding]::UTF8.GetString($bytes, 0, $read).TrimStart().ToLowerInvariant()
+    return $head.StartsWith("<!doctype html") -or $head.StartsWith("<html")
+}
+
+function Invoke-DownloadWithFallback {
+    param(
+        [Parameter(Mandatory = $true)][string]$RawUrl,
+        [Parameter(Mandatory = $true)][string]$OutFile,
+        [string]$CustomGhProxy = "",
+        [bool]$UseBuiltinFallback = $true,
+        [string]$ExpectedSha256 = "",
+        [switch]$RejectHtml = $false
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $candidates = Get-GitHubCandidateUrls -RawUrl $RawUrl -CustomGhProxy $CustomGhProxy -UseBuiltinFallback $UseBuiltinFallback
+    $errors = New-Object System.Collections.Generic.List[string]
+    foreach ($url in $candidates) {
+        try {
+            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force }
+            Invoke-WebRequest -Uri $url -OutFile $OutFile -UseBasicParsing -TimeoutSec 120
+            if (-not (Test-Path -LiteralPath $OutFile -PathType Leaf) -or (Get-Item -LiteralPath $OutFile).Length -le 0) {
+                throw "下载文件为空"
+            }
+            if ($RejectHtml -and (Test-FileLooksLikeHtml -Path $OutFile)) {
+                throw "镜像返回了 HTML 错误页"
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+                $actual = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
+                if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
+                    throw "SHA256 校验失败 ($actual != $ExpectedSha256)"
+                }
+            }
+            return $url
+        } catch {
+            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force }
+            $errors.Add("${url}: $_")
+        }
+    }
+    throw "所有下载节点均失败 ($($candidates.Count)): $($errors -join ' | ')"
+}
+
+function Resolve-LatestReleaseTag {
+    param(
+        [Parameter(Mandatory = $true)][string]$Repo,
+        [string]$CustomGhProxy = "",
+        [bool]$UseBuiltinFallback = $true
+    )
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+    # 1. Static latest.json manifest (works through gh-proxy without api.github.com)
+    $manifestUrls = @(
+        "https://github.com/$Repo/releases/latest/download/latest.json",
+        "https://raw.githubusercontent.com/$Repo/main/latest.json"
+    )
+    foreach ($rawManifest in $manifestUrls) {
+        foreach ($url in (Get-GitHubCandidateUrls -RawUrl $rawManifest -CustomGhProxy $CustomGhProxy -UseBuiltinFallback $UseBuiltinFallback)) {
+            try {
+                $manifest = Invoke-RestMethod -Uri $url -TimeoutSec 10
+                if ($manifest -and $manifest.tag_name) {
+                    return [string]$manifest.tag_name
+                }
+            } catch {
+                continue
+            }
+        }
+    }
+
+    # 2. Direct GitHub Releases API (short timeout)
+    try {
+        $release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -TimeoutSec 10
+        if ($release -and $release.tag_name) {
+            return [string]$release.tag_name
+        }
+    } catch { }
+
+    # 3. HTTP redirect / HTML fallback via releases/latest
+    $latestPage = "https://github.com/$Repo/releases/latest"
+    foreach ($url in (Get-GitHubCandidateUrls -RawUrl $latestPage -CustomGhProxy $CustomGhProxy -UseBuiltinFallback $UseBuiltinFallback)) {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($url)
+            $req.AllowAutoRedirect = $false
+            $req.Timeout = 10000
+            $req.UserAgent = "codex-native-installer"
+            $resp = $req.GetResponse()
+            try {
+                $loc = $resp.Headers["Location"]
+                if ($loc -and $loc -match '/releases/tag/(v?[0-9]+\.[0-9]+\.[0-9]+[^/?#]*)') {
+                    return $Matches[1]
+                }
+                $sr = New-Object System.IO.StreamReader($resp.GetResponseStream())
+                try {
+                    $html = $sr.ReadToEnd()
+                    if ($html -match '/releases/tag/(v?[0-9]+\.[0-9]+\.[0-9]+[^/?#"''<>\s]*)') {
+                        return $Matches[1]
+                    }
+                } finally {
+                    $sr.Dispose()
+                }
+            } finally {
+                $resp.Dispose()
+            }
+        } catch [System.Net.WebException] {
+            $errResp = $_.Exception.Response
+            if ($errResp) {
+                try {
+                    $loc = $errResp.Headers["Location"]
+                    if ($loc -and $loc -match '/releases/tag/(v?[0-9]+\.[0-9]+\.[0-9]+[^/?#]*)') {
+                        return $Matches[1]
+                    }
+                } finally {
+                    $errResp.Dispose()
+                }
+            }
+        } catch {
+            continue
+        }
+    }
+    throw "无法解析最新版本 Tag（请检查网络或指定 -Version vX.Y.Z / -GhProxy https://gh-proxy.com/）"
+}
 $AppName = if ([string]::IsNullOrWhiteSpace($env:APP_BRAND_NAME)) { "Codex Native" } else { $env:APP_BRAND_NAME.Trim() }
 $AppTagline = if ($AppName -match '(?i)native') { "AI Coding Assistant" } else { "Native AI Coding Assistant" }
 $AppSubtitle = "$AppName $AppTagline"
@@ -53,9 +224,9 @@ Write-Host ">> 目标安装目录: $InstallDir" -ForegroundColor Gray
 if (-not [string]::IsNullOrWhiteSpace($LocalExePath) -and -not (Test-Path -LiteralPath $LocalExePath -PathType Leaf)) {
     throw "Local executable does not exist: $LocalExePath"
 }
-$TempExe = $null
-$TempChecksum = $null
-$TempModel = $null
+$TempZip = $null
+$TempChecksums = $null
+$TempExtractDir = $null
 $SourceModel = $null
 $ReleaseBaseUrl = $null
 $TempCoreutilsExe = $null
@@ -77,45 +248,47 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "codex-native.exe")).Path
     Write-Host ">> 使用同级目录二进制文件: $SourceExe" -ForegroundColor Green
 } else {
-    # Download from GitHub Releases
-    Write-Host ">> 正在从远程发布源获取最新 Windows x64 二进制文件..." -ForegroundColor Yellow
+    # Download from GitHub Releases (with static manifest + gh-proxy fallback)
+    Write-Host ">> 正在从远程发布源获取最新 Windows x64 便携压缩包..." -ForegroundColor Yellow
     $Tag = $Version
     if ($Version -eq "latest") {
-        $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/vibeunion/codex-native/releases/latest"
-        $Tag = $Release.tag_name
+        $Tag = Resolve-LatestReleaseTag -Repo "vibeunion/codex-native" -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback
     } elseif (-not $Tag.StartsWith('v')) { $Tag = "v$Tag" }
     if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') { throw "Invalid release tag: $Tag" }
     $ReleaseBaseUrl = "https://github.com/vibeunion/codex-native/releases/download/$Tag"
-    $DownloadUrl = "$ReleaseBaseUrl/codex-native-windows-x64.exe"
-    $ChecksumUrl = "$ReleaseBaseUrl/codex-native-windows-x64.exe.sha256"
-    $ModelUrl = "$ReleaseBaseUrl/$WhisperModelName"
-    $ModelChecksumUrl = "$ReleaseBaseUrl/$WhisperModelName.sha256"
-    $TempExe = Join-Path $env:TEMP "codex-native-setup-$([guid]::NewGuid().ToString('N')).exe"
-    $TempChecksum = "$TempExe.sha256"
-    $TempModel = Join-Path $env:TEMP "codex-native-setup-$([guid]::NewGuid().ToString('N'))-$WhisperModelName"
+    $BundleFileName = "codex-native-windows-x64.zip"
+    $DownloadUrl = "$ReleaseBaseUrl/$BundleFileName"
+    $ChecksumsUrl = "$ReleaseBaseUrl/SHA256SUMS"
+    $TempZip = Join-Path $env:TEMP "codex-native-bundle-$([guid]::NewGuid().ToString('N')).zip"
+    $TempChecksums = Join-Path $env:TEMP "codex-native-checksums-$([guid]::NewGuid().ToString('N')).txt"
+    $TempExtractDir = Join-Path $env:TEMP "codex-native-extract-$([guid]::NewGuid().ToString('N'))"
     
     try {
-        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-        Invoke-WebRequest -Uri $DownloadUrl -OutFile $TempExe -UseBasicParsing
-        Invoke-WebRequest -Uri $ChecksumUrl -OutFile $TempChecksum -UseBasicParsing
-        $ExpectedHash = (Get-Content -Path $TempChecksum -Raw).Trim().Split(' ')[0].ToLowerInvariant()
-        $ActualHash = (Get-FileHash -Path $TempExe -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ExpectedHash -notmatch '^[0-9a-f]{64}$' -or $ExpectedHash -ne $ActualHash) {
-            throw "下载文件 SHA256 校验失败"
+        Invoke-DownloadWithFallback -RawUrl $ChecksumsUrl -OutFile $TempChecksums -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -RejectHtml | Out-Null
+        $ExpectedHash = $null
+        foreach ($line in (Get-Content -LiteralPath $TempChecksums)) {
+            if ($line.Trim() -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
+                $candidateName = $Matches[2].Trim()
+                if ($candidateName -eq $BundleFileName -or $candidateName.EndsWith("/$BundleFileName")) {
+                    $ExpectedHash = $Matches[1].ToLowerInvariant()
+                    break
+                }
+            }
         }
-        $SourceExe = $TempExe
-        $TempModelChecksum = "$TempModel.sha256"
-        Invoke-WebRequest -Uri $ModelUrl -OutFile $TempModel -UseBasicParsing
-        Invoke-WebRequest -Uri $ModelChecksumUrl -OutFile $TempModelChecksum -UseBasicParsing
-        $ExpectedModelHash = (Get-Content -Path $TempModelChecksum -Raw).Trim().Split(' ')[0].ToLowerInvariant()
-        $ActualModelHash = (Get-FileHash -Path $TempModel -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($ExpectedModelHash -notmatch '^[0-9a-f]{64}$' -or $ExpectedModelHash -ne $ActualModelHash -or $ActualModelHash -ne $WhisperModelSha256) {
-            throw "Whisper base model SHA256 校验失败"
+        if (-not $ExpectedHash) {
+            throw "SHA256SUMS 中未找到 $BundleFileName 的校验项"
         }
-        $SourceModel = $TempModel
+        Invoke-DownloadWithFallback -RawUrl $DownloadUrl -OutFile $TempZip -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -ExpectedSha256 $ExpectedHash -RejectHtml | Out-Null
+        Expand-Archive -LiteralPath $TempZip -DestinationPath $TempExtractDir -Force
+        $ExtractedExe = Join-Path $TempExtractDir "codex-native.exe"
+        if (-not (Test-Path -LiteralPath $ExtractedExe -PathType Leaf)) {
+            throw "压缩包中未找到 codex-native.exe"
+        }
+        $SourceExe = $ExtractedExe
     } catch {
         Write-Warning "从 GitHub 下载失败: $_"
-        Write-Host "若未联网或处于内网，请先执行 `cargo build --release -p cnx-desktop` 并在本地运行本脚本。" -ForegroundColor Yellow
+        Write-Host "若 GitHub 访问受限，可指定代理前缀或使用内置镜像: .\install.ps1 -GhProxy https://gh-proxy.com/" -ForegroundColor Yellow
+        Write-Host "若完全离线，可先执行 `cargo build --release -p cnx-desktop` 并使用 `-LocalExePath` 运行本脚本。" -ForegroundColor Yellow
         throw
     }
 }
@@ -125,11 +298,13 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
 if (-not $SourceModel) {
     $localModelCandidates = @(
         (Join-Path (Split-Path -Parent $SourceExe) "models\$WhisperModelName"),
-        (Join-Path (Split-Path -Parent $SourceExe) $WhisperModelName),
-        (Join-Path $PSScriptRoot "models\$WhisperModelName")
+        (Join-Path (Split-Path -Parent $SourceExe) $WhisperModelName)
     )
+    if (-not [string]::IsNullOrEmpty($PSScriptRoot)) {
+        $localModelCandidates += (Join-Path $PSScriptRoot "models\$WhisperModelName")
+    }
     $SourceModel = $localModelCandidates |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
         Select-Object -First 1
 }
 
@@ -161,13 +336,12 @@ if (-not $NoCoreutils) {
                 $CoreutilsUrl = "$ReleaseBaseUrl/coreutils-windows-x64.exe"
                 $CoreutilsChecksumUrl = "$ReleaseBaseUrl/coreutils-windows-x64.exe.sha256"
                 $TempCoreutilsChecksum = "$TempCoreutilsExe.sha256"
-                Invoke-WebRequest -Uri $CoreutilsUrl -OutFile $TempCoreutilsExe -UseBasicParsing
-                Invoke-WebRequest -Uri $CoreutilsChecksumUrl -OutFile $TempCoreutilsChecksum -UseBasicParsing
+                Invoke-DownloadWithFallback -RawUrl $CoreutilsChecksumUrl -OutFile $TempCoreutilsChecksum -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -RejectHtml | Out-Null
                 $ExpectedCoreHash = (Get-Content -Path $TempCoreutilsChecksum -Raw).Trim().Split(' ')[0].ToLowerInvariant()
-                $ActualCoreHash = (Get-FileHash -Path $TempCoreutilsExe -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($ExpectedCoreHash -notmatch '^[0-9a-f]{64}$' -or $ExpectedCoreHash -ne $ActualCoreHash -or $ActualCoreHash -ne $CoreutilsExeSha256) {
-                    throw "Coreutils exe SHA256 校验失败"
+                if ($ExpectedCoreHash -notmatch '^[0-9a-f]{64}$' -or $ExpectedCoreHash -ne $CoreutilsExeSha256) {
+                    throw "Coreutils exe SHA256 校验清单不匹配"
                 }
+                Invoke-DownloadWithFallback -RawUrl $CoreutilsUrl -OutFile $TempCoreutilsExe -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -ExpectedSha256 $CoreutilsExeSha256 -RejectHtml | Out-Null
                 $fetchedCoreutils = $true
             } catch {
                 Write-Warning "从发布镜像获取 Coreutils 失败，尝试回退到微软官方源: $_"
@@ -177,11 +351,7 @@ if (-not $NoCoreutils) {
             try {
                 $TempCoreutilsZip = Join-Path $env:TEMP "coreutils-$CoreutilsVersion-x64-$([guid]::NewGuid().ToString('N')).zip"
                 $TempCoreutilsExtract = Join-Path $env:TEMP "coreutils-extract-$([guid]::NewGuid().ToString('N'))"
-                Invoke-WebRequest -Uri $CoreutilsZipUrl -OutFile $TempCoreutilsZip -UseBasicParsing
-                $ActualZipHash = (Get-FileHash -Path $TempCoreutilsZip -Algorithm SHA256).Hash.ToLowerInvariant()
-                if ($ActualZipHash -ne $CoreutilsZipSha256) {
-                    throw "Coreutils zip SHA256 校验失败: $ActualZipHash"
-                }
+                Invoke-DownloadWithFallback -RawUrl $CoreutilsZipUrl -OutFile $TempCoreutilsZip -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -ExpectedSha256 $CoreutilsZipSha256 -RejectHtml | Out-Null
                 Expand-Archive -LiteralPath $TempCoreutilsZip -DestinationPath $TempCoreutilsExtract -Force
                 $ExtractedCoreExe = Get-ChildItem -LiteralPath $TempCoreutilsExtract -Filter "coreutils.exe" -Recurse -File | Select-Object -First 1
                 if (-not $ExtractedCoreExe) {
@@ -211,6 +381,14 @@ if (-not (Test-Path $InstallDir)) {
 Write-Host ">> 正在部署 $AppName 到系统用户程序库..." -ForegroundColor Cyan
 if ([IO.Path]::GetFullPath($SourceExe) -ine [IO.Path]::GetFullPath($TargetExe)) {
     Copy-Item -LiteralPath $SourceExe -Destination $TargetExe -Force
+}
+$SourceDir = Split-Path -Parent $SourceExe
+foreach ($companionExe in @("office-cli.exe", "calc-cli.exe")) {
+    $srcCompanion = Join-Path $SourceDir $companionExe
+    $dstCompanion = Join-Path $InstallDir $companionExe
+    if ((Test-Path -LiteralPath $srcCompanion -PathType Leaf) -and ([IO.Path]::GetFullPath($srcCompanion) -ine [IO.Path]::GetFullPath($dstCompanion))) {
+        Copy-Item -LiteralPath $srcCompanion -Destination $dstCompanion -Force
+    }
 }
 if ($SourceModel) {
     New-Item -ItemType Directory -Path $TargetModelDir -Force | Out-Null
@@ -322,7 +500,7 @@ if (-not (Test-Path $UninstallKey)) {
 }
 
 Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "$AppName ($AppTagline)"
-Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.3.0"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.4.0"
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "$AppName Team"
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$TargetExe,0"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir
@@ -393,10 +571,12 @@ if (-not $NoLaunch) {
 }
 
 } finally {
-    foreach ($TempPath in @($TempExe, $TempChecksum, $TempModel, "$TempModel.sha256", $TempCoreutilsExe, $TempCoreutilsChecksum, $TempCoreutilsZip)) {
+    foreach ($TempPath in @($TempZip, $TempChecksums, $TempCoreutilsExe, $TempCoreutilsChecksum, $TempCoreutilsZip)) {
         if ($TempPath -and (Test-Path -LiteralPath $TempPath)) { Remove-Item -LiteralPath $TempPath -Force }
     }
-    if ($TempCoreutilsExtract -and (Test-Path -LiteralPath $TempCoreutilsExtract)) {
-        Remove-Item -LiteralPath $TempCoreutilsExtract -Recurse -Force
+    foreach ($TempDir in @($TempExtractDir, $TempCoreutilsExtract)) {
+        if ($TempDir -and (Test-Path -LiteralPath $TempDir)) {
+            Remove-Item -LiteralPath $TempDir -Recurse -Force
+        }
     }
 }

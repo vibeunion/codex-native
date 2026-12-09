@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use cnx_providers::proxy::{
-    read_response_text_bounded, stream_response_to_staged_file, ProxyConfig,
+    looks_like_html_error_page, read_response_text_bounded, record_candidate_outcome,
+    stream_response_to_staged_file, ProxyConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -145,52 +146,88 @@ pub fn default_updates_download_dir() -> PathBuf {
         .join("updates")
 }
 
-pub async fn check_github_release(
-    repo: &str,
-    current_version: &str,
-    proxy: &ProxyConfig,
-) -> Result<UpdateCheckResult> {
-    let repo_clean = repo.trim().trim_matches('/');
-    let mut parts = repo_clean.split('/');
-    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
-        bail!("GitHub repository must be in 'owner/repo' format");
+fn is_valid_release_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+        && tag.chars().any(|c| c.is_ascii_digit())
+}
+
+pub fn parse_release_tag_from_redirect_or_html(
+    location_or_url: &str,
+    html: Option<&str>,
+    repo_clean: &str,
+) -> Option<String> {
+    let needle = format!("/{repo_clean}/releases/tag/");
+    let extract_after = |haystack: &str, pat: &str| -> Option<String> {
+        let idx = haystack.find(pat)?;
+        let rest = &haystack[idx + pat.len()..];
+        let tag: String = rest
+            .chars()
+            .take_while(|c| {
+                !matches!(
+                    c,
+                    '?' | '#' | '/' | '"' | '\'' | '<' | '>' | ' ' | '\r' | '\n' | '\t'
+                )
+            })
+            .collect();
+        is_valid_release_tag(&tag).then_some(tag)
     };
-    let valid_seg = |s: &str| {
-        !s.is_empty()
-            && s != "."
-            && s != ".."
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-    };
-    anyhow::ensure!(
-        valid_seg(owner) && valid_seg(name),
-        "Invalid GitHub repository owner/name: '{repo_clean}'"
-    );
-    let api_base = proxy.github_api_base();
-    let url = format!("{api_base}/repos/{repo_clean}/releases/latest");
-    let client = proxy.build_reqwest_client(20)?;
-    let resp = client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .with_context(|| format!("Failed to check GitHub Releases at {url}"))?;
-    let status = resp.status();
-    let text = read_response_text_bounded(resp, 512 * 1024)
-        .await
-        .unwrap_or_default();
-    if !status.is_success() {
-        bail!(
-            "GitHub Releases check returned {status}: {}",
-            text.chars().take(240).collect::<String>()
-        );
+
+    if let Some(tag) = extract_after(location_or_url, &needle)
+        .or_else(|| extract_after(location_or_url, "/releases/tag/"))
+    {
+        return Some(tag);
     }
-    let json: Value = serde_json::from_str(&text).context("Invalid GitHub Release JSON")?;
+    if let Some(body) = html {
+        return extract_after(body, &needle);
+    }
+    None
+}
+
+pub fn parse_expanded_assets_html(html: &str, repo_clean: &str, tag: &str) -> Vec<ReleaseAsset> {
+    let prefix = format!("/{repo_clean}/releases/download/{tag}/");
+    let mut seen = std::collections::HashSet::new();
+    let mut assets = Vec::new();
+    let mut rest = html;
+    while let Some(idx) = rest.find(&prefix) {
+        let after = &rest[idx + prefix.len()..];
+        let raw_name: String = after
+            .chars()
+            .take_while(|c| {
+                !matches!(
+                    c,
+                    '"' | '\'' | '?' | '#' | '<' | '>' | ' ' | '\r' | '\n' | '\t'
+                )
+            })
+            .collect();
+        if !raw_name.is_empty()
+            && !raw_name.contains('/')
+            && !raw_name.contains("..")
+            && seen.insert(raw_name.clone())
+        {
+            assets.push(ReleaseAsset {
+                download_url: format!(
+                    "https://github.com/{repo_clean}/releases/download/{tag}/{raw_name}"
+                ),
+                name: raw_name,
+                size: 0,
+            });
+        }
+        rest = &after[after.len().min(1)..];
+    }
+    assets
+}
+
+fn parse_release_json(text: &str, current_version: &str) -> Result<UpdateCheckResult> {
+    let json: Value = serde_json::from_str(text).context("Invalid GitHub Release JSON")?;
     let latest_tag = json
         .get("tag_name")
         .and_then(|v| v.as_str())
-        .unwrap_or("0.0.0")
+        .filter(|s| !s.trim().is_empty())
+        .context("Release JSON missing tag_name")?
         .to_string();
     let release_url = json
         .get("html_url")
@@ -248,6 +285,256 @@ pub async fn check_github_release(
     })
 }
 
+fn synthesize_default_assets(repo_clean: &str, tag: &str) -> Vec<ReleaseAsset> {
+    if !repo_clean.eq_ignore_ascii_case("vibeunion/codex-native") {
+        return Vec::new();
+    }
+    [
+        "codex-native-macos-arm64.dmg",
+        "codex-native-windows-x64-setup.exe",
+        "codex-native-windows-x64.zip",
+        "SHA256SUMS",
+    ]
+    .into_iter()
+    .map(|name| ReleaseAsset {
+        name: name.to_string(),
+        download_url: format!("https://github.com/{repo_clean}/releases/download/{tag}/{name}"),
+        size: 0,
+    })
+    .collect()
+}
+
+async fn try_check_via_api(
+    repo_clean: &str,
+    current_version: &str,
+    proxy: &ProxyConfig,
+) -> Result<UpdateCheckResult> {
+    let api_base = proxy.github_api_base();
+    let url = format!("{api_base}/repos/{repo_clean}/releases/latest");
+    let client = proxy.build_reqwest_client_with_connect_timeout(12, 5)?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+        .send()
+        .await
+        .with_context(|| format!("Failed to check GitHub Releases at {url}"))?;
+    let status = resp.status();
+    let text = read_response_text_bounded(resp, 512 * 1024)
+        .await
+        .unwrap_or_default();
+    if !status.is_success() {
+        bail!(
+            "GitHub Releases API returned {status}: {}",
+            text.chars().take(240).collect::<String>()
+        );
+    }
+    parse_release_json(&text, current_version)
+}
+
+async fn try_check_via_static_manifest(
+    repo_clean: &str,
+    current_version: &str,
+    proxy: &ProxyConfig,
+) -> Result<UpdateCheckResult> {
+    let manifest_urls = [
+        format!("https://github.com/{repo_clean}/releases/latest/download/latest.json"),
+        format!("https://raw.githubusercontent.com/{repo_clean}/main/latest.json"),
+    ];
+    let client = proxy.build_reqwest_client_with_connect_timeout(12, 5)?;
+    let mut errors = Vec::new();
+    for raw_url in manifest_urls {
+        for candidate in proxy.github_url_candidates_prioritized(&raw_url) {
+            match client
+                .get(&candidate)
+                .header("Accept", "application/json")
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = read_response_text_bounded(resp, 512 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    if !status.is_success() {
+                        record_candidate_outcome(&raw_url, &candidate, false);
+                        errors.push(format!("{candidate}: HTTP {status}"));
+                        continue;
+                    }
+                    if looks_like_html_error_page(&body) {
+                        record_candidate_outcome(&raw_url, &candidate, false);
+                        errors.push(format!("{candidate}: returned HTML instead of latest.json"));
+                        continue;
+                    }
+                    match parse_release_json(&body, current_version) {
+                        Ok(parsed) => {
+                            record_candidate_outcome(&raw_url, &candidate, true);
+                            return Ok(parsed);
+                        }
+                        Err(err) => {
+                            errors.push(format!("{candidate}: {err}"));
+                        }
+                    }
+                }
+                Err(err) => {
+                    record_candidate_outcome(&raw_url, &candidate, false);
+                    errors.push(format!("{candidate}: {err}"));
+                }
+            }
+        }
+    }
+    bail!("Static latest.json check failed: {}", errors.join(" | "))
+}
+
+async fn try_check_via_releases_html(
+    repo_clean: &str,
+    current_version: &str,
+    proxy: &ProxyConfig,
+) -> Result<UpdateCheckResult> {
+    let raw_latest = format!("https://github.com/{repo_clean}/releases/latest");
+    let client = proxy.build_reqwest_client_with_connect_timeout(12, 5)?;
+    let mut errors = Vec::new();
+    let mut resolved_tag: Option<String> = None;
+
+    for candidate in proxy.github_url_candidates_prioritized(&raw_latest) {
+        match client.get(&candidate).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let final_url = resp.url().to_string();
+                let body = read_response_text_bounded(resp, 512 * 1024)
+                    .await
+                    .unwrap_or_default();
+                if !status.is_success() && !status.is_redirection() {
+                    record_candidate_outcome(&raw_latest, &candidate, false);
+                    errors.push(format!("{candidate}: HTTP {status}"));
+                    continue;
+                }
+                if let Some(tag) =
+                    parse_release_tag_from_redirect_or_html(&final_url, Some(&body), repo_clean)
+                {
+                    record_candidate_outcome(&raw_latest, &candidate, true);
+                    resolved_tag = Some(tag);
+                    break;
+                }
+                errors.push(format!(
+                    "{candidate}: could not find /releases/tag/ in response"
+                ));
+            }
+            Err(err) => {
+                record_candidate_outcome(&raw_latest, &candidate, false);
+                errors.push(format!("{candidate}: {err}"));
+            }
+        }
+    }
+
+    let tag = resolved_tag.ok_or_else(|| {
+        anyhow::anyhow!(
+            "GitHub releases HTML tag check failed: {}",
+            errors.join(" | ")
+        )
+    })?;
+
+    let raw_expanded = format!("https://github.com/{repo_clean}/releases/expanded_assets/{tag}");
+    let mut assets = Vec::new();
+    for candidate in proxy.github_url_candidates_prioritized(&raw_expanded) {
+        if let Ok(resp) = client.get(&candidate).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = read_response_text_bounded(resp, 512 * 1024).await {
+                    let parsed = parse_expanded_assets_html(&body, repo_clean, &tag);
+                    if !parsed.is_empty() {
+                        record_candidate_outcome(&raw_expanded, &candidate, true);
+                        assets = parsed;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if assets.is_empty() {
+        assets = synthesize_default_assets(repo_clean, &tag);
+    }
+
+    let matched_asset =
+        select_platform_asset(&assets, std::env::consts::OS, std::env::consts::ARCH);
+    let checksum_asset = assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            l.contains("sha256") || l.contains("checksum")
+        })
+        .cloned();
+
+    Ok(UpdateCheckResult {
+        current_version: current_version.to_string(),
+        has_update: is_newer_version(current_version, &tag),
+        release_url: format!("https://github.com/{repo_clean}/releases/tag/{tag}"),
+        latest_version: tag,
+        release_notes: String::new(),
+        published_at: String::new(),
+        matched_asset,
+        checksum_asset,
+    })
+}
+
+pub async fn check_github_release(
+    repo: &str,
+    current_version: &str,
+    proxy: &ProxyConfig,
+) -> Result<UpdateCheckResult> {
+    let repo_clean = repo.trim().trim_matches('/');
+    let mut parts = repo_clean.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        bail!("GitHub repository must be in 'owner/repo' format");
+    };
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+    };
+    anyhow::ensure!(
+        valid_seg(owner) && valid_seg(name),
+        "Invalid GitHub repository owner/name: '{repo_clean}'"
+    );
+
+    let prefer_mirror_path = proxy.github_api_proxy.trim().is_empty()
+        && (!proxy.gh_clone_proxy.trim().is_empty()
+            || (proxy.enable_builtin_gh_mirrors
+                && cnx_providers::proxy::is_github_direct_marked_unreachable()));
+
+    let mut errors = Vec::new();
+    if prefer_mirror_path {
+        match try_check_via_static_manifest(repo_clean, current_version, proxy).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(err.to_string()),
+        }
+        match try_check_via_releases_html(repo_clean, current_version, proxy).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(err.to_string()),
+        }
+        match try_check_via_api(repo_clean, current_version, proxy).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(err.to_string()),
+        }
+    } else {
+        match try_check_via_api(repo_clean, current_version, proxy).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(err.to_string()),
+        }
+        match try_check_via_static_manifest(repo_clean, current_version, proxy).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(err.to_string()),
+        }
+        match try_check_via_releases_html(repo_clean, current_version, proxy).await {
+            Ok(res) => return Ok(res),
+            Err(err) => errors.push(err.to_string()),
+        }
+    }
+
+    bail!("All update check methods failed: {}", errors.join(" | "))
+}
+
 pub async fn download_release_asset(
     asset: &ReleaseAsset,
     checksum_asset: Option<&ReleaseAsset>,
@@ -268,56 +555,145 @@ pub async fn download_release_asset(
         "Release checksum manifest URL must use https://"
     );
 
+    let asset_candidates = proxy.github_url_candidates_prioritized(&asset.download_url);
+    let cs_candidates = proxy.github_url_candidates_prioritized(&cs_asset.download_url);
+    download_release_asset_from_candidates(
+        asset,
+        &asset_candidates,
+        &cs_asset.download_url,
+        &cs_candidates,
+        dest_dir,
+        proxy,
+    )
+    .await
+}
+
+async fn download_release_asset_from_candidates(
+    asset: &ReleaseAsset,
+    asset_candidates: &[String],
+    cs_raw_url: &str,
+    cs_candidates: &[String],
+    dest_dir: &Path,
+    proxy: &ProxyConfig,
+) -> Result<PathBuf> {
     tokio::fs::create_dir_all(dest_dir).await?;
-    let client = proxy.build_reqwest_client(300)?;
-    let url = proxy.rewrite_github_url(&asset.download_url);
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("Failed to download release asset {url}"))?;
-    if !resp.status().is_success() {
-        bail!("Release asset download returned HTTP {}", resp.status());
+    let client = proxy.build_reqwest_client_with_connect_timeout(300, 10)?;
+
+    let mut cs_errors = Vec::new();
+    let mut expected_hex: Option<String> = None;
+    for cs_url in cs_candidates {
+        match client.get(cs_url).send().await {
+            Ok(cs_resp) => {
+                if !cs_resp.status().is_success() {
+                    record_candidate_outcome(cs_raw_url, cs_url, false);
+                    cs_errors.push(format!("{cs_url}: HTTP {}", cs_resp.status()));
+                    continue;
+                }
+                match read_response_text_bounded(cs_resp, 128 * 1024).await {
+                    Ok(manifest) => {
+                        if looks_like_html_error_page(&manifest) {
+                            record_candidate_outcome(cs_raw_url, cs_url, false);
+                            cs_errors.push(format!("{cs_url}: returned HTML error page"));
+                            continue;
+                        }
+                        if let Some(hex) = parse_sha256_manifest(&manifest, &asset.name) {
+                            record_candidate_outcome(cs_raw_url, cs_url, true);
+                            expected_hex = Some(hex);
+                            break;
+                        }
+                        cs_errors.push(format!(
+                            "{cs_url}: manifest missing entry for '{}'",
+                            asset.name
+                        ));
+                    }
+                    Err(err) => {
+                        record_candidate_outcome(cs_raw_url, cs_url, false);
+                        cs_errors.push(format!("{cs_url}: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                record_candidate_outcome(cs_raw_url, cs_url, false);
+                cs_errors.push(format!("{cs_url}: {err}"));
+            }
+        }
     }
+
+    let expected_hex = expected_hex.ok_or_else(|| {
+        anyhow::anyhow!(
+            "Failed to fetch SHA-256 checksum manifest from {} endpoint(s): {}",
+            cs_candidates.len(),
+            cs_errors.join(" | ")
+        )
+    })?;
+
     let safe_name = Path::new(&asset.name)
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "codex-native-update.bin".into());
-    let staged =
-        stream_response_to_staged_file(resp, dest_dir, &safe_name, 1, 1024 * 1024 * 1024).await?;
 
-    let cs_url = proxy.rewrite_github_url(&cs_asset.download_url);
-    let cs_resp = client
-        .get(&cs_url)
-        .send()
-        .await
-        .with_context(|| format!("Failed to fetch SHA-256 checksum manifest {cs_url}"))?;
-    if !cs_resp.status().is_success() {
-        bail!(
-            "SHA-256 checksum manifest download returned HTTP {}",
-            cs_resp.status()
-        );
+    let mut dl_errors = Vec::new();
+    for url in asset_candidates {
+        match client.get(url).send().await {
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    record_candidate_outcome(&asset.download_url, url, false);
+                    dl_errors.push(format!("{url}: HTTP {}", resp.status()));
+                    continue;
+                }
+                if resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/html"))
+                {
+                    record_candidate_outcome(&asset.download_url, url, false);
+                    dl_errors.push(format!("{url}: returned text/html instead of binary"));
+                    continue;
+                }
+                match stream_response_to_staged_file(
+                    resp,
+                    dest_dir,
+                    &safe_name,
+                    1,
+                    1024 * 1024 * 1024,
+                )
+                .await
+                {
+                    Ok(staged) => {
+                        if !staged.sha256_hex.eq_ignore_ascii_case(&expected_hex) {
+                            record_candidate_outcome(&asset.download_url, url, false);
+                            dl_errors.push(format!(
+                                "{url}: SHA-256 mismatch (expected {expected_hex}, got {})",
+                                staged.sha256_hex
+                            ));
+                            continue;
+                        }
+                        let out_path = dest_dir.join(&safe_name);
+                        staged.commit(&out_path).await?;
+                        record_candidate_outcome(&asset.download_url, url, true);
+                        return Ok(out_path);
+                    }
+                    Err(err) => {
+                        record_candidate_outcome(&asset.download_url, url, false);
+                        dl_errors.push(format!("{url}: {err}"));
+                    }
+                }
+            }
+            Err(err) => {
+                record_candidate_outcome(&asset.download_url, url, false);
+                dl_errors.push(format!("{url}: {err}"));
+            }
+        }
     }
-    let manifest = read_response_text_bounded(cs_resp, 128 * 1024)
-        .await
-        .context("Failed to read SHA-256 checksum manifest")?;
-    let expected_hex = parse_sha256_manifest(&manifest, &asset.name).with_context(|| {
-        format!(
-            "Checksum manifest did not contain an entry for '{}'",
-            asset.name
-        )
-    })?;
-    anyhow::ensure!(
-        staged.sha256_hex.eq_ignore_ascii_case(&expected_hex),
-        "SHA-256 verification failed for {}: expected {expected_hex}, got {}",
-        asset.name,
-        staged.sha256_hex
-    );
 
-    let out_path = dest_dir.join(safe_name);
-    staged.commit(&out_path).await?;
-    Ok(out_path)
+    bail!(
+        "Failed to download verified release asset '{}' from {} endpoint(s): {}",
+        asset.name,
+        asset_candidates.len(),
+        dl_errors.join(" | ")
+    )
 }
 
 #[cfg(test)]
@@ -371,5 +747,99 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("checksum"));
         assert!(!dir.path().join("codex-native.bin").exists());
+    }
+
+    #[test]
+    fn parses_release_tags_and_expanded_assets_without_github_api() {
+        let tag = parse_release_tag_from_redirect_or_html(
+            "https://gh-proxy.com/https://github.com/vibeunion/codex-native/releases/tag/v0.4.2?foo=1",
+            None,
+            "vibeunion/codex-native",
+        );
+        assert_eq!(tag.as_deref(), Some("v0.4.2"));
+
+        let html = r#"
+            <a href="/vibeunion/codex-native/releases/download/v0.4.2/codex-native-macos-arm64.dmg">dmg</a>
+            <a href="/vibeunion/codex-native/releases/download/v0.4.2/SHA256SUMS">sums</a>
+            <a href="/vibeunion/codex-native/releases/download/v0.4.2/SHA256SUMS">dup</a>
+        "#;
+        let assets = parse_expanded_assets_html(html, "vibeunion/codex-native", "v0.4.2");
+        assert_eq!(assets.len(), 2);
+        assert_eq!(assets[0].name, "codex-native-macos-arm64.dmg");
+        assert_eq!(
+            assets[1].download_url,
+            "https://github.com/vibeunion/codex-native/releases/download/v0.4.2/SHA256SUMS"
+        );
+    }
+
+    #[test]
+    fn synthesize_default_assets_omits_standalone_windows_exe() {
+        let assets = synthesize_default_assets("vibeunion/codex-native", "v0.4.2");
+        let names: Vec<&str> = assets.iter().map(|a| a.name.as_str()).collect();
+        assert!(!names.contains(&"codex-native-windows-x64.exe"));
+        assert!(names.contains(&"codex-native-windows-x64-setup.exe"));
+        assert!(names.contains(&"codex-native-windows-x64.zip"));
+    }
+
+    async fn serve_bytes_once(status: &str, content_type: &str, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        let content_type = content_type.to_string();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        format!("http://{addr}/item")
+    }
+
+    #[tokio::test]
+    async fn download_release_asset_falls_back_across_candidates_and_rejects_bad_hash() {
+        let dir = tempfile::tempdir().unwrap();
+        let good_payload = b"valid-binary-bytes".to_vec();
+        // sha256("valid-binary-bytes")
+        let expected_sha = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(&good_payload);
+            let d = h.finalize();
+            d.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        };
+        let manifest_body = format!("{expected_sha}  codex-native.bin\n").into_bytes();
+
+        let bad_cs = serve_bytes_once("200 OK", "text/html", b"<!DOCTYPE html>oops".to_vec()).await;
+        let good_cs = serve_bytes_once("200 OK", "text/plain", manifest_body).await;
+
+        let bad_bin =
+            serve_bytes_once("200 OK", "application/octet-stream", b"tampered".to_vec()).await;
+        let good_bin =
+            serve_bytes_once("200 OK", "application/octet-stream", good_payload.clone()).await;
+
+        let asset = ReleaseAsset {
+            name: "codex-native.bin".into(),
+            download_url: good_bin.clone(),
+            size: good_payload.len() as u64,
+        };
+        let out = download_release_asset_from_candidates(
+            &asset,
+            &[bad_bin, good_bin],
+            &good_cs.clone(),
+            &[bad_cs, good_cs],
+            dir.path(),
+            &ProxyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(out).unwrap(), good_payload);
     }
 }

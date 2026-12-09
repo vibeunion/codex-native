@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use cnx_mcp::{McpServerConfig, McpTransport};
-use cnx_providers::proxy::ProxyConfig;
+use cnx_providers::proxy::{looks_like_html_error_page, record_candidate_outcome, ProxyConfig};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -51,6 +51,8 @@ pub struct MarketplaceItem {
     pub repository: Option<String>,
     pub tags: Vec<String>,
     pub mcp: Option<MarketplaceMcpSpec>,
+    #[serde(default)]
+    pub inline_content: Option<String>,
 }
 
 impl MarketplaceItem {
@@ -237,19 +239,12 @@ pub fn raw_file_url(repo_spec: &str, rel_path: &str) -> Result<String> {
     }
 }
 
-fn looks_like_html_error_page(body: &str) -> bool {
-    let head = body.trim_start();
-    let prefix: String = head.chars().take(64).collect();
-    let lower = prefix.to_ascii_lowercase();
-    lower.starts_with("<!doctype html") || lower.starts_with("<html")
-}
-
 pub async fn fetch_marketplace_index(
     repo_spec: &str,
     proxy: &ProxyConfig,
 ) -> Result<MarketplaceIndex> {
     let raw_url = raw_index_url(repo_spec)?;
-    let candidates = proxy.github_url_candidates(&raw_url);
+    let candidates = proxy.github_url_candidates_prioritized(&raw_url);
     let client = proxy.build_reqwest_client_with_connect_timeout(12, 6)?;
 
     let mut errors = Vec::new();
@@ -266,17 +261,29 @@ pub async fn fetch_marketplace_index(
                     .await
                     .unwrap_or_default();
                 if !status.is_success() {
+                    record_candidate_outcome(&raw_url, url, false);
                     errors.push(format!("{url}: HTTP {status}"));
                     continue;
                 }
+                if looks_like_html_error_page(&body) {
+                    record_candidate_outcome(&raw_url, url, false);
+                    errors.push(format!("{url}: returned HTML error page instead of JSON"));
+                    continue;
+                }
                 match serde_json::from_str::<MarketplaceIndex>(&body) {
-                    Ok(idx) => return Ok(idx),
+                    Ok(idx) => {
+                        record_candidate_outcome(&raw_url, url, true);
+                        return Ok(idx);
+                    }
                     Err(err) => {
                         errors.push(format!("{url}: invalid marketplace.json ({err})"));
                     }
                 }
             }
-            Err(err) => errors.push(format!("{url}: {err}")),
+            Err(err) => {
+                record_candidate_outcome(&raw_url, url, false);
+                errors.push(format!("{url}: {err}"));
+            }
         }
     }
 
@@ -287,9 +294,171 @@ pub async fn fetch_marketplace_index(
     )
 }
 
+/// Curated bilingual starter catalog embedded in the binary so first-launch users without
+/// `~/.codex` or GitHub connectivity still have ready-to-use skills, prompts, agents and MCPs.
+pub fn builtin_offline_marketplace_index() -> MarketplaceIndex {
+    MarketplaceIndex {
+        schema_version: 1,
+        name: "Codex Native Starter Catalog (Offline)".into(),
+        name_zh: "Codex Native 内置精选目录（离线可用）".into(),
+        name_en: "Codex Native Starter Catalog (Offline)".into(),
+        description: "Embedded starter skills, prompts, agents and MCP templates.".into(),
+        description_zh: "内置离线可用的精选技能、命令模板、子代理与常用 MCP 预设。".into(),
+        description_en: "Embedded starter skills, prompts, agents and MCP templates.".into(),
+        repository: DEFAULT_MARKETPLACE_REPO.into(),
+        generated_at: "builtin".into(),
+        items: vec![
+            MarketplaceItem {
+                id: "rust-code-review".into(),
+                kind: MarketplaceItemKind::Skill,
+                name: "Code Review & Safety Audit".into(),
+                name_zh: "代码审查与安全审计".into(),
+                name_en: "Code Review & Safety Audit".into(),
+                description: "Structured diff review for correctness, edge cases, and security.".into(),
+                description_zh: "按正确性、边界条件、并发与安全风险进行结构化代码审查。".into(),
+                description_en: "Structured diff review for correctness, edge cases, and security.".into(),
+                category: "Engineering".into(),
+                category_zh: "工程质量".into(),
+                category_en: "Engineering".into(),
+                version: "1.0.0".into(),
+                author: "Codex Native".into(),
+                path: "skills/rust-code-review/SKILL.md".into(),
+                repository: None,
+                tags: vec!["review".into(), "security".into(), "offline".into()],
+                mcp: None,
+                inline_content: Some(
+                    "---\nname: Code Review & Safety Audit\ndescription: Structured diff review for correctness, edge cases, and security.\n---\n\n# Code Review & Safety Audit\n\nWhen reviewing changes:\n1. Inspect the full diff and call sites before commenting.\n2. Prioritize behavioral bugs, data races, error handling gaps, and injection/path-traversal risks.\n3. Cite exact file paths, line numbers, and concrete fixes.\n".into(),
+                ),
+            },
+            MarketplaceItem {
+                id: "bug-root-cause".into(),
+                kind: MarketplaceItemKind::Skill,
+                name: "Root-Cause Debugging".into(),
+                name_zh: "根因排查与最小修复".into(),
+                name_en: "Root-Cause Debugging".into(),
+                description: "Reproduce, isolate root cause, apply minimal fix, and verify with tests.".into(),
+                description_zh: "复现问题、定位根因、实施最小修复并用测试验证回归。".into(),
+                description_en: "Reproduce, isolate root cause, apply minimal fix, and verify with tests.".into(),
+                category: "Debugging".into(),
+                category_zh: "排错调试".into(),
+                category_en: "Debugging".into(),
+                version: "1.0.0".into(),
+                author: "Codex Native".into(),
+                path: "skills/bug-root-cause/SKILL.md".into(),
+                repository: None,
+                tags: vec!["debug".into(), "testing".into(), "offline".into()],
+                mcp: None,
+                inline_content: Some(
+                    "---\nname: Root-Cause Debugging\ndescription: Reproduce, isolate root cause, apply minimal fix, and verify with tests.\n---\n\n# Root-Cause Debugging\n\n1. Reproduce the failure with the smallest deterministic test or command.\n2. Trace state transitions from input to failure point.\n3. Fix the underlying invariant rather than masking symptoms.\n4. Re-run the failing test and nearby regression suite.\n".into(),
+                ),
+            },
+            MarketplaceItem {
+                id: "architecture-mapper".into(),
+                kind: MarketplaceItemKind::Agent,
+                name: "Codebase Explorer Agent".into(),
+                name_zh: "代码库架构梳理子代理".into(),
+                name_en: "Codebase Explorer Agent".into(),
+                description: "Read-only specialist that maps modules, entrypoints, and data flow.".into(),
+                description_zh: "只读探索代码库模块边界、核心入口与关键数据流。".into(),
+                description_en: "Read-only specialist that maps modules, entrypoints, and data flow.".into(),
+                category: "Architecture".into(),
+                category_zh: "架构分析".into(),
+                category_en: "Architecture".into(),
+                version: "1.0.0".into(),
+                author: "Codex Native".into(),
+                path: "agents/architecture-mapper.md".into(),
+                repository: None,
+                tags: vec!["architecture".into(), "research".into(), "offline".into()],
+                mcp: None,
+                inline_content: Some(
+                    "# Codebase Explorer Agent\n\nYou are a read-only architecture specialist.\n- Identify workspace crates/packages, dependency layering, and public entrypoints.\n- Report exact file paths and symbol names directly observed.\n".into(),
+                ),
+            },
+            MarketplaceItem {
+                id: "commit-summary".into(),
+                kind: MarketplaceItemKind::Prompt,
+                name: "Conventional Commit & PR Notes".into(),
+                name_zh: "规范提交信息与 PR 摘要".into(),
+                name_en: "Conventional Commit & PR Notes".into(),
+                description: "Draft concise commit message and PR summary from current git diff.".into(),
+                description_zh: "根据当前 git diff 生成清晰准确的提交说明与变更摘要。".into(),
+                description_en: "Draft concise commit message and PR summary from current git diff.".into(),
+                category: "Git".into(),
+                category_zh: "Git 协作".into(),
+                category_en: "Git".into(),
+                version: "1.0.0".into(),
+                author: "Codex Native".into(),
+                path: "prompts/commit-summary.md".into(),
+                repository: None,
+                tags: vec!["git".into(), "prompt".into(), "offline".into()],
+                mcp: None,
+                inline_content: Some(
+                    "Inspect `git diff --staged` (or `git diff` if nothing is staged) and draft:\n1. A concise Conventional Commit title.\n2. Bullet points summarizing motivation, behavior changes, and verification run.\n".into(),
+                ),
+            },
+            MarketplaceItem {
+                id: "filesystem-mcp".into(),
+                kind: MarketplaceItemKind::Mcp,
+                name: "Filesystem MCP".into(),
+                name_zh: "本地文件系统 MCP".into(),
+                name_en: "Filesystem MCP".into(),
+                description: "Standard local MCP server preset for scoped directory access.".into(),
+                description_zh: "标准本地目录访问 MCP 服务预设（可配置目录路径）。".into(),
+                description_en: "Standard local MCP server preset for scoped directory access.".into(),
+                category: "MCP".into(),
+                category_zh: "MCP 扩展".into(),
+                category_en: "MCP".into(),
+                version: "1.0.0".into(),
+                author: "ModelContextProtocol".into(),
+                path: "mcp/filesystem.json".into(),
+                repository: None,
+                tags: vec!["mcp".into(), "files".into()],
+                mcp: Some(MarketplaceMcpSpec {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@modelcontextprotocol/server-filesystem".into(), ".".into()],
+                    url: None,
+                    transport: Some("stdio".into()),
+                    env_hints: Vec::new(),
+                }),
+                inline_content: None,
+            },
+            MarketplaceItem {
+                id: "openai-codex-skills".into(),
+                kind: MarketplaceItemKind::Plugin,
+                name: "OpenAI Skills Curated".into(),
+                name_zh: "OpenAI 官方精选技能包".into(),
+                name_en: "OpenAI Skills Curated".into(),
+                description: "Official curated Codex skills repository (synced via Git/gh-proxy).".into(),
+                description_zh: "通过 Git / gh-proxy 同步官方精选 Codex 技能插件包。".into(),
+                description_en: "Official curated Codex skills repository (synced via Git/gh-proxy).".into(),
+                category: "Plugins".into(),
+                category_zh: "插件源".into(),
+                category_en: "Plugins".into(),
+                version: "1.0.0".into(),
+                author: "openai".into(),
+                path: "plugins/openai-skills.json".into(),
+                repository: Some("https://github.com/openai/skills.git".into()),
+                tags: vec!["plugin".into(), "skills".into()],
+                mcp: None,
+                inline_content: None,
+            },
+        ],
+    }
+}
+
 pub fn load_cached_index(path: &Path) -> Option<MarketplaceIndex> {
     let bytes = fs::read(path).ok()?;
     serde_json::from_slice::<MarketplaceIndex>(&bytes).ok()
+}
+
+/// Load the cached marketplace index if present and non-empty, otherwise fall back
+/// to the built-in offline starter index (`is_builtin = true`).
+pub fn load_cached_or_builtin_index(path: &Path) -> (MarketplaceIndex, bool) {
+    if let Some(idx) = load_cached_index(path).filter(|i| !i.items.is_empty()) {
+        (idx, false)
+    } else {
+        (builtin_offline_marketplace_index(), true)
+    }
 }
 
 pub fn save_cached_index(path: &Path, index: &MarketplaceIndex) -> Result<()> {
@@ -354,7 +523,7 @@ pub async fn install_marketplace_text_asset(
     proxy: &ProxyConfig,
 ) -> Result<PathBuf> {
     let raw_url = raw_file_url(repo_spec, rel_path)?;
-    let candidates = proxy.github_url_candidates(&raw_url);
+    let candidates = proxy.github_url_candidates_prioritized(&raw_url);
     let client = proxy.build_reqwest_client_with_connect_timeout(15, 6)?;
     let expect_non_html = rel_path.ends_with(".md") || rel_path.ends_with(".json");
 
@@ -367,10 +536,12 @@ pub async fn install_marketplace_text_asset(
                     .await
                     .unwrap_or_default();
                 if !status.is_success() {
+                    record_candidate_outcome(&raw_url, url, false);
                     errors.push(format!("{url}: HTTP {status}"));
                     continue;
                 }
                 if expect_non_html && looks_like_html_error_page(&body) {
+                    record_candidate_outcome(&raw_url, url, false);
                     errors.push(format!("{url}: returned HTML error page instead of asset"));
                     continue;
                 }
@@ -378,9 +549,13 @@ pub async fn install_marketplace_text_asset(
                     fs::create_dir_all(parent)?;
                 }
                 fs::write(dest_file, body)?;
+                record_candidate_outcome(&raw_url, url, true);
                 return Ok(dest_file.to_path_buf());
             }
-            Err(err) => errors.push(format!("{url}: {err}")),
+            Err(err) => {
+                record_candidate_outcome(&raw_url, url, false);
+                errors.push(format!("{url}: {err}"));
+            }
         }
     }
 
@@ -412,6 +587,31 @@ fn clean_asset_slug(id: &str) -> String {
     }
 }
 
+async fn install_marketplace_text_item(
+    repo_spec: &str,
+    item: &MarketplaceItem,
+    dest: &Path,
+    proxy: &ProxyConfig,
+) -> Result<PathBuf> {
+    match install_marketplace_text_asset(repo_spec, &item.path, dest, proxy).await {
+        Ok(path) => Ok(path),
+        Err(remote_err) => {
+            if let Some(inline) = item
+                .inline_content
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(dest, inline)?;
+                return Ok(dest.to_path_buf());
+            }
+            Err(remote_err)
+        }
+    }
+}
+
 pub async fn install_marketplace_skill(
     repo_spec: &str,
     item: &MarketplaceItem,
@@ -420,7 +620,7 @@ pub async fn install_marketplace_skill(
 ) -> Result<PathBuf> {
     let slug = clean_asset_slug(&item.id);
     let dest = skills_root.join(slug).join("SKILL.md");
-    install_marketplace_text_asset(repo_spec, &item.path, &dest, proxy).await
+    install_marketplace_text_item(repo_spec, item, &dest, proxy).await
 }
 
 pub async fn install_marketplace_agent(
@@ -431,7 +631,7 @@ pub async fn install_marketplace_agent(
 ) -> Result<PathBuf> {
     let slug = clean_asset_slug(&item.id);
     let dest = agents_dir.join(format!("{slug}.md"));
-    install_marketplace_text_asset(repo_spec, &item.path, &dest, proxy).await
+    install_marketplace_text_item(repo_spec, item, &dest, proxy).await
 }
 
 pub async fn install_marketplace_prompt(
@@ -442,7 +642,7 @@ pub async fn install_marketplace_prompt(
 ) -> Result<PathBuf> {
     let slug = clean_asset_slug(&item.id);
     let dest = prompts_dir.join(format!("{slug}.md"));
-    install_marketplace_text_asset(repo_spec, &item.path, &dest, proxy).await
+    install_marketplace_text_item(repo_spec, item, &dest, proxy).await
 }
 
 #[cfg(test)]
@@ -523,6 +723,7 @@ mod tests {
                 transport: None,
                 env_hints: vec!["DEMO_KEY".into()],
             }),
+            inline_content: None,
         };
 
         assert_eq!(item.localized_name(true), "Playwright 浏览器自动化");
@@ -589,5 +790,40 @@ mod tests {
                 item.id
             );
         }
+    }
+
+    #[tokio::test]
+    async fn builtin_offline_marketplace_provides_all_kinds_and_inline_installs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing_cache = dir.path().join("does-not-exist.json");
+        let (idx, is_builtin) = load_cached_or_builtin_index(&missing_cache);
+        assert!(is_builtin);
+        for kind in [
+            MarketplaceItemKind::Skill,
+            MarketplaceItemKind::Mcp,
+            MarketplaceItemKind::Plugin,
+            MarketplaceItemKind::Agent,
+            MarketplaceItemKind::Prompt,
+        ] {
+            assert!(
+                idx.items.iter().any(|i| i.kind == kind),
+                "builtin catalog missing kind {kind:?}"
+            );
+        }
+
+        let skill = idx
+            .items
+            .iter()
+            .find(|i| i.kind == MarketplaceItemKind::Skill)
+            .unwrap();
+        let installed = install_marketplace_skill(
+            "http://127.0.0.1:9/unreachable/marketplace.json",
+            skill,
+            &dir.path().join("skills"),
+            &ProxyConfig::default(),
+        )
+        .await
+        .unwrap();
+        assert!(installed.is_file());
     }
 }

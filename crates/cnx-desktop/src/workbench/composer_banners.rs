@@ -143,6 +143,16 @@ impl PiDesktopApp {
                         .task_states
                         .get(&self.session.id)
                         .is_some_and(|s| s.queue_paused);
+                    let can_merge = items.len() >= 2;
+                    let paused_tag = if queue_paused {
+                        if self.language == Language::Chinese {
+                            " · 已暂停"
+                        } else {
+                            " · Paused"
+                        }
+                    } else {
+                        ""
+                    };
                     dock.child(
                         div()
                             .w(target_width)
@@ -169,13 +179,28 @@ impl PiDesktopApp {
                                                 "{} ({}){}",
                                                 self.tr("待执行后续指令队列", "Queued Follow-Up Prompts"),
                                                 items.len(),
-                                                if queue_paused { " [Paused]" } else { "" }
+                                                paused_tag
                                             )),
                                     )
                                     .child(
                                         div()
                                             .h_flex()
                                             .gap(px(4.))
+                                            .when(can_merge, |row| {
+                                                row.child(
+                                                    Button::new("q-merge-all")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .tooltip(self.tr(
+                                                            "合并队列中的所有指令为一条",
+                                                            "Merge all queued prompts into one",
+                                                        ))
+                                                        .child(self.tr("合并", "Merge"))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.merge_follow_up_queue_items(cx);
+                                                        })),
+                                                )
+                                            })
                                             .child(
                                                 Button::new("q-pause-toggle")
                                                     .ghost()
@@ -209,6 +234,21 @@ impl PiDesktopApp {
                                 let id_run = item.id.clone();
                                 let id_del = item.id.clone();
                                 let is_steer = item.mode == desktop_state::QueuedPromptMode::SteerNow;
+                                let preview = item.display_preview();
+                                let img_count = item.images.len();
+                                let file_count = item.files.len();
+                                let skill_count = item.skills.len();
+                                let mut meta_parts = Vec::new();
+                                if img_count > 0 {
+                                    meta_parts.push(format!("🖼 {img_count}"));
+                                }
+                                if file_count > 0 {
+                                    meta_parts.push(format!("📎 {file_count}"));
+                                }
+                                if skill_count > 0 {
+                                    meta_parts.push(format!("✦ {skill_count}"));
+                                }
+                                let meta_badge = (!meta_parts.is_empty()).then(|| meta_parts.join(" "));
                                 div()
                                     .h_flex()
                                     .items_center()
@@ -234,8 +274,21 @@ impl PiDesktopApp {
                                             .min_w_0()
                                             .truncate()
                                             .text_size(px(12.))
-                                            .child(item.text),
+                                            .child(preview),
                                     )
+                                    .when_some(meta_badge, |row, badge| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(rgba(c.selected))
+                                                .text_size(px(10.5))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(badge),
+                                        )
+                                    })
                                     .child(
                                         Button::new(format!("q-up-{}", item.id))
                                             .ghost()
@@ -444,129 +497,144 @@ impl PiDesktopApp {
                         ),
                 )
             })
-            .child({
+            .when(self.aux_ui.context_xray_open, |dock| {
                 let xray = self.compute_context_xray_breakdown(cx);
-                let xray_open = self.aux_ui.context_xray_open;
                 let active_rules = xray.instruction_items.iter().filter(|i| i.enabled).count();
-                div()
-                    .w(target_width)
-                    .max_w_full()
-                    .mb(px(6.))
-                    .px(px(10.))
-                    .py(px(5.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(if xray_open {
-                        rgb(c.link)
-                    } else {
-                        rgba(c.card_border)
-                    })
-                    .bg(rgb(c.card_bg))
-                    .v_flex()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                Button::new("ctx-xray-toggle")
-                                    .ghost()
-                                    .xsmall()
-                                    .child(format!(
-                                        "{}: ~{} tok · {} rules · {} hist",
-                                        self.tr("上下文透视", "Context X-Ray"),
-                                        xray.total_tokens,
-                                        active_rules,
-                                        xray.history_tokens
-                                    ))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_context_xray_action(cx);
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap(px(4.))
-                                    .child(
-                                        Button::new("ctx-xray-skills")
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(self.aux_ui.context_include_skills)
-                                            .child(format!("Skills ~{}", xray.skills_tokens))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_context_skills_action(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("ctx-xray-mem")
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(self.aux_ui.context_include_memories)
-                                            .child(format!("Mem ~{}", xray.memories_tokens))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_context_memories_action(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("ctx-xray-prune-tools")
-                                            .ghost()
-                                            .xsmall()
-                                            .disabled(self.is_executing)
-                                            .tooltip(self.tr(
-                                                "零 Token 就地折叠旧轮次超长工具输出（跳过已固定与最近消息）",
-                                                "Fold oversized old tool outputs locally (0 LLM tokens; skips pinned & recent turns)",
-                                            ))
-                                            .child(self.tr("瘦身输出", "Prune Tools"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.prune_session_tool_outputs_action(cx);
-                                            })),
-                                    )
-                                    .when(self.policy_hooks.dlp_redacted_count > 0, |row| {
-                                        row.child(
-                                            div()
-                                                .px(px(6.))
-                                                .py(px(2.))
-                                                .rounded(px(6.))
-                                                .bg(rgba(c.card_user_bg))
-                                                .text_size(px(10.))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .child(format!(
-                                                    "🛡 DLP: {}",
-                                                    self.policy_hooks.dlp_redacted_count
-                                                )),
-                                        )
-                                    }),
-                            ),
+                let deferred_preview = self.mcp_manager.deferred_stats_preview(
+                    self.preferences
+                        .mcp_deferred_loading
+                        .then_some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
+                );
+                let summary_line = if deferred_preview.deferred_tools > 0 {
+                    format!(
+                        "System: ~{} tok · Tools Schema: ~{} tok (MCP Deferred -~{} tok / {} tools) · IDE: ~{} tok · History: ~{} tok",
+                        xray.system_tokens,
+                        xray.tools_tokens,
+                        deferred_preview.estimated_tokens_saved,
+                        deferred_preview.deferred_tools,
+                        xray.ide_tokens,
+                        xray.history_tokens
                     )
-                    .when(xray_open, |card| {
-                        let deferred_preview = self.mcp_manager.deferred_stats_preview(
-                            self.preferences
-                                .mcp_deferred_loading
-                                .then_some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
-                        );
-                        let summary_line = if deferred_preview.deferred_tools > 0 {
-                            format!(
-                                "System: ~{} tok · Tools Schema: ~{} tok (MCP Deferred -~{} tok / {} tools) · IDE: ~{} tok · History: ~{} tok",
-                                xray.system_tokens,
-                                xray.tools_tokens,
-                                deferred_preview.estimated_tokens_saved,
-                                deferred_preview.deferred_tools,
-                                xray.ide_tokens,
-                                xray.history_tokens
-                            )
-                        } else {
-                            format!(
-                                "System: ~{} tok · Tools Schema: ~{} tok · IDE: ~{} tok · History: ~{} tok",
-                                xray.system_tokens,
-                                xray.tools_tokens,
-                                xray.ide_tokens,
-                                xray.history_tokens
-                            )
-                        };
-                        card.child(
+                } else {
+                    format!(
+                        "System: ~{} tok · Tools Schema: ~{} tok · IDE: ~{} tok · History: ~{} tok",
+                        xray.system_tokens,
+                        xray.tools_tokens,
+                        xray.ide_tokens,
+                        xray.history_tokens
+                    )
+                };
+                dock.child(
+                    div()
+                        .w(target_width)
+                        .max_w_full()
+                        .mb(px(6.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(c.link))
+                        .bg(rgb(c.card_bg))
+                        .v_flex()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    Button::new("ctx-xray-toggle")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(format!(
+                                            "{}: ~{} tok · {} rules · {} hist",
+                                            self.tr("上下文透视", "Context X-Ray"),
+                                            xray.total_tokens,
+                                            active_rules,
+                                            xray.history_tokens
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_context_xray_action(cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            Button::new("ctx-xray-skills")
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(self.aux_ui.context_include_skills)
+                                                .child(format!("Skills ~{}", xray.skills_tokens))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_context_skills_action(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ctx-xray-mem")
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(self.aux_ui.context_include_memories)
+                                                .child(format!("Mem ~{}", xray.memories_tokens))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_context_memories_action(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ctx-xray-prune-tools")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(self.is_executing)
+                                                .tooltip(self.tr(
+                                                    "零 Token 就地折叠旧轮次超长工具输出（跳过已固定与最近消息）",
+                                                    "Fold oversized old tool outputs locally (0 LLM tokens; skips pinned & recent turns)",
+                                                ))
+                                                .child(self.tr("瘦身输出", "Prune Tools"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.prune_session_tool_outputs_action(cx);
+                                                })),
+                                        )
+                                        .when(self.policy_hooks.dlp_redacted_count > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(2.))
+                                                    .rounded(px(6.))
+                                                    .bg(rgba(c.card_user_bg))
+                                                    .text_size(px(10.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(format!(
+                                                        "🛡 DLP: {}",
+                                                        self.policy_hooks.dlp_redacted_count
+                                                    )),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("ctx-xray-compact")
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(self.is_executing)
+                                                .child(self.tr("压缩", "Compact"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.compact_active_session(None, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ctx-xray-close")
+                                                .ghost()
+                                                .xsmall()
+                                                .child("×")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.aux_ui.context_xray_open = false;
+                                                    this.notify_composer(cx);
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .child(
                             div()
                                 .text_size(px(10.))
                                 .text_color(rgba(c.foreground_subtle))
@@ -665,8 +733,8 @@ impl PiDesktopApp {
                                             })
                                     })),
                             )
-                        })
-                    })
+                        }),
+                )
             })
             .when(self.overlay_ui.editing_message_id.is_some(), |dock| {
                 dock.child(

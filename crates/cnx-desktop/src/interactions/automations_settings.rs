@@ -1866,11 +1866,12 @@ impl PiDesktopApp {
                         };
                     }
                     Ok(Err(err)) => {
+                        let hint = this.gh_proxy_recovery_hint();
                         this.sync_remote.marketplace_notice = if this.language == Language::Chinese
                         {
-                            format!("拉取远程市场失败：{err}")
+                            format!("拉取远程市场失败：{err}{hint}")
                         } else {
-                            format!("Failed to sync marketplace: {err}")
+                            format!("Failed to sync marketplace: {err}{hint}")
                         };
                     }
                     Err(err) => {
@@ -2194,7 +2195,10 @@ impl PiDesktopApp {
                                     format!("Installed {} skill(s)", paths.len())
                                 };
                         }
-                        Ok(Err(err)) => this.skill_prompt.skill_status_notice = err.to_string(),
+                        Ok(Err(err)) => {
+                            this.skill_prompt.skill_status_notice =
+                                format!("{err}{}", this.gh_proxy_recovery_hint())
+                        }
                         Err(err) => this.skill_prompt.skill_status_notice = err.to_string(),
                     }
                     cx.notify();
@@ -2203,5 +2207,55 @@ impl PiDesktopApp {
         })
         .detach();
         cx.notify();
+    }
+
+    pub fn import_local_skills_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dest = cnx_runtime::workspace_context::user_home_dir()
+            .unwrap_or_else(|| self.active_workspace_dir())
+            .join(".codex-native/skills");
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                self.tr(
+                    "选择本地 SKILL.md 或技能文件夹",
+                    "Select SKILL.md or skills folder",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let path = match picked {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(path) = path else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { cnx_runtime::import_skills_from_local_dir(&path, &dest) })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                match res {
+                    Ok(paths) => {
+                        this.rebuild_skill_registry();
+                        this.skill_prompt.skill_status_notice =
+                            if this.language == Language::Chinese {
+                                format!("已从本地离线导入 {} 个技能", paths.len())
+                            } else {
+                                format!("Imported {} skill(s) from local path", paths.len())
+                            };
+                    }
+                    Err(err) => {
+                        this.skill_prompt.skill_status_notice = format!("Import failed: {err:#}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }

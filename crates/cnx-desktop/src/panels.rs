@@ -1133,13 +1133,14 @@ impl PiDesktopApp {
         if self.is_executing {
             return;
         }
-        let state = self.task_states.entry(self.session.id.clone()).or_default();
-        state.queue_paused = false;
-        state.error = None;
-        self.run_error = None;
-        if let Some(prompt) = state.next_prompt() {
-            self.submit_prompt(prompt, cx);
+        let sid = self.session.id.clone();
+        {
+            let state = self.task_states.entry(sid.clone()).or_default();
+            state.queue_paused = false;
+            state.error = None;
         }
+        self.run_error = None;
+        self.drain_next_queued_prompt(&sid, cx);
         self.persist_active_session();
         cx.notify();
     }

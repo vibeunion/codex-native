@@ -95,6 +95,10 @@ pub struct ManagedModel {
     pub enabled: bool,
     #[serde(default)]
     pub origin: ModelOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_vision: Option<bool>,
 }
 
 pub struct ChannelPreset {
@@ -643,5 +647,374 @@ mod tests {
             .unwrap();
         assert_eq!(key, key_again);
         assert_eq!(reg.models.len(), count_before);
+    }
+
+    #[test]
+    fn upsert_channel_reuses_matching_channel_without_duplicating() {
+        let mut reg = ProviderRegistry::default();
+        let (id1, created1) = reg.upsert_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "GLM Coding Plan".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[("glm-4.7", "glm-4.7")],
+        );
+        assert!(created1);
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.models.len(), 1);
+
+        let existing_key = model_key_for(
+            &ModelSource::Channel {
+                channel_id: id1.clone(),
+            },
+            "glm-4.7",
+        );
+        assert!(reg.set_model_enabled(&existing_key, false));
+        assert!(reg.toggle_channel(&id1, false));
+
+        // Re-upserting with case/trailing-slash differences reuses the channel and merges new models.
+        let (id2, created2) = reg.upsert_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "glm coding plan".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4/".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 2,
+            },
+            &[("glm-4.7", "glm-4.7"), ("glm-5", "glm-5")],
+        );
+        assert!(!created2);
+        assert_eq!(id2, id1);
+        assert_eq!(reg.channels.len(), 1);
+        assert!(reg.channels[0].enabled);
+        assert_eq!(reg.models.len(), 2);
+        // Existing model's enabled flag is preserved.
+        assert!(
+            !reg.models
+                .iter()
+                .find(|m| m.key == existing_key)
+                .unwrap()
+                .enabled
+        );
+
+        // Distinct name or URL creates a separate channel.
+        let (id3, created3) = reg.upsert_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "GLM Coding Plan Mirror".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 3,
+            },
+            &[("glm-5", "glm-5")],
+        );
+        assert!(created3);
+        assert_ne!(id3, id1);
+        assert_eq!(reg.channels.len(), 2);
+    }
+
+    #[test]
+    fn deduplicate_channels_removes_keyless_duplicates_and_preserves_distinct_keys() {
+        let mut reg = ProviderRegistry::default();
+        let connected = reg.add_channel(
+            ChannelProfile {
+                id: "glm-connected".into(),
+                name: "GLM Coding Plan".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[("glm-4.7", "glm-4.7"), ("glm-5", "glm-5")],
+        );
+        for i in 0..5 {
+            let dup = reg.add_channel(
+                ChannelProfile {
+                    id: format!("glm-dup-{i}"),
+                    name: "GLM Coding Plan".into(),
+                    base_url: "https://open.bigmodel.cn/api/coding/paas/v4/".into(),
+                    wire_api: WireApi::ChatCompletions,
+                    enabled: true,
+                    source: ChannelSource::Manual,
+                    created_at: 2 + i,
+                },
+                &[("glm-4.7", "glm-4.7"), ("glm-5", "glm-5")],
+            );
+            assert_ne!(dup, connected);
+        }
+
+        // Two channels with the same name/URL/wire_api but DIFFERENT keys must both be preserved.
+        let key_a_ch = reg.add_channel(
+            ChannelProfile {
+                id: "openai-a".into(),
+                name: "OpenAI".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                wire_api: WireApi::Responses,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 10,
+            },
+            &[("GPT-4o", "gpt-4o")],
+        );
+        let key_b_ch = reg.add_channel(
+            ChannelProfile {
+                id: "openai-b".into(),
+                name: "OpenAI".into(),
+                base_url: "https://api.openai.com/v1".into(),
+                wire_api: WireApi::Responses,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 11,
+            },
+            &[("GPT-4o", "gpt-4o")],
+        );
+
+        let mut channel_keys = std::collections::HashMap::new();
+        channel_keys.insert(
+            connected.clone(),
+            StoredApiKey {
+                api_key: "sk-glm".into(),
+                api_base: Some("https://open.bigmodel.cn/api/coding/paas/v4".into()),
+            },
+        );
+        channel_keys.insert(
+            key_a_ch.clone(),
+            StoredApiKey {
+                api_key: "sk-a".into(),
+                api_base: Some("https://api.openai.com/v1".into()),
+            },
+        );
+        channel_keys.insert(
+            key_b_ch.clone(),
+            StoredApiKey {
+                api_key: "sk-b".into(),
+                api_base: Some("https://api.openai.com/v1".into()),
+            },
+        );
+
+        let removed = reg.deduplicate_channels(&channel_keys);
+        assert_eq!(removed, 5);
+        assert_eq!(reg.channels.len(), 3);
+        assert!(reg.channels.iter().any(|c| c.id == connected));
+        assert!(reg.channels.iter().any(|c| c.id == key_a_ch));
+        assert!(reg.channels.iter().any(|c| c.id == key_b_ch));
+        assert_eq!(
+            reg.models
+                .iter()
+                .filter(|m| matches!(&m.source, ModelSource::Channel { channel_id } if channel_id == &connected))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn migrate_from_legacy_does_not_auto_enable_sensenova_without_user_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+
+        reg.migrate_from_legacy(
+            None,
+            "sensenova-6.8-flash-lite",
+            None,
+            false,
+            &creds,
+            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        );
+
+        assert!(reg.channels.is_empty());
+        assert!(reg.models.is_empty());
+        assert!(reg.active_model_key.is_none());
+    }
+
+    #[test]
+    fn migrate_from_legacy_migrates_when_legacy_key_or_explicit_base_present() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        creds
+            .save_api_key(StoredApiKey {
+                api_key: "sk-legacy-sn".into(),
+                api_base: Some("https://token.sensenova.cn/v1".into()),
+            })
+            .unwrap();
+
+        let mut reg = ProviderRegistry::default();
+        reg.migrate_from_legacy(
+            None,
+            "sensenova-6.8-flash-lite",
+            None,
+            false,
+            &creds,
+            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        );
+
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.channels[0].name, "SenseNova");
+        assert_eq!(reg.models.len(), 1);
+        let resolved = reg.resolve_active_target(&creds, None).unwrap();
+        assert_eq!(resolved.bearer_token.as_deref(), Some("sk-legacy-sn"));
+
+        let temp2 = tempfile::tempdir().unwrap();
+        let creds2 = CredentialStore::new(temp2.path().join("credentials.json"));
+        let mut reg2 = ProviderRegistry::default();
+        reg2.migrate_from_legacy(
+            Some("https://api.deepseek.com/v1"),
+            "deepseek-chat",
+            None,
+            false,
+            &creds2,
+            &[("DeepSeek Chat", "deepseek-chat")],
+        );
+        assert_eq!(reg2.channels.len(), 1);
+        assert_eq!(reg2.channels[0].name, "DeepSeek");
+    }
+
+    #[test]
+    fn prune_unconfigured_legacy_default_channel_removes_auto_seeded_sensenova_only() {
+        let temp = tempfile::tempdir().unwrap();
+        let creds = CredentialStore::new(temp.path().join("credentials.json"));
+        let mut reg = ProviderRegistry::default();
+
+        // Simulate prior auto-seeded Legacy SenseNova without key.
+        let legacy_sn = reg.add_channel(
+            ChannelProfile {
+                id: "legacy-sn".into(),
+                name: "SenseNova".into(),
+                base_url: "https://token.sensenova.cn/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Legacy,
+                created_at: 1,
+            },
+            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        );
+        let glm_id = reg.add_channel(
+            ChannelProfile {
+                id: "glm-1".into(),
+                name: "GLM Coding Plan".into(),
+                base_url: "https://open.bigmodel.cn/api/coding/paas/v4".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 2,
+            },
+            &[("glm-4.7", "glm-4.7")],
+        );
+
+        let mut channel_keys = std::collections::HashMap::new();
+        channel_keys.insert(
+            glm_id.clone(),
+            StoredApiKey {
+                api_key: "sk-glm".into(),
+                api_base: Some("https://open.bigmodel.cn/api/coding/paas/v4".into()),
+            },
+        );
+
+        assert!(reg.prune_unconfigured_legacy_default_channel(&channel_keys, false));
+        assert!(!reg.channels.iter().any(|c| c.id == legacy_sn));
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(
+            reg.active_model().unwrap().source,
+            ModelSource::Channel { channel_id: glm_id }
+        );
+
+        // Manually added SenseNova (ChannelSource::Manual) must NOT be pruned.
+        let manual_sn = reg.add_channel(
+            ChannelProfile {
+                id: "manual-sn".into(),
+                name: "SenseNova".into(),
+                base_url: "https://token.sensenova.cn/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 3,
+            },
+            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        );
+        assert!(!reg.prune_unconfigured_legacy_default_channel(&channel_keys, false));
+        assert!(reg.channels.iter().any(|c| c.id == manual_sn));
+
+        // Legacy SenseNova WITH a saved key must NOT be pruned.
+        let legacy_with_key = reg.add_channel(
+            ChannelProfile {
+                id: "legacy-sn-keyed".into(),
+                name: "SenseNova".into(),
+                base_url: "https://token.sensenova.cn/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Legacy,
+                created_at: 4,
+            },
+            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        );
+        channel_keys.insert(
+            legacy_with_key.clone(),
+            StoredApiKey {
+                api_key: "sk-sn".into(),
+                api_base: Some("https://token.sensenova.cn/v1".into()),
+            },
+        );
+        assert!(!reg.prune_unconfigured_legacy_default_channel(&channel_keys, false));
+        assert!(reg.channels.iter().any(|c| c.id == legacy_with_key));
+        let _ = creds;
+    }
+
+    #[test]
+    fn merge_fetched_models_with_metadata_preserves_manual_vision_override() {
+        let mut reg = ProviderRegistry::default();
+        let ch_id = reg.add_channel(
+            ChannelProfile {
+                id: "or-1".into(),
+                name: "OpenRouter".into(),
+                base_url: "https://openrouter.ai/api/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[],
+        );
+        let source = ModelSource::Channel { channel_id: ch_id };
+        let fetched_1 = vec![
+            crate::provider::FetchedModelInfo {
+                id: "custom/vlm".into(),
+                supports_vision: Some(true),
+                context_window: None,
+            },
+            crate::provider::FetchedModelInfo {
+                id: "custom/text".into(),
+                supports_vision: Some(false),
+                context_window: None,
+            },
+        ];
+        assert_eq!(
+            reg.merge_fetched_models_with_metadata(source.clone(), &fetched_1, true),
+            2
+        );
+        let key_text = model_key_for(&source, "custom/text");
+        assert!(reg.set_model_vision_override(&key_text, Some(true)));
+
+        let fetched_2 = vec![crate::provider::FetchedModelInfo {
+            id: "custom/text".into(),
+            supports_vision: Some(false),
+            context_window: None,
+        }];
+        assert_eq!(
+            reg.merge_fetched_models_with_metadata(source, &fetched_2, true),
+            0
+        );
+        let text_model = reg.models.iter().find(|m| m.key == key_text).unwrap();
+        assert_eq!(text_model.supports_vision, Some(true));
+        assert_eq!(text_model.detected_vision, Some(false));
     }
 }

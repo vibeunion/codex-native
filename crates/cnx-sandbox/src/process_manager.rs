@@ -369,7 +369,7 @@ impl ProcessManager {
                 .lock()
                 .ok()
                 .map(|buf| {
-                    let s = String::from_utf8_lossy(&buf);
+                    let s = crate::encoding::decode_process_output(&buf);
                     tail_chars(&s, 600)
                 })
                 .unwrap_or_default();
@@ -504,7 +504,11 @@ fn build_process_command(
         #[cfg(not(unix))]
         {
             let mut c = Command::new("cmd");
-            c.arg("/C").arg(command_str).current_dir(cwd);
+            c.arg("/C")
+                .arg(command_str)
+                .current_dir(cwd)
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8");
             c
         }
     };
@@ -567,7 +571,7 @@ fn flush_stream_delta(
         let base = total_written.saturating_sub(buf.len());
         let start = (*streamed_written).saturating_sub(base).min(buf.len());
         if buf.len() > start {
-            let text = String::from_utf8_lossy(&buf[start..]).into_owned();
+            let text = crate::encoding::decode_process_output(&buf[start..]);
             *streamed_written = base + buf.len();
             if !text.is_empty() {
                 let _ = tx.try_send(text);
@@ -650,7 +654,7 @@ fn snapshot_incremental(proc: &Arc<ManagedProcess>) -> ExecCommandOutput {
                 *cursor = 0;
             }
             let slice = &buf[*cursor..];
-            let text = String::from_utf8_lossy(slice).into_owned();
+            let text = crate::encoding::decode_process_output(slice);
             *cursor = buf.len();
             tail_chars(&text, MAX_RETURNED_CHUNK_CHARS)
         }

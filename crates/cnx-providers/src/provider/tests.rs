@@ -397,6 +397,48 @@ async fn fetch_models_parses_and_sorts_openai_models_list() {
 }
 
 #[test]
+fn parse_fetched_model_info_extracts_vision_metadata() {
+    let openrouter_vision = serde_json::json!({
+        "id": "anthropic/claude-sonnet-4",
+        "context_length": 200000,
+        "architecture": {
+            "modality": "text+image->text",
+            "input_modalities": ["text", "image"]
+        }
+    });
+    let info1 = super::parse_fetched_model_info(&openrouter_vision).unwrap();
+    assert_eq!(info1.id, "anthropic/claude-sonnet-4");
+    assert_eq!(info1.supports_vision, Some(true));
+    assert_eq!(info1.context_window, Some(200_000));
+
+    let text_only = serde_json::json!({
+        "id": "deepseek/deepseek-chat",
+        "architecture": { "modality": "text->text" }
+    });
+    let info2 = super::parse_fetched_model_info(&text_only).unwrap();
+    assert_eq!(info2.supports_vision, Some(false));
+
+    let capabilities_flag = serde_json::json!({
+        "id": "custom-vision",
+        "capabilities": { "vision": true }
+    });
+    assert_eq!(
+        super::parse_fetched_model_info(&capabilities_flag)
+            .unwrap()
+            .supports_vision,
+        Some(true)
+    );
+
+    let bare = serde_json::json!({ "id": "gpt-4o" });
+    assert_eq!(
+        super::parse_fetched_model_info(&bare)
+            .unwrap()
+            .supports_vision,
+        None
+    );
+}
+
+#[test]
 fn reasoning_effort_and_user_images_encode_in_chat_and_responses_bodies() {
     let config = ModelConfig {
         provider: "openai".into(),

@@ -2,7 +2,8 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 /// Built-in GitHub proxy mirror prefixes used as automatic fallbacks when
 /// direct access to `github.com` / `raw.githubusercontent.com` is blocked or times out.
@@ -12,11 +13,130 @@ pub const DEFAULT_GH_PROXY_MIRRORS: &[&str] = &[
     "https://ghproxy.net/",
 ];
 
+/// Built-in Hugging Face mirror bases used when `huggingface.co` is unreachable.
+pub const DEFAULT_HF_MIRRORS: &[&str] = &["https://hf-mirror.com"];
+
+const MIRROR_HEALTH_TTL: Duration = Duration::from_secs(600);
+const MIRROR_PROBE_TARGET_URL: &str =
+    "https://raw.githubusercontent.com/vibeunion/codex-native/main/Cargo.toml";
+
+#[derive(Default)]
+struct MirrorHealthState {
+    direct_unreachable_until: Option<Instant>,
+    preferred_mirror: Option<(String, Instant)>,
+}
+
+static MIRROR_HEALTH: OnceLock<RwLock<MirrorHealthState>> = OnceLock::new();
+
+fn mirror_health_lock() -> &'static RwLock<MirrorHealthState> {
+    MIRROR_HEALTH.get_or_init(|| RwLock::new(MirrorHealthState::default()))
+}
+
+fn normalize_mirror_prefix(prefix: &str) -> String {
+    let trimmed = prefix.trim();
+    if trimmed.is_empty() {
+        String::new()
+    } else if trimmed.ends_with('/') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/")
+    }
+}
+
 pub fn is_github_web_url(url: &str) -> bool {
     let trimmed = url.trim();
     trimmed.starts_with("https://github.com/")
         || trimmed.starts_with("http://github.com/")
         || trimmed.starts_with("https://raw.githubusercontent.com/")
+}
+
+pub fn is_huggingface_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("https://huggingface.co/") || trimmed.starts_with("http://huggingface.co/")
+}
+
+pub fn looks_like_html_error_page(body: &str) -> bool {
+    let head = body.trim_start();
+    let prefix: String = head.chars().take(64).collect();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html") || lower.starts_with("<html")
+}
+
+/// Extract the `gh-proxy` mirror prefix when `candidate_url` wraps `raw_url`.
+pub fn extract_mirror_prefix(candidate_url: &str, raw_url: &str) -> Option<String> {
+    let cand = candidate_url.trim();
+    let raw = raw_url.trim();
+    if cand == raw || !cand.ends_with(raw) || cand.len() <= raw.len() {
+        return None;
+    }
+    let prefix = &cand[..cand.len() - raw.len()];
+    let norm = normalize_mirror_prefix(prefix);
+    (!norm.is_empty()).then_some(norm)
+}
+
+pub fn record_github_direct_unreachable() {
+    if let Ok(mut guard) = mirror_health_lock().write() {
+        guard.direct_unreachable_until = Some(Instant::now() + MIRROR_HEALTH_TTL);
+    }
+}
+
+pub fn record_github_direct_reachable() {
+    if let Ok(mut guard) = mirror_health_lock().write() {
+        guard.direct_unreachable_until = None;
+    }
+}
+
+pub fn record_github_mirror_success(mirror_prefix: &str) {
+    let norm = normalize_mirror_prefix(mirror_prefix);
+    if norm.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = mirror_health_lock().write() {
+        guard.preferred_mirror = Some((norm, Instant::now() + MIRROR_HEALTH_TTL));
+    }
+}
+
+pub fn record_candidate_outcome(raw_url: &str, candidate_url: &str, ok: bool) {
+    let raw = raw_url.trim();
+    let cand = candidate_url.trim();
+    if !is_github_web_url(raw) {
+        return;
+    }
+    if cand == raw {
+        if ok {
+            record_github_direct_reachable();
+        } else {
+            record_github_direct_unreachable();
+        }
+    } else if ok {
+        if let Some(prefix) = extract_mirror_prefix(cand, raw) {
+            record_github_mirror_success(&prefix);
+        }
+    }
+}
+
+pub fn is_github_direct_marked_unreachable() -> bool {
+    let now = Instant::now();
+    mirror_health_lock()
+        .read()
+        .ok()
+        .and_then(|g| g.direct_unreachable_until)
+        .is_some_and(|until| until > now)
+}
+
+pub fn preferred_github_mirror() -> Option<String> {
+    let now = Instant::now();
+    mirror_health_lock().read().ok().and_then(|g| {
+        g.preferred_mirror
+            .as_ref()
+            .and_then(|(prefix, until)| (*until > now).then(|| prefix.clone()))
+    })
+}
+
+pub fn clear_mirror_health_cache() {
+    if let Ok(mut guard) = mirror_health_lock().write() {
+        *guard = MirrorHealthState::default();
+    }
 }
 
 fn prefix_github_url(prefix: &str, raw_url: &str) -> String {
@@ -98,6 +218,79 @@ impl ProxyConfig {
             for mirror in DEFAULT_GH_PROXY_MIRRORS {
                 push_unique(prefix_github_url(mirror, trimmed));
             }
+        }
+        out
+    }
+
+    /// Health-aware version of `github_url_candidates`:
+    /// prioritizes the last working mirror and demotes direct `github.com` when direct access
+    /// recently failed, while keeping `github_url_candidates` pure and deterministic.
+    pub fn github_url_candidates_prioritized(&self, raw_url: &str) -> Vec<String> {
+        let mut out = self.github_url_candidates(raw_url);
+        let trimmed = raw_url.trim();
+        if out.len() <= 1 || !is_github_web_url(trimmed) {
+            return out;
+        }
+
+        if self.gh_clone_proxy.trim().is_empty() && self.enable_builtin_gh_mirrors {
+            let direct_unreachable = is_github_direct_marked_unreachable();
+            if direct_unreachable {
+                if let Some(pos) = out.iter().position(|u| u == trimmed) {
+                    let direct = out.remove(pos);
+                    out.push(direct);
+                }
+            }
+            if let Some(pref) = preferred_github_mirror() {
+                let preferred_url = prefix_github_url(&pref, trimmed);
+                if let Some(pos) = out.iter().position(|u| u == &preferred_url) {
+                    let target_idx = if direct_unreachable {
+                        0
+                    } else {
+                        1.min(out.len())
+                    };
+                    if pos != target_idx {
+                        let item = out.remove(pos);
+                        let insert_at = target_idx.min(out.len());
+                        out.insert(insert_at, item);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Return ordered unique candidate URLs for a Hugging Face asset, adding `hf-mirror.com`
+    /// fallback when mirror fallback or `gh_clone_proxy` is configured.
+    pub fn huggingface_url_candidates(&self, raw_url: &str) -> Vec<String> {
+        let trimmed = raw_url.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        if !is_huggingface_url(trimmed) {
+            return vec![trimmed.to_string()];
+        }
+        let use_mirrors = self.enable_builtin_gh_mirrors || !self.gh_clone_proxy.trim().is_empty();
+        if !use_mirrors {
+            return vec![trimmed.to_string()];
+        }
+
+        let rel = trimmed
+            .strip_prefix("https://huggingface.co/")
+            .or_else(|| trimmed.strip_prefix("http://huggingface.co/"))
+            .unwrap_or("");
+        let mut mirrors = Vec::with_capacity(1 + DEFAULT_HF_MIRRORS.len());
+        for base in DEFAULT_HF_MIRRORS {
+            let clean_base = base.trim_end_matches('/');
+            mirrors.push(format!("{clean_base}/{rel}"));
+        }
+
+        let mut out = Vec::with_capacity(1 + mirrors.len());
+        if is_github_direct_marked_unreachable() {
+            out.extend(mirrors);
+            out.push(trimmed.to_string());
+        } else {
+            out.push(trimmed.to_string());
+            out.extend(mirrors);
         }
         out
     }
@@ -444,6 +637,20 @@ pub struct StagedDownload {
 }
 
 impl StagedDownload {
+    /// Returns true if the staged file begins with `<html` or `<!doctype html`.
+    pub fn looks_like_html_file(&self) -> bool {
+        use std::io::Read;
+        let Ok(mut f) = std::fs::File::open(&self.temp_path) else {
+            return false;
+        };
+        let mut buf = [0u8; 64];
+        let Ok(n) = f.read(&mut buf) else {
+            return false;
+        };
+        let head = String::from_utf8_lossy(&buf[..n]);
+        looks_like_html_error_page(&head)
+    }
+
     pub async fn commit(mut self, dest_path: &std::path::Path) -> Result<std::path::PathBuf> {
         tokio::fs::rename(&self.temp_path, dest_path)
             .await
@@ -560,6 +767,137 @@ pub async fn stream_response_to_staged_file(
     }
     staged.sha256_hex = hex;
     Ok(staged)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorProbeResult {
+    pub label: String,
+    pub mirror_prefix: Option<String>,
+    pub reachable: bool,
+    pub latency_ms: Option<u64>,
+    pub error: Option<String>,
+}
+
+/// Concurrently probe direct GitHub connectivity and all configured/built-in `gh-proxy`
+/// mirrors, updating the process-wide mirror health cache with the fastest working node.
+pub async fn probe_github_mirrors(proxy: &ProxyConfig) -> Vec<MirrorProbeResult> {
+    let client = match proxy.build_reqwest_client_with_connect_timeout(5, 4) {
+        Ok(c) => c,
+        Err(err) => {
+            return vec![MirrorProbeResult {
+                label: "HTTP Client".to_string(),
+                mirror_prefix: None,
+                reachable: false,
+                latency_ms: None,
+                error: Some(err.to_string()),
+            }];
+        }
+    };
+
+    let mut targets: Vec<(String, Option<String>, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    let mut push_target = |label: String, prefix: Option<String>, url: String| {
+        if seen.insert(url.clone()) {
+            targets.push((label, prefix, url));
+        }
+    };
+
+    push_target(
+        "Direct (github.com)".to_string(),
+        None,
+        MIRROR_PROBE_TARGET_URL.to_string(),
+    );
+
+    let custom = normalize_mirror_prefix(&proxy.gh_clone_proxy);
+    if !custom.is_empty() {
+        let custom_url = prefix_github_url(&custom, MIRROR_PROBE_TARGET_URL);
+        push_target(format!("Custom ({custom})"), Some(custom), custom_url);
+    }
+
+    for &mirror in DEFAULT_GH_PROXY_MIRRORS {
+        let norm = normalize_mirror_prefix(mirror);
+        let url = prefix_github_url(&norm, MIRROR_PROBE_TARGET_URL);
+        push_target(norm.clone(), Some(norm), url);
+    }
+
+    let mut set = tokio::task::JoinSet::new();
+    for (idx, (label, mirror_prefix, url)) in targets.into_iter().enumerate() {
+        let c = client.clone();
+        set.spawn(async move {
+            let start = Instant::now();
+            let outcome = match c.get(&url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        Err(format!("HTTP {status}"))
+                    } else {
+                        match read_response_text_bounded(resp, 64 * 1024).await {
+                            Ok(body) if body.trim().is_empty() => Err("Empty response".to_string()),
+                            Ok(body) if looks_like_html_error_page(&body) => {
+                                Err("Returned HTML error page".to_string())
+                            }
+                            Ok(_) => Ok(start.elapsed().as_millis() as u64),
+                            Err(err) => Err(err.to_string()),
+                        }
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let res = match outcome {
+                Ok(ms) => MirrorProbeResult {
+                    label,
+                    mirror_prefix,
+                    reachable: true,
+                    latency_ms: Some(ms),
+                    error: None,
+                },
+                Err(err) => MirrorProbeResult {
+                    label,
+                    mirror_prefix,
+                    reachable: false,
+                    latency_ms: None,
+                    error: Some(err),
+                },
+            };
+            (idx, res)
+        });
+    }
+
+    let mut collected = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        if let Ok((_idx, item)) = joined {
+            collected.push(item);
+        }
+    }
+
+    collected.sort_by(|a, b| match (a.reachable, b.reachable) {
+        (true, false) => std::cmp::Ordering::Less,
+        (false, true) => std::cmp::Ordering::Greater,
+        (true, true) => a
+            .latency_ms
+            .unwrap_or(u64::MAX)
+            .cmp(&b.latency_ms.unwrap_or(u64::MAX)),
+        (false, false) => a.label.cmp(&b.label),
+    });
+
+    if let Some(direct) = collected.iter().find(|r| r.mirror_prefix.is_none()) {
+        if direct.reachable {
+            record_github_direct_reachable();
+        } else {
+            record_github_direct_unreachable();
+        }
+    }
+    if let Some(best_mirror) = collected
+        .iter()
+        .find(|r| r.reachable && r.mirror_prefix.is_some())
+    {
+        if let Some(prefix) = best_mirror.mirror_prefix.as_deref() {
+            record_github_mirror_success(prefix);
+        }
+    }
+
+    collected
 }
 
 #[cfg(test)]
@@ -722,5 +1060,83 @@ mod tests {
         assert!(temp_path.exists());
         drop(uncommitted);
         assert!(!temp_path.exists());
+    }
+
+    static TEST_HEALTH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn html_detection_and_huggingface_mirror_candidates_work() {
+        let _guard = TEST_HEALTH_LOCK.lock().unwrap();
+        clear_mirror_health_cache();
+
+        assert!(looks_like_html_error_page("  <!DOCTYPE html><html></html>"));
+        assert!(looks_like_html_error_page("<HTML><head></head></HTML>"));
+        assert!(!looks_like_html_error_page("[package]\nname = \"demo\"\n"));
+
+        let hf_url = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin";
+        assert!(is_huggingface_url(hf_url));
+        assert!(!is_huggingface_url("https://github.com/org/repo"));
+
+        let default_cfg = ProxyConfig::default();
+        assert_eq!(default_cfg.huggingface_url_candidates(hf_url), vec![hf_url]);
+
+        let mirror_cfg = ProxyConfig {
+            enable_builtin_gh_mirrors: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            mirror_cfg.huggingface_url_candidates(hf_url),
+            vec![
+                hf_url.to_string(),
+                "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin"
+                    .to_string()
+            ]
+        );
+
+        record_github_direct_unreachable();
+        assert_eq!(
+            mirror_cfg.huggingface_url_candidates(hf_url),
+            vec![
+                "https://hf-mirror.com/ggerganov/whisper.cpp/resolve/main/ggml-base-q5_1.bin"
+                    .to_string(),
+                hf_url.to_string(),
+            ]
+        );
+        clear_mirror_health_cache();
+    }
+
+    #[test]
+    fn prioritized_candidates_adapt_to_mirror_health_without_mutating_pure_candidates() {
+        let _guard = TEST_HEALTH_LOCK.lock().unwrap();
+        clear_mirror_health_cache();
+
+        let cfg = ProxyConfig {
+            enable_builtin_gh_mirrors: true,
+            ..Default::default()
+        };
+        let raw = "https://github.com/org/repo.git";
+
+        // Pure method always keeps direct first.
+        assert_eq!(cfg.github_url_candidates(raw)[0], raw);
+
+        // Mark direct unreachable and ghfast.top as working mirror.
+        record_candidate_outcome(raw, raw, false);
+        record_candidate_outcome(
+            raw,
+            "https://ghfast.top/https://github.com/org/repo.git",
+            true,
+        );
+
+        let prioritized = cfg.github_url_candidates_prioritized(raw);
+        assert_eq!(
+            prioritized[0],
+            "https://ghfast.top/https://github.com/org/repo.git"
+        );
+        assert_eq!(prioritized.last().map(String::as_str), Some(raw));
+
+        // Pure method remains untouched.
+        assert_eq!(cfg.github_url_candidates(raw)[0], raw);
+
+        clear_mirror_health_cache();
     }
 }

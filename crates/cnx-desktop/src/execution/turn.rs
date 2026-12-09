@@ -121,7 +121,9 @@ impl PiDesktopApp {
                 if let Some(pol) = proj_cfg.approval_policy.as_deref() {
                     profile = match pol.trim().to_ascii_lowercase().as_str() {
                         "untrusted" | "strict" => cnx_runtime::PolicyProfile::CodexStrict,
-                        "never" | "unrestricted" => cnx_runtime::PolicyProfile::PiUnrestricted,
+                        "never" | "unrestricted" | "yolo" => {
+                            cnx_runtime::PolicyProfile::PiUnrestricted
+                        }
                         "on-request" | "balanced" => cnx_runtime::PolicyProfile::PiBalanced,
                         _ => profile,
                     };

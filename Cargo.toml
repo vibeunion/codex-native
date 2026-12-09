@@ -18,7 +18,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["zhd"]
 license = "AGPL-3.0-only"
@@ -55,6 +55,7 @@ nsh-engine = { version = "0.8.1", default-features = false, features = ["js-core
 accessibility-sys = "0.2.0"
 core-foundation-sys = "0.8"
 uiautomation = "0.25.3"
+encoding_rs = "0.8"
 
 [profile.release]
 lto = "thin"

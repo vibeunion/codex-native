@@ -667,18 +667,46 @@ impl PiDesktopApp {
         } else {
             self.tr("思考", "Thought")
         };
-        let duration = self.tr("持续了几秒", "a few seconds");
+        let live_elapsed_ms = if streaming_reasoning {
+            self.arm_reasoning_roll_wake(
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                cx,
+            );
+            self.active_runs
+                .get(&self.session.id)
+                .and_then(|r| r.reasoning_started_at.get(&message.id))
+                .map(|t| t.elapsed().as_millis() as u64)
+        } else {
+            message.reasoning_duration_ms
+        };
+        let duration =
+            format_reasoning_duration(live_elapsed_ms, self.language == Language::Chinese);
+        let collapsed_digest = if !streaming_reasoning && !expanded {
+            extract_reasoning_digest(reasoning, 48)
+        } else {
+            None
+        };
+        let live_preview = if streaming_reasoning && !expanded {
+            let preview = extract_live_reasoning_preview(reasoning, 3);
+            (!preview.is_empty()).then_some(preview)
+        } else {
+            None
+        };
         let muted = rgba(c.foreground_subtlest);
         let text_size = self.ui_text(14.);
         // Playback can still be showing the held line, so scroll that line rather than the latest one.
         let streaming_summary =
             if reasoning_streaming_summary_is_shown(streaming_reasoning, expanded) {
                 reasoning_streaming_summary_line(reasoning).and_then(|line| {
+                    let cleaned_line = clean_reasoning_line(line.text);
+                    if cleaned_line.is_empty() {
+                        return None;
+                    }
                     let (generation, incoming, outgoing, wake) = remember_reasoning_summary(
                         &self.scroll_ui.reasoning_summary_rolls,
                         &message.id,
                         line.index,
-                        line.text,
+                        &cleaned_line,
                         std::time::Instant::now(),
                         !self.preferences.reduced_motion,
                     );
@@ -689,9 +717,21 @@ impl PiDesktopApp {
                         shaped_text_width(window, thought, text_size, gpui::FontWeight::MEDIUM);
                     let dot_width =
                         shaped_text_width(window, "·", text_size, gpui::FontWeight::NORMAL);
+                    let elapsed_width = if live_elapsed_ms.is_some() {
+                        dot_width
+                            + shaped_text_width(
+                                window,
+                                &duration,
+                                text_size,
+                                gpui::FontWeight::NORMAL,
+                            )
+                            + px(16.)
+                    } else {
+                        px(0.)
+                    };
                     let budget = reasoning_summary_text_budget(
                         reasoning_summary_row_width(content_width),
-                        label_width,
+                        label_width + elapsed_width,
                         dot_width,
                     );
                     visible_reasoning_summary(&incoming, outgoing.as_deref(), budget, |sample| {
@@ -708,12 +748,14 @@ impl PiDesktopApp {
             };
         let reasoning_label = if let Some((summary, _)) = streaming_summary.as_ref() {
             if summary.text.is_empty() {
-                thought.to_string()
+                format!("{thought} · {duration}")
             } else {
-                format!("{thought} · {}", summary.text)
+                format!("{thought} · {duration} · {}", summary.text)
             }
         } else if streaming_reasoning {
-            thought.to_string()
+            format!("{thought} · {duration}")
+        } else if let Some(ref digest) = collapsed_digest {
+            format!("{thought} · {duration} · {digest}")
         } else {
             format!("{thought} · {duration}")
         };
@@ -730,6 +772,17 @@ impl PiDesktopApp {
             window,
             cx,
         );
+        let toggle_id = id.clone();
+        let preview_toggle_id = id.clone();
+        let copy_reasoning_text = reasoning.to_owned();
+        let copy_reasoning_label = self.tr("复制", "Copy");
+        let meta_label = format!(
+            "{} · {} · {} {}",
+            self.tr("思考过程", "Reasoning"),
+            duration,
+            reasoning.chars().count(),
+            self.tr("字", "chars")
+        );
         view = view
             .child(
                 div()
@@ -738,7 +791,7 @@ impl PiDesktopApp {
                     .max_w_full()
                     .self_start()
                     .child(
-                        Button::new(id.clone())
+                        Button::new(id)
                             .text()
                             .h_auto()
                             .p_0()
@@ -761,7 +814,11 @@ impl PiDesktopApp {
                                         Icon::new(Glyph::Brain)
                                             .size(px(16.))
                                             .flex_shrink_0()
-                                            .text_color(muted),
+                                            .text_color(if streaming_reasoning {
+                                                gpui::Hsla::from(rgb(c.workflow_active))
+                                            } else {
+                                                gpui::Hsla::from(muted)
+                                            }),
                                     )
                                     .child(if streaming_reasoning {
                                         if self.preferences.reduced_motion {
@@ -776,16 +833,32 @@ impl PiDesktopApp {
                                     } else {
                                         medium_label(thought.into(), muted)
                                     })
-                                    .when(!streaming_reasoning, |row| {
+                                    .when(
+                                        !streaming_reasoning || live_elapsed_ms.is_some(),
+                                        |row| {
+                                            row.child(
+                                                div().flex_shrink_0().text_color(muted).child("·"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .whitespace_nowrap()
+                                                    .text_color(muted)
+                                                    .child(duration.clone()),
+                                            )
+                                        },
+                                    )
+                                    .when_some(collapsed_digest, |row, digest| {
                                         row.child(
                                             div().flex_shrink_0().text_color(muted).child("·"),
                                         )
                                         .child(
                                             div()
-                                                .flex_shrink_0()
-                                                .whitespace_nowrap()
-                                                .text_color(muted)
-                                                .child(duration),
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(digest),
                                         )
                                     })
                                     .when_some(streaming_summary, |row, (summary, generation)| {
@@ -841,7 +914,7 @@ impl PiDesktopApp {
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .opacity(if expanded { 1. } else { 0. })
+                                            .opacity(if expanded { 1. } else { 0.45 })
                                             .when(!expanded, |el| {
                                                 el.group_hover(reasoning_group, |s| s.opacity(1.))
                                             })
@@ -854,11 +927,37 @@ impl PiDesktopApp {
                                     ),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_tool_expansion(&id);
+                                this.toggle_tool_expansion(&toggle_id);
                                 cx.notify();
                             })),
                     ),
             )
+            .when_some(live_preview, |view, preview| {
+                view.child(
+                    div()
+                        .id(format!("reasoning-live-preview-{}", message.id))
+                        .ml(px(8.))
+                        .mt(px(4.))
+                        .pl(px(12.))
+                        .pr(px(10.))
+                        .py(px(6.))
+                        .rounded(px(8.))
+                        .border_l_2()
+                        .border_color(rgb(c.workflow_active))
+                        .bg(rgba(c.card_user_bg))
+                        .max_h(px(76.))
+                        .overflow_hidden()
+                        .cursor_pointer()
+                        .text_size(self.ui_text(12.5))
+                        .line_height(relative(1.45))
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(preview)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_tool_expansion(&preview_toggle_id);
+                            cx.notify();
+                        })),
+                )
+            })
             .when(expanded, |view| {
                 let scroll_id = format!("reasoning-scroll-{}", message.id);
                 let scroll = self
@@ -880,75 +979,118 @@ impl PiDesktopApp {
                 let scroll_top = -f32::from(scroll.offset().y);
                 let max_scroll = f32::from(scroll.max_offset().y);
                 let (mask_top, mask_bottom) = reasoning_scroll_mask(scroll_top, max_scroll);
-                let surface = rgb(c.root_bg);
+                let surface = rgb(c.card_bg);
+                let body_text_size = self.ui_text(13.);
                 let pin_scroll = scroll.clone();
                 let pin_follow = follow.clone();
                 let pin_entity = cx.entity_id();
                 view.child(
                     div()
                         .relative()
-                        .pt(px(12.))
+                        .mt(px(6.))
+                        .ml(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(c.settings_border))
+                        .bg(rgba(c.card_user_bg))
+                        .v_flex()
                         .child(
                             div()
-                                .id(scroll_id)
-                                .ml(px(8.))
-                                .pl(px(14.))
-                                .border_l_1()
+                                .w_full()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .px(px(12.))
+                                .py(px(6.))
+                                .border_b_1()
                                 .border_color(rgba(c.settings_border))
-                                .max_h(px(240.))
-                                .min_w_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&scroll)
-                                .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
-                                    let delta_y =
-                                        event.delta.pixel_delta(window.line_height()).y / px(1.);
-                                    let offset = -wheel_scroll.offset().y / px(1.);
-                                    let maximum = wheel_scroll.max_offset().y / px(1.);
-                                    if delta_y != 0. {
-                                        wheel_follow.set(reasoning_follow_after_wheel(
-                                            offset, maximum, delta_y,
-                                        ));
-                                    }
-                                    if crate::transcript_scroll::nested_wheel_captures(
-                                        delta_y, offset, maximum,
-                                    ) {
-                                        cx.stop_propagation();
-                                    }
-                                })
-                                .text_size(text_size)
-                                .line_height(px(text_size.as_f32() * 1.5))
-                                .text_color(muted)
-                                .child(gpui_kit::base::SelectableText::new(
-                                    format!("reasoning-text-{}", message.id),
-                                    reasoning.to_owned(),
-                                )),
+                                .child(
+                                    div()
+                                        .text_size(self.ui_text(11.5))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(meta_label),
+                                )
+                                .child(
+                                    Button::new(format!("reasoning-copy-{}", message.id))
+                                        .ghost()
+                                        .xsmall()
+                                        .child(copy_reasoning_label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                copy_reasoning_text.clone(),
+                                            ));
+                                            this.status_message = this
+                                                .tr("已复制思考过程", "Copied reasoning")
+                                                .into();
+                                            cx.notify();
+                                        })),
+                                ),
                         )
                         .child(
-                            gpui::canvas(
-                                |_, _, _| (),
-                                move |_, _, _, cx| {
-                                    if !pin_follow.get() {
-                                        return;
-                                    }
-                                    let top = -f32::from(pin_scroll.offset().y);
-                                    let maximum = f32::from(pin_scroll.max_offset().y);
-                                    if maximum - top > REASONING_BOTTOM_LOCK {
-                                        let offset = pin_scroll.offset();
-                                        pin_scroll.set_offset(point(offset.x, px(-maximum)));
-                                        cx.notify(pin_entity);
-                                    }
-                                },
-                            )
-                            .absolute()
-                            .w(px(0.))
-                            .h(px(0.)),
-                        )
-                        .when(mask_top, |body| {
-                            body.child(reasoning_scroll_fade(true, surface))
-                        })
-                        .when(mask_bottom, |body| {
-                            body.child(reasoning_scroll_fade(false, surface))
-                        }),
+                            div()
+                                .relative()
+                                .child(
+                                    div()
+                                        .id(scroll_id)
+                                        .px(px(12.))
+                                        .py(px(10.))
+                                        .max_h(px(320.))
+                                        .min_w_0()
+                                        .overflow_y_scroll()
+                                        .track_scroll(&scroll)
+                                        .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
+                                            let delta_y =
+                                                event.delta.pixel_delta(window.line_height()).y
+                                                    / px(1.);
+                                            let offset = -wheel_scroll.offset().y / px(1.);
+                                            let maximum = wheel_scroll.max_offset().y / px(1.);
+                                            if delta_y != 0. {
+                                                wheel_follow.set(reasoning_follow_after_wheel(
+                                                    offset, maximum, delta_y,
+                                                ));
+                                            }
+                                            if crate::transcript_scroll::nested_wheel_captures(
+                                                delta_y, offset, maximum,
+                                            ) {
+                                                cx.stop_propagation();
+                                            }
+                                        })
+                                        .text_size(body_text_size)
+                                        .line_height(px(body_text_size.as_f32() * 1.55))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(gpui_kit::base::SelectableText::new(
+                                            format!("reasoning-text-{}", message.id),
+                                            reasoning.to_owned(),
+                                        )),
+                                )
+                                .child(
+                                    gpui::canvas(
+                                        |_, _, _| (),
+                                        move |_, _, _, cx| {
+                                            if !pin_follow.get() {
+                                                return;
+                                            }
+                                            let top = -f32::from(pin_scroll.offset().y);
+                                            let maximum = f32::from(pin_scroll.max_offset().y);
+                                            if maximum - top > REASONING_BOTTOM_LOCK {
+                                                let offset = pin_scroll.offset();
+                                                pin_scroll
+                                                    .set_offset(point(offset.x, px(-maximum)));
+                                                cx.notify(pin_entity);
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .w(px(0.))
+                                    .h(px(0.)),
+                                )
+                                .when(mask_top, |body| {
+                                    body.child(reasoning_scroll_fade(true, surface))
+                                })
+                                .when(mask_bottom, |body| {
+                                    body.child(reasoning_scroll_fade(false, surface))
+                                }),
+                        ),
                 )
             })
             .when(!expanded, |view| {

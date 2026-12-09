@@ -949,6 +949,59 @@ mod tests {
         responder.await.unwrap();
     }
 
+    #[tokio::test]
+    async fn allow_all_for_session_skips_normal_prompts_but_keeps_danger_guard() {
+        let mut agent =
+            PiAgent::with_profile(".", ModelConfig::default(), PolicyProfile::CodexStrict);
+        let (tx, mut rx) = mpsc::channel(4);
+        agent.tool_approvals = Some(tx);
+
+        let responder = tokio::spawn(async move {
+            let req1 = rx.recv().await.expect("first approval");
+            assert_eq!(req1.approval_key, "tool:write_file");
+            let _ = req1.decision.send(ToolApprovalDecision::AllowAllForSession);
+
+            let req2 = rx.recv().await.expect("danger approval");
+            assert!(req2.approval_key.starts_with("danger:git_force_push:"));
+            let _ = req2.decision.send(ToolApprovalDecision::Deny {
+                reason: Some("still guarded".into()),
+            });
+        });
+
+        let mut approved = HashSet::new();
+        let write_call = ToolCall {
+            id: "w1".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({"path": "a.txt", "content": "hi"}),
+        };
+        let bash_call = ToolCall {
+            id: "b1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "touch b.txt"}),
+        };
+        let danger_call = ToolCall {
+            id: "d1".into(),
+            name: "bash".into(),
+            arguments: serde_json::json!({"command": "git push origin main --force"}),
+        };
+
+        agent
+            .authorize_tool_call(&write_call, &mut approved)
+            .await
+            .unwrap();
+        // Should succeed without a second approval request!
+        agent
+            .authorize_tool_call(&bash_call, &mut approved)
+            .await
+            .unwrap();
+        let err = agent
+            .authorize_tool_call(&danger_call, &mut approved)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("still guarded"));
+        responder.await.unwrap();
+    }
+
     #[test]
     fn effective_hooks_caches_within_ttl_and_invalidates_on_set_or_trust_flip() {
         let dir = tempfile::tempdir().expect("tempdir");

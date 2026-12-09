@@ -204,10 +204,17 @@ impl PiDesktopApp {
             submission.action_id, submission.payload_json
         );
         if self.is_session_executing(&self.session.id) {
-            self.task_states
+            self.follow_up_queues
                 .entry(self.session.id.clone())
                 .or_default()
-                .enqueue(prompt);
+                .push(desktop_state::QueuedPromptItem {
+                    id: desktop_state::new_id(),
+                    text: prompt,
+                    mode: desktop_state::QueuedPromptMode::AfterTurn,
+                    skills: Vec::new(),
+                    files: Vec::new(),
+                    images: Vec::new(),
+                });
             self.status_message = format!("已排队 NSH UI 回调【{}】", submission.action_id);
             self.persist_active_session();
             cx.notify();
@@ -634,6 +641,7 @@ impl PiDesktopApp {
                                     .unwrap_or_else(|| query.to_string());
                                 self.model_identifier = matched_id.clone();
                                 self.preferences.model = matched_id.clone();
+                                self.apply_reasoning_effort_for_model(&matched_id);
                                 self.settings_ui.settings_saved = false;
                                 self.settings_ui
                                     .settings_model_input
@@ -1010,15 +1018,6 @@ impl PiDesktopApp {
             }
         }
 
-        if self.is_session_executing(&self.session.id) {
-            self.task_states
-                .entry(self.session.id.clone())
-                .or_default()
-                .enqueue(prompt);
-            self.persist_active_session();
-            cx.notify();
-            return;
-        }
         let skills = self
             .draft_state
             .draft_skills
@@ -1034,6 +1033,26 @@ impl PiDesktopApp {
             .draft_images
             .remove(&self.session.id)
             .unwrap_or_default();
+
+        if self.is_session_executing(&self.session.id) {
+            self.follow_up_queues
+                .entry(self.session.id.clone())
+                .or_default()
+                .push(desktop_state::QueuedPromptItem {
+                    id: desktop_state::new_id(),
+                    text: prompt,
+                    mode: desktop_state::QueuedPromptMode::AfterTurn,
+                    skills,
+                    files,
+                    images,
+                });
+            self.status_message = self
+                .tr("已加入待执行队列", "Added to follow-up queue")
+                .into();
+            self.persist_active_session();
+            cx.notify();
+            return;
+        }
 
         if prompt.trim_start().starts_with("/mcp:") {
             let all_prompts = self.mcp_manager.all_prompts();

@@ -406,7 +406,14 @@ impl PiDesktopApp {
                 .trim()
                 .to_string();
             let form_title = if self.provider_ui.channel_editing_id.is_some() {
-                self.tr("编辑 API 渠道", "Edit API Channel").to_string()
+                if !preset_name.is_empty() {
+                    format!(
+                        "{} · {preset_name}",
+                        self.tr("编辑 API 渠道", "Edit API Channel")
+                    )
+                } else {
+                    self.tr("编辑 API 渠道", "Edit API Channel").to_string()
+                }
             } else if !preset_name.is_empty() {
                 format!("{} · {preset_name}", self.tr("接入", "Connect"))
             } else {
@@ -638,12 +645,12 @@ impl PiDesktopApp {
                                 Glyph::X,
                                 font_size,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.provider_ui.channel_form_open = false;
-                                this.provider_ui.channel_editing_id = None;
-                                this.settings_ui.channel_advanced_open = false;
-                                cx.notify();
-                            })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.close_channel_form(window, cx);
+                                    cx.notify();
+                                },
+                            )),
                         ),
                 );
             root = root.child(form_card);
@@ -1535,6 +1542,8 @@ impl PiDesktopApp {
             enabled: bool,
             source_enabled: bool,
             is_active: bool,
+            vision: cnx_runtime::VisionSupport,
+            vision_override: Option<bool>,
         }
 
         let list_card = if filtered_models.is_empty() {
@@ -1550,20 +1559,25 @@ impl PiDesktopApp {
             let rows: std::sync::Arc<Vec<ManagedModelRow>> = std::sync::Arc::new(
                 filtered_models
                     .iter()
-                    .map(|model| ManagedModelRow {
-                        key: model.key.clone(),
-                        display_name: model.display_name.clone(),
-                        model_id: model.model_id.clone(),
-                        source_name: self
-                            .provider_ui
-                            .provider_registry
-                            .source_label(&model.source),
-                        enabled: model.enabled,
-                        source_enabled: self
-                            .provider_ui
-                            .provider_registry
-                            .is_source_enabled(&model.source),
-                        is_active: active_key.as_deref() == Some(model.key.as_str()),
+                    .map(|model| {
+                        let caps = self.model_capabilities_for(&model.model_id, Some(model));
+                        ManagedModelRow {
+                            key: model.key.clone(),
+                            display_name: model.display_name.clone(),
+                            model_id: model.model_id.clone(),
+                            source_name: self
+                                .provider_ui
+                                .provider_registry
+                                .source_label(&model.source),
+                            enabled: model.enabled,
+                            source_enabled: self
+                                .provider_ui
+                                .provider_registry
+                                .is_source_enabled(&model.source),
+                            is_active: active_key.as_deref() == Some(model.key.as_str()),
+                            vision: caps.vision,
+                            vision_override: model.supports_vision,
+                        }
                     })
                     .collect(),
             );
@@ -1572,11 +1586,16 @@ impl PiDesktopApp {
             let colors_copy = *c;
             let app_entity = cx.entity();
             let reduced_motion = self.preferences.reduced_motion;
+            let is_zh = self.language == Language::Chinese;
             let mono_font = cx.theme().mono_font_family.clone();
             let danger_color: gpui::Rgba = cx.theme().danger.into();
             let source_disabled_lbl: SharedString = self.tr("来源已停用", "Source disabled").into();
             let active_lbl: SharedString = self.tr("当前使用", "Active").into();
             let use_lbl: &'static str = self.tr("使用", "Use");
+            let vision_tip: &'static str = self.tr(
+                "点击切换视觉输入能力：自动 → 强制视觉 → 仅文本",
+                "Click to cycle vision support: Auto → Vision → Text-only",
+            );
 
             card(c).child(
                 div().w_full().h(list_height).child(
@@ -1588,14 +1607,33 @@ impl PiDesktopApp {
                                 .map(|idx| {
                                     let model = &rows[idx];
                                     let key_select = model.key.clone();
+                                    let key_vision = model.key.clone();
                                     let key_toggle = model.key.clone();
                                     let key_del = model.key.clone();
                                     let app_use = app_entity.clone();
+                                    let app_vision = app_entity.clone();
                                     let app_toggle = app_entity.clone();
                                     let app_del = app_entity.clone();
                                     let source_disabled_text = source_disabled_lbl.clone();
                                     let active_text = active_lbl.clone();
                                     let use_text = use_lbl;
+                                    let vision_badge_lbl = match (model.vision_override, model.vision) {
+                                        (Some(true), _) => {
+                                            if is_zh { "👁 视觉*" } else { "👁 Vision*" }
+                                        }
+                                        (Some(false), _) => {
+                                            if is_zh { "仅文本*" } else { "Text*" }
+                                        }
+                                        (None, cnx_runtime::VisionSupport::Supported) => {
+                                            if is_zh { "👁 视觉" } else { "👁 Vision" }
+                                        }
+                                        (None, cnx_runtime::VisionSupport::Unsupported) => {
+                                            if is_zh { "仅文本" } else { "Text" }
+                                        }
+                                        (None, cnx_runtime::VisionSupport::Unknown) => {
+                                            if is_zh { "自动" } else { "Auto" }
+                                        }
+                                    };
 
                                     div()
                                         .h(px(56.))
@@ -1679,6 +1717,35 @@ impl PiDesktopApp {
                                                 .flex_shrink_0()
                                                 .items_center()
                                                 .gap(px(8.))
+                                                .child(
+                                                    Button::new(("model-vision", idx))
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .h(px(24.))
+                                                        .px(px(8.))
+                                                        .rounded(px(6.))
+                                                        .border_1()
+                                                        .border_color(rgba(colors_copy.settings_border))
+                                                        .tooltip(vision_tip)
+                                                        .child(
+                                                            div()
+                                                                .text_size(small_text)
+                                                                .text_color(if model.vision.is_supported() {
+                                                                    rgb(colors_copy.accent_green)
+                                                                } else {
+                                                                    rgba(colors_copy.foreground_subtle)
+                                                                })
+                                                                .child(vision_badge_lbl),
+                                                        )
+                                                        .on_click(move |_, _, cx| {
+                                                            app_vision.update(cx, |this, cx| {
+                                                                this.cycle_managed_model_vision_override(
+                                                                    &key_vision,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
                                                 .when(
                                                     !model.is_active
                                                         && model.enabled

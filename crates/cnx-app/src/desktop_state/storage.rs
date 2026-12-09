@@ -322,6 +322,8 @@ struct CompactMessageRef<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     encrypted_reasoning: &'a Option<Vec<serde_json::Value>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     tool_calls: &'a Option<Vec<cnx_runtime::ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tool_result: &'a Option<cnx_runtime::ToolResult>,
@@ -464,6 +466,7 @@ fn compact_message_ref(m: &cnx_runtime::Message) -> CompactMessageRef<'_> {
         reasoning: &m.reasoning,
         reasoning_signature: &m.reasoning_signature,
         encrypted_reasoning: &m.encrypted_reasoning,
+        reasoning_duration_ms: m.reasoning_duration_ms,
         tool_calls: &m.tool_calls,
         tool_result: &m.tool_result,
         skills: &m.skills,

@@ -20,7 +20,7 @@ pub use cnx_mcp as mcp;
 pub use cnx_policy::{audit_log, codex_rules, dlp, hooks, output_spool, runtime};
 pub use cnx_protocol::session;
 pub use cnx_providers::{
-    auth, codex_config, keychain, local_llm, provider, provider_registry, proxy,
+    auth, codex_config, keychain, local_llm, model_capabilities, provider, provider_registry, proxy,
 };
 pub use cnx_sandbox::{
     command_guard, container_runtime, devcontainer, network_guard, process_manager, remote_sandbox,
@@ -40,6 +40,8 @@ pub use audit_log::{default_audit_log_path, export_audit_csv, read_audit_entries
 pub use cli_handoff::{
     default_shared_sessions_dir, list_shared_sessions, load_shared_session, save_shared_session,
 };
+pub use cnx_sandbox::encoding;
+pub use cnx_sandbox::{decode_process_output, StreamingOutputDecoder};
 pub use codebase_index::{CodeSearchHit, CodebaseIndex, EmbeddingConfig, IndexSyncStats};
 pub use codex_automations::{
     discover_codex_automations, discover_default_codex_automations, parse_rrule_to_schedule,
@@ -59,11 +61,12 @@ pub use codex_memories::{
 pub use codex_plugins::{
     default_managed_plugins_dir, discover_codex_plugins, discover_default_codex_plugins,
     discover_managed_and_external_codex_plugins, discover_managed_plugins,
-    install_marketplace_from_url, install_marketplace_from_url_to_managed,
-    migrate_codex_plugins_to_managed, set_managed_plugin_enabled, sync_git_marketplace,
-    sync_git_marketplace_to_managed, CodexMarketplaceConfig, CodexMarketplaceSourceType,
-    CodexPluginCompatibility, CodexPluginMigrationReport, CodexPluginSnapshot, CodexPluginSource,
-    DiscoveredCodexPlugin, MarketplaceSyncOutcome,
+    install_local_plugins_to_managed, install_marketplace_from_url,
+    install_marketplace_from_url_to_managed, migrate_codex_plugins_to_managed,
+    set_managed_plugin_enabled, sync_git_marketplace, sync_git_marketplace_to_managed,
+    CodexMarketplaceConfig, CodexMarketplaceSourceType, CodexPluginCompatibility,
+    CodexPluginMigrationReport, CodexPluginSnapshot, CodexPluginSource, DiscoveredCodexPlugin,
+    MarketplaceSyncOutcome,
 };
 pub use codex_rules::{
     codex_rules_to_approval_rules, import_codex_approval_rules, load_codex_approval_rules,
@@ -103,13 +106,17 @@ pub use local_memory::{
     MemoryScope,
 };
 pub use marketplace::{
-    MarketplaceIndex, MarketplaceItem, MarketplaceItemKind, MarketplaceMcpSpec,
-    DEFAULT_MARKETPLACE_REPO,
+    builtin_offline_marketplace_index, load_cached_or_builtin_index, MarketplaceIndex,
+    MarketplaceItem, MarketplaceItemKind, MarketplaceMcpSpec, DEFAULT_MARKETPLACE_REPO,
 };
 pub use mcp::{
     McpChangeNotification, McpClientCallbacks, McpDeferredStats, McpElicitationRequest,
     McpElicitationResponse, McpListChangedKind, McpSamplingMessage, McpSamplingRequest,
     McpSamplingResponse, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
+};
+pub use model_capabilities::{
+    builtin_model_capabilities, parse_reasoning_effort_token, resolve_model_capabilities,
+    ModelCapabilities, VisionSupport,
 };
 pub use multi_root::MultiRootRepoStatus;
 pub use network_guard::{domain_matches_allowlist, DomainFilterProxy};
@@ -117,10 +124,10 @@ pub use output_spool::{spool_large_tool_output, SpooledOutput, DEFAULT_TOOL_OUTP
 pub use process_manager::{ExecCommandOutput, ProcessManager, ProcessSnapshot};
 pub use project_tasks::{discover_project_tasks, ProjectTaskKind, ProjectTaskSpec};
 pub use provider::{
-    resolve_wire_provider, ChatRequestContext, LlmClient, RetryPolicy, WireProvider,
-    WireStreamDecoder,
+    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, RetryPolicy,
+    WireProvider, WireStreamDecoder,
 };
-pub use proxy::ProxyConfig;
+pub use proxy::{clear_mirror_health_cache, probe_github_mirrors, MirrorProbeResult, ProxyConfig};
 pub use remote_sandbox::{
     builtin_plugin_catalog, CreateRemoteSandboxRequest, InstalledPluginState, PluginCatalogItem,
     RemoteSandboxClient, RemoteSandboxConfig, RemoteSandboxDiffSnapshot, RemoteSandboxInfo,
@@ -150,8 +157,8 @@ pub use skill_recorder::{
     RecordedStep, SkillRecording,
 };
 pub use skills::{
-    discover_github_repo_skills, install_github_skill, CliExample, GitHubSkillEntry, Skill,
-    SkillCategory, SkillRegistry,
+    discover_github_repo_skills, import_skills_from_local_dir, install_github_skill, CliExample,
+    GitHubSkillEntry, Skill, SkillCategory, SkillRegistry,
 };
 pub use ssh_bridge::{DirectRemoteConfig, DirectRemoteMode};
 pub use team_config::{load_team_config, save_team_config, TeamWorkspaceConfig};

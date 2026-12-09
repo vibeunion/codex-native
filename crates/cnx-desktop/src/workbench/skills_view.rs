@@ -280,6 +280,15 @@ impl PiDesktopApp {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.install_skill_from_github_input(window, cx);
                                 })),
+                        )
+                        .child(
+                            Button::new("install-local-skill-btn")
+                                .secondary()
+                                .small()
+                                .child(self.tr("导入本地技能", "Import Local"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_local_skills_folder(window, cx);
+                                })),
                         ),
                 )
             })

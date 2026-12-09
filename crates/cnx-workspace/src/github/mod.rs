@@ -39,15 +39,15 @@ pub use prs::{
     apply_pr_suggestion_to_file, build_ai_pr_draft_prompt, build_pr_auto_merge_args,
     build_pr_edit_args, build_pr_review_payload, build_stacked_pr_tree, cascade_update_stacked_prs,
     checkout_pr_into_worktree, checkout_pr_locally, clone_github_repo_with_proxy,
-    collect_branch_pr_context, convert_pr_to_draft, discover_pr_template, edit_pr_metadata,
-    extract_pr_suggestion_block, fetch_failed_ci_logs, fetch_pr_commits, fetch_pr_diff,
-    fetch_pr_review_comments, fetch_pr_review_thread_map, format_pr_ai_review_prompt,
-    list_open_prs, mark_pr_ready, merge_pr, normalize_github_clone_url, parse_gh_pr_list_json,
-    parse_gh_review_comments_json, parse_pr_commits_json, poll_github_automation_event,
-    post_pr_review_comment, push_and_create_pr, push_worktree_branch, reply_to_pr_review_comment,
-    set_pr_auto_merge, set_pr_review_thread_resolved, set_pr_state, submit_pr_review,
-    update_pr_branch, DraftPrReviewComment, GhPrCommitItem, GhPrReviewComment, GhPrSummary,
-    PrMergeStrategy, PrReviewEvent, StackedPrNode,
+    collect_branch_pr_context, convert_pr_to_draft, detect_github_clone_url, discover_pr_template,
+    edit_pr_metadata, extract_pr_suggestion_block, fetch_failed_ci_logs, fetch_pr_commits,
+    fetch_pr_diff, fetch_pr_review_comments, fetch_pr_review_thread_map,
+    format_pr_ai_review_prompt, list_open_prs, mark_pr_ready, merge_pr, normalize_github_clone_url,
+    parse_gh_pr_list_json, parse_gh_review_comments_json, parse_pr_commits_json,
+    poll_github_automation_event, post_pr_review_comment, push_and_create_pr, push_worktree_branch,
+    reply_to_pr_review_comment, set_pr_auto_merge, set_pr_review_thread_resolved, set_pr_state,
+    submit_pr_review, update_pr_branch, DraftPrReviewComment, GhPrCommitItem, GhPrReviewComment,
+    GhPrSummary, PrMergeStrategy, PrReviewEvent, StackedPrNode,
 };
 pub use security::{
     create_github_gist, create_github_release, delete_github_gist, discover_and_parse_codeowners,
@@ -192,6 +192,70 @@ mod tests {
             normalize_github_clone_url("https://github.com/rust-lang/rust.git").unwrap();
         assert_eq!(name2, "rust");
         assert!(url2.contains("rust-lang/rust"));
+        let (url3, name3) =
+            normalize_github_clone_url("https://github.com/rust-lang/rust/tree/main").unwrap();
+        assert_eq!(url3, "https://github.com/rust-lang/rust.git");
+        assert_eq!(name3, "rust");
+        let (url4, name4) = normalize_github_clone_url("github.com/openai/codex").unwrap();
+        assert_eq!(url4, "https://github.com/openai/codex.git");
+        assert_eq!(name4, "codex");
+    }
+
+    #[test]
+    fn detects_github_clone_urls_with_high_precision() {
+        assert_eq!(
+            detect_github_clone_url("https://github.com/rust-lang/rust"),
+            Some((
+                "https://github.com/rust-lang/rust.git".into(),
+                "rust-lang/rust".into()
+            ))
+        );
+        assert_eq!(
+            detect_github_clone_url("https://github.com/rust-lang/rust.git"),
+            Some((
+                "https://github.com/rust-lang/rust.git".into(),
+                "rust-lang/rust".into()
+            ))
+        );
+        assert_eq!(
+            detect_github_clone_url("https://github.com/rust-lang/rust/tree/main/compiler"),
+            Some((
+                "https://github.com/rust-lang/rust.git".into(),
+                "rust-lang/rust".into()
+            ))
+        );
+        assert_eq!(
+            detect_github_clone_url("github.com/openai/codex"),
+            Some((
+                "https://github.com/openai/codex.git".into(),
+                "openai/codex".into()
+            ))
+        );
+        assert_eq!(
+            detect_github_clone_url("git@github.com:openai/codex.git"),
+            Some((
+                "git@github.com:openai/codex.git".into(),
+                "openai/codex".into()
+            ))
+        );
+        assert_eq!(
+            detect_github_clone_url("git@github.com:openai/codex"),
+            Some((
+                "git@github.com:openai/codex.git".into(),
+                "openai/codex".into()
+            ))
+        );
+
+        assert_eq!(
+            detect_github_clone_url("https://github.com/settings/tokens"),
+            None
+        );
+        assert_eq!(detect_github_clone_url("openai/codex"), None);
+        assert_eq!(detect_github_clone_url("/Users/dev/my-project"), None);
+        assert_eq!(
+            detect_github_clone_url("https://github.com/rust-lang/rust extra"),
+            None
+        );
     }
 
     #[test]

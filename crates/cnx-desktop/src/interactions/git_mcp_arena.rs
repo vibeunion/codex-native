@@ -1627,26 +1627,175 @@ impl PiDesktopApp {
         .detach();
     }
 
+    pub(crate) fn pop_next_queued_item(
+        &mut self,
+        session_id: &str,
+    ) -> Option<desktop_state::QueuedPromptItem> {
+        if let Some(q) = self.follow_up_queues.get_mut(session_id) {
+            if !q.is_empty() {
+                let idx = q
+                    .iter()
+                    .position(|i| i.mode == desktop_state::QueuedPromptMode::AfterTurn)
+                    .unwrap_or(0);
+                return Some(q.remove(idx));
+            }
+        }
+        self.task_states
+            .get_mut(session_id)
+            .and_then(|s| s.next_prompt())
+            .map(|text| desktop_state::QueuedPromptItem {
+                id: desktop_state::new_id(),
+                text,
+                mode: desktop_state::QueuedPromptMode::AfterTurn,
+                skills: Vec::new(),
+                files: Vec::new(),
+                images: Vec::new(),
+            })
+    }
+
+    pub(crate) fn drain_next_queued_prompt(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(item) = self.pop_next_queued_item(session_id) else {
+            return false;
+        };
+        self.submit_prompt_for_session(
+            session_id.to_string(),
+            item.text,
+            item.skills,
+            item.files,
+            item.images,
+            cx,
+        );
+        true
+    }
+
+    fn restore_queue_item_to_composer(
+        &mut self,
+        item: desktop_state::QueuedPromptItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_state.update(cx, |i, cx| {
+            i.set_value(item.text.clone(), window, cx);
+            i.focus(window, cx);
+        });
+        if item.text.trim().is_empty() {
+            self.draft_state.drafts.remove(&self.session.id);
+        } else {
+            self.draft_state
+                .drafts
+                .insert(self.session.id.clone(), item.text);
+        }
+        if !item.skills.is_empty() {
+            let entry = self
+                .draft_state
+                .draft_skills
+                .entry(self.session.id.clone())
+                .or_default();
+            for s in item.skills {
+                if !entry.contains(&s) {
+                    entry.push(s);
+                }
+            }
+        }
+        if !item.files.is_empty() {
+            let entry = self
+                .draft_state
+                .draft_files
+                .entry(self.session.id.clone())
+                .or_default();
+            for f in item.files {
+                if !entry.contains(&f) {
+                    entry.push(f);
+                }
+            }
+        }
+        if !item.images.is_empty() {
+            self.draft_state
+                .draft_images
+                .entry(self.session.id.clone())
+                .or_default()
+                .extend(item.images);
+        }
+        cx.notify();
+    }
+
     pub fn enqueue_follow_up_prompt(
         &mut self,
         mode: desktop_state::QueuedPromptMode,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let text = self.input_state.read(cx).value().trim().to_string();
-        if text.is_empty() {
+        let mut text = self.input_state.read(cx).value().trim().to_string();
+        let sid = self.session.id.clone();
+        let has_images = !self.active_draft_images().is_empty();
+        let has_pasted = !self.active_draft_pasted_snippets().is_empty();
+        if text.is_empty() && !has_images && !has_pasted {
             return;
         }
         self.input_state.update(cx, |i, cx| i.clean(window, cx));
-        self.draft_state.drafts.remove(&self.session.id);
-        let sid = self.session.id.clone();
+        self.draft_state.drafts.remove(&sid);
+        let snippets = self
+            .draft_state
+            .draft_pasted_snippets
+            .remove(&sid)
+            .unwrap_or_default();
+        self.draft_state.expanded_pasted_snippet_id = None;
+        if !snippets.is_empty() {
+            let block = crate::ui_primitives::format_pasted_snippets_block(&snippets);
+            if text.is_empty() {
+                text = block;
+            } else {
+                text = format!("{text}\n\n{block}");
+            }
+        }
+        let skills = self
+            .draft_state
+            .draft_skills
+            .remove(&sid)
+            .unwrap_or_default();
+        let files = self
+            .draft_state
+            .draft_files
+            .remove(&sid)
+            .unwrap_or_default();
+        let images = self
+            .draft_state
+            .draft_images
+            .remove(&sid)
+            .unwrap_or_default();
+        let has_attachments = !skills.is_empty() || !files.is_empty() || !images.is_empty();
+
         if mode == desktop_state::QueuedPromptMode::SteerNow {
             if let Some(run) = self.active_runs.get(&sid) {
-                if let Ok(mut q) = run.steer_queue.lock() {
-                    q.push_back(text);
+                if !has_attachments {
+                    if let Ok(mut q) = run.steer_queue.lock() {
+                        q.push_back(text);
+                    }
+                    self.status_message = self
+                        .tr("已注入 Steer 纠偏指令", "Injected Steer instruction")
+                        .into();
+                    cx.notify();
+                    return;
                 }
+                self.follow_up_queues.entry(sid).or_default().push(
+                    desktop_state::QueuedPromptItem {
+                        id: desktop_state::new_id(),
+                        text,
+                        mode: desktop_state::QueuedPromptMode::AfterTurn,
+                        skills,
+                        files,
+                        images,
+                    },
+                );
                 self.status_message = self
-                    .tr("已注入 Steer 纠偏指令", "Injected Steer instruction")
+                    .tr(
+                        "含附件消息已加入队列，将在本轮结束后执行",
+                        "Prompt with attachments queued for after this turn",
+                    )
                     .into();
                 cx.notify();
                 return;
@@ -1659,7 +1808,13 @@ impl PiDesktopApp {
                 id: desktop_state::new_id(),
                 text,
                 mode,
+                skills,
+                files,
+                images,
             });
+        self.status_message = self
+            .tr("已加入待执行队列", "Added to follow-up queue")
+            .into();
         cx.notify();
     }
 
@@ -1715,15 +1870,68 @@ impl PiDesktopApp {
                     .map(|pos| list.remove(pos))
             });
         if let Some(item) = extracted {
-            self.input_state.update(cx, |i, cx| {
-                i.set_value(item.text.clone(), window, cx);
-                i.focus(window, cx);
-            });
-            self.draft_state
-                .drafts
-                .insert(self.session.id.clone(), item.text);
-            cx.notify();
+            self.restore_queue_item_to_composer(item, window, cx);
         }
+    }
+
+    pub(crate) fn recall_last_queued_item_to_composer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let popped = self
+            .follow_up_queues
+            .get_mut(&self.session.id)
+            .and_then(Vec::pop);
+        if let Some(item) = popped {
+            self.restore_queue_item_to_composer(item, window, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn merge_follow_up_queue_items(&mut self, cx: &mut Context<Self>) {
+        let Some(list) = self.follow_up_queues.get_mut(&self.session.id) else {
+            return;
+        };
+        if list.len() < 2 {
+            return;
+        }
+        let items = std::mem::take(list);
+        let mut texts = Vec::new();
+        let mut skills = Vec::new();
+        let mut files = Vec::new();
+        let mut images = Vec::new();
+        for item in items {
+            let trimmed = item.text.trim();
+            if !trimmed.is_empty() {
+                texts.push(trimmed.to_string());
+            }
+            for s in item.skills {
+                if !skills.contains(&s) {
+                    skills.push(s);
+                }
+            }
+            for f in item.files {
+                if !files.contains(&f) {
+                    files.push(f);
+                }
+            }
+            images.extend(item.images);
+        }
+        list.push(desktop_state::QueuedPromptItem {
+            id: desktop_state::new_id(),
+            text: texts.join("\n\n"),
+            mode: desktop_state::QueuedPromptMode::AfterTurn,
+            skills,
+            files,
+            images,
+        });
+        self.status_message = self
+            .tr("已合并队列中的后续指令", "Merged queued follow-up prompts")
+            .into();
+        cx.notify();
     }
 
     pub(crate) fn toggle_prompt_history_search(
@@ -1771,21 +1979,43 @@ impl PiDesktopApp {
                 .position(|i| i.id == item_id)
                 .map(|idx| list.remove(idx))
         });
-        let Some(item) = extracted else {
+        let Some(mut item) = extracted else {
             return;
         };
         if let Some(run) = self.active_runs.get(&sid) {
-            if let Ok(mut q) = run.steer_queue.lock() {
-                q.push_back(item.text);
+            if !item.has_attachments() {
+                if let Ok(mut q) = run.steer_queue.lock() {
+                    q.push_back(item.text);
+                }
+                self.status_message = self
+                    .tr(
+                        "已作为 Steer 指令立即注入运行中线程",
+                        "Injected queued item as Steer",
+                    )
+                    .into();
+            } else {
+                item.mode = desktop_state::QueuedPromptMode::AfterTurn;
+                self.follow_up_queues
+                    .entry(sid.clone())
+                    .or_default()
+                    .insert(0, item);
+                self.task_states.entry(sid).or_default().queue_paused = false;
+                self.status_message = self
+                    .tr(
+                        "含附件队列项已置顶，将在本轮结束后优先执行",
+                        "Queued item with attachments moved to front for next turn",
+                    )
+                    .into();
             }
-            self.status_message = self
-                .tr(
-                    "已作为 Steer 指令立即注入运行中线程",
-                    "Injected queued item as Steer",
-                )
-                .into();
         } else {
-            self.submit_prompt(item.text, cx);
+            self.submit_prompt_for_session(
+                sid,
+                item.text,
+                item.skills,
+                item.files,
+                item.images,
+                cx,
+            );
         }
         cx.notify();
     }
@@ -1795,25 +2025,15 @@ impl PiDesktopApp {
         let paused_now = {
             let st = self.task_states.entry(sid.clone()).or_default();
             st.queue_paused = !st.queue_paused;
+            if !st.queue_paused {
+                st.error = None;
+            }
             st.queue_paused
         };
-        if !paused_now && !self.is_session_executing(&sid) {
-            let next_prompt = self
-                .follow_up_queues
-                .get_mut(&sid)
-                .and_then(|q| {
-                    q.iter()
-                        .position(|i| i.mode == desktop_state::QueuedPromptMode::AfterTurn)
-                        .map(|idx| q.remove(idx).text)
-                })
-                .or_else(|| {
-                    self.task_states
-                        .entry(sid.clone())
-                        .or_default()
-                        .next_prompt()
-                });
-            if let Some(prompt) = next_prompt {
-                self.submit_prompt_for_session(sid, prompt, Vec::new(), Vec::new(), Vec::new(), cx);
+        if !paused_now {
+            self.run_error = None;
+            if !self.is_session_executing(&sid) {
+                self.drain_next_queued_prompt(&sid, cx);
             }
         }
         cx.notify();

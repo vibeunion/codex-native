@@ -184,7 +184,9 @@ pub(crate) async fn authorize_tool_call_with(
             reason,
             approval_key,
         } => {
-            if session_approved_keys.contains(&approval_key) {
+            if session_approved_keys.contains(&approval_key)
+                || (!dangerous_finding && session_approved_keys.contains("*"))
+            {
                 return Ok(());
             }
             let (decision_tx, decision_rx) = oneshot::channel();
@@ -200,6 +202,11 @@ pub(crate) async fn authorize_tool_call_with(
             match decision_rx.await {
                 Ok(ToolApprovalDecision::AllowOnce) => Ok(()),
                 Ok(ToolApprovalDecision::AllowForSession) => {
+                    session_approved_keys.insert(approval_key);
+                    Ok(())
+                }
+                Ok(ToolApprovalDecision::AllowAllForSession) => {
+                    session_approved_keys.insert("*".to_string());
                     session_approved_keys.insert(approval_key);
                     Ok(())
                 }
@@ -222,6 +229,7 @@ pub(crate) async fn authorize_tool_call_with(
                     if let Ok(mut guard) = approval_rules.lock() {
                         guard.push(new_rule);
                     }
+                    session_approved_keys.insert(approval_key);
                     Ok(())
                 }
                 Ok(ToolApprovalDecision::Deny { reason }) => {

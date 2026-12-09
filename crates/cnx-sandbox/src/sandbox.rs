@@ -415,11 +415,26 @@ pub fn build_sandboxed_shell_command_with_proxy(
 ) -> Command {
     if config.mode == SandboxMode::FullAccess {
         #[cfg(unix)]
-        let mut cmd = Command::new("/bin/sh");
-        #[cfg(not(unix))]
-        let mut cmd = Command::new("sh");
-        cmd.arg("-c").arg(command_str).current_dir(workspace_dir);
-        return cmd;
+        {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.arg("-c").arg(command_str).current_dir(workspace_dir);
+            return cmd;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", command_str])
+                .current_dir(workspace_dir)
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8");
+            return cmd;
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(command_str).current_dir(workspace_dir);
+            return cmd;
+        }
     }
 
     if let SandboxEnforcement::EphemeralContainer {
@@ -535,6 +550,8 @@ pub fn build_sandboxed_shell_command_with_proxy(
         let mut cmd = Command::new("cmd");
         cmd.args(["/C", command_str])
             .current_dir(workspace_dir)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
             .env("CODEX_SANDBOX_MODE", config.mode.as_str())
             .env("CODEX_SANDBOX_ROOT", workspace_dir)
             .env(

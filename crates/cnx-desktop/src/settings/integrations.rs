@@ -649,6 +649,16 @@ impl PiDesktopApp {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.install_codex_marketplace_from_input(window, cx);
                             })),
+                    )
+                    .child(
+                        Button::new("codex-mp-install-local")
+                            .secondary()
+                            .small()
+                            .disabled(busy)
+                            .child(self.tr("导入本地目录", "Import Local Folder"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.install_codex_local_plugins_from_picker(window, cx);
+                            })),
                     ),
             )
             .into_any_element()

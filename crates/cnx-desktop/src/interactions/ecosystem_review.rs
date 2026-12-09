@@ -829,7 +829,8 @@ impl PiDesktopApp {
                                 };
                         }
                         Ok(Err(err)) => {
-                            this.codex_eco.codex_plugin_notice = format!("Install failed: {err:#}");
+                            this.codex_eco.codex_plugin_notice =
+                                format!("Install failed: {err:#}{}", this.gh_proxy_recovery_hint());
                         }
                         Err(err) => {
                             this.codex_eco.codex_plugin_notice =
@@ -838,6 +839,88 @@ impl PiDesktopApp {
                     }
                     cx.notify();
                 });
+            });
+        })
+        .detach();
+    }
+
+    pub fn install_codex_local_plugins_from_picker(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(managed_plugins_dir) = cnx_runtime::default_managed_plugins_dir() else {
+            self.codex_eco.codex_plugin_notice = self
+                .tr(
+                    "无法定位本地托管插件目录",
+                    "Could not locate managed plugins directory",
+                )
+                .into();
+            cx.notify();
+            return;
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(
+                self.tr(
+                    "选择本地 Codex 插件目录",
+                    "Select local Codex plugin folder",
+                )
+                .into(),
+            ),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let picked = receiver.await;
+            let dir = match picked {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(dir) = dir else {
+                return;
+            };
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.codex_eco.codex_plugin_busy = true;
+                this.codex_eco.codex_plugin_notice = this
+                    .tr(
+                        "正在从本地目录离线导入插件...",
+                        "Importing plugins from local folder...",
+                    )
+                    .into();
+                cx.notify();
+            });
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    cnx_runtime::install_local_plugins_to_managed(&managed_plugins_dir, None, &dir)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                this.codex_eco.codex_plugin_busy = false;
+                match res {
+                    Ok(outcome) => {
+                        this.refresh_codex_ecosystem(cx);
+                        this.codex_eco.codex_plugin_notice = if this.language == Language::Chinese {
+                            format!(
+                                "已离线导入插件源 {}（{} 个插件）",
+                                outcome.marketplace_name,
+                                outcome.installed_plugins.len()
+                            )
+                        } else {
+                            format!(
+                                "Imported local marketplace {} ({} plugin(s))",
+                                outcome.marketplace_name,
+                                outcome.installed_plugins.len()
+                            )
+                        };
+                    }
+                    Err(err) => {
+                        this.codex_eco.codex_plugin_notice =
+                            format!("Local import failed: {err:#}");
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1198,7 +1281,7 @@ impl PiDesktopApp {
         self.model_identifier = model.id.clone();
         self.api_base = provider.base_url.clone();
         self.api_key.clear();
-        let ch_id = self.provider_ui.provider_registry.add_channel(
+        let (ch_id, _) = self.provider_ui.provider_registry.upsert_channel(
             cnx_runtime::provider_registry::ChannelProfile {
                 id: String::new(),
                 name: format!("{} (Local)", provider.name),
@@ -1497,8 +1580,8 @@ impl PiDesktopApp {
                 256 * 1024,
             )
             .await?;
-            let stdout = String::from_utf8_lossy(&stdout_b).to_string();
-            let stderr = String::from_utf8_lossy(&stderr_b).to_string();
+            let stdout = cnx_runtime::decode_process_output(&stdout_b);
+            let stderr = cnx_runtime::decode_process_output(&stderr_b);
             Ok::<_, anyhow::Error>((status.success(), stdout, stderr))
         });
         cx.spawn(async move |this, cx| {

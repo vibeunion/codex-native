@@ -1417,6 +1417,113 @@ pub(super) fn reasoning_summary_edge(
         ))
 }
 
+pub(super) fn format_reasoning_duration(ms: Option<u64>, chinese: bool) -> String {
+    let Some(ms) = ms else {
+        return if chinese {
+            "持续了几秒".to_string()
+        } else {
+            "a few seconds".to_string()
+        };
+    };
+    if ms < 1_000 {
+        return if chinese {
+            "<1 秒".to_string()
+        } else {
+            "<1s".to_string()
+        };
+    }
+    if ms < 10_000 {
+        let secs = ms as f64 / 1000.0;
+        return if chinese {
+            format!("{secs:.1} 秒")
+        } else {
+            format!("{secs:.1}s")
+        };
+    }
+    let total_secs = (ms + 500) / 1000;
+    if total_secs < 60 {
+        return if chinese {
+            format!("{total_secs} 秒")
+        } else {
+            format!("{total_secs}s")
+        };
+    }
+    let mins = total_secs / 60;
+    let rem_secs = total_secs % 60;
+    if chinese {
+        format!("{mins} 分 {rem_secs} 秒")
+    } else {
+        format!("{mins}m {rem_secs}s")
+    }
+}
+
+pub(super) fn clean_reasoning_line(line: &str) -> String {
+    let mut s = line.trim();
+    if s.starts_with('#') {
+        s = s.trim_start_matches('#').trim_start();
+    }
+    for prefix in ["- ", "* ", "• "] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim_start();
+            break;
+        }
+    }
+    let mut cleaned = s.replace("**", "").replace("__", "").replace('`', "");
+    cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    cleaned
+}
+
+fn truncate_with_ellipsis(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+    let prefix: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    format!("{prefix}…")
+}
+
+pub(super) fn extract_reasoning_digest(reasoning: &str, max_chars: usize) -> Option<String> {
+    let mut last_heading: Option<String> = None;
+    let mut first_meaningful: Option<String> = None;
+    for raw in reasoning.lines() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_heading = trimmed.starts_with('#')
+            || (trimmed.starts_with("**") && trimmed.ends_with("**") && trimmed.len() > 4);
+        let cleaned = clean_reasoning_line(trimmed);
+        if cleaned.is_empty() {
+            continue;
+        }
+        if first_meaningful.is_none() {
+            first_meaningful = Some(cleaned.clone());
+        }
+        if is_heading {
+            last_heading = Some(cleaned);
+        }
+    }
+    last_heading
+        .or(first_meaningful)
+        .map(|s| truncate_with_ellipsis(&s, max_chars))
+}
+
+pub(super) fn extract_live_reasoning_preview(reasoning: &str, max_lines: usize) -> String {
+    if max_lines == 0 {
+        return String::new();
+    }
+    let lines: Vec<String> = reasoning
+        .lines()
+        .map(clean_reasoning_line)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let start = lines.len().saturating_sub(max_lines);
+    lines[start..].join("\n")
+}
+
 const MAX_TEXT_WIDTH_CACHE_ENTRIES: usize = 512;
 const MAX_CACHED_TEXT_WIDTH_BYTES: usize = 256;
 
