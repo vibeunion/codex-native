@@ -407,6 +407,23 @@ pub fn build_sandboxed_shell_command(
     build_sandboxed_shell_command_with_proxy(workspace_dir, command_str, config, None)
 }
 
+/// Formats a shell command string for Windows `cmd /S /C` passed via `raw_arg`.
+/// With `/S`, `cmd.exe` unconditionally strips the leading and trailing `"` and
+/// executes the inner command verbatim without MSVCRT `\"` escaping.
+pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
+    format!("\"{command_str}\"")
+}
+
+#[cfg(target_os = "windows")]
+pub fn build_windows_cmd_command(command_str: &str) -> Command {
+    use std::os::windows::process::CommandExt as _;
+    let mut cmd = Command::new("cmd");
+    cmd.arg("/S").arg("/C");
+    cmd.as_std_mut()
+        .raw_arg(windows_cmd_raw_command_arg(command_str));
+    cmd
+}
+
 pub fn build_sandboxed_shell_command_with_proxy(
     workspace_dir: &Path,
     command_str: &str,
@@ -422,9 +439,8 @@ pub fn build_sandboxed_shell_command_with_proxy(
         }
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = Command::new("cmd");
-            cmd.args(["/C", command_str])
-                .current_dir(workspace_dir)
+            let mut cmd = build_windows_cmd_command(command_str);
+            cmd.current_dir(workspace_dir)
                 .env("PYTHONUTF8", "1")
                 .env("PYTHONIOENCODING", "utf-8");
             return cmd;
@@ -547,9 +563,8 @@ pub fn build_sandboxed_shell_command_with_proxy(
     #[cfg(target_os = "windows")]
     {
         let _ = proxy_port;
-        let mut cmd = Command::new("cmd");
-        cmd.args(["/C", command_str])
-            .current_dir(workspace_dir)
+        let mut cmd = build_windows_cmd_command(command_str);
+        cmd.current_dir(workspace_dir)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
             .env("CODEX_SANDBOX_MODE", config.mode.as_str())
@@ -840,5 +855,51 @@ mod tests {
         assert!(args.contains(&DEFAULT_SANDBOX_IMAGE.to_string()));
         assert!(args.contains(&"--cap-drop=ALL".to_string()));
         assert!(args.contains(&"--pids-limit=256".to_string()));
+    }
+
+    #[test]
+    fn windows_cmd_raw_command_arg_preserves_inner_quotes_for_spaced_paths() {
+        let single_quoted =
+            windows_cmd_raw_command_arg(r#"python "D:\AppData\Codex Native\ls.py""#);
+        assert_eq!(single_quoted, r#""python "D:\AppData\Codex Native\ls.py"""#);
+        assert!(!single_quoted.contains(r#"\""#));
+
+        let multi_quoted = windows_cmd_raw_command_arg(
+            r#""C:\Program Files\Python\python.exe" "D:\AppData\Codex Native\ls.py""#,
+        );
+        assert_eq!(
+            multi_quoted,
+            r#"""C:\Program Files\Python\python.exe" "D:\AppData\Codex Native\ls.py"""#
+        );
+        assert!(!multi_quoted.contains(r#"\""#));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_cmd_executes_quoted_path_with_spaces() {
+        let root = tempfile::tempdir().unwrap();
+        let spaced_dir = root.path().join("Codex Native");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+        let script = spaced_dir.join("hello.cmd");
+        std::fs::write(&script, "@echo off\r\necho space-path-ok\r\n").unwrap();
+
+        let command_str = format!("call \"{}\"", script.display());
+        let mut cmd = build_sandboxed_shell_command(
+            root.path(),
+            &command_str,
+            SandboxConfig {
+                mode: SandboxMode::WorkspaceWrite,
+                allow_network: false,
+                ..Default::default()
+            },
+        );
+        let output = cmd.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("space-path-ok"), "stdout: {stdout}");
     }
 }
