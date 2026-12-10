@@ -285,6 +285,97 @@ fn compact_header_controls_fit(viewport_width: Pixels) -> bool {
             + title_floor
 }
 
+/// Horizontal padding plus a truncating title. Optional pills and the longer
+/// thread-action labels are only added when this reserve still leaves room.
+const HEADER_CHROME_PAD: f32 = 24.;
+const HEADER_TITLE_FLOOR: f32 = 72.;
+/// Icon buttons plus the shorter thread labels (outline, notes, errors, view,
+/// activity, CLI, HTML, open). Kept smaller than the full Chinese label row so
+/// a typical 1366px window with the sidebar still shows those labels.
+const HEADER_CORE_ACTIONS: f32 = 600.;
+const HEADER_SANDBOX_PILL: f32 = 96.;
+const HEADER_SECONDARY_ACTIONS: f32 = 200.;
+/// Path, branch, model, Quick Ask, and worktree controls. High so they cannot
+/// sit on top of thread labels at typical widths.
+const HEADER_CONTEXT_PILLS: f32 = 520.;
+/// Compact nav (five 28px targets) plus the Windows left inset.
+const HEADER_COMPACT_CHROME: f32 = 188.;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeaderChrome {
+    /// Red "sandbox degraded" warning. Omitted when the core row cannot spare it.
+    sandbox_pill: bool,
+    /// Expand/collapse-all, auto-title, and the duplicate tool-fold control.
+    secondary_actions: bool,
+    /// Workspace path, branch, model, Quick Ask, remote, pins, and worktree.
+    context_pills: bool,
+}
+
+fn saturating_px_sub(width: Pixels, amount: Pixels) -> Pixels {
+    if width >= amount {
+        width - amount
+    } else {
+        px(0.)
+    }
+}
+
+/// Decides which header adornments fit beside the thread actions.
+///
+/// Status pills live in a `flex_1` / `min_w_0` row whose overflow is visible, so
+/// a pill that does not fit is painted on top of the action labels. Drop the
+/// lower-priority groups first instead of letting them collide.
+fn header_chrome(content_width: Pixels, compact: bool) -> HeaderChrome {
+    let mut remaining = content_width;
+    if compact {
+        remaining = saturating_px_sub(remaining, px(HEADER_COMPACT_CHROME));
+    }
+    remaining = saturating_px_sub(
+        remaining,
+        px(HEADER_CHROME_PAD + HEADER_TITLE_FLOOR + HEADER_CORE_ACTIONS),
+    );
+    let sandbox_pill = remaining >= px(HEADER_SANDBOX_PILL);
+    if sandbox_pill {
+        remaining = saturating_px_sub(remaining, px(HEADER_SANDBOX_PILL));
+    }
+    let secondary_actions = remaining >= px(HEADER_SECONDARY_ACTIONS);
+    if secondary_actions {
+        remaining = saturating_px_sub(remaining, px(HEADER_SECONDARY_ACTIONS));
+    }
+    let context_pills = remaining >= px(HEADER_CONTEXT_PILLS);
+    HeaderChrome {
+        sandbox_pill,
+        secondary_actions,
+        context_pills,
+    }
+}
+
+/// Title cluster: grows into leftover space and shrinks instead of covering
+/// the thread actions. Overflow is clipped so a status pill cannot paint on
+/// top of 目录 / 便签 / the other action labels. Optional pills are also
+/// omitted by [`header_chrome`] before they would be cut in half.
+fn header_title_cluster() -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex_shrink(1.)
+        .overflow_hidden()
+        .h_flex()
+        .items_center()
+        .gap_2()
+}
+
+/// Non-menu status pills. Clipped so a too-wide path or model name cannot
+/// paint across the action buttons. Dropdowns stay outside this row.
+fn header_context_pill_row() -> Div {
+    div()
+        .min_w_0()
+        .flex_shrink(1.)
+        .overflow_hidden()
+        .h_flex()
+        .items_center()
+        .gap_2()
+}
+
 fn chat_content_width(
     viewport_width: Pixels,
     sidebar_preference: bool,
@@ -2146,6 +2237,53 @@ mod tests {
         assert_eq!(compact_header_actions_width(), px(172.));
         assert!(compact_header_controls_fit(px(480.)));
         assert!(!compact_header_controls_fit(px(360.)));
+    }
+
+    #[test]
+    fn header_title_cluster_shrinks_and_context_pills_clip() {
+        let mut title = super::header_title_cluster();
+        let style = title.style();
+        assert_eq!(style.flex_grow, Some(1.));
+        assert_eq!(style.flex_shrink, Some(1.));
+        assert_eq!(style.min_size.width, Some(px(0.).into()));
+        assert_eq!(style.flex_direction, Some(FlexDirection::Row));
+        assert_eq!(style.overflow.x, Some(Overflow::Hidden));
+        assert_eq!(style.overflow.y, Some(Overflow::Hidden));
+
+        let mut pills = super::header_context_pill_row();
+        let pills_style = pills.style();
+        assert_eq!(pills_style.flex_shrink, Some(1.));
+        assert_eq!(pills_style.min_size.width, Some(px(0.).into()));
+        assert_eq!(pills_style.overflow.x, Some(Overflow::Hidden));
+        assert_eq!(pills_style.overflow.y, Some(Overflow::Hidden));
+    }
+
+    #[test]
+    fn header_chrome_keeps_action_labels_clear_of_status_pills() {
+        // 1440px window with the 268px sidebar. Thread labels stay; the path /
+        // branch / Quick Ask pills that were painting over 目录/便签 do not.
+        let typical = super::header_chrome(px(1440.) - super::SIDEBAR_WIDTH, false);
+        assert!(typical.sandbox_pill);
+        assert!(typical.secondary_actions);
+        assert!(!typical.context_pills);
+
+        // 1366px with the sidebar still has room for the shorter action labels.
+        let laptop = super::header_chrome(px(1366.) - super::SIDEBAR_WIDTH, false);
+        assert!(laptop.secondary_actions);
+        assert!(laptop.sandbox_pill);
+        assert!(!laptop.context_pills);
+
+        // Full HD with the sidebar fits the context pills beside the actions.
+        let wide = super::header_chrome(px(1920.) - super::SIDEBAR_WIDTH, false);
+        assert!(wide.context_pills && wide.secondary_actions && wide.sandbox_pill);
+
+        // Narrow compact header: optional pills and the long labels drop out
+        // so the 480px navigation contract is not crowded over.
+        let narrow = super::header_chrome(px(480.), true);
+        assert!(!narrow.context_pills);
+        assert!(!narrow.secondary_actions);
+        assert!(!narrow.sandbox_pill);
+        assert!(super::compact_header_controls_fit(px(480.)));
     }
 
     #[test]

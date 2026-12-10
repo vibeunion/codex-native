@@ -414,13 +414,27 @@ pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
     format!("\"{command_str}\"")
 }
 
+/// The raw command-line tail for `cmd.exe`. One raw argument keeps `/S` attached
+/// to `/C` and avoids MSVCRT quoting of the user command.
+///
+/// `python ls.py` becomes `/S /C "python ls.py"`. That command has no embedded
+/// quotes, so a non-zero exit (Python uses status 2 when the script is missing
+/// or calls `sys.exit(2)`) is the child process status, not a quoting failure.
+pub fn windows_cmd_invocation_tail(command_str: &str) -> String {
+    format!("/S /C {}", windows_cmd_raw_command_arg(command_str))
+}
+
+/// Append `cmd /S /C` + the user command as a single unescaped tail.
+#[cfg(target_os = "windows")]
+pub fn apply_windows_cmd_invocation(cmd: &mut std::process::Command, command_str: &str) {
+    use std::os::windows::process::CommandExt as _;
+    cmd.raw_arg(windows_cmd_invocation_tail(command_str));
+}
+
 #[cfg(target_os = "windows")]
 pub fn build_windows_cmd_command(command_str: &str) -> Command {
-    use std::os::windows::process::CommandExt as _;
-    let mut cmd = Command::new("cmd");
-    cmd.arg("/S").arg("/C");
-    cmd.as_std_mut()
-        .raw_arg(windows_cmd_raw_command_arg(command_str));
+    let mut cmd = Command::new("cmd.exe");
+    apply_windows_cmd_invocation(cmd.as_std_mut(), command_str);
     cmd
 }
 
@@ -872,6 +886,20 @@ mod tests {
             r#"""C:\Program Files\Python\python.exe" "D:\AppData\Codex Native\ls.py"""#
         );
         assert!(!multi_quoted.contains(r#"\""#));
+    }
+
+    #[test]
+    fn windows_cmd_tail_does_not_msvcrt_escape_simple_python_commands() {
+        // A bare `python ls.py` has nothing for MSVCRT to escape. Exit code 2
+        // with empty output is Python's own status (missing script or
+        // `sys.exit(2)`), not cmd quote stripping.
+        let tail = windows_cmd_invocation_tail("python ls.py");
+        assert_eq!(tail, r#"/S /C "python ls.py""#);
+        assert!(!tail.contains('\\'));
+
+        let quoted = windows_cmd_invocation_tail(r#"python "D:\AppData\Codex Native\ls.py""#);
+        assert_eq!(quoted, r#"/S /C "python "D:\AppData\Codex Native\ls.py"""#);
+        assert!(!quoted.contains(r#"\""#));
     }
 
     #[cfg(target_os = "windows")]
