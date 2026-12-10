@@ -1,9 +1,9 @@
 ; Codex Native Windows Installer Script (Inno Setup 6)
 ; Build locally on Windows with:
-;   iscc /DAppVersion=0.4.1 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
+;   iscc /DAppVersion=0.4.2 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.4.1"
+  #define AppVersion "0.4.2"
 #endif
 
 #ifndef SourceDir
