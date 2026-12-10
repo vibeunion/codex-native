@@ -180,8 +180,8 @@ impl DevServerManager {
 
         #[cfg(target_os = "windows")]
         let mut cmd = {
-            let mut c = Command::new("cmd");
-            c.args(["/C", cmd_str]);
+            let mut c = Command::new("cmd.exe");
+            cnx_sandbox::sandbox::apply_windows_cmd_invocation(&mut c, cmd_str);
             c
         };
 
