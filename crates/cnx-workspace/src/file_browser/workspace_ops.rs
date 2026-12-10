@@ -751,14 +751,19 @@ pub async fn run_command_repeatedly(
 
     for run_idx in 1..=runs {
         let start = std::time::Instant::now();
-        let mut proc = if cfg!(target_os = "windows") {
-            let mut c = tokio::process::Command::new("cmd");
-            c.args(["/C", &cmd_str]);
-            c
-        } else {
-            let mut c = tokio::process::Command::new("sh");
-            c.args(["-lc", &cmd_str]);
-            c
+        let mut proc = {
+            #[cfg(target_os = "windows")]
+            {
+                let mut c = tokio::process::Command::new("cmd.exe");
+                cnx_sandbox::sandbox::apply_windows_cmd_invocation(c.as_std_mut(), &cmd_str);
+                c
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut c = tokio::process::Command::new("sh");
+                c.args(["-lc", &cmd_str]);
+                c
+            }
         };
         proc.current_dir(&workspace)
             .stdin(std::process::Stdio::null())

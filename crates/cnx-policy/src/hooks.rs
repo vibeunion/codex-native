@@ -434,8 +434,8 @@ async fn run_single_hook(
 
     #[cfg(target_os = "windows")]
     let mut cmd = {
-        let mut c = Command::new("cmd");
-        c.args(["/C", shell_cmd]);
+        let mut c = Command::new("cmd.exe");
+        cnx_sandbox::sandbox::apply_windows_cmd_invocation(c.as_std_mut(), shell_cmd);
         c
     };
     #[cfg(not(target_os = "windows"))]

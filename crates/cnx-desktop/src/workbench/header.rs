@@ -17,6 +17,12 @@ impl PiDesktopApp {
                 _ => self.session.title.clone(),
             }
         };
+        let sidebar_open = self.sidebar.sidebar_visible && !self.settings_ui.show_settings;
+        let side_pane_shares_row = (self.review_ui.review_visible || self.workflow_pane_active())
+            && !crate::ui_primitives::review_uses_single_column(viewport_width);
+        let header_width =
+            chat_content_width(viewport_width, sidebar_open, side_pane_shares_row, false);
+        let chrome = header_chrome(header_width, compact);
         div()
             .h(WORKBENCH_HEADER_HEIGHT)
             .flex_shrink_0()
@@ -89,12 +95,7 @@ impl PiDesktopApp {
                 ])
             })
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_flex()
-                    .items_center()
-                    .gap_2()
+                header_title_cluster()
                     .when(
                         !self.settings_ui.show_settings && !self.session.messages.is_empty(),
                         |title_row| {
@@ -135,34 +136,63 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .min_w_0()
+                                        .flex_1()
+                                        .flex_shrink(1.)
                                         .truncate()
                                         .text_size(self.ui_text(14.))
                                         .font_semibold()
                                         .text_color(rgb(c.text_primary))
                                         .child(title),
                                 )
-                                .child(
-                                    div()
-                                        .id("header-workspace-path-pill")
-                                        .max_w(px(180.))
-                                        .px(px(7.))
-                                        .py(px(2.))
-                                        .rounded_full()
-                                        .border_1()
-                                        .border_color(rgba(c.card_border))
-                                        .bg(rgba(c.card_user_bg))
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .text_color(rgba(c.foreground_subtle))
-                                        .tooltip(move |window, cx| {
-                                            gpui_kit::component::tooltip::Tooltip::new(
-                                                header_ws_full.clone(),
-                                            )
-                                            .build(window, cx)
-                                        })
-                                        .child(header_ws_short),
+                                .when(
+                                    chrome.sandbox_pill
+                                        && cnx_runtime::is_sandbox_degraded(
+                                            self.effective_sandbox_config(),
+                                        ),
+                                    |row| {
+                                        row.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px(px(8.))
+                                                .py(px(2.))
+                                                .rounded_full()
+                                                .bg(rgba(c.destructive_surface))
+                                                .text_size(px(11.))
+                                                .whitespace_nowrap()
+                                                .text_color(rgb(c.workflow_error))
+                                                .child(self.tr("沙箱已降级", "Sandbox Degraded")),
+                                        )
+                                    },
                                 )
-                                .when_some(header_branch, |row, branch| {
+                                .when(chrome.context_pills, |row| {
+                                    row.child(
+                                        header_context_pill_row()
+                                            .child(
+                                                div()
+                                                    .id("header-workspace-path-pill")
+                                                    .flex_shrink_0()
+                                                    .max_w(px(180.))
+                                                    .px(px(7.))
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgba(c.card_border))
+                                                    .bg(rgba(c.card_user_bg))
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .whitespace_nowrap()
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .tooltip(move |window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            header_ws_full.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .child(header_ws_short),
+                                            ),
+                                    )
+                                })
+                                .when_some(header_branch.filter(|_| chrome.context_pills), |row, branch| {
                                     row.child(
                                         div()
                                             .h_flex()
@@ -191,7 +221,7 @@ impl PiDesktopApp {
                                             ),
                                     )
                                 })
-                                .when_some(header_model, |row, model| {
+                                .when_some(header_model.filter(|_| chrome.context_pills), |row, model| {
                                     row.child(
                                         div()
                                             .max_w(px(130.))
@@ -208,7 +238,10 @@ impl PiDesktopApp {
                                     )
                                 })
                                 .when_some(
-                                    self.session.worktree_branch.clone(),
+                                    self.session
+                                        .worktree_branch
+                                        .clone()
+                                        .filter(|_| chrome.context_pills),
                                     |row, wt_branch| {
                                         let busy = self.is_executing;
                                         row.child(
@@ -321,7 +354,9 @@ impl PiDesktopApp {
                                     },
                                 )
                                 .when(
-                                    self.session.worktree_branch.is_none() && !self.review.files.is_empty(),
+                                    chrome.context_pills
+                                        && self.session.worktree_branch.is_none()
+                                        && !self.review.files.is_empty(),
                                     |row| {
                                         let busy = self.is_executing || self.ws_ops.worktree_loading;
                                         row.child(
@@ -348,7 +383,10 @@ impl PiDesktopApp {
                                     },
                                 )
                                 .when_some(
-                                    self.session.remote_sandbox_id.clone(),
+                                    self.session
+                                        .remote_sandbox_id
+                                        .clone()
+                                        .filter(|_| chrome.context_pills),
                                     |row, remote_id| {
                                         let short_id: String = remote_id.chars().take(10).collect();
                                         let tooltip = self
@@ -380,7 +418,8 @@ impl PiDesktopApp {
                                     },
                                 )
                                 .when(
-                                    self.session.remote_sandbox_id.is_none()
+                                    chrome.context_pills
+                                        && self.session.remote_sandbox_id.is_none()
                                         && self.preferences.direct_remote.enabled
                                         && !self.preferences.direct_remote.target.trim().is_empty(),
                                     |row| {
@@ -409,23 +448,12 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .when(
-                                    cnx_runtime::is_sandbox_degraded(self.effective_sandbox_config()),
-                                    |row| {
-                                        row.child(
-                                            div()
-                                                .px(px(8.))
-                                                .py(px(2.))
-                                                .rounded_full()
-                                                .bg(rgba(c.destructive_surface))
-                                                .text_size(px(11.))
-                                                .text_color(rgb(c.workflow_error))
-                                                .child(self.tr("沙箱已降级", "Sandbox Degraded")),
-                                        )
-                                    },
-                                )
                                 .when_some(
-                                    self.sync_remote.update_info.as_ref().filter(|u| u.has_update).cloned(),
+                                    self.sync_remote
+                                        .update_info
+                                        .as_ref()
+                                        .filter(|u| u.has_update && chrome.context_pills)
+                                        .cloned(),
                                     |row, upd| {
                                         row.child(
                                             Button::new("header-update-pill")
@@ -448,7 +476,8 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .child(
+                                .when(chrome.context_pills, |row| {
+                                    row.child(
                                     Button::new("header-quick-ask-btn")
                                         .ghost()
                                         .xsmall()
@@ -465,8 +494,9 @@ impl PiDesktopApp {
                                             let lang = this.language;
                                             crate::popout_window::open_quick_ask_window(app_weak, lang, cx);
                                         })),
-                                )
-                                .when(!self.project_overrides.pinned_files.is_empty(), |row| {
+                                    )
+                                })
+                                .when(chrome.context_pills && !self.project_overrides.pinned_files.is_empty(), |row| {
                                     let pin_n = self.project_overrides.pinned_files.len();
                                     row.child(
                                         Button::new("header-pinned-pill")
@@ -491,7 +521,7 @@ impl PiDesktopApp {
                                             })),
                                     )
                                 })
-                                .when(!self.active_runs.is_empty(), |row| {
+                                .when(chrome.context_pills && !self.active_runs.is_empty(), |row| {
                                     let run_n = self.active_runs.len();
                                     let app_n = self
                                         .active_runs
@@ -580,7 +610,8 @@ impl PiDesktopApp {
                             this.toggle_thread_notes_action(window, cx);
                         }))
                 })
-                .child(
+                .when(chrome.secondary_actions, |row| {
+                    row.child(
                     Button::new("thread-tools-expand-all")
                         .ghost()
                         .xsmall()
@@ -589,8 +620,10 @@ impl PiDesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.expand_all_thread_tools_action(cx);
                         })),
-                )
-                .child(
+                    )
+                })
+                .when(chrome.secondary_actions, |row| {
+                    row.child(
                     Button::new("thread-tools-collapse-all")
                         .ghost()
                         .xsmall()
@@ -599,7 +632,8 @@ impl PiDesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.collapse_all_thread_tools_action(cx);
                         })),
-                )
+                    )
+                })
                 .child(
                     Button::new("thread-tools-err-filter")
                         .ghost()
@@ -626,7 +660,8 @@ impl PiDesktopApp {
                             this.cycle_thread_view_filter_action(cx);
                         })),
                 )
-                .child(
+                .when(chrome.secondary_actions, |row| {
+                    row.child(
                     Button::new("thread-auto-title-btn")
                         .ghost()
                         .xsmall()
@@ -635,7 +670,8 @@ impl PiDesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.auto_title_active_session_action(cx);
                         })),
-                )
+                    )
+                })
                 .child(
                     Button::new("header-activity-center-btn")
                         .ghost()
@@ -685,7 +721,7 @@ impl PiDesktopApp {
                             this.handoff_session_to_cli_action(cx);
                         })),
                 )
-                .child({
+                .when(chrome.secondary_actions, |row| {
                     let any_expanded = self.session.messages.iter().any(|m| {
                         m.tool_result
                             .as_ref()
@@ -694,21 +730,23 @@ impl PiDesktopApp {
                                 calls.iter().any(|tc| self.transcript_ui.expanded_tools.contains(&tc.id))
                             })
                     });
-                    Button::new("toggle-all-tools-btn")
-                        .ghost()
-                        .xsmall()
-                        .tooltip(self.tr(
-                            "一键展开或折叠所有工具卡片",
-                            "Expand or collapse all tool cards in this thread",
-                        ))
-                        .child(if any_expanded {
-                            self.tr("折叠工具", "Collapse Tools")
-                        } else {
-                            self.tr("展开工具", "Expand Tools")
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_all_tools_expanded(!any_expanded, cx);
-                        }))
+                    row.child(
+                        Button::new("toggle-all-tools-btn")
+                            .ghost()
+                            .xsmall()
+                            .tooltip(self.tr(
+                                "一键展开或折叠所有工具卡片",
+                                "Expand or collapse all tool cards in this thread",
+                            ))
+                            .child(if any_expanded {
+                                self.tr("折叠工具", "Collapse Tools")
+                            } else {
+                                self.tr("展开工具", "Expand Tools")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_all_tools_expanded(!any_expanded, cx);
+                            })),
+                    )
                 })
                 .child(
                     Button::new("export-html-btn")
