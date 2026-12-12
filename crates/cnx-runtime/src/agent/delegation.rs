@@ -37,7 +37,7 @@ pub fn schema() -> Value {
         "type": "function",
         "function": {
             "name": TOOL_NAME,
-            "description": "Run up to five independent tasks in parallel. Default mode 'read_only' runs read-only specialists; mode 'worktree_write' spawns isolated Git worktrees per worker where each subagent can edit files, apply patches, run optional verification commands, and report diffs back for merge.",
+            "description": "Run up to five independent tasks in parallel. Default mode 'read_only' runs read-only specialists; mode 'worktree_write' spawns isolated Git worktrees per worker where each subagent can edit files, apply patches, run optional verification commands, and report diffs back for merge. Pass the optional 'review' object to add a second-agent collaborative review: an independent reviewer agent audits the workers' combined output and appends its verdict — use it for high-stakes implementation slices where a fresh pair of eyes catches what the workers missed.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -46,6 +46,14 @@ pub fn schema() -> Value {
                         "type": "string",
                         "enum": ["read_only", "worktree_write"],
                         "description": "Execution isolation mode: read_only (default) or worktree_write (isolated Git worktree per worker)"
+                    },
+                    "review": {
+                        "type": "object",
+                        "description": "Optional second-agent collaborative review: after all workers finish, an independent reviewer agent audits their combined output and appends its verdict to the report.",
+                        "properties": {
+                            "model_tier": {"type": "string", "enum": ["inherit", "fast", "strong"], "description": "Model tier for the reviewer agent; 'strong' (default) gives an independent stronger second opinion"},
+                            "prompt": {"type": "string", "description": "Optional extra review instructions (e.g. focus areas); the reviewer always receives the workers' reports"}
+                        }
                     },
                     "tasks": {
                         "type": "array", "minItems": 1, "maxItems": 5,
@@ -72,6 +80,40 @@ struct TaskSpec {
     model_tier: String,
     resume_worker_id: Option<String>,
     verify_cmd: Option<String>,
+}
+
+struct ReviewSpec {
+    model_tier: String,
+    prompt: Option<String>,
+}
+
+fn parse_review_spec(raw: Option<&Value>) -> Result<Option<ReviewSpec>> {
+    let Some(value) = raw else {
+        return Ok(None);
+    };
+    if value.is_null() {
+        return Ok(None);
+    }
+    let obj = value
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("delegate_agents review must be an object"))?;
+    let model_tier = obj
+        .get("model_tier")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("strong")
+        .to_ascii_lowercase();
+    if !matches!(model_tier.as_str(), "inherit" | "fast" | "strong") {
+        bail!("delegate_agents review model_tier must be inherit, fast or strong");
+    }
+    let prompt = obj
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Ok(Some(ReviewSpec { model_tier, prompt }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -236,6 +278,8 @@ pub async fn execute(
             })
         })
         .collect::<Result<_>>()?;
+
+    let review_spec = parse_review_spec(call.arguments.get("review"))?;
 
     let parent_message_id = messages
         .iter()
@@ -733,12 +777,144 @@ pub async fn execute(
     };
     snapshot.stages[0].status = snapshot.status;
     snapshot.revision += 1;
-    let report = task_data
+    let mut report = task_data
         .iter()
         .enumerate()
         .map(|(index, spec)| format!("## {}\n{}", spec.label, reports[index]))
         .collect::<Vec<_>>()
         .join("\n\n");
+
+    // Second-agent collaborative review: an independent reviewer agent audits
+    // the combined worker output once every worker has settled. The reviewer
+    // runs read-only with its own model tier so its perspective is genuinely
+    // independent of the workers; its verdict is appended to the report and
+    // surfaced as a dedicated workflow node.
+    if let Some(spec) = review_spec
+        .as_ref()
+        .filter(|_| !interrupted && reports.iter().any(|r| !r.trim().is_empty()))
+    {
+        let review_node_index = snapshot.stages[0].nodes.len();
+        let reviewer_model = match spec.model_tier.as_str() {
+            "fast" => parent
+                .fast_model_config
+                .clone()
+                .unwrap_or_else(|| parent.model_config.clone()),
+            "inherit" => parent.model_config.clone(),
+            _ => parent
+                .strong_model_config
+                .clone()
+                .unwrap_or_else(|| parent.model_config.clone()),
+        };
+        snapshot.stages[0].nodes.push(Node {
+            id: "reviewer".into(),
+            label: "Review".into(),
+            kind: NodeKind::Agent,
+            avatar_index: Some(review_node_index as i32),
+            status: Status::Running,
+            detail: String::new(),
+            worktree_path: None,
+            branch_name: None,
+            diff_stat: None,
+            patch_preview: None,
+            test_summary: None,
+            model_id: Some(reviewer_model.model.clone()),
+            worker_id: None,
+        });
+        snapshot.revision += 1;
+        emit(event_tx, &snapshot).await;
+
+        let mut reviewer = parent.clone();
+        reviewer.tool_checkpoints = None;
+        reviewer.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        reviewer.model_config = reviewer_model;
+        reviewer.max_iterations = parent.max_iterations.min(4);
+        reviewer.tools = read_only_tools_for_profile(parent, None);
+
+        let extra = spec
+            .prompt
+            .as_deref()
+            .map(|p| format!("\n\nAdditional review instructions from the parent agent:\n{p}"))
+            .unwrap_or_default();
+        let review_prompt = format!(
+            "You are an independent reviewer agent. A team of worker agents just completed the tasks below. Audit their combined output critically: identify correctness issues, missing verification, inconsistencies between workers, and risks the parent agent should know before acting on these results. Be concise and evidence-based; do not edit files or delegate further.\n\n## Worker reports\n{report}{extra}"
+        );
+        let reviewer_messages = vec![
+            Message::system(
+                "You are a meticulous read-only reviewer working for a parent coding agent. Never edit files, run destructive commands, or delegate further.",
+            ),
+            Message::user(review_prompt),
+        ];
+        let (reviewer_tx, mut reviewer_rx) = mpsc::channel(32);
+        // The reviewer task owns its transcript; the final transcript is
+        // returned alongside the outcome so the verdict can be extracted
+        // without borrow conflicts.
+        let review_task = tokio::spawn(async move {
+            let mut msgs = reviewer_messages;
+            let result = reviewer.run_turn_inner(&mut msgs, reviewer_tx, false).await;
+            (result, msgs)
+        });
+        let deadline = tokio::time::sleep(parent.delegation_timeout);
+        tokio::pin!(deadline);
+        tokio::pin!(review_task);
+        let mut review_result: Option<(Result<()>, Vec<Message>)> = None;
+        let task_open = true;
+        loop {
+            tokio::select! {
+                result = &mut review_task, if task_open => {
+                    match result {
+                        Ok((outcome, msgs)) => {
+                            review_result = Some((outcome, msgs));
+                        }
+                        Err(join_err) => {
+                            review_result = Some((Err(anyhow::anyhow!("reviewer task join error: {join_err}")), Vec::new()));
+                        }
+                    }
+                    break;
+                }
+                _ = &mut deadline => break,
+                Some(event) = reviewer_rx.recv() => {
+                    if let AgentEvent::TextDelta(text) = event {
+                        let node = &mut snapshot.stages[0].nodes[review_node_index];
+                        node.detail.push_str(&text);
+                        node.detail = preview(&node.detail);
+                        snapshot.revision += 1;
+                        emit(event_tx, &snapshot).await;
+                    }
+                }
+            }
+        }
+        if review_result.is_none() {
+            // Timed out: stop polling the reviewer and drop its in-flight work.
+            review_task.abort();
+        }
+        let node = &mut snapshot.stages[0].nodes[review_node_index];
+        match review_result {
+            Some((Ok(()), msgs)) => {
+                let verdict = msgs
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == crate::types::Role::Assistant)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_else(|| "Reviewer returned no verdict.".into());
+                node.status = Status::Completed;
+                node.detail = preview(&verdict);
+                report.push_str(&format!("\n\n## Review\n{verdict}"));
+            }
+            Some((Err(err), _)) => {
+                node.status = Status::Failed;
+                node.detail = preview(&format!("Reviewer failed: {err:#}"));
+                report.push_str(&format!("\n\n## Review\nReviewer agent failed: {err:#}"));
+            }
+            None => {
+                node.status = Status::Failed;
+                node.detail = "Reviewer timed out.".into();
+                report.push_str("\n\n## Review\nReviewer agent timed out; no verdict produced.");
+            }
+        }
+        snapshot.revision += 1;
+        emit(event_tx, &snapshot).await;
+    }
+
     let sub_hooks = parent.effective_hooks();
     if !sub_hooks.is_empty() {
         let payload = serde_json::json!({
@@ -1424,6 +1600,30 @@ mod tests {
         agent.sandbox_config.mode = crate::sandbox::SandboxMode::ReadOnly;
         let err_ro = execute(&agent, &call, &msgs, &tx).await.unwrap_err();
         assert!(err_ro.to_string().contains("blocked"));
+    }
+
+    #[test]
+    fn parse_review_spec_defaults_strong_tier_and_validates_input() {
+        assert!(parse_review_spec(None).unwrap().is_none());
+        assert!(parse_review_spec(Some(&Value::Null)).unwrap().is_none());
+
+        let bare = parse_review_spec(Some(&json!({})))
+            .unwrap()
+            .expect("present");
+        assert_eq!(bare.model_tier, "strong");
+        assert!(bare.prompt.is_none());
+
+        let full = parse_review_spec(Some(&json!({
+            "model_tier": "fast",
+            "prompt": "focus on unsafe code"
+        })))
+        .unwrap()
+        .expect("present");
+        assert_eq!(full.model_tier, "fast");
+        assert_eq!(full.prompt.as_deref(), Some("focus on unsafe code"));
+
+        assert!(parse_review_spec(Some(&json!({"model_tier": "bogus"}))).is_err());
+        assert!(parse_review_spec(Some(&json!("not-an-object"))).is_err());
     }
 
     #[test]

@@ -1,8 +1,9 @@
 //! Native Pi Rust app-server harness.
 //!
 //! Shares the JSON-RPC over newline-delimited stdio/TCP/Unix-socket transport
-//! and `PiAgent` execution loop with `CodexHarnessServer`, while defaulting
-//! sessions, capabilities, credentials, and aliases (`session/*`) to `PiNative`.
+//! with `CodexHarnessServer`, while defaulting sessions, capabilities,
+//! credentials, and aliases (`session/*`) to `PiNative`. Pi-native turns are
+//! executed by the embedded Rust PiAgent; there is no external process.
 
 use crate::harness::{HarnessConfig, HarnessServerCore, JsonRpcRequest, JsonRpcResponse};
 use anyhow::Result;
@@ -310,6 +311,85 @@ mod tests {
                 .and_then(Value::as_str),
             Some("missing-req")
         );
+    }
+
+    #[tokio::test]
+    async fn pi_native_embedded_turn_completes_and_cleans_up_state() {
+        // The Pi-native harness runs turns on the embedded Rust PiAgent.
+        // Without provider credentials the turn must terminate quickly while
+        // releasing the turn handle and steer queue registrations.
+        let server = PiHarnessServer::new(".", ModelConfig::default());
+        let output = sink_writer();
+        let started = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "session/start".into(),
+                    params: json!({"session_id": "pi-turn"}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(started.error.is_none());
+
+        let turn = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "turn/start".into(),
+                    params: json!({"session_id": "pi-turn", "input": "hello"}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(turn.error.is_none());
+        let turn_id = turn
+            .result
+            .as_ref()
+            .and_then(|value| value.get("turn_id"))
+            .and_then(Value::as_str)
+            .expect("turn_id")
+            .to_string();
+        assert!(server.0.turns.lock().await.contains_key(&turn_id));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if !server.0.turns.lock().await.contains_key(&turn_id) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "pi-native turn state was not cleaned up after completion"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(!server.0.steer_queues.lock().await.contains_key("pi-turn"));
+
+        let read = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(3)),
+                    method: "session/read".into(),
+                    params: json!({"session_id": "pi-turn"}),
+                },
+                output,
+            )
+            .await;
+        assert!(read.error.is_none());
+        let messages = read
+            .result
+            .as_ref()
+            .and_then(|value| value.get("messages"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(messages.iter().any(|m| m
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.contains("hello"))));
     }
 
     #[cfg(not(feature = "codex-harness"))]

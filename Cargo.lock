@@ -1275,6 +1275,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1383,6 +1384,7 @@ version = "0.4.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
  "cnx-integrations",
  "cnx-mcp",
  "cnx-policy",

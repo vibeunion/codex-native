@@ -5,11 +5,16 @@ application starts new and legacy sessions in the Codex Harness-compatible
 runtime by default:
 
 - `codex_compatible`: the default session engine, with Codex-style thread/turn
-  lifecycle and a JSON-RPC stdio harness. The embedded desktop path uses the
-  same `CodexStrict` policy and session contract without requiring a child
-  process.
-- `pi_native`: a forkable Pi runtime with the existing native tools and a
-  balanced policy profile.
+  lifecycle and a JSON-RPC stdio/TCP/Unix-socket harness. The embedded desktop
+  path uses the same `CodexStrict` policy and session contract without
+  requiring a child process.
+- `pi_native`: a pure-Rust native runtime surface for environments where no
+  Codex-branded dependency may ship (e.g. domestic-platform/信创 deployments).
+  `cnx-harness` keeps the stable Codex-style `thread/*` / `turn/*` JSON-RPC
+  contract (plus `session/*` aliases), and Pi-native turns execute through the
+  same embedded Rust `PiAgent` turn loop as the desktop client — there is no
+  external process, no Node.js/Bun/Python runtime requirement, and no OMP
+  dependency.
 
 The desktop setting is persisted as a session preference. Engine changes are
 blocked while a turn is running. A Pi session created from a Codex session is a
@@ -46,23 +51,79 @@ cargo run -p cnx-cli --bin codex-harness
 cargo run -p cnx-cli --bin cnx-harness --no-default-features --features cnx-only
 ```
 
-The server accepts newline-delimited JSON-RPC requests:
+The server accepts newline-delimited JSON-RPC requests over stdio, TCP, or Unix
+domain sockets:
 
 - `initialize`
-- `thread/start`
-- `thread/read`
-- `thread/import`
-- `thread/export`
+- `thread/list`, `thread/start`, `thread/read`, `thread/resume`, `thread/import`, `thread/export`
+  (`cnx-harness` also exposes `session/list`, `session/start`, `session/read`,
+  `session/resume`, `session/import`, `session/export` aliases)
 - `session/fork`
-- `turn/start`
-- `turn/interrupt`
+- `turn/start`, `turn/steer`, `turn/interrupt`, `turn/diff`
+- `approval/respond`, `question/respond`
+- `model/list`, `model/select`
+- `tools/list`, `skills/list`, `mcpServer/list`, `mcpServer/connect`, `mcpServer/disconnect`
+- `lsp/diagnostics`, `review/start`
+- `ide/context`, `ide/context/read`
 - `auth/providers`
 - `shutdown`
 
-Streaming execution is emitted as `turn/event` notifications followed by a
-`turn/completed` notification. The harness never accepts an API key in a
-thread/turn request; credentials are supplied through the process environment
-or the local credential store.
+Streaming execution is emitted as `turn/event` notifications (alongside
+`approval/request`, `question/request`, and `turn/steered` notifications when
+interactive gates or live steering fire) followed by a `turn/completed`
+notification. The harness never accepts an API key in a thread/turn request;
+credentials are supplied through the process environment, `providers.json`, or
+the local credential store.
+
+All turns — `codex_compatible` and `pi_native` alike — execute through the
+embedded Rust `PiAgent` inside the harness process. Cross-turn context lives
+on the host session transcript, `model/select` updates the thread's active
+model/provider for subsequent turns, steering is drained from the host-side
+steer queue, and `turn/interrupt` deterministically aborts the in-process turn
+task along with its pending approval/question channels and steer registration.
+There is no child process to negotiate with, and the whole runtime is pure Rust.
+
+### Approval & sandbox semantics
+
+`initialize` reports `capabilities.approvals == true` for both engines: the
+host's own `approval/respond` channel gates tool execution through the
+embedded Rust policy engine (`CodexStrict` for `codex_compatible`,
+`PiBalanced` for `pi_native`). `turn/start` enables interactive
+`approval/request` forwarding by default (`interactive_approvals: true`), and
+`allow_for_session` / `allow_all_for_session` decisions persist across turns on
+that thread. If a non-interactive caller explicitly passes
+`"interactive_approvals": false` under `CodexStrict`, any tool verdict requiring
+interactive approval fails closed rather than silently executing writes or
+non-whitelisted shell commands. Interactive questions raised by tools surface
+as `question/request` notifications resolved via `question/respond` in both
+modes.
+
+`turn/start` accepts structured input and execution controls beyond plain text:
+
+- `images` (or `attachments`) entries as
+  `{"mime_type": "image/png", "data_base64": "..."}` — carried on the user
+  message and passed to multimodal providers in their native image form.
+- `skills` / `files` string arrays — recorded on the host transcript, wired
+  into active context paths for scoped `AGENTS.md` / rule discovery, and
+  expanded into the prompt by the embedded agent's attachment pipeline.
+- `ide_context` (or `ideContext`, falling back to the latest `ide/context`
+  snapshot) — injects active editor file, cursor selection, and diagnostics
+  into the turn's system context without mutating the stored user transcript.
+- `cwd`, `sandbox` (`read_only`, `workspace_write`, `danger_full_access`),
+  `policy` (`codex_strict`, `pi_balanced`, `pi_unrestricted`), and `model` /
+  `provider` overrides, with tool execution recorded to the local audit log.
+
+Assistant message usage telemetry (input/output/cached tokens) is surfaced as
+standard `turn/event` `ProviderTelemetry`/`Completed` events, and provider
+retries/fallbacks map onto `ProviderRetry`/error events.
+
+### Transcript fidelity
+
+Tool activity is recorded on the host transcript directly by the embedded
+agent: tool calls attach as structured `tool_calls` on the assistant message,
+and tool results persist as `tool_result` messages with output/error/images
+split out, so review, rewind, and audit surfaces see the same shape in both
+engines.
 
 ## Session import
 
@@ -72,7 +133,9 @@ original items in `raw_events`, and exports a normalized Codex-compatible
 document with `thread/export`.
 
 Imported sessions are kept as Codex-compatible sessions. Use `session/fork` with
-`"engine": "pi_native"` when continuing the work with Pi semantics.
+`"engine": "pi_native"` when continuing the work under the pure-Rust native
+runtime. Both engines authenticate through the same embedded Rust provider
+client and credential store.
 
 ## OAuth PKCE
 

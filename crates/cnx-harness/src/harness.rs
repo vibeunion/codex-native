@@ -1,12 +1,15 @@
 //! Lightweight Codex-style app-server harness.
 //!
-//! The transport is JSON-RPC over newline-delimited stdio. It intentionally
-//! keeps protocol types separate from the Pi UI and exposes stable thread/turn
-//! lifecycle events for desktop and IDE hosts.
+//! The transport is JSON-RPC over newline-delimited stdio, TCP, or Unix domain
+//! sockets. It keeps protocol types separate from the desktop UI and exposes
+//! stable thread/turn lifecycle events for desktop and IDE hosts.
 
 use anyhow::{Context, Result};
 use cnx_runtime::{
+    ide_context::IdeContextSnapshot,
+    provider_registry::ProviderRegistryStore,
     runtime::{PolicyProfile, RuntimeCapabilities},
+    sandbox::{SandboxConfig, SandboxMode},
     session::Session,
     types::{EngineKind, Message},
     ModelConfig,
@@ -14,7 +17,7 @@ use cnx_runtime::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -68,24 +71,152 @@ pub(crate) struct HarnessConfig {
 }
 
 type SteerQueueMap = HashMap<String, Arc<std::sync::Mutex<VecDeque<String>>>>;
+type PendingApprovalsMap = Arc<
+    Mutex<
+        HashMap<String, tokio::sync::oneshot::Sender<cnx_runtime::runtime::ToolApprovalDecision>>,
+    >,
+>;
+type PendingQuestionsMap =
+    Arc<Mutex<HashMap<String, tokio::sync::oneshot::Sender<cnx_runtime::UserQuestionResponse>>>>;
+
+#[derive(Clone)]
+pub(crate) struct ActiveTurnControl {
+    pub(crate) thread_id: String,
+    pub(crate) steer_queue: Arc<std::sync::Mutex<VecDeque<String>>>,
+    pub(crate) worker_abort: Option<AbortHandle>,
+    pub(crate) child_aborts: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
+    pub(crate) approval_ids: Arc<std::sync::Mutex<Vec<String>>>,
+    pub(crate) question_ids: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl ActiveTurnControl {
+    fn abort_all_tasks(&self) {
+        if let Some(ref handle) = self.worker_abort {
+            handle.abort();
+        }
+        if let Ok(mut children) = self.child_aborts.lock() {
+            for handle in children.drain(..) {
+                handle.abort();
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cleanup_turn_state(
+    thread_id: &str,
+    turn_id: &str,
+    expected_queue: &Arc<std::sync::Mutex<VecDeque<String>>>,
+    turns: &Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
+    steer_queues: &Arc<Mutex<SteerQueueMap>>,
+    pending_approvals: &PendingApprovalsMap,
+    pending_questions: &PendingQuestionsMap,
+    approval_ids: &Arc<std::sync::Mutex<Vec<String>>>,
+    question_ids: &Arc<std::sync::Mutex<Vec<String>>>,
+) {
+    turns.lock().await.remove(turn_id);
+    {
+        let mut steer_guard = steer_queues.lock().await;
+        if steer_guard
+            .get(thread_id)
+            .is_some_and(|existing| Arc::ptr_eq(existing, expected_queue))
+        {
+            steer_guard.remove(thread_id);
+        }
+    }
+    let apr_to_remove: Vec<String> = approval_ids
+        .lock()
+        .map(|mut ids| std::mem::take(&mut *ids))
+        .unwrap_or_default();
+    if !apr_to_remove.is_empty() {
+        let mut apr_guard = pending_approvals.lock().await;
+        for id in apr_to_remove {
+            apr_guard.remove(&id);
+        }
+    }
+    let qst_to_remove: Vec<String> = question_ids
+        .lock()
+        .map(|mut ids| std::mem::take(&mut *ids))
+        .unwrap_or_default();
+    if !qst_to_remove.is_empty() {
+        let mut qst_guard = pending_questions.lock().await;
+        for id in qst_to_remove {
+            qst_guard.remove(&id);
+        }
+    }
+}
+
+struct TurnCleanupGuard {
+    armed: bool,
+    thread_id: String,
+    turn_id: String,
+    steer_queue: Arc<std::sync::Mutex<VecDeque<String>>>,
+    turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
+    steer_queues: Arc<Mutex<SteerQueueMap>>,
+    pending_approvals: PendingApprovalsMap,
+    pending_questions: PendingQuestionsMap,
+    child_aborts: Arc<std::sync::Mutex<Vec<AbortHandle>>>,
+    approval_ids: Arc<std::sync::Mutex<Vec<String>>>,
+    question_ids: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Drop for TurnCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut children) = self.child_aborts.lock() {
+            for handle in children.drain(..) {
+                handle.abort();
+            }
+        }
+        if !self.armed {
+            return;
+        }
+        let thread_id = self.thread_id.clone();
+        let turn_id = self.turn_id.clone();
+        let steer_queue = self.steer_queue.clone();
+        let turns = self.turns.clone();
+        let steer_queues = self.steer_queues.clone();
+        let pending_approvals = self.pending_approvals.clone();
+        let pending_questions = self.pending_questions.clone();
+        let approval_ids = self.approval_ids.clone();
+        let question_ids = self.question_ids.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                cleanup_turn_state(
+                    &thread_id,
+                    &turn_id,
+                    &steer_queue,
+                    &turns,
+                    &steer_queues,
+                    &pending_approvals,
+                    &pending_questions,
+                    &approval_ids,
+                    &question_ids,
+                )
+                .await;
+            });
+        }
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct HarnessServerCore {
     config: HarnessConfig,
     workspace_dir: PathBuf,
     model_config: ModelConfig,
-    sessions: Arc<Mutex<HashMap<String, Session>>>,
-    turns: Arc<Mutex<HashMap<String, AbortHandle>>>,
-    steer_queues: Arc<Mutex<SteerQueueMap>>,
+    pub(crate) sessions: Arc<Mutex<HashMap<String, Session>>>,
+    pub(crate) turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
+    pub(crate) steer_queues: Arc<Mutex<SteerQueueMap>>,
+    pub(crate) session_preapproved_keys: Arc<Mutex<HashMap<String, HashSet<String>>>>,
     lsp_managers: Arc<Mutex<HashMap<PathBuf, Arc<cnx_runtime::lsp::LspManager>>>>,
-    pending_approvals: Arc<
-        Mutex<
-            HashMap<
-                String,
-                tokio::sync::oneshot::Sender<cnx_runtime::runtime::ToolApprovalDecision>,
-            >,
-        >,
-    >,
+    pub(crate) mcp_manager: Arc<cnx_runtime::mcp::McpManager>,
+    pub(crate) pending_approvals: PendingApprovalsMap,
+    pub(crate) pending_questions: PendingQuestionsMap,
+    pub(crate) ide_context_path: PathBuf,
+    pub(crate) latest_ide_context: Arc<Mutex<Option<IdeContextSnapshot>>>,
+    pub(crate) audit_log_path: Option<PathBuf>,
+    pub(crate) provider_registry_path: Option<PathBuf>,
+    pub(crate) credential_store_path: PathBuf,
+    pub(crate) load_external_codex_rules: bool,
     event_bus: broadcast::Sender<Value>,
 }
 
@@ -97,6 +228,8 @@ impl HarnessServerCore {
     ) -> Self {
         let model_config = hydrate_credentials(model_config, config.default_engine);
         let (event_bus, _) = broadcast::channel(256);
+        let provider_registry_path =
+            cnx_runtime::default_managed_data_dir().map(|dir| dir.join("providers.json"));
         Self {
             config,
             workspace_dir: workspace_dir.into(),
@@ -104,8 +237,17 @@ impl HarnessServerCore {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             turns: Arc::new(Mutex::new(HashMap::new())),
             steer_queues: Arc::new(Mutex::new(HashMap::new())),
+            session_preapproved_keys: Arc::new(Mutex::new(HashMap::new())),
             lsp_managers: Arc::new(Mutex::new(HashMap::new())),
+            mcp_manager: Arc::new(cnx_runtime::mcp::McpManager::new()),
             pending_approvals: Arc::new(Mutex::new(HashMap::new())),
+            pending_questions: Arc::new(Mutex::new(HashMap::new())),
+            ide_context_path: cnx_runtime::ide_context::default_ide_context_path(),
+            latest_ide_context: Arc::new(Mutex::new(None)),
+            audit_log_path: Some(cnx_runtime::default_audit_log_path()),
+            provider_registry_path,
+            credential_store_path: cnx_runtime::auth::CredentialStore::default_path(),
+            load_external_codex_rules: true,
             event_bus,
         }
     }
@@ -119,77 +261,65 @@ impl HarnessServerCore {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let id = request.id.clone();
-        let result =
-            match request.method.as_str() {
-                "initialize" => self.initialize(),
-                "thread/list" => self.thread_list().await,
-                "session/list" if self.config.enable_session_aliases => self.thread_list().await,
-                "thread/start" => self.thread_start(&request.params).await,
-                "session/start" if self.config.enable_session_aliases => {
-                    self.thread_start(&request.params).await
-                }
-                "thread/read" => self.thread_read(&request.params).await,
-                "session/read" if self.config.enable_session_aliases => {
-                    self.thread_read(&request.params).await
-                }
-                "thread/resume" => self.thread_resume(&request.params).await,
-                "session/resume" if self.config.enable_session_aliases => {
-                    self.thread_resume(&request.params).await
-                }
-                "thread/import" => self.thread_import(&request.params).await,
-                "session/import" if self.config.enable_session_aliases => {
-                    self.thread_import(&request.params).await
-                }
-                "thread/export" => self.thread_export(&request.params).await,
-                "session/export" if self.config.enable_session_aliases => {
-                    self.thread_export(&request.params).await
-                }
-                "session/fork" => self.session_fork(&request.params).await,
-                "turn/start" => self.turn_start(&request.params, writer).await,
-                "turn/steer" => self.turn_steer(&request.params).await,
-                "turn/interrupt" => self.turn_interrupt(&request.params).await,
-                "approval/respond" => self.approval_respond(&request.params).await,
-                "model/list" => self.model_list(),
-                "tools/list" => self.tools_list(),
-                "skills/list" => self.skills_list(),
-                "mcpServer/list" => self.mcp_server_list(),
-                "lsp/diagnostics" => self.lsp_diagnostics(&request.params).await,
-                "review/start" => self.review_start(&request.params).await,
-                "turn/diff" => self.turn_diff().await,
-                "ide/context" => serde_json::from_value::<
-                    cnx_runtime::ide_context::IdeContextSnapshot,
-                >(request.params.clone())
-                .context("invalid IdeContextSnapshot payload")
-                .and_then(|snap| {
-                    cnx_runtime::ide_context::write_ide_context_snapshot(
-                        &cnx_runtime::ide_context::default_ide_context_path(),
-                        &snap,
-                    )?;
-                    Ok(json!({ "ok": true }))
-                }),
-                "ide/context/read" => {
-                    let snap = cnx_runtime::ide_context::read_ide_context_snapshot(
-                        &cnx_runtime::ide_context::default_ide_context_path(),
-                    );
-                    serde_json::to_value(snap).map_err(Into::into)
-                }
-                "auth/providers" => Ok(json!({
-                    "api_key": true,
-                    "oauth": [
-                        "chatgpt",
-                        "deepseek",
-                        "anthropic",
-                        "gemini",
-                        "azure_openai",
-                        "aws_bedrock",
-                        "zcode",
-                        "pi",
-                        "custom"
-                    ],
-                })),
-                "shutdown" => Ok(json!({"ok": true})),
-                method => Err(anyhow::anyhow!("unknown method: {method}")),
-            };
+        let result = match request.method.as_str() {
+            "initialize" => self.initialize(),
+            "thread/list" => self.thread_list().await,
+            "session/list" if self.config.enable_session_aliases => self.thread_list().await,
+            "thread/start" => self.thread_start(&request.params).await,
+            "session/start" if self.config.enable_session_aliases => {
+                self.thread_start(&request.params).await
+            }
+            "thread/read" => self.thread_read(&request.params).await,
+            "session/read" if self.config.enable_session_aliases => {
+                self.thread_read(&request.params).await
+            }
+            "thread/resume" => self.thread_resume(&request.params).await,
+            "session/resume" if self.config.enable_session_aliases => {
+                self.thread_resume(&request.params).await
+            }
+            "thread/import" => self.thread_import(&request.params).await,
+            "session/import" if self.config.enable_session_aliases => {
+                self.thread_import(&request.params).await
+            }
+            "thread/export" => self.thread_export(&request.params).await,
+            "session/export" if self.config.enable_session_aliases => {
+                self.thread_export(&request.params).await
+            }
+            "session/fork" => self.session_fork(&request.params).await,
+            "turn/start" => self.turn_start(&request.params, writer).await,
+            "turn/steer" => self.turn_steer(&request.params).await,
+            "turn/interrupt" => self.turn_interrupt(&request.params).await,
+            "approval/respond" => self.approval_respond(&request.params).await,
+            "question/respond" => self.question_respond(&request.params).await,
+            "model/list" => self.model_list(&request.params).await,
+            "model/select" => self.model_select(&request.params).await,
+            "tools/list" => self.tools_list(),
+            "skills/list" => self.skills_list(),
+            "mcpServer/list" => self.mcp_server_list(),
+            "mcpServer/connect" => self.mcp_server_connect(&request.params).await,
+            "mcpServer/disconnect" => self.mcp_server_disconnect(&request.params),
+            "lsp/diagnostics" => self.lsp_diagnostics(&request.params).await,
+            "review/start" => self.review_start(&request.params).await,
+            "turn/diff" => self.turn_diff().await,
+            "ide/context" => self.ide_context_write(&request.params).await,
+            "ide/context/read" => self.ide_context_read().await,
+            "auth/providers" => Ok(json!({
+                "api_key": true,
+                "oauth": [
+                    "chatgpt",
+                    "deepseek",
+                    "anthropic",
+                    "gemini",
+                    "azure_openai",
+                    "aws_bedrock",
+                    "zcode",
+                    "pi",
+                    "custom"
+                ],
+            })),
+            "shutdown" => Ok(json!({"ok": true})),
+            method => Err(anyhow::anyhow!("unknown method: {method}")),
+        };
         match result {
             Ok(result) => JsonRpcResponse {
                 jsonrpc: "2.0",
@@ -371,9 +501,12 @@ impl HarnessServerCore {
                 }
             }
 
+            let is_notification = request.id.is_none();
             let shutdown = request.method == "shutdown";
             let response = self.handle_request(request, writer.clone()).await;
-            write_json(&writer, &response).await?;
+            if !is_notification {
+                write_json(&writer, &response).await?;
+            }
             if shutdown {
                 break;
             }
@@ -391,6 +524,22 @@ impl HarnessServerCore {
             "engine": self.config.default_engine,
             "capabilities": RuntimeCapabilities::for_engine(self.config.default_engine),
         }))
+    }
+
+    async fn ide_context_write(&self, params: &Value) -> Result<Value> {
+        let snap: IdeContextSnapshot =
+            serde_json::from_value(params.clone()).context("invalid IdeContextSnapshot payload")?;
+        cnx_runtime::ide_context::write_ide_context_snapshot(&self.ide_context_path, &snap)?;
+        *self.latest_ide_context.lock().await = Some(snap);
+        Ok(json!({ "ok": true }))
+    }
+
+    async fn ide_context_read(&self) -> Result<Value> {
+        let cached = self.latest_ide_context.lock().await.clone();
+        let snap = cached.or_else(|| {
+            cnx_runtime::ide_context::read_ide_context_snapshot(&self.ide_context_path)
+        });
+        Ok(serde_json::to_value(snap)?)
     }
 
     async fn thread_start(&self, params: &Value) -> Result<Value> {
@@ -418,6 +567,32 @@ impl HarnessServerCore {
             .unwrap_or(default_title);
         let mut session = Session::new(id.clone(), title);
         session.set_engine(engine);
+        if let Some(cwd) = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            session.cwd = Some(cwd.to_string());
+        }
+        if let Some(model) = params
+            .get("model")
+            .or_else(|| params.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            session.model = Some(model.to_string());
+        }
+        if let Some(provider) = params
+            .get("provider")
+            .or_else(|| params.get("model_provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            session.model_provider = Some(provider.to_string());
+        }
         if let Some(codex_thread_id) = params.get("codex_thread_id").and_then(Value::as_str) {
             if engine == EngineKind::CodexCompatible {
                 session.mark_codex_thread(codex_thread_id);
@@ -515,13 +690,46 @@ impl HarnessServerCore {
         Ok(session.export_codex_value())
     }
 
+    /// Switch the model for a thread. With the embedded engine there is no
+    /// persistent process to reconfigure: the selection is stored on the
+    /// session and applied when the next turn assembles its agent.
+    async fn model_select(&self, params: &Value) -> Result<Value> {
+        let thread_id = required_thread_id(params)?;
+        let model = params
+            .get("model")
+            .or_else(|| params.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .context("model is required")?
+            .to_string();
+        let provider = params
+            .get("provider")
+            .or_else(|| params.get("model_provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
+        let mut sessions = self.sessions.lock().await;
+        let session = sessions.get_mut(thread_id).context("thread not found")?;
+        session.model = Some(model.clone());
+        if let Some(provider) = provider.clone() {
+            session.model_provider = Some(provider.clone());
+        }
+        Ok(json!({
+            "thread_id": thread_id,
+            "model": model,
+            "provider": session.model_provider,
+        }))
+    }
+
     async fn session_fork(&self, params: &Value) -> Result<Value> {
         let parent_id = required_thread_id(params)?;
         let engine = parse_harness_engine(params, self.config.default_engine)?;
         if !engine.is_compiled() {
             anyhow::bail!("engine is not enabled in this build");
         }
-        let mut sessions = self.sessions.lock().await;
+        let sessions = self.sessions.lock().await;
         let parent = sessions
             .get(parent_id)
             .cloned()
@@ -533,8 +741,49 @@ impl HarnessServerCore {
             .map(str::to_string)
             .unwrap_or_else(|| format!("fork-{}", cnx_runtime::auth::random_id_for_tests()));
         let fork = parent.fork(id.clone(), engine);
+        drop(sessions);
+        let mut sessions = self.sessions.lock().await;
         sessions.insert(id, fork.clone());
         Ok(serde_json::to_value(fork)?)
+    }
+
+    async fn resolve_ide_snapshot_for_turn(
+        &self,
+        params: &Value,
+        turn_workspace: &Path,
+    ) -> Option<IdeContextSnapshot> {
+        if params.get("include_ide_context").and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        if let Some(inline_val) = params
+            .get("ide_context")
+            .or_else(|| params.get("ideContext"))
+            .filter(|v| !v.is_null())
+        {
+            if let Ok(snap) = serde_json::from_value::<IdeContextSnapshot>(inline_val.clone()) {
+                return Some(snap);
+            }
+        }
+        let snap = match self.latest_ide_context.lock().await.clone() {
+            Some(cached) => Some(cached),
+            None => cnx_runtime::ide_context::read_ide_context_snapshot(&self.ide_context_path),
+        }?;
+        if let Some(ref snap_ws) = snap
+            .workspace
+            .as_ref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            let snap_path = Path::new(snap_ws);
+            let canon_turn = std::fs::canonicalize(turn_workspace)
+                .unwrap_or_else(|_| turn_workspace.to_path_buf());
+            let canon_snap =
+                std::fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
+            if canon_snap != canon_turn && !canon_turn.starts_with(&canon_snap) {
+                return None;
+            }
+        }
+        Some(snap)
     }
 
     async fn turn_start<W>(&self, params: &Value, writer: Arc<Mutex<BufWriter<W>>>) -> Result<Value>
@@ -546,57 +795,259 @@ impl HarnessServerCore {
             .get("input")
             .or_else(|| params.get("prompt"))
             .and_then(Value::as_str)
-            .context("turn input is required")?
+            .unwrap_or_default()
             .to_owned();
+        let images = parse_turn_images(params)?;
+        let turn_skills = parse_turn_string_list(params, "skills")?;
+        let turn_files = parse_turn_string_list(params, "files")?;
+        if prompt.trim().is_empty() && images.is_empty() {
+            anyhow::bail!("turn input is required");
+        }
+        let requested_policy = parse_harness_policy(params)?;
+        let requested_sandbox = parse_turn_sandbox(params)?;
+        let param_model = params
+            .get("model")
+            .or_else(|| params.get("model_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let param_provider = params
+            .get("provider")
+            .or_else(|| params.get("model_provider"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let param_cwd = params
+            .get("cwd")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir());
+
         let turn_id = params
             .get("turn_id")
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("turn-{}", cnx_runtime::auth::random_id_for_tests()));
-        let (mut messages, engine) = {
-            let sessions = self.sessions.lock().await;
-            let session = sessions
-                .get(&thread_id)
-                .cloned()
-                .context("thread not found")?;
-            (session.messages, session.engine)
+
+        if self.steer_queues.lock().await.contains_key(&thread_id) {
+            anyhow::bail!("a turn is already running on thread `{thread_id}`");
+        }
+
+        let (engine, turn_workspace, saved_model, saved_provider) = {
+            let mut sessions = self.sessions.lock().await;
+            let session = sessions.get_mut(&thread_id).context("thread not found")?;
+            if let Some(ref cwd) = param_cwd {
+                session.cwd = Some(cwd.display().to_string());
+            }
+            if let Some(ref m) = param_model {
+                session.model = Some(m.clone());
+            }
+            if let Some(ref p) = param_provider {
+                session.model_provider = Some(p.clone());
+            }
+            let effective_ws = param_cwd
+                .clone()
+                .unwrap_or_else(|| session.effective_workspace(&self.workspace_dir));
+            (
+                session.engine,
+                effective_ws,
+                session.model.clone(),
+                session.model_provider.clone(),
+            )
         };
-        let requested_policy = parse_harness_policy(params)?;
-        messages.push(Message::user(prompt));
+
+        // `initialize` advertises `capabilities.approvals: true`, so interactive
+        // approval forwarding is enabled by default unless the caller explicitly
+        // opts out (`"interactive_approvals": false`).
         let interactive_approvals = params
             .get("interactive_approvals")
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let workspace = self.workspace_dir.clone();
-        let model_config = self.model_config.clone();
+            .unwrap_or(true);
+
+        let (turn_model_config, extra_headers) = resolve_turn_model_config(
+            &self.model_config,
+            saved_model.as_deref(),
+            saved_provider.as_deref(),
+            self.provider_registry_path.as_deref(),
+            &self.credential_store_path,
+        );
+
+        let ide_snapshot = self
+            .resolve_ide_snapshot_for_turn(params, &turn_workspace)
+            .await;
+        let preapproved_for_thread = self
+            .session_preapproved_keys
+            .lock()
+            .await
+            .get(&thread_id)
+            .cloned()
+            .unwrap_or_default();
+
+        let steer_queue = Arc::new(std::sync::Mutex::new(VecDeque::new()));
+        let child_aborts: Arc<std::sync::Mutex<Vec<AbortHandle>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let turn_approval_ids: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let turn_question_ids: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        self.steer_queues
+            .lock()
+            .await
+            .insert(thread_id.clone(), steer_queue.clone());
+
         let sessions = self.sessions.clone();
         let turns = self.turns.clone();
         let steer_queues = self.steer_queues.clone();
+        let session_preapproved_keys = self.session_preapproved_keys.clone();
+        let mcp_manager = self.mcp_manager.clone();
         let event_bus = self.event_bus.clone();
         let pending_approvals = self.pending_approvals.clone();
+        let pending_questions = self.pending_questions.clone();
+        let audit_log_path = self.audit_log_path.clone();
+        let load_external_codex_rules = self.load_external_codex_rules;
         let thread_for_task = thread_id.clone();
         let turn_for_task = turn_id.clone();
+        let steer_queue_for_worker = steer_queue.clone();
+        let child_aborts_for_worker = child_aborts.clone();
+        let approval_ids_for_worker = turn_approval_ids.clone();
+        let question_ids_for_worker = turn_question_ids.clone();
         let (event_tx, mut event_rx) = mpsc::channel(128);
+
         let worker = tokio::spawn(async move {
+            let mut cleanup_guard = TurnCleanupGuard {
+                armed: true,
+                thread_id: thread_for_task.clone(),
+                turn_id: turn_for_task.clone(),
+                steer_queue: steer_queue_for_worker.clone(),
+                turns: turns.clone(),
+                steer_queues: steer_queues.clone(),
+                pending_approvals: pending_approvals.clone(),
+                pending_questions: pending_questions.clone(),
+                child_aborts: child_aborts_for_worker.clone(),
+                approval_ids: approval_ids_for_worker.clone(),
+                question_ids: question_ids_for_worker.clone(),
+            };
+
             let profile =
                 requested_policy.unwrap_or_else(|| PolicyProfile::default_for_engine(engine));
-            let mut spec =
-                cnx_runtime::session_runtime::AgentAssemblySpec::new(workspace, model_config);
+            let mut spec = cnx_runtime::session_runtime::AgentAssemblySpec::new(
+                turn_workspace.clone(),
+                turn_model_config,
+            );
+            spec.apply_project_codex_defaults = true;
             spec.policy_options.profile = profile;
-            let mut approval_forwarder = None;
+            if let Some(sb) = requested_sandbox {
+                spec.policy_options.sandbox_config = sb;
+            }
+            spec.policy_options.preapproved_keys = preapproved_for_thread;
+            spec.policy_options.audit_log_path = audit_log_path;
+            spec.policy_options.audit_session_id = thread_for_task.clone();
+            if load_external_codex_rules && engine == EngineKind::CodexCompatible {
+                spec.policy_options.approval_rules =
+                    cnx_runtime::load_default_codex_approval_rules();
+            }
+            spec.skills = Some(cnx_runtime::skills::SkillRegistry::with_workspace_skills(
+                &turn_workspace,
+            ));
+            spec.mcp_manager = Some(mcp_manager.clone());
+
+            let canon_ws =
+                std::fs::canonicalize(&turn_workspace).unwrap_or_else(|_| turn_workspace.clone());
+            let resolve_ctx_path = |raw: &str| -> PathBuf {
+                let p = Path::new(raw);
+                let candidate = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    canon_ws.join(p)
+                };
+                std::fs::canonicalize(&candidate).unwrap_or(candidate)
+            };
+            let mut active_ctx_paths: Vec<PathBuf> =
+                turn_files.iter().map(|f| resolve_ctx_path(f)).collect();
+            if let Some(ref snap) = ide_snapshot {
+                if let Some(active_file) = snap
+                    .active_file
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    active_ctx_paths.push(resolve_ctx_path(active_file));
+                }
+                if let Some(ide_block) =
+                    cnx_runtime::ide_context::format_ide_context_prompt(snap, &turn_workspace)
+                {
+                    spec.prompt_options.local_memory_appendix = Some(ide_block);
+                }
+            }
+            spec.prompt_options.active_context_paths = active_ctx_paths;
+
+            let (question_tx, mut question_rx) =
+                mpsc::unbounded_channel::<cnx_runtime::UserQuestionRequest>();
+            spec.question_handler = Some(question_tx);
+            {
+                let writer_for_q = writer.clone();
+                let pending_for_q = pending_questions.clone();
+                let q_ids_track = question_ids_for_worker.clone();
+                let tid_q = thread_for_task.clone();
+                let turn_id_q = turn_for_task.clone();
+                let q_handle = tokio::spawn(async move {
+                    while let Some(req) = question_rx.recv().await {
+                        let question_id = req.id.clone();
+                        let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                        if let Ok(mut ids) = q_ids_track.lock() {
+                            ids.push(question_id.clone());
+                        }
+                        pending_for_q
+                            .lock()
+                            .await
+                            .insert(question_id.clone(), res_tx);
+                        let notification = json!({
+                            "jsonrpc": "2.0",
+                            "method": "question/request",
+                            "params": {
+                                "question_id": question_id,
+                                "thread_id": tid_q,
+                                "turn_id": turn_id_q,
+                                "questions": req.questions,
+                            },
+                        });
+                        let _ = write_json(&writer_for_q, &notification).await;
+                        let response = res_rx.await.unwrap_or(cnx_runtime::UserQuestionResponse {
+                            answers: Vec::new(),
+                            cancelled: true,
+                        });
+                        let _ = req.answer_tx.send(response);
+                    }
+                });
+                if let Ok(mut aborts) = child_aborts_for_worker.lock() {
+                    aborts.push(q_handle.abort_handle());
+                }
+            }
+
             if interactive_approvals {
                 let (approval_tx, mut approval_rx) =
                     mpsc::channel::<cnx_runtime::agent::ToolApprovalRequest>(16);
                 spec.tool_approvals = Some(approval_tx);
                 let writer_for_app = writer.clone();
                 let pending_for_app = pending_approvals.clone();
+                let a_ids_track = approval_ids_for_worker.clone();
+                let session_preapproved_for_app = session_preapproved_keys.clone();
                 let tid = thread_for_task.clone();
                 let turn_id_app = turn_for_task.clone();
-                approval_forwarder = Some(tokio::spawn(async move {
+                let a_handle = tokio::spawn(async move {
                     while let Some(req) = approval_rx.recv().await {
                         let approval_id =
                             format!("apr-{}", cnx_runtime::auth::random_id_for_tests());
+                        let approval_key = req.approval_key.clone();
                         let (res_tx, res_rx) = tokio::sync::oneshot::channel();
+                        if let Ok(mut ids) = a_ids_track.lock() {
+                            ids.push(approval_id.clone());
+                        }
                         pending_for_app
                             .lock()
                             .await
@@ -606,6 +1057,7 @@ impl HarnessServerCore {
                             "method": "approval/request",
                             "params": {
                                 "approval_id": approval_id,
+                                "requestId": approval_id,
                                 "thread_id": tid,
                                 "turn_id": turn_id_app,
                                 "tool_name": req.call.name,
@@ -618,20 +1070,70 @@ impl HarnessServerCore {
                         let decision = res_rx.await.unwrap_or(
                             cnx_runtime::runtime::ToolApprovalDecision::Deny { reason: None },
                         );
+                        match &decision {
+                            cnx_runtime::runtime::ToolApprovalDecision::AllowForSession => {
+                                session_preapproved_for_app
+                                    .lock()
+                                    .await
+                                    .entry(tid.clone())
+                                    .or_default()
+                                    .insert(approval_key);
+                            }
+                            cnx_runtime::runtime::ToolApprovalDecision::AllowAllForSession => {
+                                let mut guard = session_preapproved_for_app.lock().await;
+                                let set = guard.entry(tid.clone()).or_default();
+                                set.insert("*".to_string());
+                                set.insert(approval_key);
+                            }
+                            _ => {}
+                        }
                         let _ = req.decision.send(decision);
                     }
-                }));
+                });
+                if let Ok(mut aborts) = child_aborts_for_worker.lock() {
+                    aborts.push(a_handle.abort_handle());
+                }
             }
-            let agent = cnx_runtime::session_runtime::AgentAssembler::assemble(spec);
-            steer_queues
-                .lock()
-                .await
-                .insert(thread_for_task.clone(), agent.steer_queue.clone());
-            let task = tokio::spawn(async move {
-                let mut messages = messages;
-                let result = agent.run_turn(&mut messages, event_tx).await;
-                (result, messages)
-            });
+
+            // All engines run on the embedded Rust PiAgent; there is no
+            // external process backend. Both modes share this execution path.
+            let task = {
+                let messages = {
+                    let mut session_guard = sessions.lock().await;
+                    let Some(session) = session_guard.get_mut(&thread_for_task) else {
+                        return Err(anyhow::anyhow!("thread not found"));
+                    };
+                    session.messages.push(Message::user_with_attachments(
+                        prompt.clone(),
+                        turn_skills.clone(),
+                        turn_files.clone(),
+                        images.clone(),
+                    ));
+                    session.messages.clone()
+                };
+                let mut agent = cnx_runtime::session_runtime::AgentAssembler::assemble(spec);
+                agent.steer_queue = steer_queue_for_worker.clone();
+                if !extra_headers.is_empty() {
+                    agent.client = agent.client.with_extra_headers(extra_headers);
+                }
+                let mcp_stats = mcp_manager.register_tools_into_with_deferred(
+                    &mut agent.tools,
+                    Some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
+                );
+                if mcp_stats.deferred_active_set.is_some() {
+                    agent.deferred_mcp_active_tools = mcp_stats.deferred_active_set;
+                }
+                let run_handle = tokio::spawn(async move {
+                    let mut messages = messages;
+                    let result = agent.run_turn(&mut messages, event_tx).await;
+                    (result, messages)
+                });
+                if let Ok(mut aborts) = child_aborts_for_worker.lock() {
+                    aborts.push(run_handle.abort_handle());
+                }
+                run_handle
+            };
+
             let mut task = Box::pin(task);
             let mut outcome = None;
             loop {
@@ -658,37 +1160,62 @@ impl HarnessServerCore {
                     break;
                 }
             }
-            if let Some(handle) = approval_forwarder {
-                handle.abort();
+
+            if let Ok(mut aborts) = child_aborts_for_worker.lock() {
+                for handle in aborts.drain(..) {
+                    handle.abort();
+                }
             }
             let (result, messages) = outcome.context("turn did not produce a result")?;
-            let mut sessions = sessions.lock().await;
-            if let Some(session) = sessions.get_mut(&thread_for_task) {
-                session.messages = messages
-                    .into_iter()
-                    .filter(|message| message.role != cnx_runtime::types::Role::System)
-                    .collect();
-                session.updated_at = current_time_ms();
+            {
+                let mut sessions = sessions.lock().await;
+                if let Some(session) = sessions.get_mut(&thread_for_task) {
+                    session.messages = messages
+                        .into_iter()
+                        .filter(|message| message.role != cnx_runtime::types::Role::System)
+                        .collect();
+                    session.updated_at = current_time_ms();
+                }
             }
             let completed = json!({
                 "jsonrpc": "2.0",
                 "method": "turn/completed",
                 "params": {
-                    "thread_id": thread_for_task,
-                    "turn_id": turn_for_task,
+                    "thread_id": thread_for_task.clone(),
+                    "turn_id": turn_for_task.clone(),
                     "ok": result.is_ok(),
                 },
             });
             let _ = event_bus.send(completed.clone());
             let _ = write_json(&writer, &completed).await;
-            steer_queues.lock().await.remove(&thread_for_task);
-            turns.lock().await.remove(&turn_for_task);
+
+            cleanup_turn_state(
+                &thread_for_task,
+                &turn_for_task,
+                &steer_queue_for_worker,
+                &turns,
+                &steer_queues,
+                &pending_approvals,
+                &pending_questions,
+                &approval_ids_for_worker,
+                &question_ids_for_worker,
+            )
+            .await;
+            cleanup_guard.armed = false;
             Ok::<(), anyhow::Error>(())
         });
-        self.turns
-            .lock()
-            .await
-            .insert(turn_id.clone(), worker.abort_handle());
+
+        let control = ActiveTurnControl {
+            thread_id: thread_id.clone(),
+            steer_queue,
+            worker_abort: Some(worker.abort_handle()),
+            child_aborts,
+            approval_ids: turn_approval_ids,
+            question_ids: turn_question_ids,
+        };
+        if !worker.is_finished() {
+            self.turns.lock().await.insert(turn_id.clone(), control);
+        }
         Ok(json!({
             "thread_id": thread_id,
             "turn_id": turn_id,
@@ -729,6 +1256,46 @@ impl HarnessServerCore {
         }
     }
 
+    async fn question_respond(&self, params: &Value) -> Result<Value> {
+        let question_id = params
+            .get("question_id")
+            .or_else(|| params.get("requestId"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .context("question_id is required")?;
+        let cancelled = params
+            .get("cancelled")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let answers: Vec<Vec<String>> = params
+            .get("answers")
+            .and_then(Value::as_array)
+            .map(|groups| {
+                groups
+                    .iter()
+                    .map(|group| {
+                        group
+                            .as_array()
+                            .map(|items| {
+                                items
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect::<Vec<String>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sender = self.pending_questions.lock().await.remove(question_id);
+        if let Some(tx) = sender {
+            let _ = tx.send(cnx_runtime::UserQuestionResponse { answers, cancelled });
+            Ok(json!({ "question_id": question_id, "resolved": true }))
+        } else {
+            Ok(json!({ "question_id": question_id, "resolved": false }))
+        }
+    }
+
     async fn lsp_diagnostics(&self, params: &Value) -> Result<Value> {
         let ws = params
             .get("workspace_dir")
@@ -754,10 +1321,26 @@ impl HarnessServerCore {
 
     async fn turn_interrupt(&self, params: &Value) -> Result<Value> {
         let turn_id = required_string(params, "turn_id")?;
-        let handle = self.turns.lock().await.remove(turn_id);
-        if let Some(handle) = handle {
-            handle.abort();
-            Ok(json!({"turn_id": turn_id, "status": "interrupted"}))
+        let control = self.turns.lock().await.remove(turn_id);
+        if let Some(control) = control {
+            control.abort_all_tasks();
+            cleanup_turn_state(
+                &control.thread_id,
+                turn_id,
+                &control.steer_queue,
+                &self.turns,
+                &self.steer_queues,
+                &self.pending_approvals,
+                &self.pending_questions,
+                &control.approval_ids,
+                &control.question_ids,
+            )
+            .await;
+            Ok(json!({
+                "turn_id": turn_id,
+                "thread_id": control.thread_id,
+                "status": "interrupted"
+            }))
         } else {
             Ok(json!({"turn_id": turn_id, "status": "not_found"}))
         }
@@ -770,6 +1353,12 @@ impl HarnessServerCore {
             .and_then(Value::as_str)
             .filter(|value| !value.trim().is_empty())
             .context("approval_id is required")?;
+        let deny_reason = params
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let decision = if let Some(raw) = params.get("decision").and_then(Value::as_str) {
             match raw.trim().to_ascii_lowercase().as_str() {
                 "allow_once" | "approve" | "allow" => {
@@ -778,7 +1367,12 @@ impl HarnessServerCore {
                 "allow_session" | "allow_for_session" => {
                     cnx_runtime::runtime::ToolApprovalDecision::AllowForSession
                 }
-                _ => cnx_runtime::runtime::ToolApprovalDecision::Deny { reason: None },
+                "allow_all" | "allow_all_for_session" => {
+                    cnx_runtime::runtime::ToolApprovalDecision::AllowAllForSession
+                }
+                _ => cnx_runtime::runtime::ToolApprovalDecision::Deny {
+                    reason: deny_reason,
+                },
             }
         } else if params
             .get("allow")
@@ -787,7 +1381,9 @@ impl HarnessServerCore {
         {
             cnx_runtime::runtime::ToolApprovalDecision::AllowOnce
         } else {
-            cnx_runtime::runtime::ToolApprovalDecision::Deny { reason: None }
+            cnx_runtime::runtime::ToolApprovalDecision::Deny {
+                reason: deny_reason,
+            }
         };
         let sender = self.pending_approvals.lock().await.remove(approval_id);
         if let Some(tx) = sender {
@@ -799,7 +1395,8 @@ impl HarnessServerCore {
     }
 
     fn tools_list(&self) -> Result<Value> {
-        let registry = cnx_runtime::tools::standard_tools(&self.workspace_dir);
+        let mut registry = cnx_runtime::tools::standard_tools(&self.workspace_dir);
+        self.mcp_manager.register_tools_into(&mut registry);
         let tools: Vec<Value> = registry
             .iter_tools()
             .iter()
@@ -814,11 +1411,26 @@ impl HarnessServerCore {
         Ok(json!({ "tools": tools }))
     }
 
-    fn model_list(&self) -> Result<Value> {
+    async fn model_list(&self, params: &Value) -> Result<Value> {
+        let mut active_model = self.model_config.model.clone();
+        let mut active_provider = self.model_config.provider.clone();
+        if let Ok(tid) = required_thread_id(params) {
+            if let Some(session) = self.sessions.lock().await.get(tid) {
+                let (resolved, _) = resolve_turn_model_config(
+                    &self.model_config,
+                    session.model.as_deref(),
+                    session.model_provider.as_deref(),
+                    self.provider_registry_path.as_deref(),
+                    &self.credential_store_path,
+                );
+                active_model = resolved.model;
+                active_provider = resolved.provider;
+            }
+        }
         let catalog = cnx_runtime::codex_config::load_default_model_catalog();
         Ok(json!({
-            "active_model": self.model_config.model,
-            "provider": self.model_config.provider,
+            "active_model": active_model,
+            "provider": active_provider,
             "models": catalog.into_iter().map(|entry| json!({
                 "slug": entry.slug,
                 "display_name": entry.display_name,
@@ -846,7 +1458,7 @@ impl HarnessServerCore {
         Ok(json!({ "skills": items }))
     }
 
-    fn mcp_server_list(&self) -> Result<Value> {
+    fn discover_available_mcp_configs(&self) -> Vec<cnx_runtime::mcp::McpServerConfig> {
         let mut servers = cnx_runtime::mcp::builtin_presets();
         if let Some(dir) = cnx_runtime::codex_config::default_codex_dir() {
             for discovered in cnx_runtime::mcp::discover_codex_mcp_servers(&dir) {
@@ -855,16 +1467,73 @@ impl HarnessServerCore {
                 }
             }
         }
+        servers
+    }
+
+    fn mcp_server_list(&self) -> Result<Value> {
+        let servers = self.discover_available_mcp_configs();
+        let connected_summaries = self.mcp_manager.server_summaries();
+        let mut items: Vec<Value> = servers
+            .into_iter()
+            .map(|s| {
+                let connected_info = connected_summaries.iter().find(|(id, _, _, _)| id == &s.id);
+                json!({
+                    "id": s.id,
+                    "name": s.name,
+                    "transport": format!("{:?}", s.transport),
+                    "command": s.command,
+                    "url": s.url,
+                    "enabled": s.enabled,
+                    "connected": connected_info.is_some_and(|(_, _, _, ok)| *ok),
+                    "tool_count": connected_info.map_or(0, |(_, _, count, _)| *count),
+                })
+            })
+            .collect();
+        for (id, name, count, ok) in connected_summaries {
+            if !items
+                .iter()
+                .any(|entry| entry.get("id").and_then(Value::as_str) == Some(id.as_str()))
+            {
+                items.push(json!({
+                    "id": id,
+                    "name": name,
+                    "transport": "Custom",
+                    "command": "",
+                    "url": "",
+                    "enabled": true,
+                    "connected": ok,
+                    "tool_count": count,
+                }));
+            }
+        }
+        Ok(json!({ "servers": items }))
+    }
+
+    async fn mcp_server_connect(&self, params: &Value) -> Result<Value> {
+        let config = if let Some(cfg_val) = params.get("server") {
+            serde_json::from_value::<cnx_runtime::mcp::McpServerConfig>(cfg_val.clone())
+                .context("invalid MCP server configuration")?
+        } else {
+            let server_id = required_string(params, "id")?;
+            self.discover_available_mcp_configs()
+                .into_iter()
+                .find(|s| s.id == server_id || s.name == server_id)
+                .with_context(|| format!("MCP server `{server_id}` not found"))?
+        };
+        let id = config.id.clone();
+        let tools = self.mcp_manager.connect_server(config).await?;
         Ok(json!({
-            "servers": servers.into_iter().map(|s| json!({
-                "id": s.id,
-                "name": s.name,
-                "transport": format!("{:?}", s.transport),
-                "command": s.command,
-                "url": s.url,
-                "enabled": s.enabled,
-            })).collect::<Vec<_>>()
+            "id": id,
+            "connected": true,
+            "tool_count": tools.len(),
+            "tools": tools.into_iter().map(|t| t.name).collect::<Vec<_>>(),
         }))
+    }
+
+    fn mcp_server_disconnect(&self, params: &Value) -> Result<Value> {
+        let server_id = required_string(params, "id")?;
+        self.mcp_manager.disconnect_server(server_id);
+        Ok(json!({ "id": server_id, "connected": false }))
     }
 
     async fn review_start(&self, params: &Value) -> Result<Value> {
@@ -992,6 +1661,84 @@ impl CodexHarnessServer {
     }
 }
 
+fn normalize_provider_tag(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "responses" | "openai-responses" | "openai_responses" | "chatgpt" => {
+            "openai-responses".into()
+        }
+        "anthropic" | "anthropic-messages" | "anthropic_messages" => "anthropic-messages".into(),
+        "gemini" | "gemini-native" | "gemini_native" => "gemini-native".into(),
+        "openai" | "openai-compatible" | "openai_compatible" | "chat_completions" => {
+            "openai-compatible".into()
+        }
+        _ => raw.trim().to_string(),
+    }
+}
+
+fn resolve_turn_model_config(
+    base_config: &ModelConfig,
+    selected_model: Option<&str>,
+    selected_provider: Option<&str>,
+    provider_registry_path: Option<&Path>,
+    credential_store_path: &Path,
+) -> (ModelConfig, Vec<(String, String)>) {
+    let clean_model = selected_model.map(str::trim).filter(|s| !s.is_empty());
+    let clean_provider = selected_provider.map(str::trim).filter(|s| !s.is_empty());
+    if clean_model.is_none() && clean_provider.is_none() {
+        return (base_config.clone(), Vec::new());
+    }
+
+    let creds = cnx_runtime::auth::CredentialStore::new(credential_store_path.to_path_buf());
+    let env_fallback = base_config
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if let (Some(target_model), Some(reg_path)) = (clean_model, provider_registry_path) {
+        if let Ok(registry) = ProviderRegistryStore::for_path(reg_path.to_path_buf()).load() {
+            if let Some(resolved) = registry.resolve_target(target_model, &creds, env_fallback) {
+                let mut headers = Vec::new();
+                if let Some(acct_hdr) = resolved.account_id_header {
+                    headers.push(("chatgpt-account-id".to_string(), acct_hdr));
+                }
+                let mut cfg = ModelConfig {
+                    provider: resolved.wire_api.as_provider_tag().into(),
+                    model: resolved.model_id,
+                    api_base: Some(resolved.base_url),
+                    api_key: resolved
+                        .bearer_token
+                        .or_else(|| base_config.api_key.clone()),
+                    temperature: base_config.temperature,
+                    max_tokens: base_config.max_tokens,
+                };
+                if let Some(prov) = clean_provider {
+                    cfg.provider = normalize_provider_tag(prov);
+                }
+                return (cfg, headers);
+            }
+        }
+    }
+
+    let mut cfg = base_config.clone();
+    if let Some(m) = clean_model {
+        cfg.model = m.to_string();
+    }
+    if let Some(prov) = clean_provider {
+        cfg.provider = normalize_provider_tag(prov);
+        if let Some(auth_prov) = cnx_runtime::auth::AuthProvider::parse(prov) {
+            if cfg.api_key.as_deref().unwrap_or("").trim().is_empty() {
+                if let Ok(records) = creds.load() {
+                    if let Some(record) = records.get(&auth_prov) {
+                        cfg.api_key = Some(record.access_token.clone());
+                    }
+                }
+            }
+        }
+    }
+    (cfg, Vec::new())
+}
+
 fn hydrate_credentials(mut model_config: ModelConfig, default_engine: EngineKind) -> ModelConfig {
     if model_config.api_key.is_some() {
         return model_config;
@@ -1031,6 +1778,92 @@ where
     writer.write_all(b"\n").await?;
     writer.flush().await?;
     Ok(())
+}
+
+fn parse_turn_string_list(params: &Value, key: &str) -> Result<Vec<String>> {
+    let Some(raw) = params.get(key) else {
+        return Ok(Vec::new());
+    };
+    let items = raw
+        .as_array()
+        .with_context(|| format!("`{key}` must be an array of strings"))?;
+    let mut out = Vec::new();
+    for item in items {
+        let text = item
+            .as_str()
+            .with_context(|| format!("`{key}` entries must be strings"))?;
+        let trimmed = text.trim();
+        if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_turn_images(params: &Value) -> Result<Vec<cnx_runtime::types::ImageAttachment>> {
+    let mut images = Vec::new();
+    for key in ["images", "attachments"] {
+        let Some(items) = params.get(key).and_then(Value::as_array) else {
+            continue;
+        };
+        for item in items {
+            let mime = item
+                .get("mime_type")
+                .or_else(|| item.get("mimeType"))
+                .and_then(Value::as_str)
+                .unwrap_or("image/png")
+                .to_string();
+            let data = item
+                .get("data_base64")
+                .or_else(|| item.get("dataBase64"))
+                .or_else(|| item.get("data"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            if data.is_empty() {
+                anyhow::bail!("image attachment missing base64 data");
+            }
+            images.push(cnx_runtime::types::ImageAttachment {
+                mime_type: mime,
+                data_base64: data,
+                width: item.get("width").and_then(Value::as_u64).map(|v| v as u32),
+                height: item.get("height").and_then(Value::as_u64).map(|v| v as u32),
+            });
+        }
+    }
+    Ok(images)
+}
+
+fn parse_turn_sandbox(params: &Value) -> Result<Option<SandboxConfig>> {
+    let Some(raw) = params.get("sandbox").filter(|value| !value.is_null()) else {
+        return Ok(None);
+    };
+    let Some(raw_str) = raw.as_str() else {
+        anyhow::bail!("unsupported sandbox: {raw}");
+    };
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "read_only" | "readonly" | "read-only" => Ok(Some(SandboxConfig {
+            mode: SandboxMode::ReadOnly,
+            allow_network: false,
+            ..SandboxConfig::default()
+        })),
+        "workspace_write" | "workspace-write" => Ok(Some(SandboxConfig {
+            mode: SandboxMode::WorkspaceWrite,
+            ..SandboxConfig::default()
+        })),
+        "danger_full_access" | "full_access" | "danger-full-access" | "full" => {
+            Ok(Some(SandboxConfig {
+                mode: SandboxMode::FullAccess,
+                allow_network: true,
+                ..SandboxConfig::default()
+            }))
+        }
+        other => anyhow::bail!("unsupported sandbox: {other}"),
+    }
 }
 
 fn parse_harness_engine(params: &Value, default_engine: EngineKind) -> Result<EngineKind> {
@@ -1099,6 +1932,49 @@ fn current_time_ms() -> i64 {
 #[cfg(all(test, feature = "codex-harness"))]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
+
+    fn isolated_harness(dir: &Path, model_config: ModelConfig) -> CodexHarnessServer {
+        let mut server = CodexHarnessServer::new(dir, model_config);
+        server.0.ide_context_path = dir.join("ide_context.json");
+        server.0.audit_log_path = Some(dir.join("audit.jsonl"));
+        server.0.provider_registry_path = Some(dir.join("providers.json"));
+        server.0.credential_store_path = dir.join("credentials.json");
+        server.0.load_external_codex_rules = false;
+        server
+    }
+
+    async fn read_http_json_request(socket: &mut tokio::net::TcpStream) -> Value {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|b| b == b"\r\n\r\n") {
+                let hdrs = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len: usize = hdrs
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                if buf.len() >= end + 4 + len {
+                    return serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                }
+            }
+        }
+    }
+
+    async fn write_sse_response(socket: &mut tokio::net::TcpStream, sse_body: &str) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    }
 
     #[tokio::test]
     async fn initialize_and_thread_start_are_protocol_stable() {
@@ -1230,7 +2106,8 @@ mod tests {
     #[cfg(feature = "cnx-native")]
     #[tokio::test]
     async fn imported_threads_can_be_exported_and_forked() {
-        let server = CodexHarnessServer::new(".", ModelConfig::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let server = isolated_harness(tmp.path(), ModelConfig::default());
         let output = Arc::new(Mutex::new(BufWriter::new(tokio::io::sink())));
         let imported = server
             .handle_request(
@@ -1303,6 +2180,717 @@ mod tests {
             )
             .await;
         assert!(ide_resp.error.is_none());
+    }
+
+    #[tokio::test]
+    async fn embedded_turn_completes_and_cleans_up_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let server = isolated_harness(
+            tmp.path(),
+            ModelConfig {
+                provider: "openai-compatible".into(),
+                model: "test-model".into(),
+                api_base: Some("http://127.0.0.1:9/v1".into()),
+                api_key: Some("sk-test".into()),
+                temperature: 0.2,
+                max_tokens: Some(128),
+            },
+        );
+        let output = Arc::new(Mutex::new(BufWriter::new(tokio::io::sink())));
+        let thread = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "thread/start".into(),
+                    params: json!({"thread_id": "turn-embed"}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(thread.error.is_none());
+
+        let started = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "turn-embed", "input": "hello"}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(started.error.is_none());
+        let turn_id = started
+            .result
+            .as_ref()
+            .and_then(|value| value.get("turn_id"))
+            .and_then(Value::as_str)
+            .expect("turn_id")
+            .to_string();
+
+        let steered = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(3)),
+                    method: "turn/steer".into(),
+                    params: json!({"thread_id": "turn-embed", "message": "adjust"}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(steered.error.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if !server.0.turns.lock().await.contains_key(&turn_id)
+                && !server
+                    .0
+                    .steer_queues
+                    .lock()
+                    .await
+                    .contains_key("turn-embed")
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "turn state was not cleaned up after completion"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+
+        let read = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(4)),
+                    method: "thread/read".into(),
+                    params: json!({"thread_id": "turn-embed"}),
+                },
+                output,
+            )
+            .await;
+        assert!(read.error.is_none());
+        let messages = read
+            .result
+            .as_ref()
+            .and_then(|value| value.get("messages"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        assert!(messages.iter().any(|m| m
+            .get("content")
+            .and_then(Value::as_str)
+            .is_some_and(|c| c.contains("hello"))));
+    }
+
+    #[tokio::test]
+    async fn model_select_applies_to_subsequent_turns_and_model_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+
+        let (seen_model_tx, seen_model_rx) = tokio::sync::oneshot::channel::<String>();
+        let mock_llm = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let req = read_http_json_request(&mut socket).await;
+            let _ = seen_model_tx.send(req["model"].as_str().unwrap_or_default().to_string());
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"switched ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+            write_sse_response(&mut socket, sse).await;
+        });
+
+        let server = isolated_harness(
+            tmp.path(),
+            ModelConfig {
+                provider: "openai-compatible".into(),
+                model: "initial-default-model".into(),
+                api_base: Some(api_base),
+                api_key: Some("sk-harness-test".into()),
+                temperature: 0.1,
+                max_tokens: Some(128),
+            },
+        );
+        let output = Arc::new(Mutex::new(BufWriter::new(tokio::io::sink())));
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "thread/start".into(),
+                    params: json!({"thread_id": "t-model"}),
+                },
+                output.clone(),
+            )
+            .await;
+
+        let selected = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "model/select".into(),
+                    params: json!({
+                        "thread_id": "t-model",
+                        "model": "gpt-5.4-switched",
+                        "provider": "openai"
+                    }),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(selected.error.is_none());
+
+        let listed = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(3)),
+                    method: "model/list".into(),
+                    params: json!({"thread_id": "t-model"}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert_eq!(
+            listed
+                .result
+                .as_ref()
+                .and_then(|v| v.get("active_model"))
+                .and_then(Value::as_str),
+            Some("gpt-5.4-switched")
+        );
+
+        let started = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(4)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "t-model", "input": "ping"}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(started.error.is_none());
+
+        let observed = tokio::time::timeout(std::time::Duration::from_secs(5), seen_model_rx)
+            .await
+            .expect("LLM request should arrive")
+            .unwrap();
+        assert_eq!(observed, "gpt-5.4-switched");
+        mock_llm.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn interactive_approvals_default_true_gates_writes_and_persists_session_allow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+
+        let mock_llm = tokio::spawn(async move {
+            // Turn 1: call write_file -> triggers approval/request -> succeeds after allow_for_session.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_request(&mut s1).await;
+            let sse1 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"first.txt\\\",\\\"content\\\":\\\"one\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s1, sse1).await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_request(&mut s2).await;
+            write_sse_response(
+                &mut s2,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done 1\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+
+            // Turn 2: call write_file again -> preapproved for session, so no second approval prompt needed.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_request(&mut s3).await;
+            let sse3 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_2\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"second.txt\\\",\\\"content\\\":\\\"two\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s3, sse3).await;
+
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_request(&mut s4).await;
+            write_sse_response(
+                &mut s4,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"done 2\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let server = isolated_harness(
+            tmp.path(),
+            ModelConfig {
+                provider: "openai-compatible".into(),
+                model: "gpt-5.4".into(),
+                api_base: Some(api_base),
+                api_key: Some("sk-apr-test".into()),
+                temperature: 0.0,
+                max_tokens: Some(128),
+            },
+        );
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let mut client_lines = BufReader::new(client_end).lines();
+        let writer = Arc::new(Mutex::new(BufWriter::new(server_end)));
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "thread/start".into(),
+                    params: json!({"thread_id": "t-apr", "engine": "codex_compatible"}),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        // Omit `interactive_approvals`: must default to true and emit `approval/request`.
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "t-apr", "input": "write first.txt"}),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        let mut approval_id = None;
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client_lines.next_line()).await
+        {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "approval/request" {
+                approval_id = msg["params"]["approval_id"].as_str().map(str::to_string);
+                break;
+            }
+        }
+        let apr_id = approval_id.expect("approval/request notification must be emitted by default");
+        assert!(!tmp.path().join("first.txt").exists());
+
+        let apr_resp = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(3)),
+                    method: "approval/respond".into(),
+                    params: json!({"approval_id": apr_id, "decision": "allow_for_session"}),
+                },
+                writer.clone(),
+            )
+            .await;
+        assert_eq!(apr_resp.result.unwrap()["resolved"], true);
+
+        // Wait for Turn 1 completion notification.
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client_lines.next_line()).await
+        {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "turn/completed" {
+                assert_eq!(msg["params"]["ok"], true);
+                break;
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("first.txt")).unwrap(),
+            "one"
+        );
+        assert!(tmp.path().join("audit.jsonl").is_file());
+
+        // Turn 2 must succeed without emitting another `approval/request`.
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(4)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "t-apr", "input": "write second.txt"}),
+                },
+                writer.clone(),
+            )
+            .await;
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client_lines.next_line()).await
+        {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(
+                msg["method"], "approval/request",
+                "AllowForSession should skip second prompt"
+            );
+            if msg["method"] == "turn/completed" {
+                assert_eq!(msg["params"]["ok"], true);
+                break;
+            }
+        }
+        assert_eq!(
+            std::fs::read_to_string(tmp.path().join("second.txt")).unwrap(),
+            "two"
+        );
+        mock_llm.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_interrupt_aborts_tasks_and_cleans_running_state_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+
+        let mock_llm = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_request(&mut s1).await;
+            let sse = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_int\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"never.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s1, sse).await;
+        });
+
+        let server = isolated_harness(
+            tmp.path(),
+            ModelConfig {
+                provider: "openai-compatible".into(),
+                model: "gpt-5.4".into(),
+                api_base: Some(api_base),
+                api_key: Some("sk-int-test".into()),
+                temperature: 0.0,
+                max_tokens: Some(128),
+            },
+        );
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let mut client_lines = BufReader::new(client_end).lines();
+        let writer = Arc::new(Mutex::new(BufWriter::new(server_end)));
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "thread/start".into(),
+                    params: json!({"thread_id": "t-int", "engine": "codex_compatible"}),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        let started = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "t-int", "input": "trigger approval then interrupt"}),
+                },
+                writer.clone(),
+            )
+            .await;
+        let turn_id = started.result.unwrap()["turn_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // Wait until the turn is paused awaiting approval so turns, steer_queues, and pending_approvals are all live.
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client_lines.next_line()).await
+        {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "approval/request" {
+                break;
+            }
+        }
+        assert_eq!(server.0.pending_approvals.lock().await.len(), 1);
+
+        let interrupted = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(3)),
+                    method: "turn/interrupt".into(),
+                    params: json!({"turn_id": turn_id}),
+                },
+                writer.clone(),
+            )
+            .await;
+        assert_eq!(interrupted.result.unwrap()["status"], "interrupted");
+
+        // State maps and `thread/list` running status must be clean immediately with zero leak.
+        assert!(!server.0.turns.lock().await.contains_key(&turn_id));
+        assert!(!server.0.steer_queues.lock().await.contains_key("t-int"));
+        assert!(server.0.pending_approvals.lock().await.is_empty());
+
+        let list = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(4)),
+                    method: "thread/list".into(),
+                    params: Value::Null,
+                },
+                writer,
+            )
+            .await;
+        let running = list
+            .result
+            .as_ref()
+            .and_then(|v| v.get("threads"))
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.iter().find(|t| t["thread_id"] == "t-int"))
+            .and_then(|t| t.get("running"))
+            .and_then(Value::as_bool);
+        assert_eq!(running, Some(false));
+        assert!(!tmp.path().join("never.txt").exists());
+        mock_llm.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_start_wires_ide_context_and_scoped_instructions_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sub_dir = tmp.path().join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(
+            sub_dir.join("AGENTS.md"),
+            "SCOPED_SUB_RULE: always use zero-copy slices.",
+        )
+        .unwrap();
+        std::fs::write(sub_dir.join("lib.rs"), "pub fn demo() {}\n").unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+
+        let (sys_tx, sys_rx) = tokio::sync::oneshot::channel::<String>();
+        let mock_llm = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req = read_http_json_request(&mut s1).await;
+            let sys_prompt = req["messages"]
+                .as_array()
+                .and_then(|m| m.first())
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let _ = sys_tx.send(sys_prompt);
+            write_sse_response(
+                &mut s1,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"inspected\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let server = isolated_harness(
+            tmp.path(),
+            ModelConfig {
+                provider: "openai-compatible".into(),
+                model: "gpt-5.4".into(),
+                api_base: Some(api_base),
+                api_key: Some("sk-ide-test".into()),
+                temperature: 0.0,
+                max_tokens: Some(128),
+            },
+        );
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let mut client_lines = BufReader::new(client_end).lines();
+        let writer = Arc::new(Mutex::new(BufWriter::new(server_end)));
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "ide/context".into(),
+                    params: json!({
+                        "editor": "Cursor",
+                        "workspace": tmp.path().display().to_string(),
+                        "active_file": "sub/lib.rs",
+                        "cursor_line": 1,
+                        "selection_text": "pub fn demo() {}",
+                        "diagnostics": [{
+                            "file": "sub/lib.rs",
+                            "line": 1,
+                            "severity": "warning",
+                            "message": "missing docs"
+                        }]
+                    }),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "thread/start".into(),
+                    params: json!({"thread_id": "t-ide"}),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(3)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "t-ide", "input": "explain active code"}),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client_lines.next_line()).await
+        {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "turn/completed" {
+                break;
+            }
+        }
+
+        let sys_prompt = sys_rx.await.unwrap();
+        assert!(sys_prompt.contains("<ide_context editor=\"Cursor\""));
+        assert!(sys_prompt.contains("sub/lib.rs:1"));
+        assert!(sys_prompt.contains("missing docs"));
+        assert!(sys_prompt.contains("SCOPED_SUB_RULE: always use zero-copy slices."));
+
+        // User message on the session transcript must stay clean without `<ide_context>` injected into it.
+        let read = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(4)),
+                    method: "thread/read".into(),
+                    params: json!({"thread_id": "t-ide"}),
+                },
+                writer,
+            )
+            .await;
+        let first_user = read.result.unwrap()["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(first_user, "explain active code");
+        mock_llm.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_strict_with_interactive_approvals_false_fails_closed_on_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+
+        let (tool_err_tx, tool_err_rx) = tokio::sync::oneshot::channel::<String>();
+        let mock_llm = tokio::spawn(async move {
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let _ = read_http_json_request(&mut s1).await;
+            let sse1 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"tc_fc\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"forbidden.txt\\\",\\\"content\\\":\\\"no\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s1, sse1).await;
+
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_json_request(&mut s2).await;
+            let tool_msg = req2["messages"]
+                .as_array()
+                .and_then(|msgs| msgs.iter().rev().find(|m| m["role"] == "tool"))
+                .and_then(|m| m["content"].as_str())
+                .unwrap_or_default()
+                .to_string();
+            let _ = tool_err_tx.send(tool_msg);
+            write_sse_response(
+                &mut s2,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"blocked\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        let server = isolated_harness(
+            tmp.path(),
+            ModelConfig {
+                provider: "openai-compatible".into(),
+                model: "gpt-5.4".into(),
+                api_base: Some(api_base),
+                api_key: Some("sk-fc-test".into()),
+                temperature: 0.0,
+                max_tokens: Some(128),
+            },
+        );
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let mut client_lines = BufReader::new(client_end).lines();
+        let writer = Arc::new(Mutex::new(BufWriter::new(server_end)));
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "thread/start".into(),
+                    params: json!({"thread_id": "t-fc", "engine": "codex_compatible"}),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "turn/start".into(),
+                    params: json!({
+                        "thread_id": "t-fc",
+                        "input": "try writing without interactive approvals",
+                        "interactive_approvals": false
+                    }),
+                },
+                writer,
+            )
+            .await;
+
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client_lines.next_line()).await
+        {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            assert_ne!(msg["method"], "approval/request");
+            if msg["method"] == "turn/completed" {
+                break;
+            }
+        }
+
+        let tool_output = tool_err_rx.await.unwrap();
+        assert!(tool_output.contains("CodexStrict"));
+        assert!(!tmp.path().join("forbidden.txt").exists());
+        mock_llm.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_start_rejects_empty_input_and_unknown_thread() {
+        let server = CodexHarnessServer::new(".", ModelConfig::default());
+        let output = Arc::new(Mutex::new(BufWriter::new(tokio::io::sink())));
+        let empty = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "nope", "input": "   "}),
+                },
+                output.clone(),
+            )
+            .await;
+        assert!(empty.error.is_some());
     }
 
     #[cfg(feature = "cnx-native")]
