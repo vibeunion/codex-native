@@ -37,6 +37,7 @@ pub struct RuntimeCapabilities {
     pub engine: EngineKind,
     pub streaming: bool,
     pub tools: bool,
+    /// True when the host's own `approval/respond` channel gates tool calls.
     pub approvals: bool,
     pub session_resume: bool,
     pub session_fork: bool,
@@ -45,6 +46,8 @@ pub struct RuntimeCapabilities {
 
 impl RuntimeCapabilities {
     pub fn for_engine(engine: EngineKind) -> Self {
+        // Both engines run on the embedded Rust PiAgent, so the host's own
+        // approval channel gates tool execution in every mode.
         Self {
             engine,
             streaming: true,

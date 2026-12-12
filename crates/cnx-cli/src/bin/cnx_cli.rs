@@ -298,6 +298,8 @@ async fn main() -> Result<()> {
     spec.tool_approvals = Some(approval_tx);
     spec.policy_options.audit_log_path = Some(cnx_runtime::default_audit_log_path());
     spec.policy_options.audit_session_id = session.id.clone();
+    // All engines share the embedded Rust PiAgent execution path; there is
+    // no external process backend anymore.
     let agent = AgentAssembler::assemble(spec);
 
     let history_path = default_cli_history_path();

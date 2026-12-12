@@ -168,9 +168,22 @@ pub(crate) async fn authorize_tool_call_with(
         if let ToolPolicyVerdict::Deny { reason } = verdict {
             return Err(anyhow::anyhow!(reason));
         }
-        if dangerous_finding {
-            if let ToolPolicyVerdict::RequireApproval { reason, .. } = verdict {
-                return Err(anyhow::anyhow!(reason));
+        if let ToolPolicyVerdict::RequireApproval {
+            ref reason,
+            ref approval_key,
+        } = verdict
+        {
+            let preapproved = session_approved_keys.contains(approval_key)
+                || (!dangerous_finding && session_approved_keys.contains("*"));
+            if !preapproved {
+                if dangerous_finding {
+                    return Err(anyhow::anyhow!(reason.clone()));
+                }
+                if policy_profile == PolicyProfile::CodexStrict {
+                    return Err(anyhow::anyhow!(
+                        "Blocked by CodexStrict policy (no interactive approval channel): {reason} (`{approval_key}`)"
+                    ));
+                }
             }
         }
         return crate::runtime::check_tool_policy(policy_profile, &tc.name, &tc.arguments)
@@ -275,5 +288,77 @@ impl TurnMiddleware for PolicyApprovalMiddleware {
             Ok(()) => Ok(ToolGateVerdict::Proceed),
             Err(err) => Ok(ToolGateVerdict::Block(err)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn codex_strict_without_approval_channel_fails_closed_on_require_approval() {
+        let mut approved = HashSet::new();
+        let rules = Arc::new(Mutex::new(Vec::new()));
+
+        // Safe read-only tools and whitelisted read-only bash still succeed without an approval channel.
+        let read_tc = ToolCall {
+            id: "tc-ro".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "Cargo.toml"}),
+        };
+        authorize_tool_call_with(
+            &read_tc,
+            &mut approved,
+            false,
+            SandboxMode::WorkspaceWrite,
+            PolicyProfile::CodexStrict,
+            true,
+            true,
+            &rules,
+            None,
+            None,
+        )
+        .await
+        .expect("read_file should be allowed in CodexStrict without approval channel");
+
+        // Mutating file writes and non-whitelisted shell commands must fail closed when interactive_approvals=false.
+        let write_tc = ToolCall {
+            id: "tc-write".into(),
+            name: "write_file".into(),
+            arguments: json!({"path": "out.txt", "content": "hi"}),
+        };
+        let err = authorize_tool_call_with(
+            &write_tc,
+            &mut approved,
+            false,
+            SandboxMode::WorkspaceWrite,
+            PolicyProfile::CodexStrict,
+            true,
+            true,
+            &rules,
+            None,
+            None,
+        )
+        .await
+        .expect_err("write_file must fail closed under CodexStrict without approval channel");
+        assert!(err.to_string().contains("CodexStrict"));
+
+        // Pre-approved session keys continue to pass even without an interactive channel.
+        approved.insert("tool:write_file".into());
+        authorize_tool_call_with(
+            &write_tc,
+            &mut approved,
+            false,
+            SandboxMode::WorkspaceWrite,
+            PolicyProfile::CodexStrict,
+            true,
+            true,
+            &rules,
+            None,
+            None,
+        )
+        .await
+        .expect("preapproved key should allow write_file");
     }
 }

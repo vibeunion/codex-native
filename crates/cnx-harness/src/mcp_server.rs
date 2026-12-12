@@ -9,7 +9,6 @@ use cnx_runtime::runtime::PolicyProfile;
 use cnx_runtime::sandbox::{SandboxConfig, SandboxMode};
 use cnx_runtime::session::Session;
 use cnx_runtime::types::{AgentEvent, Message, ModelConfig, Role};
-use cnx_runtime::PiAgent;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -74,6 +73,7 @@ pub struct McpServerState {
     pub sandbox: SandboxConfig,
     pub policy: PolicyProfile,
     pub sessions_dir: PathBuf,
+    pub audit_log_path: Option<PathBuf>,
     run_lock: Arc<Mutex<()>>,
 }
 
@@ -90,6 +90,7 @@ impl McpServerState {
             sandbox,
             policy,
             sessions_dir: default_shared_sessions_dir(),
+            audit_log_path: Some(cnx_runtime::default_audit_log_path()),
             run_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -136,6 +137,26 @@ fn parse_sandbox_arg(raw: Option<&str>, fallback: SandboxConfig) -> SandboxConfi
     }
 }
 
+const SANDBOX_TAG_PREFIX: &str = "sandbox:";
+
+fn persist_session_sandbox_tag(session: &mut Session, mode: SandboxMode) {
+    session.tags.retain(|t| !t.starts_with(SANDBOX_TAG_PREFIX));
+    let label = match mode {
+        SandboxMode::ReadOnly => "read_only",
+        SandboxMode::WorkspaceWrite => "workspace_write",
+        SandboxMode::FullAccess => "danger_full_access",
+    };
+    session.tags.push(format!("{SANDBOX_TAG_PREFIX}{label}"));
+}
+
+fn restore_session_sandbox(session: &Session, fallback: SandboxConfig) -> SandboxConfig {
+    let tag_mode = session
+        .tags
+        .iter()
+        .find_map(|t| t.strip_prefix(SANDBOX_TAG_PREFIX));
+    parse_sandbox_arg(tag_mode, fallback)
+}
+
 async fn execute_codex_turn(
     state: &McpServerState,
     mut session: Session,
@@ -145,10 +166,21 @@ async fn execute_codex_turn(
     prompt: &str,
 ) -> Result<(String, String, String)> {
     let _guard = state.run_lock.lock().await;
+    session.model = Some(model_cfg.model.clone());
+    session.model_provider = Some(model_cfg.provider.clone());
+    persist_session_sandbox_tag(&mut session, sandbox.mode);
     session.messages.push(Message::user(prompt));
 
-    let mut agent = PiAgent::with_profile(&workspace, model_cfg, state.policy);
-    agent.set_sandbox_config(sandbox);
+    // Embedded PiAgent execution: the MCP surface shares the same engine as
+    // every other frontend; there is no external process backend.
+    let mut spec =
+        cnx_runtime::session_runtime::AgentAssemblySpec::new(workspace.clone(), model_cfg);
+    spec.apply_project_codex_defaults = true;
+    spec.policy_options.profile = state.policy;
+    spec.policy_options.sandbox_config = sandbox;
+    spec.policy_options.audit_log_path = state.audit_log_path.clone();
+    spec.policy_options.audit_session_id = session.id.clone();
+    let agent = cnx_runtime::session_runtime::AgentAssembler::assemble(spec);
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
     let collector = tokio::spawn(async move {
@@ -242,7 +274,9 @@ pub async fn handle_mcp_jsonrpc_request(req: Value, state: &McpServerState) -> O
                             "type": "object",
                             "properties": {
                                 "thread_id": { "type": "string", "description": "Existing thread_id returned by codex." },
-                                "prompt": { "type": "string", "description": "Follow-up prompt for the existing thread." }
+                                "prompt": { "type": "string", "description": "Follow-up prompt for the existing thread." },
+                                "model": { "type": "string", "description": "Optional model override for this follow-up turn." },
+                                "sandbox": { "type": "string", "enum": ["read-only", "workspace-write", "danger-full-access"] }
                             },
                             "required": ["thread_id", "prompt"]
                         }
@@ -295,6 +329,7 @@ pub async fn handle_mcp_jsonrpc_request(req: Value, state: &McpServerState) -> O
                         Session::new(sid, prompt.chars().take(48).collect::<String>());
                     session.cwd = Some(workspace.display().to_string());
                     session.model = Some(model_cfg.model.clone());
+                    persist_session_sandbox_tag(&mut session, sandbox.mode);
 
                     match execute_codex_turn(state, session, workspace, model_cfg, sandbox, prompt)
                         .await
@@ -355,13 +390,39 @@ pub async fn handle_mcp_jsonrpc_request(req: Value, state: &McpServerState) -> O
                     match load_shared_session(&state.sessions_dir, thread_id) {
                         Ok(session) => {
                             let workspace = session.effective_workspace(&state.default_workspace);
+                            let mut model_cfg = state.default_model.clone();
+                            if let Some(saved_provider) = session
+                                .model_provider
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                model_cfg.provider = saved_provider.to_string();
+                            }
+                            if let Some(saved_model) = session
+                                .model
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                model_cfg.model = saved_model.to_string();
+                            }
+                            if let Some(override_model) = args
+                                .get("model")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                model_cfg.model = override_model.to_string();
+                            }
+                            let session_sandbox =
+                                restore_session_sandbox(&session, state.sandbox.clone());
+                            let sandbox = parse_sandbox_arg(
+                                args.get("sandbox").and_then(Value::as_str),
+                                session_sandbox,
+                            );
                             match execute_codex_turn(
-                                state,
-                                session,
-                                workspace,
-                                state.default_model.clone(),
-                                state.sandbox.clone(),
-                                prompt,
+                                state, session, workspace, model_cfg, sandbox, prompt,
                             )
                             .await
                             {
@@ -621,12 +682,211 @@ mod tests {
     use super::*;
 
     fn test_state() -> McpServerState {
-        McpServerState::new(
+        let mut s = McpServerState::new(
             std::env::temp_dir(),
             ModelConfig::default(),
             SandboxConfig::default(),
             PolicyProfile::PiBalanced,
+        );
+        s.audit_log_path = None;
+        s
+    }
+
+    async fn read_http_json_request(socket: &mut tokio::net::TcpStream) -> Value {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let n = socket.read(&mut chunk).await.unwrap();
+            assert!(n > 0);
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|b| b == b"\r\n\r\n") {
+                let hdrs = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let len: usize = hdrs
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap();
+                if buf.len() >= end + 4 + len {
+                    return serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                }
+            }
+        }
+    }
+
+    async fn write_sse_response(socket: &mut tokio::net::TcpStream, sse_body: &str) {
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            sse_body.len(),
+            sse_body
+        );
+        socket.write_all(resp.as_bytes()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn codex_and_codex_reply_enforce_model_override_and_readonly_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+
+        let observed_models = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let observed_tool_outputs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let models_clone = Arc::clone(&observed_models);
+        let outputs_clone = Arc::clone(&observed_tool_outputs);
+
+        let server_task = tokio::spawn(async move {
+            // Turn 1, request 1: model attempts write_file, which ReadOnly sandbox must block.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let req1 = read_http_json_request(&mut s1).await;
+            models_clone
+                .lock()
+                .unwrap()
+                .push(req1["model"].as_str().unwrap_or_default().to_string());
+            let sse_tool1 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"blocked.txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s1, sse_tool1).await;
+
+            // Turn 1, request 2: model sees blocked tool output and returns text reply.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let req2 = read_http_json_request(&mut s2).await;
+            models_clone
+                .lock()
+                .unwrap()
+                .push(req2["model"].as_str().unwrap_or_default().to_string());
+            if let Some(msgs) = req2["messages"].as_array() {
+                if let Some(tool_msg) = msgs.iter().rev().find(|m| m["role"] == "tool") {
+                    outputs_clone
+                        .lock()
+                        .unwrap()
+                        .push(tool_msg["content"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            let sse_reply1 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Turn 1 blocked as expected.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s2, sse_reply1).await;
+
+            // Turn 2 (`codex-reply`), request 1: attempts write_file again without explicit args;
+            // persisted model and ReadOnly sandbox must still be enforced.
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let req3 = read_http_json_request(&mut s3).await;
+            models_clone
+                .lock()
+                .unwrap()
+                .push(req3["model"].as_str().unwrap_or_default().to_string());
+            let sse_tool2 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w2\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"blocked2.txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s3, sse_tool2).await;
+
+            // Turn 2, request 2: final reply.
+            let (mut s4, _) = listener.accept().await.unwrap();
+            let req4 = read_http_json_request(&mut s4).await;
+            models_clone
+                .lock()
+                .unwrap()
+                .push(req4["model"].as_str().unwrap_or_default().to_string());
+            if let Some(msgs) = req4["messages"].as_array() {
+                if let Some(tool_msg) = msgs.iter().rev().find(|m| m["role"] == "tool") {
+                    outputs_clone
+                        .lock()
+                        .unwrap()
+                        .push(tool_msg["content"].as_str().unwrap_or_default().to_string());
+                }
+            }
+            let sse_reply2 = concat!(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Turn 2 still readonly.\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            write_sse_response(&mut s4, sse_reply2).await;
+        });
+
+        let mut state = McpServerState::new(
+            dir.path().to_path_buf(),
+            ModelConfig {
+                provider: "openai-compatible".into(),
+                model: "default-unused-model".into(),
+                api_base: Some(api_base),
+                api_key: Some("sk-mcp-test".into()),
+                temperature: 0.0,
+                max_tokens: Some(256),
+            },
+            SandboxConfig::default(),
+            PolicyProfile::PiBalanced,
+        );
+        state.sessions_dir = dir.path().join("sessions");
+        state.audit_log_path = None;
+
+        let turn1 = handle_mcp_jsonrpc_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 100,
+                "method": "tools/call",
+                "params": {
+                    "name": "codex",
+                    "arguments": {
+                        "prompt": "Try writing a file",
+                        "model": "mcp-override-model",
+                        "sandbox": "read-only"
+                    }
+                }
+            }),
+            &state,
         )
+        .await
+        .unwrap();
+        assert_eq!(turn1["result"]["isError"], false);
+        assert!(!dir.path().join("blocked.txt").exists());
+        let thread_id = turn1["result"]["structuredContent"]["thread_id"]
+            .as_str()
+            .expect("thread_id")
+            .to_string();
+
+        let turn2 = handle_mcp_jsonrpc_request(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 101,
+                "method": "tools/call",
+                "params": {
+                    "name": "codex-reply",
+                    "arguments": {
+                        "thread_id": thread_id,
+                        "prompt": "Try writing another file"
+                    }
+                }
+            }),
+            &state,
+        )
+        .await
+        .unwrap();
+        assert_eq!(turn2["result"]["isError"], false);
+        assert!(!dir.path().join("blocked2.txt").exists());
+        assert_eq!(
+            turn2["result"]["structuredContent"]["response"],
+            "Turn 2 still readonly."
+        );
+
+        server_task.await.unwrap();
+        let models = observed_models.lock().unwrap().clone();
+        assert_eq!(
+            models,
+            vec![
+                "mcp-override-model",
+                "mcp-override-model",
+                "mcp-override-model",
+                "mcp-override-model"
+            ]
+        );
+        let tool_outputs = observed_tool_outputs.lock().unwrap().clone();
+        assert_eq!(tool_outputs.len(), 2);
+        assert!(tool_outputs
+            .iter()
+            .all(|o| o.contains("Read-only sandbox forbids mutating tool")));
     }
 
     #[tokio::test]
@@ -688,6 +948,7 @@ mod tests {
             PolicyProfile::PiBalanced,
         );
         state.sessions_dir = dir.path().join("sessions");
+        state.audit_log_path = None;
 
         let res_list = handle_mcp_jsonrpc_request(
             json!({"jsonrpc":"2.0","id":10,"method":"resources/list","params":{}}),
@@ -730,7 +991,7 @@ mod tests {
             .contains("Review mcp_server carefully."));
 
         let p_get_sanitized = handle_mcp_jsonrpc_request(
-            json!({"jsonrpc":"2.0","id":14,"method":"prompts/get","params":{"name":"review-module","arguments":{"module":"mcp_server"}}}),
+            json!({"jsonrpc":"2.0","id":14,"method":"prompts/get","params":{"name":"review_module","arguments":{"module":"mcp_server"}}}),
             &state,
         )
         .await
