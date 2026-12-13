@@ -541,6 +541,8 @@ impl PiDesktopApp {
             },
         );
         self.unread_completed_sessions.remove(&session_id);
+        self.sync_keep_awake_state();
+        self.publish_remote_host_snapshot();
 
         let needs_title = !existing_session
             .messages
@@ -967,6 +969,7 @@ impl PiDesktopApp {
             self.persist_active_session();
         }
         self.sync_active_run_view();
+        self.publish_remote_host_snapshot();
         cx.notify();
     }
 
@@ -1089,6 +1092,7 @@ impl PiDesktopApp {
             .user_question_input
             .update(cx, |input, cx| input.clean(window, cx));
         self.sync_active_run_view();
+        self.publish_remote_host_snapshot();
         cx.notify();
     }
 
@@ -1106,6 +1110,7 @@ impl PiDesktopApp {
             run.status_message = working_label;
         }
         self.sync_active_run_view();
+        self.publish_remote_host_snapshot();
         cx.notify();
     }
     pub(crate) fn stop_session_run(&mut self, session_id: &str, cx: &mut Context<Self>) {
@@ -1149,6 +1154,8 @@ impl PiDesktopApp {
             .interrupted(reason);
         self.sync_active_run_view();
         self.persist_active_session();
+        self.sync_keep_awake_state();
+        self.publish_remote_host_snapshot();
         cx.notify();
     }
 

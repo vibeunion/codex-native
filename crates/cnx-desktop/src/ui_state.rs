@@ -397,6 +397,9 @@ pub(crate) struct NativePlatformState {
     pub(crate) floating_hud_stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
     pub(crate) _global_abort_hotkey: automation_ui::GlobalAbortHotkey,
     pub(crate) active_automation_tool: Option<automation_ui::ActiveAutomationTool>,
+    pub(crate) keep_awake: Arc<cnx_runtime::KeepAwakeController>,
+    pub(crate) remote_gateway: Arc<cnx_runtime::RemoteControlGateway>,
+    pub(crate) remote_cmd_poller: Option<Task<()>>,
 }
 
 pub(crate) struct WorkspaceIndexState {

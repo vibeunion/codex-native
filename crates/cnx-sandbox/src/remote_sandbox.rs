@@ -529,6 +529,13 @@ pub fn register_remote_sandbox_tools(
     client: Arc<RemoteSandboxClient>,
     sandbox_id: String,
 ) {
+    // Strip host-local tools (and local `apply_patch`) so the model never splits edits between
+    // the local machine and the remote sandbox container.
+    for local_only in crate::ssh_bridge::LOCAL_ONLY_HOST_TOOLS {
+        registry.remove(local_only);
+    }
+    registry.remove("apply_patch");
+
     let specs: [(&'static str, &'static str, &'static str, Value); 6] = [
         (
             "bash",

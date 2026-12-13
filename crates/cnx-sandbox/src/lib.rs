@@ -23,4 +23,8 @@ pub use sandbox::{
     detect_sandbox_enforcement, is_sandbox_degraded, sandbox_status_summary, SandboxBackend,
     SandboxConfig, SandboxEnforcement, SandboxMode,
 };
-pub use ssh_bridge::{register_direct_remote_tools, DirectRemoteConfig, DirectRemoteMode};
+pub use ssh_bridge::{
+    close_ssh_control_master, discover_default_ssh_config_hosts, discover_ssh_config_hosts,
+    normalize_remote_workspace_path, register_direct_remote_tools, DirectRemoteConfig,
+    DirectRemoteMode, SshHostEntry,
+};

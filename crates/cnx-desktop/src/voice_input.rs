@@ -52,6 +52,7 @@ pub struct VoiceInputConfig {
     pub binary_path: PathBuf,
     pub model_path: Option<PathBuf>,
     pub language: String,
+    pub initial_prompt: String,
     pub sample_rate: u32,
     pub speech_threshold: f32,
     pub min_speech_ms: usize,
@@ -65,6 +66,7 @@ impl Default for VoiceInputConfig {
             binary_path: PathBuf::from("whisper-cli"),
             model_path: discover_model_path(),
             language: "auto".into(),
+            initial_prompt: String::new(),
             sample_rate: TARGET_SAMPLE_RATE,
             speech_threshold: SPEECH_RMS_THRESHOLD,
             min_speech_ms: MIN_SPEECH_MS,
@@ -72,6 +74,42 @@ impl Default for VoiceInputConfig {
             max_speech_ms: MAX_SPEECH_MS,
         }
     }
+}
+
+/// Builds a concise vocabulary bias string from workspace file paths and symbol names
+/// for Whisper `--prompt` decoding so code identifiers and file names transcribe accurately.
+pub fn build_code_vocabulary_prompt(
+    files: &[String],
+    symbols: &[String],
+    max_chars: usize,
+) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut terms: Vec<String> = Vec::new();
+    for sym in symbols {
+        let clean = sym.trim();
+        if clean.len() >= 3 && clean.len() <= 48 && seen.insert(clean.to_ascii_lowercase()) {
+            terms.push(clean.to_string());
+        }
+    }
+    for f in files {
+        let base = f.rsplit(['/', '\\']).next().unwrap_or(f.as_str()).trim();
+        if base.len() >= 3 && base.len() <= 48 && seen.insert(base.to_ascii_lowercase()) {
+            terms.push(base.to_string());
+        }
+    }
+    let mut out = String::new();
+    for term in terms {
+        let sep = if out.is_empty() { "" } else { ", " };
+        if out.chars().count() + sep.len() + term.chars().count() > max_chars {
+            break;
+        }
+        out.push_str(sep);
+        out.push_str(&term);
+    }
+    out
 }
 
 impl VoiceInputConfig {
@@ -132,6 +170,13 @@ impl VoiceInputController {
         if let Ok(mut guard) = self.config.lock() {
             *guard = config;
         }
+    }
+
+    pub fn current_config(&self) -> VoiceInputConfig {
+        self.config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn is_active(&self) -> bool {
@@ -535,6 +580,9 @@ fn transcribe_with_whisper(config: &VoiceInputConfig, samples: &[f32]) -> anyhow
             .arg("--output-txt")
             .arg("--output-file")
             .arg(&output_prefix);
+        if !config.initial_prompt.trim().is_empty() {
+            cmd.arg("--prompt").arg(config.initial_prompt.trim());
+        }
         let output = crate::file_browser::run_std_command_bounded(
             &mut cmd,
             "whisper-cli",
@@ -617,6 +665,86 @@ pub fn detect_whisper_cli(configured: &Path) -> WhisperBinaryStatus {
         install_hint,
         brew_available,
     }
+}
+
+pub fn is_offline_transcription_ready(config: &VoiceInputConfig) -> bool {
+    let has_model =
+        config.model_path.as_ref().is_some_and(|p| p.is_file()) || discover_model_path().is_some();
+    has_model && detect_whisper_cli(&config.binary_path).found
+}
+
+pub fn infer_audio_extension(hint: &str, audio_bytes: &[u8]) -> &'static str {
+    if audio_bytes.len() >= 12 && &audio_bytes[0..4] == b"RIFF" && &audio_bytes[8..12] == b"WAVE" {
+        return "wav";
+    }
+    if audio_bytes.starts_with(b"OggS") {
+        return "ogg";
+    }
+    if audio_bytes.starts_with(b"fLaC") {
+        return "flac";
+    }
+    if audio_bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return "webm";
+    }
+    if audio_bytes.len() >= 8 && &audio_bytes[4..8] == b"ftyp" {
+        return "m4a";
+    }
+    if audio_bytes.starts_with(b"ID3")
+        || (audio_bytes.len() >= 2
+            && audio_bytes[0] == 0xFF
+            && matches!(audio_bytes[1], 0xFB | 0xF3 | 0xF2))
+    {
+        return "mp3";
+    }
+
+    let lower = hint.trim().to_ascii_lowercase();
+    if lower.contains("webm") {
+        "webm"
+    } else if lower.contains("ogg") || lower.contains("opus") {
+        "ogg"
+    } else if lower.contains("wav") {
+        "wav"
+    } else if lower.contains("flac") {
+        "flac"
+    } else if lower.contains("mp3") || lower.contains("mpeg") {
+        "mp3"
+    } else if lower.contains("m4a")
+        || lower.contains("mp4")
+        || lower.contains("aac")
+        || cfg!(target_os = "macos")
+    {
+        "m4a"
+    } else {
+        "webm"
+    }
+}
+
+pub fn transcribe_audio_bytes_temp(
+    config: &VoiceInputConfig,
+    audio_bytes: &[u8],
+    hint: &str,
+) -> anyhow::Result<String> {
+    anyhow::ensure!(!audio_bytes.is_empty(), "Uploaded audio clip is empty");
+    let ext = infer_audio_extension(hint, audio_bytes);
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("codex-native-remote-voice-{pid}-{stamp}"));
+    fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    }
+    let clip_path = dir.join(format!("clip.{ext}"));
+    let res = (|| -> anyhow::Result<String> {
+        fs::write(&clip_path, audio_bytes)?;
+        transcribe_audio_file(config, &clip_path)
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
 }
 
 pub fn transcribe_audio_file(
@@ -717,6 +845,11 @@ pub fn transcribe_audio_file(
             .arg("--output-txt")
             .arg("--output-file")
             .arg(&output_prefix);
+        if !config.initial_prompt.trim().is_empty() {
+            whisper_cmd
+                .arg("--prompt")
+                .arg(config.initial_prompt.trim());
+        }
         let output = crate::file_browser::run_std_command_bounded(
             &mut whisper_cmd,
             "whisper-cli",
@@ -911,5 +1044,57 @@ mod tests {
     fn detect_whisper_cli_handles_missing_explicit_binary() {
         let status = detect_whisper_cli(Path::new("/nonexistent/whisper-cli-xyz"));
         assert!(!status.install_hint.is_empty());
+    }
+
+    #[test]
+    fn build_code_vocabulary_prompt_deduplicates_and_respects_char_budget() {
+        let files = vec![
+            "crates/cnx-desktop/src/voice_input.rs".to_string(),
+            "src/voice_input.rs".to_string(),
+            "Cargo.toml".to_string(),
+        ];
+        let syms = vec![
+            "PiDesktopApp".to_string(),
+            "pidesktopapp".to_string(),
+            "AgentAssembler".to_string(),
+        ];
+        let vocab = build_code_vocabulary_prompt(&files, &syms, 42);
+        assert!(vocab.contains("PiDesktopApp"));
+        assert!(vocab.contains("AgentAssembler"));
+        assert!(vocab.chars().count() <= 42);
+
+        let full = build_code_vocabulary_prompt(&files, &syms, 200);
+        assert_eq!(
+            full,
+            "PiDesktopApp, AgentAssembler, voice_input.rs, Cargo.toml"
+        );
+    }
+
+    #[test]
+    fn infer_audio_extension_sniffs_magic_headers_and_mime_hints() {
+        let wav_hdr = b"RIFF\x24\x00\x00\x00WAVEfmt ";
+        assert_eq!(
+            infer_audio_extension("application/octet-stream", wav_hdr),
+            "wav"
+        );
+
+        let webm_hdr = &[0x1A, 0x45, 0xDF, 0xA3, 0x9F];
+        assert_eq!(infer_audio_extension("audio/mp4", webm_hdr), "webm");
+
+        let m4a_hdr = b"\x00\x00\x00\x18ftypM4A ";
+        assert_eq!(infer_audio_extension("audio/webm", m4a_hdr), "m4a");
+
+        let ogg_hdr = b"OggS\x00\x02";
+        assert_eq!(infer_audio_extension("", ogg_hdr), "ogg");
+
+        assert_eq!(
+            infer_audio_extension("voice.m4a|audio/x-m4a", b"raw"),
+            "m4a"
+        );
+        assert_eq!(
+            infer_audio_extension("audio/webm;codecs=opus", b"raw"),
+            "webm"
+        );
+        assert_eq!(infer_audio_extension("clip.mp3|audio/mpeg", b"raw"), "mp3");
     }
 }

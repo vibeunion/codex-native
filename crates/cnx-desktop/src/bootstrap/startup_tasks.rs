@@ -29,6 +29,7 @@ pub(super) struct StartupProbeResult {
     pub(super) whisper_status: voice_input::WhisperBinaryStatus,
     pub(super) dev_server_presets: Vec<cnx_runtime::DevServerPreset>,
     pub(super) wt_template: String,
+    pub(super) ssh_hosts: Vec<cnx_runtime::SshHostEntry>,
 }
 
 impl PiDesktopApp {
@@ -314,6 +315,7 @@ impl PiDesktopApp {
             let whisper_status = voice_input::detect_whisper_cli(&probe_voice_bin);
             let dev_server_presets = cnx_runtime::dev_server::detect_dev_server_presets(&probe_ws);
             let (_, wt_template) = cnx_runtime::worktree::read_worktree_setup_script(&probe_ws);
+            let ssh_hosts = cnx_runtime::discover_default_ssh_config_hosts();
             StartupProbeResult {
                 codex_import_candidate,
                 custom_prompts,
@@ -343,6 +345,7 @@ impl PiDesktopApp {
                 whisper_status,
                 dev_server_presets,
                 wt_template,
+                ssh_hosts,
             }
         });
         cx.spawn(async move |this, cx| {
@@ -376,6 +379,7 @@ impl PiDesktopApp {
                 whisper_status,
                 dev_server_presets,
                 wt_template,
+                ssh_hosts,
             } = probe;
             let probe_apply = this.update(cx, |this, cx| {
                 if !this.preferences.codex_import_prompt_dismissed
@@ -529,6 +533,9 @@ impl PiDesktopApp {
                 } else {
                     None
                 };
+                if this.sync_remote.ssh_discovered_hosts.is_empty() {
+                    this.sync_remote.ssh_discovered_hosts = ssh_hosts;
+                }
                 cx.notify();
                 (first_preset_cmd, wt_template)
             });

@@ -5,6 +5,7 @@ pub mod agent;
 pub mod compact;
 pub mod identity;
 pub mod session_runtime;
+pub mod turn_runner;
 pub mod types;
 pub mod usage_analytics;
 pub mod workflow;
@@ -13,8 +14,8 @@ pub mod workflow_control;
 pub use cnx_integrations::{
     agent_config, cli_handoff, codex_automations, codex_import, codex_plugins, cross_import,
     custom_prompts, dev_server, doc_cache, doctor, gist_sync, git_hooks, github_actions,
-    ide_context, local_memory, marketplace, multi_root, project_tasks, rewind, skill_eval,
-    team_config, transcript_search, updater, voice_models, worktree,
+    ide_context, keep_awake, local_memory, marketplace, multi_root, project_tasks, remote_control,
+    rewind, skill_eval, team_config, transcript_search, updater, voice_models, worktree,
 };
 pub use cnx_mcp as mcp;
 pub use cnx_policy::{audit_log, codex_rules, dlp, hooks, output_spool, runtime};
@@ -74,7 +75,10 @@ pub use codex_rules::{
     CodexPrefixRule, CodexRuleDecision,
 };
 pub use command_guard::{analyze_command_safety, CommandRiskFinding, CommandRiskLevel};
-pub use cross_import::{discover_all_cross_tool_imports, CrossToolImportSummary};
+pub use cross_import::{
+    discover_all_cross_tool_imports, discover_cross_tool_imports_scoped, CrossImportScope,
+    CrossToolImportSummary, ImportedPromptCommand, ImportedSkillFile,
+};
 pub use custom_prompts::{
     extract_template_variables, render_prompt_template, save_workspace_prompt_template,
     CustomPromptTemplate,
@@ -96,6 +100,7 @@ pub use ide_context::{
     IdeExtensionStatus, IdeExtensionTarget,
 };
 pub use identity::AppIdentity;
+pub use keep_awake::KeepAwakeController;
 pub use local_llm::{
     discover_local_llm_providers, infer_model_capabilities, DiscoveredLocalModel,
     DiscoveredLocalProvider,
@@ -128,16 +133,26 @@ pub use provider::{
     WireProvider, WireStreamDecoder,
 };
 pub use proxy::{clear_mirror_health_cache, probe_github_mirrors, MirrorProbeResult, ProxyConfig};
+pub use remote_control::{
+    build_remote_image_thumbnail, build_webhook_payload, default_remote_devices_path,
+    detect_reachable_urls, normalize_remote_image_attachments, qr::QrMatrix as RemoteQrMatrix,
+    send_remote_webhook_notification, PairedRemoteDevice, PendingPairingChallenge,
+    QueuedRemoteCommand, ReachableRemoteUrls, RemoteApprovalAction, RemoteAudioTranscriber,
+    RemoteControlConfig, RemoteControlGateway, RemoteHostSnapshot, RemoteImagePreview,
+    RemoteInboundCommand, RemoteMessageView, RemotePendingApprovalView, RemotePendingQuestionView,
+    RemoteQuestionOptionView, RemoteQuestionPromptView, RemoteThreadSummary,
+    DEFAULT_REMOTE_CONTROL_PORT, MAX_REMOTE_AUDIO_BYTES, MAX_REMOTE_IMAGES_PER_TURN,
+};
 pub use remote_sandbox::{
     builtin_plugin_catalog, CreateRemoteSandboxRequest, InstalledPluginState, PluginCatalogItem,
     RemoteSandboxClient, RemoteSandboxConfig, RemoteSandboxDiffSnapshot, RemoteSandboxInfo,
     REMOTE_SANDBOX_PLUGIN_ID,
 };
 pub use runtime::{
-    evaluate_tool_policy, evaluate_tool_policy_full, evaluate_tool_policy_with_rules,
-    suggest_command_prefix, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope,
-    ApprovalRuleSource, EngineSelection, PolicyProfile, RuntimeCapabilities, ToolApprovalDecision,
-    ToolPolicyVerdict,
+    assess_tool_approval_risk, evaluate_tool_policy, evaluate_tool_policy_full,
+    evaluate_tool_policy_with_rules, suggest_command_prefix, ApprovalRiskAssessment,
+    ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope, ApprovalRuleSource,
+    EngineSelection, PolicyProfile, RuntimeCapabilities, ToolApprovalDecision, ToolPolicyVerdict,
 };
 pub use sandbox::{
     detect_sandbox_enforcement, is_sandbox_degraded, sandbox_status_summary, SandboxBackend,
@@ -145,8 +160,10 @@ pub use sandbox::{
 };
 pub use session::{MessageBranchPoint, Session};
 pub use session_runtime::{
-    parse_sandbox_and_policy, resolve_model_config_with_profile, AgentAssembler, AgentAssemblySpec,
-    SessionEvent, SessionHandle, SessionOp, SessionRuntime,
+    canonicalize_context_paths, connect_user_codex_mcp_servers, is_cli_workspace_trusted,
+    is_cli_workspace_trusted_with_roots, parse_sandbox_and_policy,
+    resolve_model_config_with_profile, resolve_runtime_target_with_profile, AgentAssembler,
+    AgentAssemblySpec, SessionEvent, SessionHandle, SessionOp, SessionRuntime,
 };
 pub use skill_eval::{
     build_skill_ab_eval_prompt, evaluate_skill_triggers, parse_skill_eval_cases, SkillEvalCase,
@@ -160,7 +177,11 @@ pub use skills::{
     discover_github_repo_skills, import_skills_from_local_dir, install_github_skill, CliExample,
     GitHubSkillEntry, Skill, SkillCategory, SkillRegistry,
 };
-pub use ssh_bridge::{DirectRemoteConfig, DirectRemoteMode};
+pub use ssh_bridge::{
+    close_ssh_control_master, discover_default_ssh_config_hosts, discover_ssh_config_hosts,
+    normalize_remote_workspace_path, DirectRemoteConfig, DirectRemoteMode, SshHostEntry,
+    LOCAL_ONLY_HOST_TOOLS,
+};
 pub use team_config::{load_team_config, save_team_config, TeamWorkspaceConfig};
 pub use tools::apply_patch::extract_patch_paths;
 pub use tools::ask_user::{
@@ -174,10 +195,17 @@ pub use tools::browser::{
 pub use tools::image_gen::GenerateImageTool;
 pub use tools::image_utils::render_visual_pins_overlay;
 pub use tools::image_utils::VisualPin;
-pub use tools::office::{extract_pdf_preview, PdfPreview};
+pub use tools::office::{
+    extract_pdf_preview, DocxReader, PdfPreview, TableData, XlsxReader, XlsxWorkbookPreview,
+};
 pub use tools::web::{WebSearchBackend, WebSearchConfig, WebSearchTool};
 pub use tools::{Tool, ToolRegistry};
 pub use transcript_search::TranscriptSearchHit;
+pub use turn_runner::{
+    is_model_failover_error, is_retryable_auth_or_limit_error, normalize_provider_tag,
+    refresh_expired_account_token, resolve_runtime_target, run_turn_with_failover,
+    ResolvedRuntimeTarget, TurnClientSettings, TurnFailoverOptions,
+};
 pub use types::{
     AgentEvent, AgentPersonality, EngineKind, ImageAttachment, Message, ModelConfig,
     ProviderRateLimitInfo, ReasoningEffort, Role, SessionSource, ToolCall, ToolResult,

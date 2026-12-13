@@ -67,6 +67,26 @@ impl PiDesktopApp {
             ))
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(setting_row(
+                self.tr("防止系统休眠 (Keep this Mac awake)", "Keep this Mac awake"),
+                self.tr(
+                    "通过 PID 绑定的 caffeinate 阻止系统空闲休眠，确保远程控制或后台长任务不中断。",
+                    "Prevent idle OS sleep via PID-bound caffeinate while remote control or long tasks run.",
+                ),
+                SettingsSwitch::new(
+                    "keep-mac-awake",
+                    self.preferences.keep_awake_enabled,
+                    self.preferences.reduced_motion,
+                    self.tr("防止系统休眠", "Keep this Mac awake").into(),
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.toggle_keep_awake_enabled(*checked, cx);
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
                 self.tr("原生联网搜索", "Built-in Web Search"),
                 self.tr(
                     "在 OpenAI Responses 请求中启用内置网页搜索。",
@@ -712,7 +732,8 @@ impl PiDesktopApp {
                 .settings_ui
                 .settings_expanded_cards
                 .contains("advanced-sync");
-        let remote_active = self.preferences.direct_remote.enabled
+        let remote_active = self.preferences.remote_control.enabled
+            || self.preferences.direct_remote.enabled
             || self
                 .preferences
                 .installed_plugins
@@ -799,10 +820,13 @@ impl PiDesktopApp {
             ))
             .child(collapsible_card(
                 "advanced-remote",
-                self.tr("远程执行环境 (SSH / 容器沙箱)", "Remote Execution (SSH / Docker / Sandbox)"),
                 self.tr(
-                    "SSH / DevContainer 轻量化直连，以及自托管远程容器沙箱扩展。",
-                    "Direct SSH / docker exec bridge and optional self-hosted remote sandbox plugin.",
+                    "手机远程控制与远程执行环境 (Mobile PWA / SSH / 沙箱)",
+                    "Mobile Remote Control & Remote Execution (PWA / SSH / Sandbox)",
+                ),
+                self.tr(
+                    "扫码配对手机端审批控制台、SSH ControlMaster 全工具直连与自托管远程沙箱。",
+                    "QR-paired Mobile PWA approval console, SSH ControlMaster bridge & remote sandbox.",
                 ),
                 Some((
                     if remote_active {
@@ -818,6 +842,7 @@ impl PiDesktopApp {
                     div()
                         .v_flex()
                         .gap(px(16.))
+                        .child(self.mobile_remote_control_card(c, cx))
                         .child(self.direct_remote_bridge_card(c, cx))
                         .child(self.optional_plugins_and_remote_sandbox_card(c, cx))
                         .into_any_element()

@@ -357,6 +357,7 @@ pub(super) fn init_github_state() -> app_state::GitHubState {
         gh_timeline_target: None,
         gh_timeline_busy: false,
         gh_timeline_events: Vec::new(),
+        gh_recents_open: true,
     }
 }
 
@@ -625,6 +626,8 @@ pub(super) fn init_sync_remote_state() -> app_state::SyncRemoteState {
         memory_editing_id: None,
         memory_scope_workspace: true,
         memory_notice: String::new(),
+        remote_ctrl_notice: String::new(),
+        ssh_discovered_hosts: Vec::new(),
     }
 }
 
@@ -1030,6 +1033,24 @@ impl PiDesktopApp {
             memory_search_input: new_input("Filter memories...", window, cx),
             memory_edit_title_input: new_input(t.ph_memory_title, window, cx),
             memory_edit_content_input: new_input(t.ph_memory_content, window, cx),
+            remote_ctrl_port_input: new_prefilled_input(
+                "8788",
+                Some(preferences.remote_control.bind_port.to_string()),
+                window,
+                cx,
+            ),
+            remote_ctrl_host_input: new_prefilled_input(
+                "Optional LAN / Mesh Hostname",
+                non_empty(&preferences.remote_control.advertise_host),
+                window,
+                cx,
+            ),
+            remote_ctrl_webhook_input: new_prefilled_input(
+                "Optional Notification Endpoint",
+                non_empty(&preferences.remote_control.push_webhook_url),
+                window,
+                cx,
+            ),
         });
         cx.spawn_in(window, async move |this, cx| {
             let secrets = cx
