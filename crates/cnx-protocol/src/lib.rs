@@ -3,6 +3,8 @@ compile_error!("Enable at least one runtime feature: codex-harness or cnx-native
 
 pub mod identity;
 pub mod paths;
+pub mod relay_api;
+pub mod remote_pwa;
 pub mod sandbox_api;
 pub mod session;
 pub mod tool;
@@ -12,6 +14,12 @@ pub mod workflow;
 
 pub use identity::AppIdentity;
 pub use paths::{default_managed_data_dir, resolve_managed_data_dir, user_home_dir};
+pub use relay_api::{
+    format_relay_bytes, parse_cnxp_license_key, IssueLicenseRequest, IssueLicenseResponse,
+    RelayHostControlMsg, RelayQuotaSnapshot, RelayTier, RenewLicenseRequest, RenewLicenseResponse,
+    DEFAULT_RELAYD_PORT, WS_CLOSE_CONCURRENCY_EXCEEDED, WS_CLOSE_DEVICE_REVOKED,
+    WS_CLOSE_LICENSE_EXPIRED, WS_CLOSE_QUOTA_EXCEEDED,
+};
 pub use sandbox_api::{CreateRemoteSandboxRequest, RemoteSandboxDiffSnapshot, RemoteSandboxInfo};
 pub use session::{MessageBranchPoint, Session};
 pub use tool::{Tool, ToolExecutionOutput, ToolRegistry};
