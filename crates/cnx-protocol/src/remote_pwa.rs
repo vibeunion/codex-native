@@ -217,6 +217,7 @@ let ws = null;
 let state = null;
 let selectedSessionId = null;
 let isNewThreadDraft = false;
+let pendingNewThreadPrevIds = null;
 let showDiff = false;
 let wrapDiff = true;
 let pendingImages = [];
@@ -487,18 +488,21 @@ async function connectRelayWs(authenticateAfterOpen) {
 
     sock.onclose = (ev) => {
       document.getElementById("ws-dot").classList.remove("ok");
+      if (ws === sock) ws = null;
       relayWsPromise = null;
-      rejectAllPendingRelayRpcs("中继连接已断开 (" + ev.code + ")");
       if (ev.code === 4001) {
         relayReconnectSuspended = true;
+        const msg = "该设备访问权限已被吊销 (4001)";
+        rejectAllPendingRelayRpcs(msg);
         localStorage.removeItem(TOKEN_KEY);
         token = "";
-        showPairScreen("该设备访问权限已被吊销");
+        showPairScreen(msg);
         return;
       }
       if (ev.code === 4002) {
         relayReconnectSuspended = true;
         const msg = "Pro 云中继流量耗尽或单帧超限 (4002)，请在桌面端升级/续费套餐";
+        rejectAllPendingRelayRpcs(msg);
         if (!state) showPairScreen(msg);
         else showToast(msg, true, 8000);
         return;
@@ -506,10 +510,12 @@ async function connectRelayWs(authenticateAfterOpen) {
       if (ev.code === 4003) {
         relayReconnectSuspended = true;
         const msg = "Pro 云中继订阅已到期 (4003)，请在桌面端续费激活码";
+        rejectAllPendingRelayRpcs(msg);
         if (!state) showPairScreen(msg);
         else showToast(msg, true, 8000);
         return;
       }
+      rejectAllPendingRelayRpcs("中继连接已断开 (" + ev.code + ")");
       if (!settled) {
         settled = true;
         reject(new Error("中继连接关闭 (" + ev.code + ")"));
@@ -721,6 +727,7 @@ function toggleDiffView() {
 
 function startNewThread() {
   isNewThreadDraft = true;
+  pendingNewThreadPrevIds = null;
   selectedSessionId = null;
   showDiff = false;
   document.getElementById("view-toggle-btn").classList.remove("active");
@@ -1117,6 +1124,9 @@ async function sendPromptOrSteer() {
     height: img.height
   }));
   const targetSid = isNewThreadDraft ? null : (th ? th.id : null);
+  if (isNewThreadDraft) {
+    pendingNewThreadPrevIds = new Set(((state && state.threads) || []).map(t => t.id));
+  }
   box.value = "";
   pendingImages = [];
   renderImageStrip();
@@ -1126,10 +1136,10 @@ async function sendPromptOrSteer() {
     prompt: text,
     images: imgsPayload
   });
-  if (ok && isNewThreadDraft) {
-    isNewThreadDraft = false;
-    selectedSessionId = null;
+  if (!ok && pendingNewThreadPrevIds) {
+    pendingNewThreadPrevIds = null;
   }
+  render();
 }
 
 function stopActive() {
@@ -1161,12 +1171,21 @@ function escJsAttr(s) {
 
 function selectThread(sid) {
   isNewThreadDraft = false;
+  pendingNewThreadPrevIds = null;
   selectedSessionId = sid;
   render();
 }
 
 function render() {
   if (!state) return;
+  if (pendingNewThreadPrevIds && state.threads) {
+    const created = state.threads.find(t => !pendingNewThreadPrevIds.has(t.id));
+    if (created) {
+      pendingNewThreadPrevIds = null;
+      isNewThreadDraft = false;
+      selectedSessionId = created.id;
+    }
+  }
   document.getElementById("host-lbl").textContent = (state.host_name || "Host") + " · " + (state.workspace_name || "");
   const sel = document.getElementById("model-sel");
   const models = state.available_models && state.available_models.length ? state.available_models : [state.active_model || "default"];

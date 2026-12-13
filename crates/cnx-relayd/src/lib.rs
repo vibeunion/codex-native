@@ -18,8 +18,8 @@ use crate::ledger::{
 };
 use crate::ws_wire::{
     encode_server_ws_frame, encode_ws_close_frame, extract_bearer_token, read_http_req,
-    read_ws_frame_bounded, write_http_json, write_http_response, write_ws_upgrade_handshake,
-    ParsedHttpReq, WsOpcode, WsReadOutcome,
+    read_ws_frame_bounded, send_ws_close_and_shutdown, write_http_json, write_http_response,
+    write_ws_upgrade_handshake, ParsedHttpReq, WsOpcode, WsReadOutcome,
 };
 use anyhow::{Context, Result};
 use cnx_protocol::relay_api::{
@@ -500,16 +500,14 @@ pub async fn serve_relay_connection<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-async fn upgrade_and_immediately_close<S: AsyncWrite + Unpin>(
+async fn upgrade_and_immediately_close<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     ws_key: &str,
     close_code: u16,
     reason: &str,
 ) -> Result<()> {
     write_ws_upgrade_handshake(&mut stream, ws_key).await?;
-    let close_frame = encode_ws_close_frame(close_code, reason);
-    stream.write_all(&close_frame).await?;
-    stream.flush().await?;
+    send_ws_close_and_shutdown(&mut stream, close_code, reason).await;
     Ok(())
 }
 
@@ -629,9 +627,8 @@ async fn handle_host_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             _ = sync_tick.tick() => {
                 if meter.is_expired_or_disabled(unix_now_secs()) {
-                    let _ = stream.write_all(&encode_ws_close_frame(WS_CLOSE_LICENSE_EXPIRED, "License Expired")).await;
-                    let _ = stream.flush().await;
                     state.force_close_entire_room(&meter.room_slug, WS_CLOSE_LICENSE_EXPIRED, "License Expired");
+                    send_ws_close_and_shutdown(&mut stream, WS_CLOSE_LICENSE_EXPIRED, "License Expired").await;
                     break;
                 }
                 if relayed_frames_since_sync > 0 {
@@ -651,8 +648,7 @@ async fn handle_host_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     OutboundPeerEvent::ForceClose { code, reason } => {
-                        let _ = stream.write_all(&encode_ws_close_frame(code, &reason)).await;
-                        let _ = stream.flush().await;
+                        send_ws_close_and_shutdown(&mut stream, code, &reason).await;
                         break;
                     }
                 }
@@ -661,18 +657,18 @@ async fn handle_host_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
                 match read_res {
                     Ok(WsReadOutcome::Eof) | Err(_) => break,
                     Ok(WsReadOutcome::FrameTooLarge(_)) => {
-                        let _ = stream
-                            .write_all(&encode_ws_close_frame(
-                                WS_CLOSE_QUOTA_EXCEEDED,
-                                "Quota Exceeded: frame exceeds plan limit",
-                            ))
-                            .await;
-                        let _ = stream.flush().await;
+                        send_ws_close_and_shutdown(
+                            &mut stream,
+                            WS_CLOSE_QUOTA_EXCEEDED,
+                            "Quota Exceeded: frame exceeds plan limit",
+                        )
+                        .await;
                         break;
                     }
                     Ok(WsReadOutcome::Frame(frame)) => match frame.opcode {
                         WsOpcode::Close => {
                             let _ = stream.write_all(&encode_ws_close_frame(1000, "bye")).await;
+                            let _ = stream.flush().await;
                             break;
                         }
                         WsOpcode::Ping => {
@@ -704,33 +700,31 @@ async fn handle_host_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
                                             .write_all(&encode_server_ws_frame(WsOpcode::Text, &qmsg))
                                             .await;
                                     }
-                                    let _ = stream
-                                        .write_all(&encode_ws_close_frame(
-                                            WS_CLOSE_QUOTA_EXCEEDED,
-                                            "Quota Exceeded",
-                                        ))
-                                        .await;
-                                    let _ = stream.flush().await;
                                     state.force_close_entire_room(
                                         &meter.room_slug,
                                         WS_CLOSE_QUOTA_EXCEEDED,
                                         "Quota Exceeded",
                                     );
+                                    send_ws_close_and_shutdown(
+                                        &mut stream,
+                                        WS_CLOSE_QUOTA_EXCEEDED,
+                                        "Quota Exceeded",
+                                    )
+                                    .await;
                                     break;
                                 }
                                 MeterChargeVerdict::LicenseExpired => {
-                                    let _ = stream
-                                        .write_all(&encode_ws_close_frame(
-                                            WS_CLOSE_LICENSE_EXPIRED,
-                                            "License Expired",
-                                        ))
-                                        .await;
-                                    let _ = stream.flush().await;
                                     state.force_close_entire_room(
                                         &meter.room_slug,
                                         WS_CLOSE_LICENSE_EXPIRED,
                                         "License Expired",
                                     );
+                                    send_ws_close_and_shutdown(
+                                        &mut stream,
+                                        WS_CLOSE_LICENSE_EXPIRED,
+                                        "License Expired",
+                                    )
+                                    .await;
                                     break;
                                 }
                             }
@@ -831,8 +825,7 @@ async fn handle_client_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
         tokio::select! {
             _ = ping_tick.tick() => {
                 if meter.is_expired_or_disabled(unix_now_secs()) {
-                    let _ = stream.write_all(&encode_ws_close_frame(WS_CLOSE_LICENSE_EXPIRED, "License Expired")).await;
-                    let _ = stream.flush().await;
+                    send_ws_close_and_shutdown(&mut stream, WS_CLOSE_LICENSE_EXPIRED, "License Expired").await;
                     break;
                 }
                 if stream.write_all(&encode_server_ws_frame(WsOpcode::Ping, b"cnx")).await.is_err() {
@@ -847,8 +840,7 @@ async fn handle_client_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
                         }
                     }
                     OutboundPeerEvent::ForceClose { code, reason } => {
-                        let _ = stream.write_all(&encode_ws_close_frame(code, &reason)).await;
-                        let _ = stream.flush().await;
+                        send_ws_close_and_shutdown(&mut stream, code, &reason).await;
                         break;
                     }
                 }
@@ -858,23 +850,23 @@ async fn handle_client_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
                     Ok(WsReadOutcome::Eof) | Err(_) => break,
                     Ok(WsReadOutcome::FrameTooLarge(_)) => {
                         state.push_quota_sync_to_room_hosts(&meter);
-                        let _ = stream
-                            .write_all(&encode_ws_close_frame(
-                                WS_CLOSE_QUOTA_EXCEEDED,
-                                "Quota Exceeded: frame exceeds plan limit",
-                            ))
-                            .await;
-                        let _ = stream.flush().await;
                         state.force_close_entire_room(
                             &meter.room_slug,
                             WS_CLOSE_QUOTA_EXCEEDED,
                             "Quota Exceeded: frame exceeds plan limit",
                         );
+                        send_ws_close_and_shutdown(
+                            &mut stream,
+                            WS_CLOSE_QUOTA_EXCEEDED,
+                            "Quota Exceeded: frame exceeds plan limit",
+                        )
+                        .await;
                         break;
                     }
                     Ok(WsReadOutcome::Frame(frame)) => match frame.opcode {
                         WsOpcode::Close => {
                             let _ = stream.write_all(&encode_ws_close_frame(1000, "bye")).await;
+                            let _ = stream.flush().await;
                             break;
                         }
                         WsOpcode::Ping => {
@@ -900,33 +892,31 @@ async fn handle_client_ws_upgrade<S: AsyncRead + AsyncWrite + Unpin>(
                                 MeterChargeVerdict::FrameTooLarge { .. }
                                 | MeterChargeVerdict::QuotaExceeded { .. } => {
                                     state.push_quota_sync_to_room_hosts(&meter);
-                                    let _ = stream
-                                        .write_all(&encode_ws_close_frame(
-                                            WS_CLOSE_QUOTA_EXCEEDED,
-                                            "Quota Exceeded",
-                                        ))
-                                        .await;
-                                    let _ = stream.flush().await;
                                     state.force_close_entire_room(
                                         &meter.room_slug,
                                         WS_CLOSE_QUOTA_EXCEEDED,
                                         "Quota Exceeded",
                                     );
+                                    send_ws_close_and_shutdown(
+                                        &mut stream,
+                                        WS_CLOSE_QUOTA_EXCEEDED,
+                                        "Quota Exceeded",
+                                    )
+                                    .await;
                                     break;
                                 }
                                 MeterChargeVerdict::LicenseExpired => {
-                                    let _ = stream
-                                        .write_all(&encode_ws_close_frame(
-                                            WS_CLOSE_LICENSE_EXPIRED,
-                                            "License Expired",
-                                        ))
-                                        .await;
-                                    let _ = stream.flush().await;
                                     state.force_close_entire_room(
                                         &meter.room_slug,
                                         WS_CLOSE_LICENSE_EXPIRED,
                                         "License Expired",
                                     );
+                                    send_ws_close_and_shutdown(
+                                        &mut stream,
+                                        WS_CLOSE_LICENSE_EXPIRED,
+                                        "License Expired",
+                                    )
+                                    .await;
                                     break;
                                 }
                             }

@@ -758,7 +758,8 @@ impl PiDesktopApp {
                 });
                 let start_idx = s.messages.len().saturating_sub(40);
                 let slice = &s.messages[start_idx..];
-                let include_thumbs = s.id == self.session.id;
+                let include_thumbs =
+                    s.id == self.session.id || run_opt.is_some() || threads.len() <= 4;
                 let mut thumb_budget = 6usize;
                 let mut thumb_indices = std::collections::HashSet::new();
                 if include_thumbs {
@@ -848,7 +849,9 @@ impl PiDesktopApp {
             };
 
         push_thread(&self.session, &mut threads, &mut transcripts);
-        for s in self.session_history.values() {
+        let mut recent_sessions: Vec<&Session> = self.session_history.values().collect();
+        recent_sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+        for s in recent_sessions {
             if threads.len() >= 16 {
                 break;
             }

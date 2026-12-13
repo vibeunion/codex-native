@@ -10,6 +10,7 @@ const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 pub const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 pub const MAX_ADMIN_HTTP_BODY_BYTES: usize = 256 * 1024;
 pub const HARD_MAX_WS_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DRAIN_OVERSIZE_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
@@ -175,6 +176,14 @@ pub async fn read_ws_frame_bounded<R: AsyncRead + Unpin>(
         raw as usize
     };
     if len > max_payload_bytes || len > HARD_MAX_WS_FRAME_BYTES {
+        if len <= MAX_DRAIN_OVERSIZE_BYTES {
+            let drain_bytes = (len + if masked { 4 } else { 0 }) as u64;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::io::copy(&mut reader.take(drain_bytes), &mut tokio::io::sink()),
+            )
+            .await;
+        }
         return Ok(WsReadOutcome::FrameTooLarge(len));
     }
 
@@ -196,6 +205,25 @@ pub async fn read_ws_frame_bounded<R: AsyncRead + Unpin>(
         opcode,
         payload,
     }))
+}
+
+/// Sends an RFC 6455 Close frame, flushes and half-closes the write side (`FIN`),
+/// and briefly drains the peer's Close acknowledgement so the OS never emits a TCP `RST`
+/// that would clobber structured application close codes (`4002` / `4003` / `4004`).
+pub async fn send_ws_close_and_shutdown<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    code: u16,
+    reason: &str,
+) {
+    let _ = stream.write_all(&encode_ws_close_frame(code, reason)).await;
+    let _ = stream.flush().await;
+    let _ = stream.shutdown().await;
+    let mut discard = [0u8; 256];
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_millis(150),
+        stream.read(&mut discard),
+    )
+    .await;
 }
 
 #[derive(Debug)]
