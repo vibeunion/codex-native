@@ -295,6 +295,29 @@ pub const VIRTUAL_MENTIONS: &[VirtualMentionSpec] = &[
         desc_zh: "读取已连接 MCP 服务器暴露的 Resource 正文注入对话上下文",
         desc_en: "Attach resource contents from a connected MCP server",
     },
+    VirtualMentionSpec {
+        token: "@browser",
+        label_zh: "@Browser (联动内置浏览器与页面报错)",
+        label_en: "@Browser (Route to built-in WebView & CDP)",
+        desc_zh: "自动打开或联动内置浏览器，注入当前页面 URL、控制台错误与失败请求",
+        desc_en: "Open or link built-in browser and inject active URL, console & network errors",
+    },
+    VirtualMentionSpec {
+        token: "@computer",
+        label_zh: "@Computer (启用后台桌面应用操控)",
+        label_en: "@Computer (Enable background Computer Use)",
+        desc_zh: "为本轮启用原生桌面控件树与 macOS 后台免抢占焦点操控模式",
+        desc_en:
+            "Enable native UI tree & macOS background focus-preserving Computer Use for this turn",
+    },
+    VirtualMentionSpec {
+        token: "@app:",
+        label_zh: "@app:<Name> (定向后台操控指定应用)",
+        label_en: "@app:<Name> (Target specific app in background)",
+        desc_zh: "定向操控指定桌面应用窗口（如 @app:Notes、@app:Simulator）而不移动物理光标",
+        desc_en:
+            "Target a specific desktop app in background mode (e.g. @app:Notes, @app:Simulator)",
+    },
 ];
 
 pub(crate) fn filter_virtual_mentions(query: &str) -> Vec<&'static VirtualMentionSpec> {
@@ -305,7 +328,7 @@ pub(crate) fn filter_virtual_mentions(query: &str) -> Vec<&'static VirtualMentio
     VIRTUAL_MENTIONS
         .iter()
         .filter(|spec| {
-            let name = spec.token.trim_start_matches('@');
+            let name = spec.token.trim_start_matches('@').to_lowercase();
             name.contains(&q)
         })
         .collect()
@@ -314,13 +337,58 @@ pub(crate) fn filter_virtual_mentions(query: &str) -> Vec<&'static VirtualMentio
 pub(crate) fn extract_virtual_mentions_from_prompt(prompt: &str) -> Vec<&'static str> {
     let mut found = Vec::new();
     for spec in VIRTUAL_MENTIONS {
+        if spec.token.ends_with(':') {
+            continue;
+        }
         if prompt.split_whitespace().any(|tok| {
-            tok == spec.token || tok.trim_end_matches([',', '.', ':', ';']) == spec.token
+            let clean = tok.trim_end_matches([',', '.', ':', ';']);
+            clean.eq_ignore_ascii_case(spec.token)
         }) {
             found.push(spec.token);
         }
     }
     found
+}
+
+pub(crate) fn extract_targeted_desktop_apps(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_tok in prompt.split_whitespace() {
+        let lower = raw_tok.to_ascii_lowercase();
+        let rest = if lower.starts_with("@app:") {
+            &raw_tok[5..]
+        } else {
+            continue;
+        };
+        let cleaned = rest
+            .trim_matches(['"', '\''])
+            .trim_end_matches([',', '.', ';', ':', ')', ']'])
+            .trim();
+        if !cleaned.is_empty()
+            && !cleaned.starts_with('-')
+            && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(cleaned))
+        {
+            out.push(cleaned.replace('_', " "));
+            if out.len() >= 3 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn prompt_requests_browser_focus(prompt: &str) -> bool {
+    prompt.split_whitespace().any(|tok| {
+        let clean = tok.trim_end_matches([',', '.', ':', ';']);
+        clean.eq_ignore_ascii_case("@browser")
+    })
+}
+
+pub(crate) fn prompt_requests_computer_use(prompt: &str) -> bool {
+    !extract_targeted_desktop_apps(prompt).is_empty()
+        || prompt.split_whitespace().any(|tok| {
+            let clean = tok.trim_end_matches([',', '.', ':', ';']);
+            clean.eq_ignore_ascii_case("@computer") || clean.eq_ignore_ascii_case("@desktop")
+        })
 }
 
 pub(crate) fn extract_prefixed_mentions(prompt: &str, prefix: &str) -> Vec<String> {
@@ -743,13 +811,15 @@ mod tests {
 
     #[test]
     fn filters_and_extracts_virtual_context_mentions() {
-        assert!(VIRTUAL_MENTIONS.len() >= 13);
+        assert!(VIRTUAL_MENTIONS.len() >= 16);
         assert_eq!(filter_virtual_mentions("").len(), VIRTUAL_MENTIONS.len());
         let hits = filter_virtual_mentions("term");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].token, "@terminal");
+        let browser_hits = filter_virtual_mentions("Browser");
+        assert!(browser_hits.iter().any(|h| h.token == "@browser"));
         let extracted = extract_virtual_mentions_from_prompt(
-            "Look at @diff, @staged, @branch, @clipboard, @terminal and @docs please",
+            "Look at @diff, @staged, @branch, @clipboard, @terminal, @Browser, @Computer and @docs please",
         );
         assert_eq!(
             extracted,
@@ -759,8 +829,19 @@ mod tests {
                 "@branch",
                 "@clipboard",
                 "@terminal",
-                "@docs"
+                "@docs",
+                "@browser",
+                "@computer"
             ]
+        );
+        assert!(prompt_requests_browser_focus(
+            "Use @Browser to reproduce login bug"
+        ));
+        assert!(prompt_requests_computer_use("Check @Computer layout"));
+        assert!(prompt_requests_computer_use("Inspect @app:Simulator state"));
+        assert_eq!(
+            extract_targeted_desktop_apps("Drive @app:Notes and @app:Google_Chrome"),
+            vec!["Notes".to_string(), "Google Chrome".to_string()]
         );
     }
 

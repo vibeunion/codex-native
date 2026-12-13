@@ -19,6 +19,13 @@ impl PiDesktopApp {
         session_id: &str,
         cx: &Context<Self>,
     ) -> MentionExpansionInput {
+        let preview_url = self
+            .dev_preview
+            .inputs
+            .as_ref()
+            .map(|i| i.preview_url_input.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.dev_preview.dev_server.snapshot().detected_url);
         MentionExpansionInput {
             ws: self.session_workspace_dir(session_id),
             pinned_files: self.project_overrides.pinned_files.clone(),
@@ -39,6 +46,10 @@ impl PiDesktopApp {
                 enabled: true,
                 custom_patterns: self.preferences.dlp_custom_patterns.clone(),
             },
+            webview_open: self.native_ui.native_webview.is_open(),
+            preview_url,
+            preview_console_errors: self.dev_preview.preview_console_errors.clone(),
+            preview_failed_requests: self.dev_preview.preview_failed_requests.clone(),
         }
     }
 }
@@ -52,10 +63,17 @@ pub(super) struct MentionExpansionInput {
     lsp_diags: Vec<cnx_runtime::lsp::LspDiagnostic>,
     clipboard_text: Option<String>,
     dlp_config: cnx_runtime::dlp::DlpConfig,
+    webview_open: bool,
+    preview_url: Option<String>,
+    preview_console_errors: Vec<String>,
+    preview_failed_requests: Vec<String>,
 }
 
 pub(super) fn prompt_needs_async_mention_expansion(prompt: &str, pinned_files: &[String]) -> bool {
-    if !pinned_files.is_empty() {
+    if !pinned_files.is_empty()
+        || crate::workbench::mentions::prompt_requests_browser_focus(prompt)
+        || crate::workbench::mentions::prompt_requests_computer_use(prompt)
+    {
         return true;
     }
     const TRIGGERS: &[&str] = &[
@@ -429,8 +447,63 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
                     ));
                 }
             }
+            "@browser" => {
+                let url_info = input
+                    .preview_url
+                    .as_deref()
+                    .unwrap_or("(no active preview URL detected; start dev server or pass URL to `browser` tool)");
+                let mut lines = vec![
+                    format!("Native WebView open: {}", input.webview_open),
+                    format!("Active Preview / DevServer URL: {url_info}"),
+                    "Routing hint: Use the `browser` tool to navigate, inspect DOM/accessibility snapshots, click, fill forms, and verify flows end-to-end.".to_string(),
+                ];
+                if !input.preview_console_errors.is_empty() {
+                    let errs: Vec<String> = input
+                        .preview_console_errors
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .cloned()
+                        .collect();
+                    lines.push(format!(
+                        "Recent WebView Console Errors:\n- {}",
+                        errs.join("\n- ")
+                    ));
+                }
+                if !input.preview_failed_requests.is_empty() {
+                    let reqs: Vec<String> = input
+                        .preview_failed_requests
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .cloned()
+                        .collect();
+                    lines.push(format!(
+                        "Recent Failed Network Requests:\n- {}",
+                        reqs.join("\n- ")
+                    ));
+                }
+                blocks.push(format!(
+                    "[@Browser — Built-in Browser & Live Preview Context]:\n{}",
+                    lines.join("\n")
+                ));
+            }
+            "@computer" => {
+                blocks.push(
+                    "[@Computer — Native Desktop Computer Use Enabled]:\n\
+                     Use the `desktop` tool to inspect and drive native apps. Prefer `ui_tree` and window-targeted `screenshot` (`app=...`, `annotate=true`) together with `background: true` on `click`, `type_text`, and `hotkey` so the user's physical mouse cursor and foreground window focus remain undisturbed."
+                        .to_string(),
+                );
+            }
             _ => {}
         }
+    }
+
+    for app_name in crate::workbench::mentions::extract_targeted_desktop_apps(prompt) {
+        blocks.push(format!(
+            "[@app:{app_name} — Targeted Background Desktop Application]:\n\
+             Target desktop application `{app_name}` using the `desktop` tool with `app: \"{app_name}\"` and `background: true` (inspect via `ui_tree(app=\"{app_name}\")` or `screenshot(app=\"{app_name}\", annotate=true)`, then act via `click`/`type_text`/`hotkey` with `background: true` without stealing foreground focus)."
+        ));
     }
 
     for raw_folder in crate::workbench::mentions::extract_prefixed_mentions(prompt, "@folder:")

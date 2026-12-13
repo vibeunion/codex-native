@@ -283,6 +283,31 @@ impl PiDesktopApp {
         let has_diff_lines = !diff_lines.is_empty();
 
         let title = self.tr("需要执行审批", "Approval required");
+        let risk = cnx_runtime::assess_tool_approval_risk(&pending.call, &pending.approval_key);
+        let is_zh = self.language == Language::Chinese;
+        let risk_badge_label = if is_zh {
+            risk.level.label_zh()
+        } else {
+            risk.level.label_en()
+        };
+        let risk_summary = if is_zh {
+            risk.summary_zh
+        } else {
+            risk.summary_en
+        };
+        let (risk_fg, risk_bg) = match risk.level {
+            cnx_runtime::ApprovalRiskLevel::Low => {
+                (rgb(c.accent_green), rgba((c.accent_green << 8) | 0x22))
+            }
+            cnx_runtime::ApprovalRiskLevel::Medium => (rgb(c.link), rgba(c.card_user_bg)),
+            cnx_runtime::ApprovalRiskLevel::High => (
+                rgb(c.workflow_active),
+                rgba((c.workflow_active << 8) | 0x22),
+            ),
+            cnx_runtime::ApprovalRiskLevel::Critical => {
+                (rgb(c.workflow_error), rgba(c.destructive_surface))
+            }
+        };
         let allow_once_label = self.tr("允许一次", "Allow once");
         let allow_session_label = self.tr("本会话总是允许", "Always allow in session");
         let deny_label = self.tr("拒绝", "Deny");
@@ -377,6 +402,17 @@ impl PiDesktopApp {
                                 )
                                 .child(
                                     div()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(risk_bg)
+                                        .font_semibold()
+                                        .text_size(self.ui_text(10.5))
+                                        .text_color(risk_fg)
+                                        .child(risk_badge_label),
+                                )
+                                .child(
+                                    div()
                                         .flex_1()
                                         .min_w_0()
                                         .truncate()
@@ -384,6 +420,13 @@ impl PiDesktopApp {
                                         .text_color(rgba(c.foreground_subtle))
                                         .child(reason),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_size(self.ui_text(11.5))
+                                .text_color(risk_fg)
+                                .child(risk_summary),
                         )
                         .child(
                             div()

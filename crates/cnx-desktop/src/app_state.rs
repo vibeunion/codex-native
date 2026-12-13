@@ -130,6 +130,7 @@ pub(crate) struct GitHubState {
     pub(crate) gh_timeline_target: Option<u64>,
     pub(crate) gh_timeline_busy: bool,
     pub(crate) gh_timeline_events: Vec<github::GhTimelineEvent>,
+    pub(crate) gh_recents_open: bool,
 }
 
 pub(crate) struct GitToolsState {
@@ -347,6 +348,9 @@ pub(crate) struct SyncRemoteInputs {
     pub(crate) memory_search_input: Entity<InputState>,
     pub(crate) memory_edit_title_input: Entity<InputState>,
     pub(crate) memory_edit_content_input: Entity<InputState>,
+    pub(crate) remote_ctrl_port_input: Entity<InputState>,
+    pub(crate) remote_ctrl_host_input: Entity<InputState>,
+    pub(crate) remote_ctrl_webhook_input: Entity<InputState>,
 }
 
 pub(crate) struct SyncRemoteState {
@@ -391,6 +395,8 @@ pub(crate) struct SyncRemoteState {
     pub(crate) memory_editing_id: Option<String>,
     pub(crate) memory_scope_workspace: bool,
     pub(crate) memory_notice: String,
+    pub(crate) remote_ctrl_notice: String,
+    pub(crate) ssh_discovered_hosts: Vec<cnx_runtime::SshHostEntry>,
 }
 
 pub(crate) struct ReviewUiState {

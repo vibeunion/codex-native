@@ -427,25 +427,40 @@ impl PiDesktopApp {
                                     note,
                                 } => {
                                     let existing = this.input_state.read(cx).value().to_string();
-                                    let line = format!(
-                                        "[WebView Element `{selector}` <{tag}> ({rect})] {}{}",
-                                        text.trim(),
-                                        if note.trim().is_empty() {
-                                            String::new()
-                                        } else {
-                                            format!(" — Note: {}", note.trim())
-                                        }
-                                    );
+                                    let trimmed_text = text.trim();
+                                    let trimmed_note = note.trim();
+                                    let line = match (trimmed_text.is_empty(), trimmed_note.is_empty()) {
+                                        (false, false) => format!(
+                                            "[WebView Comment on `{selector}` <{tag}> ({rect}) \"{trimmed_text}\"]: {trimmed_note}"
+                                        ),
+                                        (true, false) => format!(
+                                            "[WebView Comment on `{selector}` <{tag}> ({rect})]: {trimmed_note}"
+                                        ),
+                                        _ => format!(
+                                            "[WebView Element `{selector}` <{tag}> ({rect})] {trimmed_text}"
+                                        ),
+                                    };
                                     let composed = if existing.trim().is_empty() {
                                         line
                                     } else {
                                         format!("{}\n{}", existing.trim_end(), line)
                                     };
+                                    this.draft_state
+                                        .drafts
+                                        .insert(this.session.id.clone(), composed.clone());
                                     this.input_state.update(cx, |inp, cx| {
                                         inp.replace_all(composed.clone(), window, cx);
                                         let end = composed.len();
                                         inp.set_selected_range(end..end, cx);
                                     });
+                                    this.sync_remote.browser_cdp_notice = if this.language
+                                        == Language::Chinese
+                                    {
+                                        format!("已添加页面元素批注：`{selector}`")
+                                    } else {
+                                        format!("Added page comment for `{selector}`")
+                                    };
+                                    this.focus_composer(window, cx);
                                 }
                                 crate::native_webview::WebViewEvent::ConsoleError { message } => {
                                     this.sync_remote.browser_cdp_notice =

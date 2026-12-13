@@ -193,6 +193,58 @@ impl PiDesktopApp {
                                 );
                                 dyn_hits.push((tok, desc));
                             }
+                            if q_low.starts_with("app")
+                                || q_low.starts_with("@app")
+                                || q_low == "notes"
+                                || q_low == "safari"
+                                || q_low == "simulator"
+                                || q_low == "xcode"
+                                || q_low == "chrome"
+                            {
+                                let app_candidates: &[(&str, &str, &str)] = &[
+                                    (
+                                        "@app:Simulator",
+                                        "iOS / watchOS Simulator (后台操控)",
+                                        "iOS Simulator (background control)",
+                                    ),
+                                    (
+                                        "@app:Safari",
+                                        "Safari 浏览器窗口 (后台操控)",
+                                        "Safari window (background control)",
+                                    ),
+                                    (
+                                        "@app:Google_Chrome",
+                                        "Google Chrome 窗口 (后台操控)",
+                                        "Google Chrome (background control)",
+                                    ),
+                                    (
+                                        "@app:Notes",
+                                        "macOS 备忘录 Notes (后台操控)",
+                                        "macOS Notes (background control)",
+                                    ),
+                                    (
+                                        "@app:Xcode",
+                                        "Xcode 窗口 (后台操控)",
+                                        "Xcode window (background control)",
+                                    ),
+                                ];
+                                for (tok, dzh, den) in app_candidates {
+                                    if q_low.is_empty()
+                                        || contains_ignore_case(tok, &q_low)
+                                        || q_low == "app"
+                                        || q_low == "app:"
+                                    {
+                                        dyn_hits.push((
+                                            (*tok).to_string(),
+                                            if is_zh {
+                                                (*dzh).to_string()
+                                            } else {
+                                                (*den).to_string()
+                                            },
+                                        ));
+                                    }
+                                }
+                            }
                             dyn_hits.truncate(8);
                             data.file_mention_token = Some(token_start);
                             data.virtual_mention_suggestions =

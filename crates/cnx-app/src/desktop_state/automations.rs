@@ -137,7 +137,7 @@ pub struct ArenaRun {
     pub candidates: Vec<ArenaCandidate>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Automation {
     pub id: String,
@@ -156,6 +156,16 @@ pub struct Automation {
     pub trigger_kind: AutomationTriggerKind,
     pub trigger_filter: String,
     pub last_event_cursor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub memory_note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_memory_path: Option<String>,
 }
 
 impl Default for Automation {
@@ -177,6 +187,11 @@ impl Default for Automation {
             trigger_kind: AutomationTriggerKind::Schedule,
             trigger_filter: String::new(),
             last_event_cursor: String::new(),
+            workspace_dir: None,
+            model: None,
+            reasoning_effort: None,
+            memory_note: String::new(),
+            codex_memory_path: None,
         }
     }
 }
@@ -328,6 +343,176 @@ impl Automation {
     pub fn validate(name: &str, prompt: &str, minutes: &str) -> Result<u32, &'static str> {
         Self::validate_localized(name, prompt, minutes, false)
     }
+
+    /// Reads the latest automation memory (preferring live `codex_memory_path` on disk when set)
+    /// and appends it to `self.prompt` so recurring runs maintain continuity.
+    pub fn effective_prompt_with_memory(&self) -> String {
+        let disk_mem = self
+            .codex_memory_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let active_mem = disk_mem.unwrap_or_else(|| self.memory_note.trim().to_string());
+        if active_mem.is_empty() {
+            self.prompt.clone()
+        } else {
+            format!(
+                "{}\n\n[Automation Memory — Persistent Context Across Runs]:\n{}",
+                self.prompt.trim_end(),
+                active_mem
+            )
+        }
+    }
+
+    /// Appends a bounded run summary entry to `memory_note` and syncs back to `codex_memory_path`
+    /// if the external automation directory exists on disk.
+    pub fn record_run_memory_entry(&mut self, finished_at: u64, status: &str, summary: &str) {
+        const MAX_MEMORY_LINES: usize = 24;
+        const MAX_MEMORY_CHARS: usize = 4_000;
+
+        let base = self
+            .codex_memory_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_else(|| self.memory_note.clone());
+
+        let (min, hour, day, month, _) = unix_utc_fields(finished_at);
+        let single_line: String = summary
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(180)
+            .collect();
+        let entry = format!(
+            "- [{month:02}-{day:02} {hour:02}:{min:02} UTC] ({status}) {}",
+            if single_line.is_empty() {
+                status
+            } else {
+                single_line.as_str()
+            }
+        );
+
+        let mut lines: Vec<String> = base
+            .lines()
+            .map(str::trim_end)
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        lines.push(entry);
+        if lines.len() > MAX_MEMORY_LINES {
+            let drain_cnt = lines.len() - MAX_MEMORY_LINES;
+            lines.drain(..drain_cnt);
+        }
+        let mut combined = lines.join("\n");
+        if combined.chars().count() > MAX_MEMORY_CHARS {
+            let total = combined.chars().count();
+            combined = combined.chars().skip(total - MAX_MEMORY_CHARS).collect();
+        }
+        self.memory_note = combined.clone();
+
+        if let Some(mem_path) = self
+            .codex_memory_path
+            .as_deref()
+            .map(std::path::Path::new)
+            .filter(|p| p.parent().is_some_and(|dir| dir.is_dir()))
+        {
+            let _ = std::fs::write(mem_path, format!("{combined}\n"));
+        }
+    }
+
+    /// Parses a quick chat automation spec such as `daily | Run cargo test`.
+    pub fn parse_quick_automate_spec(
+        raw: &str,
+        chinese: bool,
+    ) -> Result<(AutomationScheduleKind, u32, String, String, String), &'static str> {
+        let trimmed = raw.trim();
+        let (sched_raw, prompt_raw) = if let Some((lhs, rhs)) = trimmed.split_once('|') {
+            (lhs.trim(), rhs.trim())
+        } else {
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let first = parts.next().unwrap_or("").trim();
+            let rest = parts.next().unwrap_or("").trim();
+            (first, rest)
+        };
+        if sched_raw.is_empty() || prompt_raw.is_empty() {
+            return Err(if chinese {
+                "用法：/automate <daily|weekly|30m|2h|cron> | <任务指令>"
+            } else {
+                "Usage: /automate <daily|weekly|30m|2h|cron> | <task prompt>"
+            });
+        }
+
+        let lower = sched_raw.to_ascii_lowercase();
+        let (kind, minutes, cron_expr) = if lower == "daily"
+            || lower == "day"
+            || sched_raw == "每天"
+        {
+            (AutomationScheduleKind::Daily, 1440, "0 9 * * *".to_string())
+        } else if lower == "weekly" || lower == "week" || sched_raw == "每周" {
+            (
+                AutomationScheduleKind::Weekly,
+                10080,
+                "0 9 * * 1".to_string(),
+            )
+        } else if lower == "hourly" || lower == "hour" || sched_raw == "每小时" {
+            (
+                AutomationScheduleKind::Interval,
+                60,
+                "0 * * * *".to_string(),
+            )
+        } else if sched_raw.split_whitespace().count() == 5 {
+            if next_cron_match_after(sched_raw, now()).is_none() {
+                return Err(if chinese {
+                    "Cron 表达式无效（需要 5 段，如 0 9 * * *）"
+                } else {
+                    "Invalid 5-field cron expression (e.g. 0 9 * * *)"
+                });
+            }
+            (AutomationScheduleKind::Cron, 60, sched_raw.to_string())
+        } else {
+            let mins = if let Some(num) = lower
+                .strip_suffix("min")
+                .or_else(|| lower.strip_suffix('m'))
+            {
+                num.trim().parse::<u32>().ok()
+            } else if let Some(num) = lower.strip_suffix("hr").or_else(|| lower.strip_suffix('h')) {
+                num.trim()
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(|h| h.checked_mul(60))
+            } else {
+                lower.parse::<u32>().ok()
+            };
+            let Some(valid_mins) = mins.filter(|m| (1..=10080).contains(m)) else {
+                return Err(if chinese {
+                    "无效周期：支持 daily、weekly、hourly、30m、2h 或 5 段 Cron（用 `|` 分隔指令）"
+                } else {
+                    "Invalid schedule: use daily, weekly, hourly, 30m, 2h, or 5-field cron (separated by `|`)"
+                });
+            };
+            (
+                AutomationScheduleKind::Interval,
+                valid_mins,
+                "0 9 * * *".to_string(),
+            )
+        };
+
+        let title: String = prompt_raw
+            .lines()
+            .next()
+            .unwrap_or(prompt_raw)
+            .trim()
+            .chars()
+            .take(36)
+            .collect();
+        Ok((kind, minutes, cron_expr, title, prompt_raw.to_string()))
+    }
 }
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -362,5 +547,78 @@ impl Default for AutomationInboxItem {
             unread: true,
             archived: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn automation_memory_syncs_with_codex_memory_file_and_caps_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_path = dir.path().join("memory.md");
+        std::fs::write(&mem_path, "- [seed] initial triage state\n").unwrap();
+
+        let mut job = Automation {
+            id: "auto-1".into(),
+            name: "Nightly CI".into(),
+            prompt: "Audit failing tests".into(),
+            codex_memory_path: Some(mem_path.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+
+        let prompt_before = job.effective_prompt_with_memory();
+        assert!(prompt_before.contains("Audit failing tests"));
+        assert!(prompt_before.contains("initial triage state"));
+
+        for idx in 0..28u64 {
+            job.record_run_memory_entry(
+                1_712_000_000 + idx * 60,
+                "completed",
+                &format!("run #{idx} fixed flake"),
+            );
+        }
+
+        let on_disk = std::fs::read_to_string(&mem_path).unwrap();
+        let line_count = on_disk.lines().filter(|l| !l.trim().is_empty()).count();
+        assert_eq!(line_count, 24);
+        assert!(on_disk.contains("run #27 fixed flake"));
+        assert!(!on_disk.contains("initial triage state"));
+        assert!(job
+            .effective_prompt_with_memory()
+            .contains("run #27 fixed flake"));
+    }
+
+    #[test]
+    fn parse_quick_automate_spec_supports_daily_interval_and_cron() {
+        let (kind, mins, _, title, prompt) =
+            Automation::parse_quick_automate_spec("daily | Run cargo test --workspace", false)
+                .unwrap();
+        assert_eq!(kind, AutomationScheduleKind::Daily);
+        assert_eq!(mins, 1440);
+        assert_eq!(title, "Run cargo test --workspace");
+        assert_eq!(prompt, "Run cargo test --workspace");
+
+        let (kind2, mins2, _, _, prompt2) =
+            Automation::parse_quick_automate_spec("30m | Check PR CI status", false).unwrap();
+        assert_eq!(kind2, AutomationScheduleKind::Interval);
+        assert_eq!(mins2, 30);
+        assert_eq!(prompt2, "Check PR CI status");
+
+        let (kind3, mins3, _, _, _) =
+            Automation::parse_quick_automate_spec("2h Refresh docs", false).unwrap();
+        assert_eq!(kind3, AutomationScheduleKind::Interval);
+        assert_eq!(mins3, 120);
+
+        let (kind4, _, cron4, _, prompt4) =
+            Automation::parse_quick_automate_spec("0 9 * * 1-5 | Weekday morning brief", true)
+                .unwrap();
+        assert_eq!(kind4, AutomationScheduleKind::Cron);
+        assert_eq!(cron4, "0 9 * * 1-5");
+        assert_eq!(prompt4, "Weekday morning brief");
+
+        assert!(Automation::parse_quick_automate_spec("badcron | test", false).is_err());
+        assert!(Automation::parse_quick_automate_spec("daily", false).is_err());
     }
 }

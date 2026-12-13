@@ -67,9 +67,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "import",
         aliases: &[],
-        usage: "/import",
-        summary_zh: "一键从本地 Claude Code / Cursor 导入历史会话、MCP 配置与规则",
-        summary_en: "Import local Claude Code & Cursor sessions, MCP servers, and rules",
+        usage: "/import [all|codex|claude|cursor]",
+        summary_zh: "一键从本地 Codex / Claude Code / Cursor 导入会话、自定义命令、技能、MCP 与规则",
+        summary_en: "Import local Codex, Claude Code, and Cursor sessions, commands, skills, MCP servers, and rules",
     },
     SlashCommandSpec {
         name: "settings",
@@ -164,6 +164,14 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "诊断本机 Git / gh / Sandbox / Keychain / 缓存体积并给出修复建议",
         summary_en: "Inspect local Git, gh, sandbox, keychain, and cache health diagnostics",
     },
+    SlashCommandSpec {
+        name: "automate",
+        aliases: &["schedule"],
+        usage: "/automate [list | <daily|weekly|30m|cron> | <prompt>]",
+        summary_zh: "直接从对话创建定时自动化任务（默认启用 Worktree 隔离），或打开自动化面板",
+        summary_en:
+            "Create a scheduled background automation (with worktree isolation) or list/open automations",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -181,7 +189,7 @@ pub enum SlashCommand {
     SwitchModel { model: Option<String> },
     ToggleReview,
     RunAiReview,
-    ImportExternal,
+    ImportExternal { source: Option<String> },
     OpenSettings { section: Option<String> },
     InitWorkspace { notes: Option<String> },
     RewindLatest,
@@ -195,6 +203,7 @@ pub enum SlashCommand {
     SwitchProfile { name: Option<String> },
     SwitchFast { mode: Option<String> },
     RunDoctor,
+    Automate { spec: Option<String> },
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -251,7 +260,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
                 Some(SlashCommand::ToggleReview)
             }
         }
-        "import" => Some(SlashCommand::ImportExternal),
+        "import" => Some(SlashCommand::ImportExternal { source: opt_rest }),
         "settings" => Some(SlashCommand::OpenSettings { section: opt_rest }),
         "init" => Some(SlashCommand::InitWorkspace { notes: opt_rest }),
         "rewind" => Some(SlashCommand::RewindLatest),
@@ -274,6 +283,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "profile" => Some(SlashCommand::SwitchProfile { name: opt_rest }),
         "fast" | "tier" => Some(SlashCommand::SwitchFast { mode: opt_rest }),
         "doctor" | "health" => Some(SlashCommand::RunDoctor),
+        "automate" | "schedule" => Some(SlashCommand::Automate { spec: opt_rest }),
         _ => None,
     }
 }
@@ -480,7 +490,23 @@ mod tests {
         );
         assert_eq!(
             parse_slash_command("/import"),
-            Some(SlashCommand::ImportExternal)
+            Some(SlashCommand::ImportExternal { source: None })
+        );
+        assert_eq!(
+            parse_slash_command("/import claude"),
+            Some(SlashCommand::ImportExternal {
+                source: Some("claude".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/automate"),
+            Some(SlashCommand::Automate { spec: None })
+        );
+        assert_eq!(
+            parse_slash_command("/schedule daily | Run cargo test"),
+            Some(SlashCommand::Automate {
+                spec: Some("daily | Run cargo test".into())
+            })
         );
     }
 

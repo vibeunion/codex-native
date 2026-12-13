@@ -46,6 +46,49 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn record_recent_pr_visit(&mut self, pr: &github::GhPrSummary) {
+        let ws_key = crate::workspace_trust::canonical_workspace_key(&self.active_workspace_dir());
+        desktop_state::record_recent_reviewed_pr(
+            &mut self.preferences.recent_reviewed_prs,
+            desktop_state::RecentReviewedPr {
+                workspace_key: ws_key,
+                number: pr.number,
+                title: pr.title.clone(),
+                head_ref: pr.head_ref.clone(),
+                base_ref: pr.base_ref.clone(),
+                url: pr.url.clone(),
+                visited_at: desktop_state::now(),
+            },
+        );
+    }
+
+    pub(crate) fn record_recent_pr_number_visit(&mut self, pr_number: u64) {
+        if let Some(found) = self
+            .gh
+            .gh_prs
+            .iter()
+            .find(|p| p.number == pr_number)
+            .cloned()
+        {
+            self.record_recent_pr_visit(&found);
+        } else {
+            let ws_key =
+                crate::workspace_trust::canonical_workspace_key(&self.active_workspace_dir());
+            desktop_state::record_recent_reviewed_pr(
+                &mut self.preferences.recent_reviewed_prs,
+                desktop_state::RecentReviewedPr {
+                    workspace_key: ws_key,
+                    number: pr_number,
+                    title: format!("PR #{pr_number}"),
+                    head_ref: String::new(),
+                    base_ref: String::new(),
+                    url: String::new(),
+                    visited_at: desktop_state::now(),
+                },
+            );
+        }
+    }
+
     pub fn checkout_pr_to_worktree(
         &mut self,
         pr: github::GhPrSummary,
@@ -53,6 +96,8 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.record_recent_pr_visit(&pr);
+        self.persist_active_session();
         let ws = self.workspace_dir.clone();
         self.gh.gh_loading = true;
         self.gh.gh_error.clear();
@@ -125,6 +170,8 @@ impl PiDesktopApp {
     }
 
     pub fn load_pr_comments_panel(&mut self, pr_number: u64, cx: &mut Context<Self>) {
+        self.record_recent_pr_number_visit(pr_number);
+        self.persist_active_session();
         let ws = self.active_workspace_dir();
         let proxy = self.preferences.proxy.clone();
         let worker = self
@@ -537,6 +584,8 @@ impl PiDesktopApp {
                     trigger_kind,
                     trigger_filter: pr.head_ref.clone(),
                     last_event_cursor: String::new(),
+                    workspace_dir: Some(self.workspace_dir.to_string_lossy().into_owned()),
+                    ..Default::default()
                 });
             }
         }
@@ -992,6 +1041,65 @@ impl PiDesktopApp {
         self.notify_review(cx);
     }
 
+    pub fn select_xlsx_preview_sheet(&mut self, sheet_name: String, cx: &mut Context<Self>) {
+        let Some(rel_path) = self.ws_ops.selected_preview_file.clone() else {
+            return;
+        };
+        if !rel_path.to_ascii_lowercase().ends_with(".xlsx") {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        self.ws_ops.file_preview_generation = self.ws_ops.file_preview_generation.wrapping_add(1);
+        let generation = self.ws_ops.file_preview_generation;
+        let rel_for_worker = rel_path.clone();
+        let sheet_query = sheet_name;
+        let worker = self.runtime.spawn_blocking(move || {
+            let root = std::fs::canonicalize(&ws)?;
+            let target = std::fs::canonicalize(root.join(&rel_for_worker))?;
+            anyhow::ensure!(target.starts_with(&root), "XLSX path escapes workspace");
+            cnx_runtime::XlsxReader::extract_preview_from_file(&target, Some(&sheet_query), 200)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.ws_ops.file_preview_generation != generation {
+                    return;
+                }
+                match res {
+                    Ok(Ok(xlsx)) => {
+                        let fmt_label = if xlsx.sheet_names.len() > 1 {
+                            format!(
+                                "XLSX · {} ({} sheets)",
+                                xlsx.active_sheet,
+                                xlsx.sheet_names.len()
+                            )
+                        } else {
+                            format!("XLSX · {}", xlsx.active_sheet)
+                        };
+                        let md_summary = xlsx.to_markdown_summary();
+                        *this.caches.tabular_filter_cache.borrow_mut() = None;
+                        this.dev_tools.file_preview_tabular =
+                            Some(file_browser::TabularFilePreview {
+                                format: fmt_label,
+                                headers: xlsx.headers,
+                                rows: xlsx.rows,
+                                total_rows: xlsx.total_rows,
+                                truncated: xlsx.truncated,
+                                sheets: xlsx.sheet_names,
+                                active_sheet: Some(xlsx.active_sheet),
+                            });
+                        this.ws_ops.preview_file_content = md_summary;
+                    }
+                    Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
+                    Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                }
+                this.notify_review(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn open_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {
         self.open_file_preview_with_line(rel_path, None, cx);
     }
@@ -1025,7 +1133,8 @@ impl PiDesktopApp {
         self.dev_tools.file_hex_mode = false;
         self.dev_tools.file_config_inspect = None;
         self.git_tools.confirm_restore_file_ref = None;
-        if rel_path.to_ascii_lowercase().ends_with(".pdf") {
+        let lower_rel = rel_path.to_ascii_lowercase();
+        if lower_rel.ends_with(".pdf") {
             self.ws_ops.selected_preview_file = Some(rel_path.clone());
             self.ws_ops.preview_file_content.clear();
             self.ws_ops.file_preview_pdf = None;
@@ -1052,6 +1161,120 @@ impl PiDesktopApp {
                     this.ws_ops.preview_save_notice.clear();
                     match res {
                         Ok(Ok(pdf)) => this.ws_ops.file_preview_pdf = Some(pdf),
+                        Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
+                        Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                    }
+                    this.notify_review(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            self.notify_review(cx);
+            cx.notify();
+            return;
+        }
+        if lower_rel.ends_with(".xlsx") {
+            self.ws_ops.selected_preview_file = Some(rel_path.clone());
+            self.ws_ops.preview_file_content.clear();
+            self.ws_ops.preview_line_start = None;
+            self.ws_ops.preview_line_end = None;
+            self.ws_ops.preview_edit_mode = false;
+            self.ws_ops.preview_save_notice = self
+                .tr(
+                    "正在解析 XLSX 表格预览…",
+                    "Extracting XLSX spreadsheet preview…",
+                )
+                .into();
+            self.overlay_ui.right_panel_tab = RightPanelTab::Files;
+            self.review_ui.review_visible = true;
+            let rel_for_worker = rel_path.clone();
+            let worker = self.runtime.spawn_blocking(move || {
+                let root = std::fs::canonicalize(&ws)?;
+                let target = std::fs::canonicalize(root.join(&rel_for_worker))?;
+                anyhow::ensure!(target.starts_with(&root), "XLSX path escapes workspace");
+                cnx_runtime::XlsxReader::extract_preview_from_file(&target, None, 200)
+            });
+            cx.spawn(async move |this, cx| {
+                let res = worker.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.ws_ops.file_preview_generation != generation {
+                        return;
+                    }
+                    this.ws_ops.preview_save_notice.clear();
+                    match res {
+                        Ok(Ok(xlsx)) => {
+                            let fmt_label = if xlsx.sheet_names.len() > 1 {
+                                format!(
+                                    "XLSX · {} ({} sheets)",
+                                    xlsx.active_sheet,
+                                    xlsx.sheet_names.len()
+                                )
+                            } else {
+                                format!("XLSX · {}", xlsx.active_sheet)
+                            };
+                            let md_summary = xlsx.to_markdown_summary();
+                            *this.caches.tabular_filter_cache.borrow_mut() = None;
+                            this.dev_tools.file_preview_tabular =
+                                Some(file_browser::TabularFilePreview {
+                                    format: fmt_label,
+                                    headers: xlsx.headers,
+                                    rows: xlsx.rows,
+                                    total_rows: xlsx.total_rows,
+                                    truncated: xlsx.truncated,
+                                    sheets: xlsx.sheet_names,
+                                    active_sheet: Some(xlsx.active_sheet),
+                                });
+                            this.ws_ops.selected_preview_file = Some(rel_path);
+                            this.ws_ops.preview_file_content = md_summary;
+                        }
+                        Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
+                        Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                    }
+                    this.notify_review(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            self.notify_review(cx);
+            cx.notify();
+            return;
+        }
+        if lower_rel.ends_with(".docx") {
+            self.ws_ops.selected_preview_file = Some(rel_path.clone());
+            self.ws_ops.preview_file_content.clear();
+            self.ws_ops.preview_line_start = None;
+            self.ws_ops.preview_line_end = None;
+            self.ws_ops.preview_edit_mode = false;
+            self.ws_ops.preview_save_notice = self
+                .tr(
+                    "正在解析 DOCX 文档预览…",
+                    "Extracting DOCX document preview…",
+                )
+                .into();
+            self.overlay_ui.right_panel_tab = RightPanelTab::Files;
+            self.review_ui.review_visible = true;
+            let rel_for_worker = rel_path.clone();
+            let worker = self.runtime.spawn_blocking(move || {
+                let root = std::fs::canonicalize(&ws)?;
+                let target = std::fs::canonicalize(root.join(&rel_for_worker))?;
+                anyhow::ensure!(target.starts_with(&root), "DOCX path escapes workspace");
+                let text = cnx_runtime::DocxReader::extract_text_from_file(&target)?;
+                let blocks = file_browser::parse_markdown_preview(&text);
+                anyhow::Ok((text, blocks))
+            });
+            cx.spawn(async move |this, cx| {
+                let res = worker.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.ws_ops.file_preview_generation != generation {
+                        return;
+                    }
+                    this.ws_ops.preview_save_notice.clear();
+                    match res {
+                        Ok(Ok((text, blocks))) => {
+                            this.dev_tools.file_preview_markdown = Some(blocks);
+                            this.ws_ops.selected_preview_file = Some(rel_path);
+                            this.ws_ops.preview_file_content = text;
+                        }
                         Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
                         Err(err) => this.review_ui.review_action_notice = err.to_string(),
                     }

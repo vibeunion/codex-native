@@ -29,11 +29,20 @@ impl PiDesktopApp {
             let end = ctx[start..].find(']')? + start;
             ctx[start..end].trim().parse::<u64>().ok()
         });
+        let target_ws = job
+            .workspace_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.workspace_dir.clone());
+        let base_prompt = job.effective_prompt_with_memory();
         let full_prompt = match extra_context {
             Some(ctx) if !ctx.trim().is_empty() => {
-                format!("{}\n\n[Triggered Event Context]:\n{}", job.prompt, ctx)
+                format!("{base_prompt}\n\n[Triggered Event Context]:\n{ctx}")
             }
-            _ => job.prompt.clone(),
+            _ => base_prompt,
         };
 
         let existing_reuse_id = if job.reuse_thread {
@@ -47,12 +56,19 @@ impl PiDesktopApp {
 
         if let Some(reuse_id) = existing_reuse_id {
             if let Some(s) = self.session_mut(&reuse_id) {
+                s.cwd = Some(target_ws.to_string_lossy().into_owned());
+                if job.model.is_some() {
+                    s.model = job.model.clone();
+                }
                 if s.messages.len() > 24 {
                     let _ = cnx_runtime::compact::compact_conversation(
                         &mut s.messages,
                         &cnx_runtime::compact::ManualCompactOptions::default(),
                     );
                 }
+            }
+            if let Some(run) = self.active_runs.get_mut(&reuse_id) {
+                run.automation_source = Some((job.id.clone(), job.name.clone()));
             }
             self.submit_prompt_for_session(
                 reuse_id.clone(),
@@ -75,6 +91,8 @@ impl PiDesktopApp {
         let new_id = desktop_state::new_id();
         let mut session = Session::new(new_id.clone(), format!("[Auto] {}", job.name));
         session.set_engine(self.preferences.engine);
+        session.cwd = Some(target_ws.to_string_lossy().into_owned());
+        session.model = job.model.clone();
         self.session_summaries.insert(
             new_id.clone(),
             desktop_state::SessionSummary::from_session(&session),
@@ -93,7 +111,7 @@ impl PiDesktopApp {
         }
 
         if job.use_worktree {
-            let ws = self.workspace_dir.clone();
+            let ws = target_ws;
             let trusted = self.is_workspace_trusted(&ws);
             let trigger_filter = job.trigger_filter.clone();
             let sid = new_id.clone();
@@ -192,6 +210,9 @@ impl PiDesktopApp {
             return;
         }
 
+        self.native_ui
+            .voice_input
+            .update_config(self.effective_voice_config());
         self.aux_ui.voice_prefix = Some(self.input_state.read(cx).value().to_string());
         match self.native_ui.voice_input.start() {
             Ok(()) => {
@@ -1041,13 +1062,24 @@ impl PiDesktopApp {
             trigger_kind: self.auto_state.automation_trigger_kind,
             trigger_filter,
             last_event_cursor: String::new(),
+            workspace_dir: Some(self.active_workspace_dir().to_string_lossy().into_owned()),
+            ..Default::default()
         };
         job.next_run = job.next_run_after(desktop_state::now());
         if let Some(index) = self.auto_state.automations.iter().position(|j| j.id == id) {
-            job.last_run_at = self.auto_state.automations[index].last_run_at;
-            job.last_status = self.auto_state.automations[index].last_status.clone();
-            job.reuse_thread_id = self.auto_state.automations[index].reuse_thread_id.clone();
-            job.last_event_cursor = self.auto_state.automations[index].last_event_cursor.clone();
+            let prev = &self.auto_state.automations[index];
+            job.enabled = prev.enabled;
+            job.last_run_at = prev.last_run_at;
+            job.last_status = prev.last_status.clone();
+            job.reuse_thread_id = prev.reuse_thread_id.clone();
+            job.last_event_cursor = prev.last_event_cursor.clone();
+            if prev.workspace_dir.is_some() {
+                job.workspace_dir = prev.workspace_dir.clone();
+            }
+            job.model = prev.model.clone();
+            job.reasoning_effort = prev.reasoning_effort.clone();
+            job.memory_note = prev.memory_note.clone();
+            job.codex_memory_path = prev.codex_memory_path.clone();
             self.auto_state.automations[index] = job;
         } else {
             self.auto_state.automations.push(job);

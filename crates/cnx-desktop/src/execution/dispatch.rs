@@ -668,8 +668,8 @@ impl PiDesktopApp {
                     self.run_structured_ai_review(cx);
                     return;
                 }
-                crate::workbench::SlashCommand::ImportExternal => {
-                    self.import_claude_code_and_cursor_action(cx);
+                crate::workbench::SlashCommand::ImportExternal { source } => {
+                    self.import_external_ecosystem_action(source, cx);
                     return;
                 }
                 crate::workbench::SlashCommand::TogglePlanMode { enabled } => {
@@ -822,12 +822,14 @@ impl PiDesktopApp {
                     return;
                 }
                 crate::workbench::SlashCommand::ShowStatus => {
+                    let is_zh = self.language == Language::Chinese;
+                    let ws = self.active_workspace_dir();
+                    let ws_trusted = self.is_workspace_trusted(&ws);
                     let sb_cfg = self.effective_sandbox_config();
-                    let sb_summary = cnx_runtime::sandbox_status_summary(
-                        sb_cfg.clone(),
-                        self.language == Language::Chinese,
-                    );
+                    let sb_summary = cnx_runtime::sandbox_status_summary(sb_cfg.clone(), is_zh);
                     let xray = self.compute_context_xray_breakdown(cx);
+                    let model_id = self.effective_model_id();
+                    let ctx_usage = self.cached_context_usage(&model_id);
                     let mcp_list = self.mcp_manager.server_summaries();
                     let mcp_connected = mcp_list.iter().filter(|s| s.3).count();
                     let branch = if self.review.active_branch.trim().is_empty() {
@@ -840,27 +842,94 @@ impl PiDesktopApp {
                     } else {
                         sb_cfg.allowed_domains.join(", ")
                     };
+                    let tier_str = if self.preferences.service_tier.trim().is_empty() {
+                        "auto"
+                    } else {
+                        self.preferences.service_tier.trim()
+                    };
+                    let oauth_pool_cnt = self
+                        .provider_ui
+                        .provider_registry
+                        .accounts
+                        .iter()
+                        .filter(|a| a.enabled)
+                        .count();
+                    let fallback_models =
+                        if self.preferences.model_routing.fallback_models.is_empty() {
+                            "none".to_string()
+                        } else {
+                            self.preferences.model_routing.fallback_models.join(", ")
+                        };
+                    let today_str = desktop_state::today_utc_date();
+                    let today_usd: f64 = self
+                        .aux_ui
+                        .usage_ledger
+                        .iter()
+                        .filter(|e| e.date == today_str)
+                        .map(|e| e.cost_usd)
+                        .sum();
+                    let session_usd: f64 = ctx_usage.estimated_cost_usd;
+                    let budget_cap = self
+                        .preferences
+                        .session_budget_usd
+                        .filter(|v| *v > 0.0)
+                        .or_else(|| {
+                            (self.preferences.budget.session_usd_limit > 0.0)
+                                .then_some(self.preferences.budget.session_usd_limit)
+                        })
+                        .map(|v| format!("${v:.2}"))
+                        .unwrap_or_else(|| "unlimited".into());
+                    let rate_limit_str = self
+                        .aux_ui
+                        .last_provider_telemetry
+                        .as_ref()
+                        .map(|rl| {
+                            format!(
+                                "req_rem={:?}, tok_rem={:?}",
+                                rl.requests_remaining, rl.tokens_remaining
+                            )
+                        })
+                        .unwrap_or_else(|| "n/a".into());
+                    let session_preapproved = self
+                        .session_always_approved_tools
+                        .get(&self.session.id)
+                        .map_or(0, HashSet::len);
+                    let policy_lbl =
+                        crate::workbench::policy_mode_label(self.preferences.policy_profile, is_zh);
                     let summary = format!(
-                        "**Session Status**\n\
-                         - Model: `{}` (Auth: `{:?}`)\n\
-                         - Sandbox: `{}` (Mode: `{}`, Net: `{}`, Domains: `{}`)\n\
-                         - Workspace: `{}` (Branch: `{}`)\n\
-                         - MCP Connected: {}/{}\n\
-                         - Context X-Ray: ~{} tok (System {}, History {}, Tools {})",
-                        self.effective_model_id(),
-                        self.preferences.auth_provider,
-                        sb_summary,
-                        sb_cfg.mode.as_str(),
-                        sb_cfg.allow_network,
-                        domains_str,
-                        self.active_workspace_dir().display(),
-                        branch,
-                        mcp_connected,
-                        mcp_list.len(),
-                        xray.total_tokens,
-                        xray.system_tokens,
-                        xray.history_tokens,
-                        xray.tools_tokens,
+                        "### `/status` — {title}\n\n\
+                         #### 1. {sec1}\n\
+                         - **Context Window**: `~{tot_tok} / {win_tok} tok` (`{pct}%`) · System `{sys_tok}`, History `{hist_tok}`, Tools `{tool_tok}`\n\
+                         - **Spend & Budget**: Session `${sess_usd:.4}` (cap `{budget_cap}`) · Today `${today_usd:.4}`\n\
+                         - **Rate-Limit Telemetry**: `{rate_limit_str}`\n\n\
+                         #### 2. {sec2}\n\
+                         - **Active Model**: `{model_id}` · Reasoning `{eff:?}` · Service Tier `{tier_str}`\n\
+                         - **Auth & Failover Pool**: Auth `{auth:?}` · Enabled OAuth Accounts `{oauth_pool_cnt}` · Fallback Models `{fallback_models}`\n\n\
+                         #### 3. {sec3}\n\
+                         - **Workspace & Trust**: `{ws_disp}` (Branch `{branch}`, Trust `{trust_str}`)\n\
+                         - **Policy & Approvals**: `{policy_lbl}` · Session Pre-approved `{session_preapproved}` · Rules `{rules_cnt}` global / `{proj_rules_cnt}` project\n\
+                         - **Sandbox & MCP**: `{sb_summary}` (Mode `{sb_mode}`, Net `{sb_net}`, Domains `{domains_str}`) · MCP `{mcp_connected}/{mcp_tot}`",
+                        title = if is_zh { "会话实时状态报告" } else { "Live Session Report" },
+                        sec1 = if is_zh { "用量、上下文与预算 (Usage & Limits)" } else { "Usage, Context & Limits" },
+                        sec2 = if is_zh { "模型、账号池与容灾路由 (Model & Failover)" } else { "Model, Auth & Failover" },
+                        sec3 = if is_zh { "已确认权限、信任与沙箱 (Permissions & Sandbox)" } else { "Confirmed Permissions, Trust & Sandbox" },
+                        tot_tok = xray.total_tokens,
+                        win_tok = ctx_usage.context_window,
+                        pct = ctx_usage.usage_pct,
+                        sys_tok = xray.system_tokens,
+                        hist_tok = xray.history_tokens,
+                        tool_tok = xray.tools_tokens,
+                        sess_usd = session_usd,
+                        today_usd = today_usd,
+                        eff = self.effective_reasoning_effort(),
+                        auth = self.preferences.auth_provider,
+                        ws_disp = ws.display(),
+                        trust_str = if ws_trusted { "trusted" } else { "restricted" },
+                        rules_cnt = self.policy_hooks.approval_rules.len(),
+                        proj_rules_cnt = self.policy_hooks.project_approval_rules.len(),
+                        sb_mode = sb_cfg.mode.as_str(),
+                        sb_net = sb_cfg.allow_network,
+                        mcp_tot = mcp_list.len(),
                     );
                     self.session.messages.push(Message::assistant(summary));
                     self.persist_active_session();
@@ -1003,6 +1072,121 @@ impl PiDesktopApp {
                     self.run_doctor_command(true, cx);
                     return;
                 }
+                crate::workbench::SlashCommand::Automate { spec } => {
+                    let is_zh = self.language == Language::Chinese;
+                    match spec.as_deref().map(str::trim) {
+                        None | Some("") => {
+                            self.settings_ui.show_settings = true;
+                            self.settings_ui.settings_section =
+                                crate::ui_primitives::section_from_key(Some("automations"));
+                            self.edit_automation(None, window, cx);
+                        }
+                        Some("list") => {
+                            let body = if self.auto_state.automations.is_empty() {
+                                self.tr(
+                                    "当前尚未配置自动化任务。使用 `/automate daily | <任务指令>` 可直接创建定时任务。",
+                                    "No automations configured yet. Run `/automate daily | <task prompt>` to create one.",
+                                )
+                                .to_string()
+                            } else {
+                                let lines: Vec<String> = self
+                                    .auto_state
+                                    .automations
+                                    .iter()
+                                    .map(|j| {
+                                        let state = if j.enabled { "ON" } else { "OFF" };
+                                        let sched = if is_zh {
+                                            j.schedule_kind.label_zh()
+                                        } else {
+                                            j.schedule_kind.label_en()
+                                        };
+                                        let ws_lbl = j
+                                            .workspace_dir
+                                            .as_deref()
+                                            .unwrap_or("(active workspace)");
+                                        format!(
+                                            "- **[{}]** `{}` — {} · worktree={} · cwd=`{}`",
+                                            state, j.name, sched, j.use_worktree, ws_lbl
+                                        )
+                                    })
+                                    .collect();
+                                format!(
+                                    "**{} ({})**\n{}",
+                                    self.tr("自动化任务", "Scheduled Automations"),
+                                    lines.len(),
+                                    lines.join("\n")
+                                )
+                            };
+                            self.session.messages.push(Message::assistant(body));
+                            self.persist_active_session();
+                        }
+                        Some(raw_spec) => {
+                            match desktop_state::Automation::parse_quick_automate_spec(
+                                raw_spec, is_zh,
+                            ) {
+                                Ok((kind, minutes, cron_expr, title, auto_prompt)) => {
+                                    let now = desktop_state::now();
+                                    let ws_str =
+                                        self.active_workspace_dir().to_string_lossy().into_owned();
+                                    let mut job = desktop_state::Automation {
+                                        id: desktop_state::new_id(),
+                                        name: title.clone(),
+                                        prompt: auto_prompt,
+                                        minutes,
+                                        enabled: true,
+                                        next_run: 0,
+                                        schedule_kind: kind,
+                                        cron_expr: cron_expr.clone(),
+                                        use_worktree: true,
+                                        workspace_dir: Some(ws_str.clone()),
+                                        model: Some(self.effective_model_id()),
+                                        ..Default::default()
+                                    };
+                                    job.next_run = job.next_run_after(now);
+                                    let sched_desc = match kind {
+                                        desktop_state::AutomationScheduleKind::Interval => {
+                                            format!("{minutes}m")
+                                        }
+                                        desktop_state::AutomationScheduleKind::Daily => {
+                                            "daily".to_string()
+                                        }
+                                        desktop_state::AutomationScheduleKind::Weekly => {
+                                            "weekly".to_string()
+                                        }
+                                        desktop_state::AutomationScheduleKind::Cron => {
+                                            format!("cron `{cron_expr}`")
+                                        }
+                                    };
+                                    self.auto_state.automations.push(job);
+                                    self.persist_active_session();
+                                    let reply = if is_zh {
+                                        format!(
+                                            "已创建并启用定时自动化 **{}**（周期：`{sched_desc}`，Worktree 隔离：`true`，工作区：`{ws_str}`）。可在「设置 → 自动化」中随时试跑或调整。",
+                                            title
+                                        )
+                                    } else {
+                                        format!(
+                                            "Created and enabled automation **{}** (schedule: `{sched_desc}`, worktree isolation: `true`, workspace: `{ws_str}`). Manage or dry-run it anytime in Settings → Automations.",
+                                            title
+                                        )
+                                    };
+                                    self.session.messages.push(Message::assistant(reply));
+                                    self.status_message = if is_zh {
+                                        format!("已启用自动化：{title}")
+                                    } else {
+                                        format!("Enabled automation: {title}")
+                                    };
+                                    self.persist_active_session();
+                                }
+                                Err(err_msg) => {
+                                    self.run_error = Some(err_msg.to_string());
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                    return;
+                }
             }
         } else if let Some(rest_cmd) = prompt.trim_start().strip_prefix('/') {
             let (name_tok, args) = rest_cmd
@@ -1052,6 +1236,21 @@ impl PiDesktopApp {
             self.persist_active_session();
             cx.notify();
             return;
+        }
+
+        if crate::workbench::mentions::prompt_requests_browser_focus(&prompt)
+            && !self.native_ui.native_webview.is_open()
+        {
+            let candidate_url = self
+                .dev_preview
+                .inputs
+                .as_ref()
+                .map(|i| i.preview_url_input.read(cx).value().trim().to_string())
+                .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                .or_else(|| self.dev_preview.dev_server.snapshot().detected_url);
+            if let Some(url) = candidate_url {
+                let _ = self.native_ui.native_webview.open_or_navigate(&url, false);
+            }
         }
 
         if prompt.trim_start().starts_with("/mcp:") {

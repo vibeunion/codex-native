@@ -1185,6 +1185,34 @@ impl PiDesktopApp {
                                         ),
                                 ),
                         )
+                        .when(tab.sheets.len() > 1, |col| {
+                            let active_sh = tab.active_sheet.clone().unwrap_or_default();
+                            let sheet_list = tab.sheets.clone();
+                            col.child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .children(sheet_list.into_iter().enumerate().map(
+                                        |(sidx, sh_name)| {
+                                            let selected = sh_name == active_sh;
+                                            let target_sh = sh_name.clone();
+                                            Button::new(format!("xlsx-sheet-tab-{sidx}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(selected)
+                                                .child(sh_name)
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select_xlsx_preview_sheet(
+                                                        target_sh.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                        },
+                                    )),
+                            )
+                        })
                         .child(Input::new(&self.dev_tools.file_tabular_filter_input).h(px(26.)))
                         .child(
                             div()

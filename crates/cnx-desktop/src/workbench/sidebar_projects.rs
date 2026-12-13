@@ -36,6 +36,14 @@ impl PiDesktopApp {
                                         .child(self.tr("项目", "Projects")),
                                 )
                                 .child({
+                                    let all_collapsed = self.are_all_projects_collapsed();
+                                    let has_groups =
+                                        !self.project_nav.project_tree_groups.is_empty();
+                                    let collapse_all_lbl = if all_collapsed {
+                                        self.tr("展开全部项目", "Expand all projects")
+                                    } else {
+                                        self.tr("折叠全部项目", "Collapse all projects")
+                                    };
                                     let app_add = cx.entity().downgrade();
                                     let open_folder_lbl =
                                         self.tr("打开本地文件夹...", "Open Local Folder...");
@@ -43,56 +51,117 @@ impl PiDesktopApp {
                                         self.tr("从 GitHub 克隆...", "Clone from GitHub...");
                                     let import_codex_lbl =
                                         self.tr("从 Codex 导入...", "Import from Codex...");
-                                    Button::new("new-project")
-                                        .ghost()
-                                        .small()
-                                        .w(px(24.))
-                                        .h(px(24.))
-                                        .p_0()
-                                        .flex_shrink_0()
-                                        .icon(Glyph::Plus)
-                                        .tooltip(self.tr("添加项目", "Add Project"))
-                                        .disabled(self.project_nav.project_selecting)
-                                        .dropdown_menu_with_anchor(
-                                            Anchor::BottomRight,
-                                            move |menu, _, _| {
-                                                let app1 = app_add.clone();
-                                                let app2 = app_add.clone();
-                                                let app3 = app_add.clone();
-                                                menu.item(
-                                                    PopupMenuItem::new(open_folder_lbl).on_click(
-                                                        move |_, window, cx| {
-                                                            let _ = app1.update(cx, |this, cx| {
-                                                                this.select_project(
-                                                                    None, window, cx,
-                                                                );
-                                                            });
-                                                        },
-                                                    ),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new(clone_gh_lbl).on_click(
-                                                        move |_, window, cx| {
-                                                            let _ = app2.update(cx, |this, cx| {
-                                                                this.open_clone_repo_modal(
-                                                                    None, window, cx,
-                                                                );
-                                                            });
-                                                        },
-                                                    ),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new(import_codex_lbl).on_click(
-                                                        move |_, window, cx| {
-                                                            let _ = app3.update(cx, |this, cx| {
-                                                                this.open_codex_import_wizard(
-                                                                    window, cx,
-                                                                );
-                                                            });
-                                                        },
-                                                    ),
-                                                )
-                                            },
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .when(has_groups, |row| {
+                                            row.child(
+                                                Button::new("toggle-collapse-all-projects")
+                                                    .ghost()
+                                                    .small()
+                                                    .w(px(22.))
+                                                    .h(px(22.))
+                                                    .p_0()
+                                                    .flex_shrink_0()
+                                                    .icon(if all_collapsed {
+                                                        Glyph::ChevronRight
+                                                    } else {
+                                                        Glyph::ChevronDown
+                                                    })
+                                                    .tooltip(collapse_all_lbl)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.toggle_collapse_all_projects(cx);
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("new-project")
+                                                .ghost()
+                                                .small()
+                                                .w(px(24.))
+                                                .h(px(24.))
+                                                .p_0()
+                                                .flex_shrink_0()
+                                                .icon(Glyph::Plus)
+                                                .tooltip(self.tr("添加项目", "Add Project"))
+                                                .disabled(self.project_nav.project_selecting)
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::BottomRight,
+                                                    move |menu, _, _| {
+                                                        let app1 = app_add.clone();
+                                                        let app2 = app_add.clone();
+                                                        let app3 = app_add.clone();
+                                                        let app4 = app_add.clone();
+                                                        let menu = menu
+                                                            .item(
+                                                                PopupMenuItem::new(open_folder_lbl)
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            let _ = app1.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.select_project(
+                                                                                        None, window, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::new(clone_gh_lbl)
+                                                                    .on_click(
+                                                                        move |_, window, cx| {
+                                                                            let _ = app2.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.open_clone_repo_modal(
+                                                                                        None, window, cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        },
+                                                                    ),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::new(
+                                                                    import_codex_lbl,
+                                                                )
+                                                                .on_click(
+                                                                    move |_, window, cx| {
+                                                                        let _ = app3.update(
+                                                                            cx,
+                                                                            |this, cx| {
+                                                                                this.open_codex_import_wizard(
+                                                                                    window, cx,
+                                                                                );
+                                                                            },
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            );
+                                                        if has_groups {
+                                                            menu.item(
+                                                                PopupMenuItem::new(
+                                                                    collapse_all_lbl,
+                                                                )
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = app4.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.toggle_collapse_all_projects(
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                            )
+                                                        } else {
+                                                            menu
+                                                        }
+                                                    },
+                                                ),
                                         )
                                 }),
                         )
