@@ -52,12 +52,18 @@ pub enum MouseButton {
     Middle,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ClickRequest {
     pub x: f64,
     pub y: f64,
     pub button: MouseButton,
     pub double_click: bool,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_node: Option<UiNode>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -77,6 +83,7 @@ pub struct DesktopScreenshotOptions {
     pub format: String,
     pub max_edge: u32,
     pub annotate_nodes: Vec<UiNode>,
+    pub app: Option<String>,
 }
 
 impl Default for DesktopScreenshotOptions {
@@ -85,6 +92,7 @@ impl Default for DesktopScreenshotOptions {
             format: "jpeg".into(),
             max_edge: DEFAULT_MAX_IMAGE_EDGE,
             annotate_nodes: Vec::new(),
+            app: None,
         }
     }
 }
@@ -156,6 +164,23 @@ pub trait DesktopBackend: Send + Sync {
     async fn click(&self, req: ClickRequest) -> Result<String>;
     async fn type_text(&self, text: &str) -> Result<String>;
     async fn hotkey(&self, keys: &[String]) -> Result<String>;
+    async fn type_text_with_options(
+        &self,
+        text: &str,
+        _app: Option<&str>,
+        _target_node: Option<&UiNode>,
+        _background: bool,
+    ) -> Result<String> {
+        self.type_text(text).await
+    }
+    async fn hotkey_with_options(
+        &self,
+        keys: &[String],
+        _app: Option<&str>,
+        _background: bool,
+    ) -> Result<String> {
+        self.hotkey(keys).await
+    }
 }
 
 fn default_backend() -> Arc<dyn DesktopBackend> {
@@ -288,59 +313,107 @@ pub(crate) fn capture_screenshot_via_xcap(
     use anyhow::Context as _;
     use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
-    let monitors = xcap::Monitor::all().context("Failed to enumerate displays via xcap")?;
-    if monitors.is_empty() {
-        bail!("No active displays found");
-    }
-
-    let chosen = if let Some(r) = region {
-        monitors
-            .iter()
-            .find(|m| {
-                let Ok(mx) = m.x() else { return false };
-                let Ok(my) = m.y() else { return false };
-                let Ok(mw) = m.width() else { return false };
-                let Ok(mh) = m.height() else { return false };
-                r.x >= mx && r.y >= my && r.x < mx + (mw as i32) && r.y < my + (mh as i32)
+    let window_capture = if region.is_none() {
+        options
+            .app
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|target_app| {
+                let needle = target_app.to_ascii_lowercase();
+                let windows = xcap::Window::all().ok()?;
+                let chosen_win = windows
+                    .into_iter()
+                    .filter(|w| {
+                        !w.is_minimized().unwrap_or(false)
+                            && w.width().unwrap_or(0) > 16
+                            && w.height().unwrap_or(0) > 16
+                            && (w
+                                .app_name()
+                                .unwrap_or_default()
+                                .to_ascii_lowercase()
+                                .contains(&needle)
+                                || w.title()
+                                    .unwrap_or_default()
+                                    .to_ascii_lowercase()
+                                    .contains(&needle))
+                    })
+                    .max_by_key(|w| {
+                        (w.width().unwrap_or(0) as u64) * (w.height().unwrap_or(0) as u64)
+                    })?;
+                let win_x = chosen_win.x().unwrap_or(0);
+                let win_y = chosen_win.y().unwrap_or(0);
+                let win_w = chosen_win.width().unwrap_or(1).max(1);
+                let win_h = chosen_win.height().unwrap_or(1).max(1);
+                let img = chosen_win.capture_image().ok()?;
+                let sx = img.width() as f64 / win_w as f64;
+                let sy = img.height() as f64 / win_h as f64;
+                Some((win_x, win_y, sx, sy, img))
             })
-            .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
-            .unwrap_or(&monitors[0])
     } else {
-        monitors
-            .iter()
-            .find(|m| m.is_primary().unwrap_or(false))
-            .unwrap_or(&monitors[0])
+        None
     };
 
-    let mon_x = chosen.x().unwrap_or(0);
-    let mon_y = chosen.y().unwrap_or(0);
-    let mon_w = chosen.width().unwrap_or(1).max(1);
-    let mon_h = chosen.height().unwrap_or(1).max(1);
+    let (origin_x, origin_y, px_scale_x, px_scale_y, final_img) =
+        if let Some((wx, wy, sx, sy, img)) = window_capture {
+            (wx, wy, sx, sy, img)
+        } else {
+            let monitors = xcap::Monitor::all().context("Failed to enumerate displays via xcap")?;
+            if monitors.is_empty() {
+                bail!("No active displays found");
+            }
 
-    let full = chosen
-        .capture_image()
-        .context("Failed to capture monitor image via xcap")?;
+            let chosen = if let Some(r) = region {
+                monitors
+                    .iter()
+                    .find(|m| {
+                        let Ok(mx) = m.x() else { return false };
+                        let Ok(my) = m.y() else { return false };
+                        let Ok(mw) = m.width() else { return false };
+                        let Ok(mh) = m.height() else { return false };
+                        r.x >= mx && r.y >= my && r.x < mx + (mw as i32) && r.y < my + (mh as i32)
+                    })
+                    .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+                    .unwrap_or(&monitors[0])
+            } else {
+                monitors
+                    .iter()
+                    .find(|m| m.is_primary().unwrap_or(false))
+                    .unwrap_or(&monitors[0])
+            };
 
-    let px_scale_x = full.width() as f64 / mon_w as f64;
-    let px_scale_y = full.height() as f64 / mon_h as f64;
+            let mon_x = chosen.x().unwrap_or(0);
+            let mon_y = chosen.y().unwrap_or(0);
+            let mon_w = chosen.width().unwrap_or(1).max(1);
+            let mon_h = chosen.height().unwrap_or(1).max(1);
 
-    let (origin_x, origin_y, final_img) = if let Some(r) = region {
-        let rel_x = ((r.x - mon_x).max(0) as f64 * px_scale_x).round() as u32;
-        let rel_y = ((r.y - mon_y).max(0) as f64 * px_scale_y).round() as u32;
-        let crop_w = ((r.width.max(1) as f64 * px_scale_x).round() as u32)
-            .min(full.width().saturating_sub(rel_x))
-            .max(1);
-        let crop_h = ((r.height.max(1) as f64 * px_scale_y).round() as u32)
-            .min(full.height().saturating_sub(rel_y))
-            .max(1);
-        (
-            r.x,
-            r.y,
-            image::imageops::crop_imm(&full, rel_x, rel_y, crop_w, crop_h).to_image(),
-        )
-    } else {
-        (mon_x, mon_y, full)
-    };
+            let full = chosen
+                .capture_image()
+                .context("Failed to capture monitor image via xcap")?;
+
+            let sx = full.width() as f64 / mon_w as f64;
+            let sy = full.height() as f64 / mon_h as f64;
+
+            if let Some(r) = region {
+                let rel_x = ((r.x - mon_x).max(0) as f64 * sx).round() as u32;
+                let rel_y = ((r.y - mon_y).max(0) as f64 * sy).round() as u32;
+                let crop_w = ((r.width.max(1) as f64 * sx).round() as u32)
+                    .min(full.width().saturating_sub(rel_x))
+                    .max(1);
+                let crop_h = ((r.height.max(1) as f64 * sy).round() as u32)
+                    .min(full.height().saturating_sub(rel_y))
+                    .max(1);
+                (
+                    r.x,
+                    r.y,
+                    sx,
+                    sy,
+                    image::imageops::crop_imm(&full, rel_x, rel_y, crop_w, crop_h).to_image(),
+                )
+            } else {
+                (mon_x, mon_y, sx, sy, full)
+            }
+        };
 
     let (resized_w, resized_h) = {
         let orig_w = final_img.width();
@@ -522,6 +595,7 @@ pub struct DesktopTool {
     workspace_dir: PathBuf,
     backend: Arc<dyn DesktopBackend>,
     last_nodes: Mutex<HashMap<String, UiNode>>,
+    last_app: Mutex<Option<String>>,
 }
 
 impl DesktopTool {
@@ -537,15 +611,32 @@ impl DesktopTool {
             workspace_dir: workspace_dir.into(),
             backend,
             last_nodes: Mutex::new(HashMap::new()),
+            last_app: Mutex::new(None),
         }
     }
 
-    fn cache_nodes(&self, nodes: &[UiNode]) {
+    fn cache_nodes(&self, nodes: &[UiNode], app: Option<&str>) {
         let mut map = self.last_nodes.lock().unwrap_or_else(|e| e.into_inner());
         map.clear();
         for node in nodes {
             map.insert(node.id.clone(), node.clone());
         }
+        if let Some(target_app) = app.map(str::trim).filter(|s| !s.is_empty()) {
+            *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_app.to_string());
+        }
+    }
+
+    fn effective_target_app(&self, explicit: Option<&str>) -> Option<String> {
+        explicit
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                self.last_app
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            })
     }
 }
 
@@ -556,9 +647,10 @@ impl Tool for DesktopTool {
     }
 
     fn description(&self) -> &str {
-        "Automate native desktop windows and applications on macOS and Windows. \
+        "Automate native desktop windows and applications on macOS and Windows (including non-intrusive macOS background computer use with background=true). \
          Supports actions: permissions, list_windows, focus_app, launch_app, ui_tree (returns [u1] IDs), \
-         screenshot (compressed JPEG with optional Set-of-Mark annotate=true), click (by node_id or x/y), type_text, hotkey."
+         screenshot (full screen, region, or background single-window capture via app=... with optional Set-of-Mark annotate=true), \
+         click (by node_id or x/y, supports background=true), type_text (supports background=true and optional node_id/app), hotkey (supports background=true and app)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -582,7 +674,12 @@ impl Tool for DesktopTool {
                 },
                 "app": {
                     "type": "string",
-                    "description": "Application/window name or executable path for focus_app, launch_app, or ui_tree"
+                    "description": "Application/window name or executable path for focus_app, launch_app, ui_tree, window-only background screenshot, or background click/type_text/hotkey"
+                },
+                "background": {
+                    "type": "boolean",
+                    "description": "When true on macOS, actuate the target app in the background via Accessibility actions / PID-targeted events without moving the physical mouse cursor or stealing foreground window focus (default false)",
+                    "default": false
                 },
                 "args": {
                     "type": "array",
@@ -631,7 +728,7 @@ impl Tool for DesktopTool {
                 },
                 "node_id": {
                     "type": "string",
-                    "description": "Cached UI node ID from ui_tree/annotated screenshot (e.g. 'u1') for click"
+                    "description": "Cached UI node ID from ui_tree/annotated screenshot (e.g. 'u1') for click or background type_text"
                 },
                 "x": {
                     "type": "number",
@@ -733,7 +830,7 @@ impl Tool for DesktopTool {
                     .unwrap_or("compact");
                 let raw_nodes = self.backend.ui_tree(app, max_depth, max_nodes).await?;
                 let nodes = prune_ui_tree(raw_nodes);
-                self.cache_nodes(&nodes);
+                self.cache_nodes(&nodes, app);
                 let text = if format.eq_ignore_ascii_case("json") {
                     serde_json::to_string_pretty(&nodes)?
                 } else {
@@ -770,7 +867,11 @@ impl Tool for DesktopTool {
                     .get("annotate")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let app = arguments.get("app").and_then(Value::as_str);
+                let app = arguments
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
 
                 let annotate_nodes = if annotate {
                     let cached: Vec<UiNode> = self
@@ -783,7 +884,7 @@ impl Tool for DesktopTool {
                     if cached.is_empty() || app.is_some() {
                         if let Ok(raw) = self.backend.ui_tree(app, 4, 80).await {
                             let pruned = prune_ui_tree(raw);
-                            self.cache_nodes(&pruned);
+                            self.cache_nodes(&pruned, app);
                             pruned
                         } else {
                             Vec::new()
@@ -798,6 +899,10 @@ impl Tool for DesktopTool {
                         sorted
                     }
                 } else {
+                    if let Some(target_app) = app {
+                        *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(target_app.to_string());
+                    }
                     Vec::new()
                 };
 
@@ -810,6 +915,7 @@ impl Tool for DesktopTool {
                             format,
                             max_edge,
                             annotate_nodes: annotate_nodes.clone(),
+                            app: app.map(str::to_string),
                         },
                     )
                     .await?;
@@ -823,6 +929,7 @@ impl Tool for DesktopTool {
                     "byte_len": shot.byte_len,
                     "saved_path": shot.saved_path,
                     "annotated_nodes": annotate_nodes.len(),
+                    "target_app": app,
                 }))?;
                 let output_text = if annotate && !annotate_nodes.is_empty() {
                     format!(
@@ -843,12 +950,27 @@ impl Tool for DesktopTool {
                 ))
             }
             "click" => {
-                let (x, y) = if let Some(node_id) = arguments.get("node_id").and_then(Value::as_str)
+                let background = arguments
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let app = if background {
+                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
+                } else {
+                    arguments
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let (x, y, target_node) = if let Some(node_id) =
+                    arguments.get("node_id").and_then(Value::as_str)
                 {
                     let cached = self
                         .last_nodes
                         .lock()
-                        .unwrap()
+                        .unwrap_or_else(|e| e.into_inner())
                         .get(node_id)
                         .cloned()
                         .ok_or_else(|| {
@@ -856,10 +978,9 @@ impl Tool for DesktopTool {
                                 "UI node '{node_id}' not found. Run ui_tree or screenshot with annotate=true first."
                             )
                         })?;
-                    (
-                        cached.x as f64 + cached.width as f64 / 2.0,
-                        cached.y as f64 + cached.height as f64 / 2.0,
-                    )
+                    let cx = cached.x as f64 + cached.width as f64 / 2.0;
+                    let cy = cached.y as f64 + cached.height as f64 / 2.0;
+                    (cx, cy, Some(cached))
                 } else {
                     let x = arguments
                         .get("x")
@@ -869,7 +990,7 @@ impl Tool for DesktopTool {
                         .get("y")
                         .and_then(Value::as_f64)
                         .ok_or_else(|| anyhow::anyhow!("click requires 'node_id' or 'y'"))?;
-                    (x, y)
+                    (x, y, None)
                 };
                 let button = match arguments
                     .get("button")
@@ -891,6 +1012,9 @@ impl Tool for DesktopTool {
                             y,
                             button,
                             double_click,
+                            background,
+                            app,
+                            target_node,
                         })
                         .await?,
                 ))
@@ -900,13 +1024,63 @@ impl Tool for DesktopTool {
                     .get("text")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("type_text requires 'text'"))?;
+                let background = arguments
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let app = if background {
+                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
+                } else {
+                    arguments
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let target_node =
+                    arguments
+                        .get("node_id")
+                        .and_then(Value::as_str)
+                        .and_then(|nid| {
+                            self.last_nodes
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(nid)
+                                .cloned()
+                        });
                 Ok(ToolExecutionOutput::text(
-                    self.backend.type_text(text).await?,
+                    self.backend
+                        .type_text_with_options(
+                            text,
+                            app.as_deref(),
+                            target_node.as_ref(),
+                            background,
+                        )
+                        .await?,
                 ))
             }
             "hotkey" => {
                 let keys = parse_hotkey_tokens(&arguments)?;
-                Ok(ToolExecutionOutput::text(self.backend.hotkey(&keys).await?))
+                let background = arguments
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let app = if background {
+                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
+                } else {
+                    arguments
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                Ok(ToolExecutionOutput::text(
+                    self.backend
+                        .hotkey_with_options(&keys, app.as_deref(), background)
+                        .await?,
+                ))
             }
             other => bail!("Unsupported desktop action '{other}'"),
         }
@@ -1002,15 +1176,57 @@ mod tests {
         }
 
         async fn click(&self, req: ClickRequest) -> Result<String> {
-            Ok(format!("click {:?} {},{}", req.button, req.x, req.y))
+            if req.background {
+                let node_name = req
+                    .target_node
+                    .as_ref()
+                    .map(|n| n.name.as_str())
+                    .unwrap_or("");
+                Ok(format!(
+                    "bg-click {:?} {},{} app={:?} node={node_name}",
+                    req.button, req.x, req.y, req.app
+                ))
+            } else {
+                Ok(format!("click {:?} {},{}", req.button, req.x, req.y))
+            }
         }
 
         async fn type_text(&self, text: &str) -> Result<String> {
             Ok(format!("typed {text}"))
         }
 
+        async fn type_text_with_options(
+            &self,
+            text: &str,
+            app: Option<&str>,
+            target_node: Option<&UiNode>,
+            background: bool,
+        ) -> Result<String> {
+            if background {
+                Ok(format!(
+                    "bg-typed {text} app={app:?} node={:?}",
+                    target_node.map(|n| n.id.as_str())
+                ))
+            } else {
+                self.type_text(text).await
+            }
+        }
+
         async fn hotkey(&self, keys: &[String]) -> Result<String> {
             Ok(format!("hotkey {}", keys.join("+")))
+        }
+
+        async fn hotkey_with_options(
+            &self,
+            keys: &[String],
+            app: Option<&str>,
+            background: bool,
+        ) -> Result<String> {
+            if background {
+                Ok(format!("bg-hotkey {} app={app:?}", keys.join("+")))
+            } else {
+                self.hotkey(keys).await
+            }
         }
     }
 
@@ -1127,6 +1343,30 @@ mod tests {
             .await
             .unwrap();
         assert!(hk.text.contains("Ctrl+C"));
+
+        let bg_click = tool
+            .execute_rich(json!({"action": "click", "node_id": "u1", "background": true}))
+            .await
+            .unwrap();
+        assert!(bg_click.text.contains("bg-click"));
+        assert!(bg_click.text.contains("app=Some(\"Notes\")"));
+        assert!(bg_click.text.contains("node=Save"));
+
+        let bg_type = tool
+            .execute_rich(
+                json!({"action": "type_text", "node_id": "u1", "text": "hello", "background": true}),
+            )
+            .await
+            .unwrap();
+        assert!(bg_type.text.contains("bg-typed hello"));
+        assert!(bg_type.text.contains("app=Some(\"Notes\")"));
+        assert!(bg_type.text.contains("node=Some(\"u1\")"));
+
+        let bg_hk = tool
+            .execute_rich(json!({"action": "hotkey", "hotkey": "Cmd+S", "background": true}))
+            .await
+            .unwrap();
+        assert!(bg_hk.text.contains("bg-hotkey Cmd+S app=Some(\"Notes\")"));
     }
 
     #[test]

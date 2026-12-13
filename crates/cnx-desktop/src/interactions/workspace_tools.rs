@@ -1076,6 +1076,21 @@ impl PiDesktopApp {
         if !self.preferences.voice_language.trim().is_empty() {
             cfg.language = self.preferences.voice_language.trim().to_string();
         }
+        let mut file_hints: Vec<String> = Vec::new();
+        if let Some(sel) = self.ws_ops.selected_preview_file.as_ref() {
+            file_hints.push(sel.clone());
+        }
+        file_hints.extend(self.active_draft_files().iter().cloned());
+        file_hints.extend(self.ws_index.workspace_files.iter().take(24).cloned());
+        let sym_hints: Vec<String> = self
+            .ws_index
+            .workspace_symbols
+            .iter()
+            .take(36)
+            .map(|s| s.name.clone())
+            .collect();
+        cfg.initial_prompt =
+            crate::voice_input::build_code_vocabulary_prompt(&file_hints, &sym_hints, 320);
         cfg
     }
 

@@ -281,6 +281,8 @@ pub struct TabularFilePreview {
     pub rows: Vec<Vec<String>>,
     pub total_rows: usize,
     pub truncated: bool,
+    pub sheets: Vec<String>,
+    pub active_sheet: Option<String>,
 }
 
 pub fn is_tabular_data_path(rel_path: &str) -> bool {
@@ -382,6 +384,8 @@ pub fn parse_tabular_preview(rel_path: &str, content: &str, max_rows: usize) -> 
             truncated: total_rows > rows.len(),
             rows,
             total_rows,
+            sheets: Vec::new(),
+            active_sheet: None,
         };
     }
 
@@ -415,6 +419,8 @@ pub fn parse_tabular_preview(rel_path: &str, content: &str, max_rows: usize) -> 
         truncated: total_rows > rows.len(),
         rows,
         total_rows,
+        sheets: Vec::new(),
+        active_sheet: None,
     }
 }
 

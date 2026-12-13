@@ -397,30 +397,38 @@ impl PiDesktopApp {
                 _ => desktop_state::AutomationScheduleKind::Interval,
             };
             let mut full_prompt = job.prompt.clone();
-            if !job.cwds.is_empty() {
+            if job.cwds.len() > 1 {
                 full_prompt = format!(
-                    "[Target workspaces: {}]\n\n{}",
-                    job.cwds.join(", "),
+                    "[Additional target workspaces: {}]\n\n{}",
+                    job.cwds[1..].join(", "),
                     full_prompt
                 );
             }
-            if let Some(mem) = job.memory_markdown.as_deref().filter(|m| !m.is_empty()) {
-                full_prompt.push_str(&format!("\n\n[Imported Codex Automation Memory]:\n{mem}"));
-            }
-            self.auto_state.automations.push(desktop_state::Automation {
+            let codex_memory_path = job
+                .source_path
+                .parent()
+                .map(|dir| dir.join("memory.md").to_string_lossy().into_owned());
+            let mut imported = desktop_state::Automation {
                 id: import_id,
                 name: job.name,
                 prompt: full_prompt,
                 minutes: job.interval_minutes.max(1),
                 enabled: job.enabled,
-                next_run: now + u64::from(job.interval_minutes.max(1)) * 60,
+                next_run: 0,
                 schedule_kind,
                 cron_expr: job.cron_expr,
                 use_worktree: true,
                 last_run_at: None,
                 last_status: Some(format!("Imported from Codex ({})", job.status)),
+                workspace_dir: job.cwds.first().cloned(),
+                model: job.model,
+                reasoning_effort: job.reasoning_effort,
+                memory_note: job.memory_markdown.unwrap_or_default(),
+                codex_memory_path,
                 ..Default::default()
-            });
+            };
+            imported.next_run = imported.next_run_after(now);
+            self.auto_state.automations.push(imported);
             added += 1;
         }
         added
@@ -2381,9 +2389,54 @@ impl PiDesktopApp {
     }
 
     pub fn import_claude_code_and_cursor_action(&mut self, cx: &mut Context<Self>) {
+        self.import_external_ecosystem_action(None, cx);
+    }
+
+    pub fn import_external_ecosystem_action(
+        &mut self,
+        source_arg: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if self.codex_eco.cross_import_busy {
             return;
         }
+        let Some(scope) = cnx_runtime::CrossImportScope::from_arg(source_arg.as_deref()) else {
+            let bad = source_arg.unwrap_or_default();
+            self.run_error = Some(if self.language == Language::Chinese {
+                format!("未知导入源 `{bad}`，可选：`/import [all|codex|claude|cursor]`")
+            } else {
+                format!(
+                    "Unknown import source `{bad}`; expected `/import [all|codex|claude|cursor]`"
+                )
+            });
+            cx.notify();
+            return;
+        };
+
+        let mut codex_autos_added = 0usize;
+        if scope.includes_codex() {
+            if let Some(codex_dir) = cnx_runtime::codex_config::default_codex_dir() {
+                codex_autos_added = self.import_codex_automations_from(&codex_dir);
+            }
+            if scope == cnx_runtime::CrossImportScope::Codex {
+                let msg = if self.language == Language::Chinese {
+                    format!(
+                        "已完成 `~/.codex` 扫描：新增 {codex_autos_added} 条自动化任务（如需批量迁移历史会话与渠道密钥，可在「设置 → 供应商 → Codex 同步」一键导入）。"
+                    )
+                } else {
+                    format!(
+                        "Scanned `~/.codex`: imported {codex_autos_added} automation(s) (use Settings → Providers → Codex Sync for full account/session wizard)."
+                    )
+                };
+                self.codex_eco.cross_import_notice = msg.clone();
+                self.status_message = msg.clone();
+                self.session.messages.push(Message::assistant(msg));
+                self.persist_active_session();
+                cx.notify();
+                return;
+            }
+        }
+
         let ws = self.active_workspace_dir();
         let home = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -2392,20 +2445,36 @@ impl PiDesktopApp {
         self.codex_eco.cross_import_busy = true;
         self.codex_eco.cross_import_notice = self
             .tr(
-                "正在扫描 Claude Code 与 Cursor/Windsurf 配置...",
-                "Scanning Claude Code & Cursor/Windsurf configs...",
+                "正在扫描 Claude Code 与 Cursor/Codex 生态配置...",
+                "Scanning Claude Code, Cursor & Codex configs...",
             )
             .into();
-        let worker = self
-            .runtime
-            .spawn_blocking(move || cnx_runtime::discover_all_cross_tool_imports(&home, &ws));
+        let managed_skills_root = cnx_runtime::default_managed_data_dir()
+            .unwrap_or_else(|| home.join(".codex-native"))
+            .join("skills");
+        let worker = self.runtime.spawn_blocking(move || {
+            let summary = cnx_runtime::discover_cross_tool_imports_scoped(&home, &ws, scope);
+            let mut installed_skills = 0usize;
+            for sk in &summary.skill_files {
+                let dest_dir = managed_skills_root.join(&sk.slug);
+                let dest_file = dest_dir.join("SKILL.md");
+                if !dest_file.exists()
+                    && std::fs::create_dir_all(&dest_dir).is_ok()
+                    && std::fs::write(&dest_file, &sk.content).is_ok()
+                {
+                    installed_skills += 1;
+                }
+            }
+            (summary, installed_skills)
+        });
         cx.spawn(async move |this, cx| {
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.codex_eco.cross_import_busy = false;
-                if let Ok(summary) = res {
+                if let Ok((summary, installed_skills)) = res {
                     let mut imported_sessions = 0usize;
                     let mut imported_mcp = 0usize;
+                    let mut imported_cmds = 0usize;
                     for s in summary.claude_sessions {
                         if !this.session_history.contains_key(&s.id) && s.id != this.session.id {
                             let id = s.id.clone();
@@ -2434,14 +2503,74 @@ impl PiDesktopApp {
                             imported_mcp += 1;
                         }
                     }
+                    for cmd in summary.prompt_commands {
+                        if !this
+                            .skill_prompt
+                            .custom_prompts
+                            .iter()
+                            .any(|p| p.name.eq_ignore_ascii_case(&cmd.name))
+                        {
+                            let ws_cur = this.active_workspace_dir();
+                            let saved_path = cnx_runtime::save_workspace_prompt_template(
+                                &ws_cur,
+                                &cmd.name,
+                                &cmd.description,
+                                &cmd.body,
+                            )
+                            .unwrap_or_default();
+                            this.skill_prompt.custom_prompts.push(
+                                cnx_runtime::CustomPromptTemplate {
+                                    name: cmd.name,
+                                    description: cmd.description.clone(),
+                                    description_zh: cmd.description.clone(),
+                                    description_en: cmd.description,
+                                    body: cmd.body,
+                                    source: cnx_runtime::workspace_context::ProfileSource::Project,
+                                    path: saved_path,
+                                },
+                            );
+                            imported_cmds += 1;
+                        }
+                    }
+                    if installed_skills > 0 {
+                        let ws_cur = this.active_workspace_dir();
+                        this.skill_registry =
+                            cnx_runtime::SkillRegistry::with_workspace_skills(&ws_cur);
+                        *this.caches.disk_skills_cache.borrow_mut() = None;
+                    }
+                    let rules_note = if summary.instruction_files.is_empty() {
+                        String::new()
+                    } else if this.language == Language::Chinese {
+                        format!("；已识别规则文件：{}", summary.instruction_files.join("、"))
+                    } else {
+                        format!(
+                            "; active instruction files: {}",
+                            summary.instruction_files.join(", ")
+                        )
+                    };
+                    let codex_note = if codex_autos_added > 0 {
+                        if this.language == Language::Chinese {
+                            format!("，{codex_autos_added} 条 Codex 自动化")
+                        } else {
+                            format!(", {codex_autos_added} Codex automation(s)")
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let msg = if this.language == Language::Chinese {
+                        format!(
+                            "已导入 {imported_sessions} 个 Claude 会话、{imported_cmds} 条自定义斜杠命令、{installed_skills} 个 Agent 技能、{imported_mcp} 个 MCP 服务{codex_note}{rules_note}"
+                        )
+                    } else {
+                        format!(
+                            "Imported {imported_sessions} Claude session(s), {imported_cmds} custom command(s), {installed_skills} skill(s), {imported_mcp} MCP server(s){codex_note}{rules_note}"
+                        )
+                    };
+                    this.codex_eco.cross_import_notice = msg.clone();
+                    this.status_message = msg.clone();
+                    this.session.messages.push(Message::assistant(msg));
                     this.persist_active_session();
                     cx.emit(projects::ProjectEvent::RefreshTree);
-                    this.codex_eco.cross_import_notice = if this.language == Language::Chinese {
-                        format!("已导入 {imported_sessions} 个 Claude Code 会话与 {imported_mcp} 个 MCP 服务")
-                    } else {
-                        format!("Imported {imported_sessions} Claude Code session(s) & {imported_mcp} MCP server(s)")
-                    };
-                    this.status_message = this.codex_eco.cross_import_notice.clone();
                 } else {
                     this.codex_eco.cross_import_notice = "Cross-tool import scan failed".into();
                 }

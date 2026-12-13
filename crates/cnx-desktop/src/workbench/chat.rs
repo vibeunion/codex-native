@@ -1498,7 +1498,7 @@ impl PiDesktopApp {
             .clone()
     }
 
-    pub(super) fn cached_context_usage(
+    pub(crate) fn cached_context_usage(
         &self,
         eff_model: &str,
     ) -> cnx_runtime::compact::ContextUsage {

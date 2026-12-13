@@ -7,6 +7,16 @@ impl PiDesktopApp {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let ws_key = crate::workspace_trust::canonical_workspace_key(&self.active_workspace_dir());
+        let recent_prs: Vec<desktop_state::RecentReviewedPr> = self
+            .preferences
+            .recent_reviewed_prs
+            .iter()
+            .filter(|r| r.workspace_key == ws_key)
+            .take(8)
+            .cloned()
+            .collect();
+        let has_recents = !recent_prs.is_empty();
         col
             .child(
                 div()
@@ -21,20 +31,119 @@ impl PiDesktopApp {
                             .text_color(rgba(colors.foreground_subtle))
                             .child(format!("Open Pull Requests ({})", self.gh.gh_prs.len())),
                     )
-                    .when(!self.gh.gh_prs.is_empty(), |r| {
-                        r.child(
-                            Button::new("gh-stack-tree-toggle-btn")
-                                .ghost()
-                                .xsmall()
-                                .selected(self.gh.gh_stack_tree_open)
-                                .child(self.tr("PR 依赖树", "Stack Tree"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.gh.gh_stack_tree_open = !this.gh.gh_stack_tree_open;
-                                    this.notify_review(cx);
-                                })),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(has_recents, |r| {
+                                r.child(
+                                    Button::new("gh-recents-toggle-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(self.gh.gh_recents_open)
+                                        .child(format!(
+                                            "{} ({})",
+                                            self.tr("最近访问", "Recents"),
+                                            recent_prs.len()
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.gh.gh_recents_open = !this.gh.gh_recents_open;
+                                            this.notify_review(cx);
+                                        })),
+                                )
+                            })
+                            .when(!self.gh.gh_prs.is_empty(), |r| {
+                                r.child(
+                                    Button::new("gh-stack-tree-toggle-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(self.gh.gh_stack_tree_open)
+                                        .child(self.tr("PR 依赖树", "Stack Tree"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.gh.gh_stack_tree_open =
+                                                !this.gh.gh_stack_tree_open;
+                                            this.notify_review(cx);
+                                        })),
+                                )
+                            }),
+                    ),
             )
+            .when(self.gh.gh_recents_open && has_recents, |col| {
+                col.child(
+                    div()
+                        .p_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(colors.card_border))
+                        .bg(rgb(colors.card_bg))
+                        .v_flex()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_semibold()
+                                .text_color(rgba(colors.foreground_subtle))
+                                .child(self.tr("最近审阅 PR (Recents)", "Recent Pull Requests")),
+                        )
+                        .children(recent_prs.into_iter().map(|rec| {
+                            let rnum = rec.number;
+                            let rurl = rec.url.clone();
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(4.))
+                                .child(
+                                    Button::new(format!("gh-recent-pr-diff-{rnum}"))
+                                        .ghost()
+                                        .xsmall()
+                                        .justify_start()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .child(format!("#{rnum} {}", rec.title)),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.load_pr_diff_into_review(rnum, cx);
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(2.))
+                                        .child(
+                                            Button::new(format!("gh-recent-pr-comments-{rnum}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("批注", "Comments"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.load_pr_comments_panel(rnum, cx);
+                                                })),
+                                        )
+                                        .when(!rurl.is_empty(), |row| {
+                                            row.child(
+                                                Button::new(format!("gh-recent-pr-url-{rnum}"))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Glyph::ExternalLink)
+                                                    .on_click(move |_, _, _| {
+                                                        let _ =
+                                                            crate::open_external::open_external_url(
+                                                                &rurl,
+                                                            );
+                                                    }),
+                                            )
+                                        }),
+                                )
+                        })),
+                )
+            })
             .when(self.gh.gh_stack_tree_open && !self.gh.gh_prs.is_empty(), |col| {
                 let nodes = github::build_stacked_pr_tree(&self.gh.gh_prs);
                 let stacked_nums: Vec<u64> = nodes

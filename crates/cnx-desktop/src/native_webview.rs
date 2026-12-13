@@ -381,8 +381,53 @@ let injectedJS = """
     });
   };
   var hoverBox = document.createElement('div');
-  hoverBox.style.cssText = 'position:fixed;pointer-events:none;border:2px solid #3b82f6;background:rgba(59,130,246,0.12);z-index:2147483647;display:none;border-radius:3px;';
+  hoverBox.style.cssText = 'position:fixed;pointer-events:none;border:2px solid #3b82f6;background:rgba(59,130,246,0.12);z-index:2147483646;display:none;border-radius:3px;';
   document.documentElement.appendChild(hoverBox);
+  var popBox = document.createElement('div');
+  popBox.id = '__codex_comment_popover';
+  popBox.style.cssText = 'position:fixed;z-index:2147483647;display:none;width:320px;padding:10px;border-radius:8px;background:#18181b;color:#f4f4f5;border:1px solid #3f3f46;box-shadow:0 10px 28px rgba(0,0,0,0.45);font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;';
+  var popMeta = document.createElement('div');
+  popMeta.style.cssText = 'font-size:11px;color:#93c5fd;margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+  var popInput = document.createElement('input');
+  popInput.type = 'text';
+  popInput.placeholder = 'Comment on element for Codex (Enter to send)...';
+  popInput.style.cssText = 'width:100%;box-sizing:border-box;padding:6px 8px;border-radius:5px;border:1px solid #52525b;background:#27272a;color:#fafafa;font-size:12px;outline:none;margin-bottom:8px;';
+  var popActions = document.createElement('div');
+  popActions.style.cssText = 'display:flex;justify-content:flex-end;gap:6px;';
+  var cancelBtn = document.createElement('button');
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.style.cssText = 'padding:4px 9px;border-radius:5px;border:1px solid #3f3f46;background:#27272a;color:#d4d4d8;font-size:11px;cursor:pointer;';
+  var sendBtn = document.createElement('button');
+  sendBtn.type = 'button';
+  sendBtn.textContent = 'Send to Codex';
+  sendBtn.style.cssText = 'padding:4px 10px;border-radius:5px;border:none;background:#2563eb;color:#ffffff;font-size:11px;font-weight:600;cursor:pointer;';
+  popActions.appendChild(cancelBtn);
+  popActions.appendChild(sendBtn);
+  popBox.appendChild(popMeta);
+  popBox.appendChild(popInput);
+  popBox.appendChild(popActions);
+  document.documentElement.appendChild(popBox);
+  var pendingPick = null;
+  function closePop() {
+    pendingPick = null;
+    popBox.style.display = 'none';
+    popInput.value = '';
+  }
+  function submitPop() {
+    if (!pendingPick) return;
+    var payload = pendingPick;
+    payload.note = (popInput.value || '').trim().slice(0, 500);
+    closePop();
+    window.webkit.messageHandlers.codex.postMessage(payload);
+  }
+  cancelBtn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); closePop(); });
+  sendBtn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); submitPop(); });
+  popInput.addEventListener('keydown', function(ev) {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') { ev.preventDefault(); submitPop(); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); closePop(); }
+  });
   function cssPath(el) {
     if (!el || el.nodeType !== 1) return '';
     if (el.id) return '#' + el.id;
@@ -396,7 +441,8 @@ let injectedJS = """
     return parts.join(' > ');
   }
   document.addEventListener('mousemove', function(e) {
-    if (!window.__codexAnnotate) { hoverBox.style.display = 'none'; return; }
+    if (!window.__codexAnnotate) { hoverBox.style.display = 'none'; closePop(); return; }
+    if (popBox.contains(e.target)) return;
     var r = e.target.getBoundingClientRect();
     hoverBox.style.display = 'block';
     hoverBox.style.left = r.left + 'px';
@@ -406,19 +452,31 @@ let injectedJS = """
   }, true);
   document.addEventListener('click', function(e) {
     if (!window.__codexAnnotate) return;
+    if (popBox.contains(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
     var el = e.target;
     var r = el.getBoundingClientRect();
+    var sel = cssPath(el);
+    var tag = (el.tagName || '').toLowerCase();
     var rectStr = Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height);
-    window.webkit.messageHandlers.codex.postMessage({
+    pendingPick = {
       event: 'element_picked',
-      selector: cssPath(el),
-      tag: (el.tagName || '').toLowerCase(),
+      selector: sel,
+      tag: tag,
       text: (el.innerText || '').trim().slice(0, 120),
       rect: rectStr,
       note: ''
-    });
+    };
+    popMeta.textContent = '<' + tag + '> ' + sel;
+    var left = Math.max(8, Math.min(window.innerWidth - 344, Math.round(r.left)));
+    var top = Math.round(r.bottom + 8);
+    if (top + 116 > window.innerHeight) { top = Math.max(8, Math.round(r.top - 116)); }
+    popBox.style.left = left + 'px';
+    popBox.style.top = top + 'px';
+    popBox.style.display = 'block';
+    popInput.value = '';
+    setTimeout(function() { popInput.focus(); }, 0);
   }, true);
 })();
 """
@@ -519,7 +577,7 @@ fn ensure_linux_webview_helper() -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let script_path = dir.join("codex-webview-v2.py");
+    let script_path = dir.join("codex-webview-v3.py");
     std::fs::write(&script_path, LINUX_WEBVIEW_PY)?;
     Ok(script_path)
 }
@@ -543,8 +601,46 @@ INJECTED_JS = r"""
   window.__codexHooked = true;
   window.__codexAnnotate = false;
   var hover = document.createElement('div');
-  hover.style.cssText = 'position:fixed;pointer-events:none;border:2px solid #3b82f6;background:rgba(59,130,246,0.12);z-index:2147483647;display:none;border-radius:3px;';
+  hover.style.cssText = 'position:fixed;pointer-events:none;border:2px solid #3b82f6;background:rgba(59,130,246,0.12);z-index:2147483646;display:none;border-radius:3px;';
   document.documentElement.appendChild(hover);
+  var popBox = document.createElement('div');
+  popBox.id = '__codex_comment_popover';
+  popBox.style.cssText = 'position:fixed;z-index:2147483647;display:none;width:320px;padding:10px;border-radius:8px;background:#18181b;color:#f4f4f5;border:1px solid #3f3f46;box-shadow:0 10px 28px rgba(0,0,0,0.45);font:12px/1.4 sans-serif;';
+  var popMeta = document.createElement('div');
+  popMeta.style.cssText = 'font-size:11px;color:#93c5fd;margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;';
+  var popInput = document.createElement('input');
+  popInput.type = 'text';
+  popInput.placeholder = 'Comment on element for Codex (Enter to send)...';
+  popInput.style.cssText = 'width:100%;box-sizing:border-box;padding:6px 8px;border-radius:5px;border:1px solid #52525b;background:#27272a;color:#fafafa;font-size:12px;outline:none;margin-bottom:8px;';
+  var popActions = document.createElement('div');
+  popActions.style.cssText = 'display:flex;justify-content:flex-end;gap:6px;';
+  var cancelBtn = document.createElement('button');
+  cancelBtn.textContent = 'Cancel';
+  cancelBtn.style.cssText = 'padding:4px 9px;border-radius:5px;border:1px solid #3f3f46;background:#27272a;color:#d4d4d8;font-size:11px;cursor:pointer;';
+  var sendBtn = document.createElement('button');
+  sendBtn.textContent = 'Send to Codex';
+  sendBtn.style.cssText = 'padding:4px 10px;border-radius:5px;border:none;background:#2563eb;color:#ffffff;font-size:11px;font-weight:600;cursor:pointer;';
+  popActions.appendChild(cancelBtn); popActions.appendChild(sendBtn);
+  popBox.appendChild(popMeta); popBox.appendChild(popInput); popBox.appendChild(popActions);
+  document.documentElement.appendChild(popBox);
+  var pendingPick = null;
+  function closePop() { pendingPick = null; popBox.style.display = 'none'; popInput.value = ''; }
+  function submitPop() {
+    if (!pendingPick) return;
+    var payload = pendingPick;
+    payload.note = (popInput.value || '').trim().slice(0, 500);
+    closePop();
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.codex) {
+      window.webkit.messageHandlers.codex.postMessage(JSON.stringify(payload));
+    }
+  }
+  cancelBtn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); closePop(); });
+  sendBtn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); submitPop(); });
+  popInput.addEventListener('keydown', function(ev) {
+    ev.stopPropagation();
+    if (ev.key === 'Enter') { ev.preventDefault(); submitPop(); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); closePop(); }
+  });
   function cssPath(el) {
     if (!el || el.nodeType !== 1) return '';
     if (el.id) return '#' + el.id;
@@ -556,7 +652,8 @@ INJECTED_JS = r"""
     return parts.join(' > ');
   }
   document.addEventListener('mousemove', function(e) {
-    if (!window.__codexAnnotate) { hover.style.display = 'none'; return; }
+    if (!window.__codexAnnotate) { hover.style.display = 'none'; closePop(); return; }
+    if (popBox.contains(e.target)) return;
     var r = e.target.getBoundingClientRect();
     hover.style.display = 'block';
     hover.style.left = r.left + 'px'; hover.style.top = r.top + 'px';
@@ -564,18 +661,23 @@ INJECTED_JS = r"""
   }, true);
   document.addEventListener('click', function(e) {
     if (!window.__codexAnnotate) return;
+    if (popBox.contains(e.target)) return;
     e.preventDefault(); e.stopPropagation();
-    var el = e.target, r = el.getBoundingClientRect();
-    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.codex) {
-      window.webkit.messageHandlers.codex.postMessage(JSON.stringify({
-        event: 'element_picked',
-        selector: cssPath(el),
-        tag: (el.tagName || '').toLowerCase(),
-        text: (el.innerText || '').trim().slice(0, 120),
-        rect: Math.round(r.left)+','+Math.round(r.top)+' '+Math.round(r.width)+'x'+Math.round(r.height),
-        note: ''
-      }));
-    }
+    var el = e.target, r = el.getBoundingClientRect(), sel = cssPath(el), tag = (el.tagName || '').toLowerCase();
+    pendingPick = {
+      event: 'element_picked',
+      selector: sel,
+      tag: tag,
+      text: (el.innerText || '').trim().slice(0, 120),
+      rect: Math.round(r.left)+','+Math.round(r.top)+' '+Math.round(r.width)+'x'+Math.round(r.height),
+      note: ''
+    };
+    popMeta.textContent = '<' + tag + '> ' + sel;
+    var left = Math.max(8, Math.min(window.innerWidth - 344, Math.round(r.left)));
+    var top = Math.round(r.bottom + 8);
+    if (top + 116 > window.innerHeight) { top = Math.max(8, Math.round(r.top - 116)); }
+    popBox.style.left = left + 'px'; popBox.style.top = top + 'px'; popBox.style.display = 'block';
+    popInput.value = ''; setTimeout(function() { popInput.focus(); }, 0);
   }, true);
 })();
 """
@@ -688,6 +790,8 @@ while ($line = [Console]::In.ReadLine()) {
 
 #[cfg(test)]
 mod tests {
+    use super::WebViewEvent;
+
     #[test]
     fn webview_url_restricts_to_http_and_https() {
         assert!(super::validate_webview_url("http://127.0.0.1:3000/app").is_ok());
@@ -696,5 +800,26 @@ mod tests {
         assert!(super::validate_webview_url("javascript:alert(1)").is_err());
         assert!(super::validate_webview_url("data:text/html,<h1>x</h1>").is_err());
         assert!(super::validate_webview_url("https://example.com/\n").is_err());
+    }
+
+    #[test]
+    fn element_picked_event_deserializes_inline_comment_note() {
+        let raw = r##"{"event":"element_picked","selector":"#hero > button.cta","tag":"button","text":"Deploy","rect":"120,240 96x36","note":"Make primary button padding 14px"}"##;
+        let ev: WebViewEvent = serde_json::from_str(raw).expect("parse element_picked");
+        assert_eq!(
+            ev,
+            WebViewEvent::ElementPicked {
+                selector: "#hero > button.cta".into(),
+                tag: "button".into(),
+                text: "Deploy".into(),
+                rect: "120,240 96x36".into(),
+                note: "Make primary button padding 14px".into(),
+            }
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(super::MACOS_WEBVIEW_SWIFT.contains("__codex_comment_popover"));
+            assert!(super::MACOS_WEBVIEW_SWIFT.contains("Send to Codex"));
+        }
     }
 }

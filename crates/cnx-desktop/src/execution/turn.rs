@@ -138,8 +138,16 @@ impl PiDesktopApp {
 
         let creds = CredentialStore::new(CredentialStore::default_path());
         let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
-        let preferred_model = self.effective_model_id();
-        let target = if self.project_overrides.model.is_some() {
+        let session_model_override = self
+            .session_ref(&session_id)
+            .and_then(|s| s.model.as_deref())
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+            .map(str::to_string);
+        let preferred_model = session_model_override
+            .clone()
+            .unwrap_or_else(|| self.effective_model_id());
+        let target = if session_model_override.is_some() || self.project_overrides.model.is_some() {
             self.provider_ui.provider_registry.resolve_target(
                 &preferred_model,
                 &creds,
@@ -214,17 +222,15 @@ impl PiDesktopApp {
             if let Some(proj_cfg) =
                 cnx_runtime::codex_config::load_project_codex_config(&run_workspace)
             {
-                if let Some(m) = proj_cfg.model {
-                    model.model = m;
+                if session_model_override.is_none() {
+                    if let Some(m) = proj_cfg.model {
+                        model.model = m;
+                    }
                 }
                 if let Some(eff) = proj_cfg.reasoning_effort.as_deref() {
-                    reasoning_effort = match eff.trim().to_ascii_lowercase().as_str() {
-                        "low" => cnx_runtime::ReasoningEffort::Low,
-                        "medium" => cnx_runtime::ReasoningEffort::Medium,
-                        "high" => cnx_runtime::ReasoningEffort::High,
-                        "xhigh" => cnx_runtime::ReasoningEffort::XHigh,
-                        _ => reasoning_effort,
-                    };
+                    if let Some(parsed) = cnx_runtime::parse_reasoning_effort_token(eff) {
+                        reasoning_effort = parsed;
+                    }
                 }
                 if let Some(sb) = proj_cfg.sandbox_mode.as_deref() {
                     sandbox_cfg.mode = match sb.trim().to_ascii_lowercase().as_str() {
@@ -252,6 +258,16 @@ impl PiDesktopApp {
                 }
             }
         }
+        if let Some(auto_eff) = self
+            .active_runs
+            .get(&session_id)
+            .and_then(|r| r.automation_source.as_ref())
+            .and_then(|(aid, _)| self.auto_state.automations.iter().find(|a| &a.id == aid))
+            .and_then(|a| a.reasoning_effort.as_deref())
+            .and_then(cnx_runtime::parse_reasoning_effort_token)
+        {
+            reasoning_effort = auto_eff;
+        }
         let is_dry_run_session = self
             .session_ref(&session_id)
             .is_some_and(|s| s.title.starts_with("[Dry-Run] "));
@@ -262,8 +278,13 @@ impl PiDesktopApp {
         let sandbox_mode = sandbox_cfg.mode;
         let image_api_base = model.api_base.clone().unwrap_or_default();
         let image_api_key = model.api_key.clone().unwrap_or_default();
-        let mut agent = PiAgent::with_profile(run_workspace.clone(), model.clone(), profile);
-        agent.personality = self.preferences.personality;
+        let cache_retention = (!self.preferences.prompt_cache_retention.trim().is_empty())
+            .then(|| self.preferences.prompt_cache_retention.clone());
+        let service_tier = project_service_tier.or_else(|| {
+            (!self.preferences.service_tier.trim().is_empty())
+                .then(|| self.preferences.service_tier.clone())
+        });
+
         let mut custom_note = self.preferences.custom_personality_note.trim().to_string();
         if !self
             .preferences
@@ -280,7 +301,7 @@ impl PiDesktopApp {
                 self.preferences.model_routing.subagent_model.trim()
             ));
         }
-        agent.custom_personality_note = (!custom_note.is_empty()).then_some(custom_note);
+
         let mut active_ctx_paths: Vec<PathBuf> = self
             .active_draft_files()
             .iter()
@@ -291,68 +312,25 @@ impl PiDesktopApp {
             .ide_context
             .as_ref()
             .and_then(|ctx| ctx.active_file.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
             active_ctx_paths.push(PathBuf::from(ide_file));
         }
-        agent.active_context_paths = active_ctx_paths;
-        agent.disabled_instruction_labels = self.aux_ui.disabled_instruction_labels.clone();
-        agent.include_skills_in_prompt = self.aux_ui.context_include_skills;
-        if self.preferences.use_local_memories && self.aux_ui.context_include_memories {
-            let ws_key = run_workspace.display().to_string();
-            let app_mem = cnx_runtime::format_memories_appendix(
-                &self.sync_remote.local_memories,
-                &ws_key,
-                4000,
-            );
-            if !app_mem.is_empty() {
-                agent.local_memory_appendix = Some(app_mem);
-            }
-        }
-        agent.workspace_trusted = run_workspace_trusted;
-        agent.set_process_manager(self.dev_preview.agent_process_manager.clone());
-        agent.set_sandbox_config(sandbox_cfg);
-        let cdp_override = self.preferences.browser_cdp_url.trim().to_string();
-        if !cdp_override.is_empty() {
-            agent.tools.register(Arc::new(
-                cnx_runtime::tools::browser::BrowserTool::with_default_cdp_url(
-                    run_workspace.clone(),
-                    Some(cdp_override),
-                ),
-            ));
-        }
-        if !image_api_key.trim().is_empty() && sandbox_mode != cnx_runtime::SandboxMode::ReadOnly {
-            agent
-                .tools
-                .register(Arc::new(cnx_runtime::GenerateImageTool::new(
-                    run_workspace,
-                    image_api_base,
-                    image_api_key,
-                    self.preferences.proxy.clone(),
-                )));
-        }
-        let cache_retention = (!self.preferences.prompt_cache_retention.trim().is_empty())
-            .then(|| self.preferences.prompt_cache_retention.clone());
-        let service_tier = project_service_tier.or_else(|| {
-            (!self.preferences.service_tier.trim().is_empty())
-                .then(|| self.preferences.service_tier.clone())
-        });
-        agent
-            .tools
-            .register(Arc::new(cnx_runtime::WebSearchTool::with_config(
-                self.preferences.web_search_config.clone(),
-            )));
-        agent.auto_compact_threshold_pct = self.preferences.auto_compact_enabled.then_some(80);
-        agent.client = cnx_runtime::LlmClient::new()
-            .with_extra_headers(extra_headers)
-            .with_reasoning_effort(reasoning_effort)
-            .with_web_search(web_search_enabled)
-            .with_prompt_cache_retention(cache_retention.clone())
-            .with_prompt_cache_key(Some(session_id.clone()))
-            .with_service_tier(service_tier.clone());
-        agent.plan_mode = self.plan_mode_sessions.contains(&session_id);
-        agent.tool_checkpoints = Some(checkpoint_tx);
-        agent.tool_approvals = Some(approval_tx);
-        agent.set_question_handler(question_tx);
+
+        let local_memory_appendix =
+            if self.preferences.use_local_memories && self.aux_ui.context_include_memories {
+                let ws_key = run_workspace.display().to_string();
+                let app_mem = cnx_runtime::format_memories_appendix(
+                    &self.sync_remote.local_memories,
+                    &ws_key,
+                    4000,
+                );
+                (!app_mem.is_empty()).then_some(app_mem)
+            } else {
+                None
+            };
+
         let mut combined_rules = if run_workspace_trusted {
             self.policy_hooks.project_approval_rules.clone()
         } else {
@@ -365,7 +343,7 @@ impl PiDesktopApp {
                 self.policy_hooks.codex_approval_rules.clone(),
             );
         }
-        agent.set_approval_rules(combined_rules);
+
         let mut combined_hooks = self.policy_hooks.lifecycle_hooks.clone();
         if let Some(ref snap) = self.codex_eco.codex_plugins {
             for hook in snap.active_hooks(&self.preferences.codex_plugin_overrides) {
@@ -374,39 +352,125 @@ impl PiDesktopApp {
                 }
             }
         }
-        agent.set_hooks(combined_hooks);
-        agent.set_skills(self.skill_registry.clone());
-        agent.set_extra_agent_dirs(self.active_plugin_agent_dirs());
-        agent.mcp_manager = Some(self.mcp_manager.clone());
-        if (self.codex_eco.codex_shell_env_from_managed || self.preferences.codex_auto_sync_enabled)
-            && !self.codex_eco.codex_shell_env_policy.is_default()
-        {
-            agent.set_shell_env_policy(self.codex_eco.codex_shell_env_policy.clone());
+
+        let mut extra_tools: Vec<Arc<dyn cnx_runtime::Tool>> = Vec::new();
+        let cdp_override = self.preferences.browser_cdp_url.trim().to_string();
+        if !cdp_override.is_empty() {
+            extra_tools.push(Arc::new(
+                cnx_runtime::tools::browser::BrowserTool::with_default_cdp_url(
+                    run_workspace.clone(),
+                    Some(cdp_override),
+                ),
+            ));
         }
-        if self.preferences.codex_memories_enabled {
-            if let Some(ref mem) = self.codex_eco.codex_memory_overview {
-                agent.set_codex_memories(
-                    mem.codex_home.clone(),
-                    (!mem.summary_excerpt.is_empty()).then(|| mem.summary_excerpt.clone()),
-                );
-            }
+        if !image_api_key.trim().is_empty() && sandbox_mode != cnx_runtime::SandboxMode::ReadOnly {
+            extra_tools.push(Arc::new(cnx_runtime::GenerateImageTool::new(
+                run_workspace.clone(),
+                image_api_base,
+                image_api_key,
+                self.preferences.proxy.clone(),
+            )));
         }
-        agent.disabled_skills = self.skill_prompt.disabled_skills.clone();
-        agent.additional_workspaces = self
+        extra_tools.push(Arc::new(cnx_runtime::WebSearchTool::with_config(
+            self.preferences.web_search_config.clone(),
+        )));
+
+        let deferred_threshold = self
+            .preferences
+            .mcp_deferred_loading
+            .then_some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD);
+
+        let mut spec = cnx_runtime::AgentAssemblySpec::new(run_workspace, model.clone());
+        spec.extra_headers = extra_headers;
+        spec.reasoning_effort = Some(reasoning_effort);
+        spec.web_search_enabled = web_search_enabled;
+        spec.prompt_cache_retention = cache_retention.clone();
+        spec.prompt_cache_key = Some(session_id.clone());
+        spec.service_tier = service_tier.clone();
+        spec.max_iterations = Some(self.preferences.max_agent_iterations.clamp(5, 60));
+
+        spec.prompt_options.personality = self.preferences.personality;
+        spec.prompt_options.custom_personality_note =
+            (!custom_note.is_empty()).then_some(custom_note);
+        spec.prompt_options.local_memory_appendix = local_memory_appendix;
+        spec.prompt_options.include_skills_in_prompt = Some(self.aux_ui.context_include_skills);
+        spec.prompt_options.disabled_skills = self.skill_prompt.disabled_skills.clone();
+        spec.prompt_options.disabled_instruction_labels =
+            self.aux_ui.disabled_instruction_labels.clone();
+        spec.prompt_options.additional_workspaces = self
             .project_overrides
             .additional_workspaces
             .iter()
             .map(PathBuf::from)
             .collect();
-        agent.desktop_control_enabled = self.preferences.desktop_control_enabled;
-        let deferred_threshold = self
-            .preferences
-            .mcp_deferred_loading
-            .then_some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD);
-        let mcp_stats = self
-            .mcp_manager
-            .register_tools_into_with_deferred(&mut agent.tools, deferred_threshold);
-        agent.deferred_mcp_active_tools = mcp_stats.deferred_active_set;
+        spec.prompt_options.active_context_paths = active_ctx_paths;
+        spec.prompt_options.extra_agent_dirs = self.active_plugin_agent_dirs();
+
+        let has_computer_mention = self
+            .session_ref(&session_id)
+            .and_then(|s| {
+                s.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == cnx_runtime::Role::User)
+            })
+            .is_some_and(|m| crate::workbench::mentions::prompt_requests_computer_use(&m.content));
+
+        spec.policy_options.profile = profile;
+        spec.policy_options.plan_mode = self.plan_mode_sessions.contains(&session_id);
+        spec.policy_options.desktop_control_enabled =
+            self.preferences.desktop_control_enabled || has_computer_mention;
+        spec.policy_options.enforce_dangerous_command_guard =
+            self.preferences.enforce_dangerous_command_guard;
+        spec.policy_options.workspace_trusted = run_workspace_trusted;
+        spec.policy_options.sandbox_config = sandbox_cfg;
+        spec.policy_options.dlp_config.enabled = self.preferences.dlp_guard_enabled;
+        spec.policy_options.dlp_config.custom_patterns =
+            self.preferences.dlp_custom_patterns.clone();
+        spec.policy_options.approval_rules = combined_rules;
+        spec.policy_options.preapproved_keys = self
+            .session_always_approved_tools
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_default();
+        spec.policy_options.auto_compact_threshold_pct =
+            self.preferences.auto_compact_enabled.then_some(80);
+        spec.policy_options.session_budget_usd = self.preferences.session_budget_usd;
+        spec.policy_options.audit_log_path = Some(cnx_runtime::default_audit_log_path());
+        spec.policy_options.audit_session_id = session_id.clone();
+
+        spec.model_tiers.summary = self
+            .resolve_routed_model_target(&self.preferences.model_routing.compact_model)
+            .map(|(cfg, _)| cfg);
+        spec.model_tiers.fast = self
+            .resolve_routed_model_target(&self.preferences.model_routing.subagent_model)
+            .map(|(cfg, _)| cfg);
+
+        spec.process_manager = Some(self.dev_preview.agent_process_manager.clone());
+        spec.skills = Some(self.skill_registry.clone());
+        spec.hooks = combined_hooks;
+        spec.mcp_manager = Some(self.mcp_manager.clone());
+        spec.register_mcp_deferred_threshold = Some(deferred_threshold);
+        spec.extra_tools = extra_tools;
+        if (self.codex_eco.codex_shell_env_from_managed || self.preferences.codex_auto_sync_enabled)
+            && !self.codex_eco.codex_shell_env_policy.is_default()
+        {
+            spec.shell_env_policy = Some(self.codex_eco.codex_shell_env_policy.clone());
+        }
+        if self.preferences.codex_memories_enabled {
+            if let Some(ref mem) = self.codex_eco.codex_memory_overview {
+                spec.codex_memories = Some((
+                    mem.codex_home.clone(),
+                    (!mem.summary_excerpt.is_empty()).then(|| mem.summary_excerpt.clone()),
+                ));
+            }
+        }
+        spec.tool_checkpoints = Some(checkpoint_tx);
+        spec.tool_approvals = Some(approval_tx);
+        spec.question_handler = Some(question_tx);
+
+        let mut agent = cnx_runtime::AgentAssembler::assemble(spec);
+
         let mut used_daemon_remote = false;
         if self.remote_sandbox_plugin_enabled() {
             let (remote_id, remote_ep) = if self.session.id == session_id {
@@ -484,28 +548,6 @@ impl PiDesktopApp {
             })
             .collect();
 
-        agent.dlp_config.enabled = self.preferences.dlp_guard_enabled;
-        agent.dlp_config.custom_patterns = self.preferences.dlp_custom_patterns.clone();
-        agent.enforce_dangerous_command_guard = self.preferences.enforce_dangerous_command_guard;
-        agent.max_iterations = self.preferences.max_agent_iterations.clamp(5, 60);
-        agent.session_budget_usd = self.preferences.session_budget_usd;
-        if let Some((compact_cfg, _)) =
-            self.resolve_routed_model_target(&self.preferences.model_routing.compact_model)
-        {
-            agent.summary_model_config = Some(compact_cfg);
-        }
-        if let Some((fast_cfg, _)) =
-            self.resolve_routed_model_target(&self.preferences.model_routing.subagent_model)
-        {
-            agent.fast_model_config = Some(fast_cfg);
-        }
-        agent.audit_log_path = Some(cnx_runtime::default_audit_log_path());
-        agent.audit_session_id = session_id.clone();
-        agent.preapproved_keys = self
-            .session_always_approved_tools
-            .get(&session_id)
-            .cloned()
-            .unwrap_or_default();
         if let Some(run) = self.active_runs.get_mut(&session_id) {
             if run.generation == generation {
                 run.workflow_controls = agent.workflow_controls.clone();
@@ -671,6 +713,14 @@ impl PiDesktopApp {
                                                 .count(),
                                         );
                                         this.sync_active_run_view();
+                                        this.publish_remote_host_snapshot();
+                                        let alert_title = this.tr("需要工具审批", "Approval required").to_string();
+                                        this.notify_remote_alert_if_configured(
+                                            true,
+                                            "approval_required",
+                                            alert_title,
+                                            format!("{}: {}", call.name, reason),
+                                        );
                                         cx.notify();
                                         return true;
                                     }
@@ -730,6 +780,18 @@ impl PiDesktopApp {
                                         );
                                     }
                                     this.sync_active_run_view();
+                                    this.publish_remote_host_snapshot();
+                                    let q_title = this.tr("需要确认选择", "Clarification needed").to_string();
+                                    let q_body = q_items
+                                        .first()
+                                        .map(|q| q.question.clone())
+                                        .unwrap_or_default();
+                                    this.notify_remote_alert_if_configured(
+                                        true,
+                                        "question_required",
+                                        q_title,
+                                        q_body,
+                                    );
                                     cx.notify();
                                     return true;
                                 }

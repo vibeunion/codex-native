@@ -222,6 +222,8 @@ impl PiDesktopApp {
                         this.gh.active_pr_diff_number = Some(pr_number);
                         this.gh.active_pr_diff_files = files;
                         this.gh.active_pr_diff_selected = first;
+                        this.record_recent_pr_number_visit(pr_number);
+                        this.persist_active_session();
                         this.overlay_ui.right_panel_tab = RightPanelTab::Diff;
                         this.review_ui.review_visible = true;
                     }

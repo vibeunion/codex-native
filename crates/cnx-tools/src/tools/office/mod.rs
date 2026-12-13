@@ -11,11 +11,13 @@ mod docx;
 mod pdf;
 mod slides;
 mod table;
+mod xlsx;
 
 pub use docx::DocxReader;
 pub use pdf::{extract_pdf_preview, PdfPreview};
 pub use slides::{AsciiChart, ReportInput, SlidesGenerator};
 pub use table::{TableData, TableQuery};
+pub use xlsx::{XlsxReader, XlsxWorkbookPreview};
 
 const MAX_OFFICE_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -106,7 +108,7 @@ impl Tool for OfficeTool {
     }
 
     fn description(&self) -> &str {
-        "Native Rust high-performance office suite tool. Supports querying/filtering/aggregating CSV and TSV tables, two-way Markdown table conversion, DOCX text extraction, presentation slide deck generation (Marp/Slidev), ASCII/Unicode charts, and formal office reports."
+        "Native Rust high-performance office suite tool. Supports querying/filtering/aggregating CSV and TSV tables, two-way Markdown table conversion, XLSX spreadsheet inspection, DOCX/PDF text extraction, presentation slide deck generation (Marp/Slidev), ASCII/Unicode charts, and formal office reports."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -124,12 +126,16 @@ impl Tool for OfficeTool {
                 },
                 "action": {
                     "type": "string",
-                    "enum": ["csv_query", "csv_to_md", "md_to_csv", "table_stats", "docx_read", "docx_stats", "read_pdf", "slides_gen", "chart_bar", "report_gen"],
-                    "description": "Office action: 'csv_query' (filter/sort/query CSV data), 'csv_to_md' (convert CSV to Markdown table), 'md_to_csv' (convert Markdown table to CSV), 'table_stats' (compute column statistics), 'docx_read' (read text from .docx file), 'docx_stats' (word/char count of docx or text), 'read_pdf' (extract text and page metadata from .pdf file), 'slides_gen' (generate slide deck), 'chart_bar' (generate ASCII bar chart), 'report_gen' (generate complete office report)"
+                    "enum": ["csv_query", "csv_to_md", "md_to_csv", "table_stats", "xlsx_read", "docx_read", "docx_stats", "read_pdf", "slides_gen", "chart_bar", "report_gen"],
+                    "description": "Office action: 'csv_query' (filter/sort/query CSV data), 'csv_to_md' (convert CSV to Markdown table), 'md_to_csv' (convert Markdown table to CSV), 'table_stats' (compute column statistics), 'xlsx_read' (read sheets and Markdown table from .xlsx workbook), 'docx_read' (read text from .docx file), 'docx_stats' (word/char count of docx or text), 'read_pdf' (extract text and page metadata from .pdf file), 'slides_gen' (generate slide deck), 'chart_bar' (generate ASCII bar chart), 'report_gen' (generate complete office report)"
                 },
                 "file_path": {
                     "type": "string",
-                    "description": "Path to target file (CSV, TSV, DOCX, or Markdown) relative to workspace or absolute"
+                    "description": "Path to target file (CSV, TSV, XLSX, DOCX, PDF, or Markdown) relative to workspace or absolute"
+                },
+                "sheet": {
+                    "type": "string",
+                    "description": "Optional worksheet name or 1-based index for 'xlsx_read'"
                 },
                 "content": {
                     "type": "string",
@@ -305,6 +311,27 @@ impl Tool for OfficeTool {
                 })
                 .await
                 .context("Office table_stats worker panicked")?
+            }
+            "xlsx_read" => {
+                let path_str = arguments
+                    .get("file_path")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow!("Missing 'file_path' for xlsx_read"))?
+                    .to_string();
+                let path = self.workspace.existing(&path_str)?;
+                let sheet: Option<String> = optional_argument(&arguments, "sheet")?;
+                let limit = optional_argument::<usize>(&arguments, "limit")?.unwrap_or(200);
+                tokio::task::spawn_blocking(move || {
+                    let preview =
+                        XlsxReader::extract_preview_from_file(&path, sheet.as_deref(), limit)?;
+                    Ok(format!(
+                        "📊 XLSX Workbook ({}):\n\n{}",
+                        path_str,
+                        preview.to_markdown_summary()
+                    ))
+                })
+                .await
+                .context("Office xlsx_read worker panicked")?
             }
             "docx_read" => {
                 let path_str = arguments

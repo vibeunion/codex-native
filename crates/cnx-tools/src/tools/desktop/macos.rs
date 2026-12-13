@@ -90,7 +90,18 @@ extern "C" {
     fn CGEventSetFlags(event: *mut c_void, flags: u64);
     fn CGEventSetIntegerValueField(event: *mut c_void, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: *mut c_void);
+    fn CGEventPostToPid(pid: i32, event: *mut c_void);
     fn CGEventSourceKeyState(state_id: u32, key: u16) -> bool;
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXUIElementCopyElementAtPosition(
+        application: AXUIElementRef,
+        x: f32,
+        y: f32,
+        element: *mut AXUIElementRef,
+    ) -> i32;
 }
 
 struct CfOwned(CFTypeRef);
@@ -213,6 +224,126 @@ unsafe fn ax_read_elements_array(element: AXUIElementRef, attr: &str) -> Vec<CfO
         }
     }
     out
+}
+
+fn resolve_target_pid(app: Option<&str>, point: Option<(f64, f64)>) -> Result<(u32, String)> {
+    let windows = super::list_windows_via_xcap()?;
+    if let Some(target_app) = app.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = target_app.to_ascii_lowercase();
+        if let Some(win) = windows
+            .into_iter()
+            .filter(|w| {
+                w.pid > 0
+                    && (w.app.to_ascii_lowercase().contains(&needle)
+                        || w.title.to_ascii_lowercase().contains(&needle))
+            })
+            .max_by_key(|w| (w.width.max(0) as i64) * (w.height.max(0) as i64))
+        {
+            return Ok((win.pid, win.app));
+        }
+        bail!("No running window found matching '{target_app}' for background action");
+    }
+    if let Some((px, py)) = point {
+        let ix = px.round() as i32;
+        let iy = py.round() as i32;
+        if let Some(win) = windows.into_iter().find(|w| {
+            w.pid > 0
+                && ix >= w.x
+                && iy >= w.y
+                && ix < w.x.saturating_add(w.width.max(1))
+                && iy < w.y.saturating_add(w.height.max(1))
+        }) {
+            return Ok((win.pid, win.app));
+        }
+    }
+    bail!(
+        "Background desktop mode requires 'app' (or a target node/coordinate inside a visible window) so foreground focus is untouched"
+    )
+}
+
+unsafe fn find_matching_ax_element(
+    app_el: AXUIElementRef,
+    target_node: Option<&UiNode>,
+    x: f64,
+    y: f64,
+) -> Option<CfOwned> {
+    if let Some(target) = target_node {
+        let windows = ax_read_elements_array(app_el, kAXWindowsAttribute);
+        let mut queue: VecDeque<CfOwned> = VecDeque::new();
+        for w in windows {
+            queue.push_back(w);
+        }
+        let mut visited = 0usize;
+        let mut role_name_fallback: Option<CfOwned> = None;
+        while let Some(el_owned) = queue.pop_front() {
+            if visited >= 260 {
+                break;
+            }
+            visited += 1;
+            let el = el_owned.0 as AXUIElementRef;
+            let role = ax_read_string_attr(el, kAXRoleAttribute).unwrap_or_default();
+            let name = ax_read_string_attr(el, kAXTitleAttribute)
+                .filter(|s| !s.is_empty())
+                .or_else(|| ax_read_string_attr(el, kAXDescriptionAttribute))
+                .unwrap_or_default();
+            if role == target.role && (target.name.is_empty() || name == target.name) {
+                if let Some(pos) = ax_read_point(el) {
+                    if (pos.x.round() as i32 - target.x).abs() <= 10
+                        && (pos.y.round() as i32 - target.y).abs() <= 10
+                    {
+                        return Some(el_owned);
+                    }
+                }
+                if role_name_fallback.is_none() && !target.name.is_empty() {
+                    CFRetain(el_owned.0);
+                    role_name_fallback = Some(CfOwned(el_owned.0));
+                }
+            }
+            for child in ax_read_elements_array(el, kAXChildrenAttribute) {
+                if queue.len() < 320 {
+                    queue.push_back(child);
+                }
+            }
+        }
+        if role_name_fallback.is_some() {
+            return role_name_fallback;
+        }
+    }
+    let mut hit: AXUIElementRef = std::ptr::null_mut();
+    let err = AXUIElementCopyElementAtPosition(app_el, x as f32, y as f32, &mut hit);
+    if err == kAXErrorSuccess && !hit.is_null() {
+        Some(CfOwned(hit.cast()))
+    } else {
+        None
+    }
+}
+
+unsafe fn perform_ax_background_action(el: AXUIElementRef, button: MouseButton) -> bool {
+    let actions: &[&str] = match button {
+        MouseButton::Right => &["AXShowMenu", "AXPress"],
+        _ => &["AXPress", "AXConfirm", "AXPick"],
+    };
+    let mut cur = el;
+    let mut parent_trail: Vec<CfOwned> = Vec::with_capacity(4);
+    for _level in 0..4 {
+        for act_name in actions {
+            if let Ok(act_cf) = cf_str(act_name) {
+                if AXUIElementPerformAction(cur, act_cf.0.cast()) == kAXErrorSuccess {
+                    return true;
+                }
+            }
+        }
+        let Some(parent) = ax_copy_attr(cur, "AXParent") else {
+            break;
+        };
+        if CFGetTypeID(parent.0) != AXUIElementGetTypeID() {
+            break;
+        }
+        cur = parent.0 as AXUIElementRef;
+        parent_trail.push(parent);
+    }
+    drop(parent_trail);
+    false
 }
 
 pub struct MacOsDesktopBackend;
@@ -643,6 +774,76 @@ impl DesktopBackend for MacOsDesktopBackend {
                 ),
             };
 
+            if req.background {
+                let (pid, app_name) =
+                    resolve_target_pid(req.app.as_deref(), Some((req.x, req.y)))?;
+                let clicks = if req.double_click { 2 } else { 1 };
+                let mut used_ax = false;
+                unsafe {
+                    if AXIsProcessTrusted() {
+                        let app_el = AXUIElementCreateApplication(pid as i32);
+                        if !app_el.is_null() {
+                            let _app_owned = CfOwned(app_el.cast());
+                            let _ = AXUIElementSetMessagingTimeout(app_el, 1.0);
+                            if let Some(el_owned) = find_matching_ax_element(
+                                app_el,
+                                req.target_node.as_ref(),
+                                req.x,
+                                req.y,
+                            ) {
+                                for _ in 0..clicks {
+                                    if perform_ax_background_action(
+                                        el_owned.0 as AXUIElementRef,
+                                        req.button,
+                                    ) {
+                                        used_ax = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !used_ax {
+                        for count in 1..=clicks {
+                            let down = CGEventCreateMouseEvent(std::ptr::null(), down_type, pos, btn);
+                            let up = CGEventCreateMouseEvent(std::ptr::null(), up_type, pos, btn);
+                            if down.is_null() || up.is_null() {
+                                if !down.is_null() {
+                                    CFRelease(down);
+                                }
+                                if !up.is_null() {
+                                    CFRelease(up);
+                                }
+                                bail!("Failed to create background CoreGraphics mouse click event");
+                            }
+                            CGEventSetIntegerValueField(
+                                down,
+                                K_CG_MOUSE_EVENT_CLICK_STATE,
+                                count as i64,
+                            );
+                            CGEventSetIntegerValueField(
+                                up,
+                                K_CG_MOUSE_EVENT_CLICK_STATE,
+                                count as i64,
+                            );
+                            CGEventPostToPid(pid as i32, down);
+                            CGEventPostToPid(pid as i32, up);
+                            CFRelease(down);
+                            CFRelease(up);
+                        }
+                    }
+                }
+                let method = if used_ax { "AXPress" } else { "CGEventPostToPid" };
+                return Ok(format!(
+                    "Background-clicked {:?} button at ({:.1}, {:.1}) in '{}' (pid {}, via {}) without moving cursor or stealing focus",
+                    req.button,
+                    req.x,
+                    req.y,
+                    app_name,
+                    pid,
+                    method
+                ));
+            }
+
             unsafe {
                 let move_ev =
                     CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, pos, btn);
@@ -686,9 +887,91 @@ impl DesktopBackend for MacOsDesktopBackend {
     }
 
     async fn type_text(&self, text: &str) -> Result<String> {
+        self.type_text_with_options(text, None, None, false).await
+    }
+
+    async fn type_text_with_options(
+        &self,
+        text: &str,
+        app: Option<&str>,
+        target_node: Option<&UiNode>,
+        background: bool,
+    ) -> Result<String> {
+        let owned_text = text.to_string();
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let char_count = text.chars().count();
+        let app_opt = app.map(str::to_string);
+        let node_opt = target_node.cloned();
         tokio::task::spawn_blocking(move || -> Result<String> {
+            if background {
+                let pt = node_opt
+                    .as_ref()
+                    .map(|n| (n.x as f64 + n.width as f64 / 2.0, n.y as f64 + n.height as f64 / 2.0));
+                let (pid, app_name) = resolve_target_pid(app_opt.as_deref(), pt)?;
+                unsafe {
+                    if AXIsProcessTrusted() {
+                        let app_el = AXUIElementCreateApplication(pid as i32);
+                        if !app_el.is_null() {
+                            let _app_owned = CfOwned(app_el.cast());
+                            let _ = AXUIElementSetMessagingTimeout(app_el, 1.0);
+                            let candidate = if let Some((cx, cy)) = pt {
+                                find_matching_ax_element(app_el, node_opt.as_ref(), cx, cy)
+                            } else {
+                                ax_copy_attr(app_el, "AXFocusedUIElement")
+                            };
+                            if let Some(el_owned) = candidate {
+                                let el = el_owned.0 as AXUIElementRef;
+                                let role = ax_read_string_attr(el, kAXRoleAttribute).unwrap_or_default();
+                                if matches!(
+                                    role.as_str(),
+                                    "AXTextField" | "AXTextArea" | "AXSearchField" | "AXComboBox"
+                                ) {
+                                    if let (Ok(val_key), Ok(val_cf)) =
+                                        (cf_str(kAXValueAttribute), cf_str(&owned_text))
+                                    {
+                                        if AXUIElementSetAttributeValue(
+                                            el,
+                                            val_key.0.cast(),
+                                            val_cf.0,
+                                        ) == kAXErrorSuccess
+                                        {
+                                            return Ok(format!(
+                                                "Background-typed {char_count} character(s) into '{}' (pid {}, via AXValue) without stealing focus",
+                                                app_name, pid
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for chunk in chunk_utf16_surrogate_safe(&utf16, 20) {
+                        let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
+                        let up = CGEventCreateKeyboardEvent(std::ptr::null(), 0, false);
+                        if down.is_null() || up.is_null() {
+                            if !down.is_null() {
+                                CFRelease(down);
+                            }
+                            if !up.is_null() {
+                                CFRelease(up);
+                            }
+                            bail!("Failed to create background CoreGraphics keyboard event");
+                        }
+                        CGEventKeyboardSetUnicodeString(down, chunk.len(), chunk.as_ptr());
+                        CGEventKeyboardSetUnicodeString(up, chunk.len(), chunk.as_ptr());
+                        CGEventPostToPid(pid as i32, down);
+                        CGEventPostToPid(pid as i32, up);
+                        CFRelease(down);
+                        CFRelease(up);
+                        std::thread::sleep(std::time::Duration::from_millis(8));
+                    }
+                }
+                return Ok(format!(
+                    "Background-typed {char_count} character(s) to '{}' (pid {}, via CGEventPostToPid) without stealing focus",
+                    app_name, pid
+                ));
+            }
+
             unsafe {
                 for chunk in chunk_utf16_surrogate_safe(&utf16, 20) {
                     let down = CGEventCreateKeyboardEvent(std::ptr::null(), 0, true);
@@ -717,7 +1000,17 @@ impl DesktopBackend for MacOsDesktopBackend {
     }
 
     async fn hotkey(&self, keys: &[String]) -> Result<String> {
+        self.hotkey_with_options(keys, None, false).await
+    }
+
+    async fn hotkey_with_options(
+        &self,
+        keys: &[String],
+        app: Option<&str>,
+        background: bool,
+    ) -> Result<String> {
         let keys = keys.to_vec();
+        let app_opt = app.map(str::to_string);
         tokio::task::spawn_blocking(move || -> Result<String> {
             let mut flags: u64 = 0;
             let mut primary_keycode: Option<u16> = None;
@@ -740,6 +1033,11 @@ impl DesktopBackend for MacOsDesktopBackend {
 
             let keycode = primary_keycode
                 .ok_or_else(|| anyhow::anyhow!("hotkey requires at least one non-modifier key"))?;
+            let bg_target = if background {
+                Some(resolve_target_pid(app_opt.as_deref(), None)?)
+            } else {
+                None
+            };
             unsafe {
                 let down = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, true);
                 let up = CGEventCreateKeyboardEvent(std::ptr::null(), keycode, false);
@@ -754,6 +1052,18 @@ impl DesktopBackend for MacOsDesktopBackend {
                 }
                 CGEventSetFlags(down, flags);
                 CGEventSetFlags(up, flags);
+                if let Some((pid, app_name)) = bg_target {
+                    CGEventPostToPid(pid as i32, down);
+                    CGEventPostToPid(pid as i32, up);
+                    CFRelease(down);
+                    CFRelease(up);
+                    return Ok(format!(
+                        "Background-sent hotkey {} to '{}' (pid {}) without stealing focus",
+                        keys.join("+"),
+                        app_name,
+                        pid
+                    ));
+                }
                 CGEventPost(K_CG_HID_EVENT_TAP, down);
                 CGEventPost(K_CG_HID_EVENT_TAP, up);
                 CFRelease(down);
