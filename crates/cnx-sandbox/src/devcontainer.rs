@@ -401,6 +401,7 @@ pub async fn start_or_attach_devcontainer(
         remote_workdir: spec.workspace_folder.clone(),
         ssh_port: 22,
         identity_file: String::new(),
+        ssh_multiplex: false,
     })
 }
 

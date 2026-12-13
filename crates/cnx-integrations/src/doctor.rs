@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -35,6 +36,99 @@ pub struct DoctorReport {
 pub struct CacheCleanupResult {
     pub removed_files: usize,
     pub reclaimed_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct RemoteDoctorInput {
+    pub remote_config: Option<crate::remote_control::RemoteControlConfig>,
+    pub gateway_listening_addr: Option<SocketAddr>,
+    pub paired_device_count: Option<usize>,
+    pub keep_awake_active: Option<bool>,
+    pub whisper_cli_path: Option<PathBuf>,
+    pub whisper_model_path: Option<PathBuf>,
+    pub direct_remote: Option<cnx_sandbox::ssh_bridge::DirectRemoteConfig>,
+}
+
+fn command_in_path(bin: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&paths) {
+        let cand = dir.join(bin);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+fn resolve_whisper_cli(explicit: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit {
+        let s = p.to_string_lossy();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            if p.is_absolute() || trimmed.contains('/') || trimmed.contains('\\') {
+                candidates.push(p.to_path_buf());
+            } else if let Some(found) = command_in_path(trimmed) {
+                candidates.push(found);
+            }
+        }
+    }
+    if let Ok(env_bin) = std::env::var("WHISPER_CLI_PATH") {
+        if !env_bin.trim().is_empty() {
+            candidates.push(PathBuf::from(env_bin.trim()));
+        }
+    }
+    if let Some(p) = command_in_path("whisper-cli") {
+        candidates.push(p);
+    }
+    for fixed in [
+        "/opt/homebrew/bin/whisper-cli",
+        "/usr/local/bin/whisper-cli",
+    ] {
+        candidates.push(PathBuf::from(fixed));
+    }
+    if let Some(home) = cnx_protocol::paths::user_home_dir() {
+        candidates.push(home.join(".codex-native/bin/whisper-cli"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn resolve_whisper_model(explicit: Option<&Path>) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(p) = explicit {
+        if !p.as_os_str().is_empty() {
+            candidates.push(p.to_path_buf());
+        }
+    }
+    if let Ok(env_model) = std::env::var("WHISPER_MODEL_PATH") {
+        if !env_model.trim().is_empty() {
+            candidates.push(PathBuf::from(env_model.trim()));
+        }
+    }
+    if let Some(data_dir) = cnx_protocol::paths::default_managed_data_dir() {
+        let models_dir = data_dir.join("models");
+        if let Ok(entries) = std::fs::read_dir(&models_dir) {
+            for e in entries.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|x| x.to_str()) == Some("bin") && p.is_file() {
+                    candidates.push(p);
+                }
+            }
+        }
+    }
+    if let Some(home) = cnx_protocol::paths::user_home_dir() {
+        candidates
+            .push(home.join("Library/Application Support/Codex Native/models/ggml-base-q5_1.bin"));
+        candidates.push(home.join(".cache/whisper/ggml-base-q5_1.bin"));
+        candidates.push(home.join(".cache/whisper/ggml-base.bin"));
+    }
+    candidates.push(PathBuf::from(
+        "/opt/homebrew/share/whisper.cpp/models/ggml-base-q5_1.bin",
+    ));
+    candidates.push(PathBuf::from(
+        "/opt/homebrew/share/whisper.cpp/models/ggml-base.bin",
+    ));
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 fn check_binary_version(bin: &str, args: &[&str]) -> Option<String> {
@@ -168,9 +262,238 @@ fn cleanup_dir_entries(
     Ok(())
 }
 
+pub fn build_remote_and_voice_checks(remote: Option<&RemoteDoctorInput>) -> Vec<DoctorCheckItem> {
+    let mut out = Vec::new();
+
+    // 1. Offline Whisper CLI + GGML Model + Mobile Audio Transcoder readiness
+    let whisper_bin = resolve_whisper_cli(remote.and_then(|r| r.whisper_cli_path.as_deref()));
+    let whisper_model = resolve_whisper_model(remote.and_then(|r| r.whisper_model_path.as_deref()));
+    let transcoder = if cfg!(target_os = "macos") && Path::new("/usr/bin/afconvert").is_file() {
+        Some("afconvert")
+    } else if command_in_path("ffmpeg").is_some() {
+        Some("ffmpeg")
+    } else {
+        None
+    };
+
+    match (&whisper_bin, &whisper_model, transcoder) {
+        (Some(bin), Some(model), Some(conv)) => out.push(DoctorCheckItem {
+            id: "voice_whisper".into(),
+            label: "Offline Whisper & Mobile Voice Transcode".into(),
+            status: DoctorCheckStatus::Ok,
+            detail: format!(
+                "Ready ({}, model: {}, converter: {conv})",
+                bin.display(),
+                model
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ggml.bin")
+            ),
+            remediation: None,
+        }),
+        _ => {
+            let mut missing = Vec::new();
+            if whisper_bin.is_none() {
+                missing.push("whisper-cli missing");
+            }
+            if whisper_model.is_none() {
+                missing.push("GGML model missing");
+            }
+            if transcoder.is_none() {
+                missing.push("afconvert/ffmpeg missing");
+            }
+            out.push(DoctorCheckItem {
+                id: "voice_whisper".into(),
+                label: "Offline Whisper & Mobile Voice Transcode".into(),
+                status: DoctorCheckStatus::Warn,
+                detail: missing.join(", "),
+                remediation: Some(
+                    "Install `whisper-cpp` (`brew install whisper-cpp`) and download a GGML model in Settings -> Voice to enable desktop & plain-HTTP LAN mobile voice transcription."
+                        .into(),
+                ),
+            });
+        }
+    }
+
+    // 2. Mobile Remote Control Gateway & Paired Device Token Store
+    let devices_path = crate::remote_control::default_remote_devices_path();
+    let disk_devices_count = std::fs::read_to_string(&devices_path)
+        .ok()
+        .and_then(|s| {
+            serde_json::from_str::<Vec<crate::remote_control::PairedRemoteDevice>>(&s).ok()
+        })
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let paired_count = remote
+        .and_then(|r| r.paired_device_count)
+        .unwrap_or(disk_devices_count);
+
+    #[cfg(unix)]
+    let perm_warn = std::fs::metadata(&devices_path).ok().is_some_and(|m| {
+        use std::os::unix::fs::PermissionsExt as _;
+        (m.permissions().mode() & 0o077) != 0
+    });
+    #[cfg(not(unix))]
+    let perm_warn = false;
+
+    if let Some(cfg) = remote.and_then(|r| r.remote_config.as_ref()) {
+        if cfg.enabled {
+            let urls = cfg.reachable_urls();
+            let qr_base = urls.preferred_qr_base_url();
+            let listen_opt = remote.and_then(|r| r.gateway_listening_addr);
+            let lan_missing_host =
+                cfg.allow_lan_or_tailscale && cfg.advertise_host.trim().is_empty();
+            let sleep_tag = if remote.and_then(|r| r.keep_awake_active).unwrap_or(false) {
+                "sleep-guard active"
+            } else {
+                "sleep-guard auto-on-run"
+            };
+            let (status, remediation) = if listen_opt.is_none() {
+                (
+                    DoctorCheckStatus::Warn,
+                    Some(format!(
+                        "Gateway enabled on port {} but not bound yet; verify port availability in Settings -> Remote Control.",
+                        cfg.bind_port
+                    )),
+                )
+            } else if perm_warn {
+                (
+                    DoctorCheckStatus::Warn,
+                    Some(format!(
+                        "Restrict permissions on {} (`chmod 600`).",
+                        devices_path.display()
+                    )),
+                )
+            } else if lan_missing_host {
+                (
+                    DoctorCheckStatus::Warn,
+                    Some(
+                        "Fill in Advertised LAN IP or Tailscale hostname in Settings -> Remote Control so mobile QR codes do not point to localhost."
+                            .into(),
+                    ),
+                )
+            } else {
+                (DoctorCheckStatus::Ok, None)
+            };
+            let listen_str = listen_opt
+                .map(|a| a.to_string())
+                .unwrap_or_else(|| "pending-bind".into());
+            out.push(DoctorCheckItem {
+                id: "remote_control".into(),
+                label: "Mobile Remote Control Gateway".into(),
+                status,
+                detail: format!(
+                    "Listening {listen_str} · QR base {qr_base} · {paired_count} paired device(s) · {sleep_tag}"
+                ),
+                remediation,
+            });
+        } else {
+            out.push(DoctorCheckItem {
+                id: "remote_control".into(),
+                label: "Mobile Remote Control Gateway".into(),
+                status: if perm_warn {
+                    DoctorCheckStatus::Warn
+                } else {
+                    DoctorCheckStatus::Ok
+                },
+                detail: format!("Disabled ({paired_count} paired device token(s) stored)"),
+                remediation: perm_warn.then(|| {
+                    format!(
+                        "Restrict permissions on {} (`chmod 600`).",
+                        devices_path.display()
+                    )
+                }),
+            });
+        }
+    } else if devices_path.exists() {
+        out.push(DoctorCheckItem {
+            id: "remote_control".into(),
+            label: "Mobile Remote Control Store".into(),
+            status: if perm_warn {
+                DoctorCheckStatus::Warn
+            } else {
+                DoctorCheckStatus::Ok
+            },
+            detail: format!(
+                "{paired_count} paired device(s) in {}",
+                devices_path.display()
+            ),
+            remediation: perm_warn.then(|| {
+                format!(
+                    "Restrict permissions on {} (`chmod 600`).",
+                    devices_path.display()
+                )
+            }),
+        });
+    }
+
+    // 3. Direct SSH / Docker Bridge & ControlMaster Socket Directory
+    if let Some(dr) = remote
+        .and_then(|r| r.direct_remote.as_ref())
+        .filter(|d| d.enabled)
+    {
+        let is_ssh = dr.mode == cnx_sandbox::ssh_bridge::DirectRemoteMode::Ssh;
+        let bin_name = if is_ssh { "ssh" } else { "docker" };
+        let ver = if is_ssh {
+            check_binary_version("ssh", &["-V"])
+        } else {
+            check_binary_version("docker", &["--version"])
+        };
+        let target_empty = dr.target.trim().is_empty();
+        let status = if ver.is_none() {
+            DoctorCheckStatus::Error
+        } else if target_empty {
+            DoctorCheckStatus::Warn
+        } else {
+            DoctorCheckStatus::Ok
+        };
+        let mux_tag = if is_ssh && dr.ssh_multiplex {
+            "ControlMaster=on"
+        } else if is_ssh {
+            "ControlMaster=off"
+        } else {
+            "docker-exec"
+        };
+        out.push(DoctorCheckItem {
+            id: "direct_remote".into(),
+            label: "Direct SSH / Container Bridge".into(),
+            status,
+            detail: format!(
+                "{} · target '{}' · {mux_tag}",
+                ver.as_deref().unwrap_or("binary missing"),
+                if target_empty {
+                    "<unset>"
+                } else {
+                    dr.target.trim()
+                }
+            ),
+            remediation: if ver.is_none() {
+                Some(format!("Install `{bin_name}` and ensure it is in PATH."))
+            } else if target_empty {
+                Some(
+                    "Configure a target host or container name in Settings -> Remote Connection."
+                        .into(),
+                )
+            } else {
+                None
+            },
+        });
+    }
+
+    out
+}
+
 pub fn run_environment_doctor(
     workspace: Option<&Path>,
     credential_status: Option<String>,
+) -> DoctorReport {
+    run_environment_doctor_full(workspace, credential_status, None)
+}
+
+pub fn run_environment_doctor_full(
+    workspace: Option<&Path>,
+    credential_status: Option<String>,
+    remote: Option<RemoteDoctorInput>,
 ) -> DoctorReport {
     let mut items = Vec::new();
 
@@ -263,7 +586,7 @@ pub fn run_environment_doctor(
         }),
     }
 
-    // 4. Optional local tools (rg, node)
+    // 4. Optional local tools (rg)
     let rg_detail = check_binary_version("rg", &["--version"]);
     items.push(DoctorCheckItem {
         id: "ripgrep".to_string(),
@@ -330,6 +653,9 @@ pub fn run_environment_doctor(
             Some("Check write permissions for the managed Codex data directory.".to_string())
         },
     });
+
+    // 7. Offline Whisper & Mobile Remote Control / Direct SSH checks
+    items.extend(build_remote_and_voice_checks(remote.as_ref()));
 
     if let Some(ws) = workspace {
         let is_git = ws.join(".git").exists() || {
@@ -427,6 +753,7 @@ pub fn format_doctor_markdown(report: &DoctorReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{IpAddr, Ipv4Addr};
 
     #[test]
     fn doctor_report_and_cache_cleanup_work_in_temp_dir() {
@@ -452,5 +779,52 @@ mod tests {
         let md = format_doctor_markdown(&report);
         assert!(md.contains("Environment Doctor"));
         assert!(md.contains("Keychain Active"));
+    }
+
+    #[test]
+    fn remote_and_voice_checks_flag_missing_lan_host_and_pass_when_configured() {
+        let warn_checks = build_remote_and_voice_checks(Some(&RemoteDoctorInput {
+            remote_config: Some(crate::remote_control::RemoteControlConfig {
+                enabled: true,
+                bind_port: 8788,
+                allow_lan_or_tailscale: true,
+                advertise_host: String::new(),
+                ..Default::default()
+            }),
+            gateway_listening_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8788)),
+            paired_device_count: Some(1),
+            keep_awake_active: Some(true),
+            ..Default::default()
+        }));
+        let rc_warn = warn_checks
+            .iter()
+            .find(|c| c.id == "remote_control")
+            .expect("remote_control check");
+        assert_eq!(rc_warn.status, DoctorCheckStatus::Warn);
+        assert!(rc_warn
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("Advertised LAN IP"));
+
+        let ok_checks = build_remote_and_voice_checks(Some(&RemoteDoctorInput {
+            remote_config: Some(crate::remote_control::RemoteControlConfig {
+                enabled: true,
+                bind_port: 8788,
+                allow_lan_or_tailscale: true,
+                advertise_host: "macbook-pro.local".into(),
+                ..Default::default()
+            }),
+            gateway_listening_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8788)),
+            paired_device_count: Some(2),
+            keep_awake_active: Some(true),
+            ..Default::default()
+        }));
+        let rc_ok = ok_checks
+            .iter()
+            .find(|c| c.id == "remote_control")
+            .expect("remote_control check");
+        assert_eq!(rc_ok.status, DoctorCheckStatus::Ok);
+        assert!(rc_ok.detail.contains("macbook-pro.local:8788"));
     }
 }

@@ -14,6 +14,7 @@ mod git_mcp_arena;
 mod github_files;
 mod import_config;
 mod lsp_ops;
+mod remote_control;
 mod terminal_voice_swarm;
 mod thread_ext_actions;
 mod workspace_tools;

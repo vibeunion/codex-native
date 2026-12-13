@@ -86,6 +86,31 @@ pub(crate) fn classify_attachment_paths(
             .and_then(|s| s.to_str())
             .unwrap_or("dropped-file")
             .to_string();
+        let extracted_office = match ext.as_str() {
+            "pdf" => cnx_runtime::extract_pdf_preview(path, MAX_EXTERNAL_TEXT_CHARS)
+                .ok()
+                .map(|p| p.text)
+                .filter(|t| !t.trim().is_empty()),
+            "docx" => cnx_runtime::DocxReader::extract_text_from_file(path)
+                .ok()
+                .filter(|t| !t.trim().is_empty()),
+            "xlsx" => cnx_runtime::XlsxReader::extract_markdown_summary(path, 120)
+                .ok()
+                .filter(|t| !t.trim().is_empty()),
+            _ => None,
+        };
+        if let Some(office_text) = extracted_office {
+            let char_count = office_text.chars().count();
+            let mut content: String = office_text.chars().take(MAX_EXTERNAL_TEXT_CHARS).collect();
+            if char_count > MAX_EXTERNAL_TEXT_CHARS {
+                content.push_str("\n... [truncated]");
+            }
+            batch.items.push(ClassifiedAttachment::ExternalTextChip {
+                display_name,
+                content,
+            });
+            continue;
+        }
         if let Ok(file) = fs::File::open(path) {
             use std::io::Read;
             let mut buf = Vec::new();
@@ -508,6 +533,7 @@ impl PiDesktopApp {
             .protection_status()
             .label_en()
             .to_string();
+        let remote_diag = self.build_remote_doctor_input();
         self.status_message = self
             .tr(
                 "正在运行环境诊断 (/doctor)...",
@@ -515,7 +541,11 @@ impl PiDesktopApp {
             )
             .into();
         let task = self.runtime.spawn_blocking(move || {
-            cnx_runtime::doctor::run_environment_doctor(Some(&ws), Some(cred_status))
+            cnx_runtime::doctor::run_environment_doctor_full(
+                Some(&ws),
+                Some(cred_status),
+                Some(remote_diag),
+            )
         });
         cx.spawn(async move |this, cx| {
             if let Ok(report) = task.await {
@@ -552,11 +582,16 @@ impl PiDesktopApp {
             .protection_status()
             .label_en()
             .to_string();
+        let remote_diag = self.build_remote_doctor_input();
         let task = self.runtime.spawn_blocking(move || {
             let data_dir = cnx_runtime::default_managed_data_dir()
                 .ok_or_else(|| anyhow::anyhow!("Managed data directory unavailable"))?;
             let cleanup = cnx_runtime::doctor::cleanup_managed_caches(&data_dir, 7)?;
-            let report = cnx_runtime::doctor::run_environment_doctor(Some(&ws), Some(cred_status));
+            let report = cnx_runtime::doctor::run_environment_doctor_full(
+                Some(&ws),
+                Some(cred_status),
+                Some(remote_diag),
+            );
             Ok::<_, anyhow::Error>((cleanup, report))
         });
         cx.spawn(async move |this, cx| {
@@ -1150,6 +1185,29 @@ impl PiDesktopApp {
         if !self.project_nav.collapsed_projects.remove(&root) {
             self.project_nav.collapsed_projects.insert(root);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn are_all_projects_collapsed(&self) -> bool {
+        !self.project_nav.project_tree_groups.is_empty()
+            && self
+                .project_nav
+                .project_tree_groups
+                .iter()
+                .all(|g| self.project_nav.collapsed_projects.contains(&g.root))
+    }
+
+    pub(crate) fn toggle_collapse_all_projects(&mut self, cx: &mut Context<Self>) {
+        if self.are_all_projects_collapsed() {
+            self.project_nav.collapsed_projects.clear();
+        } else {
+            for group in &self.project_nav.project_tree_groups {
+                self.project_nav
+                    .collapsed_projects
+                    .insert(group.root.clone());
+            }
+        }
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -2087,9 +2145,24 @@ impl PiDesktopApp {
         let (Some(wt_path), Some(base_branch)) = (item.worktree_path, item.base_branch) else {
             return;
         };
+        let target_repo = self
+            .auto_state
+            .automations
+            .iter()
+            .find(|j| j.id == item.automation_id)
+            .and_then(|j| j.workspace_dir.as_deref())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                self.session_ref(&item.session_id)
+                    .and_then(|s| s.cwd.as_deref())
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir())
+            })
+            .unwrap_or_else(|| self.workspace_dir.clone());
         match cnx_runtime::worktree::apply_worktree_to_base(
             std::path::Path::new(&wt_path),
-            &self.workspace_dir,
+            &target_repo,
             &base_branch,
         ) {
             Ok(res) => {
@@ -2158,9 +2231,19 @@ impl PiDesktopApp {
         else {
             return;
         };
+        let target_ws = job
+            .workspace_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.workspace_dir.clone());
         let dry_id = desktop_state::new_id();
         let mut session = Session::new(dry_id.clone(), format!("[Dry-Run] {}", job.name));
         session.set_engine(self.preferences.engine);
+        session.cwd = Some(target_ws.to_string_lossy().into_owned());
+        session.model = job.model.clone();
         self.plan_mode_sessions.insert(dry_id.clone());
         self.session_summaries.insert(
             dry_id.clone(),
@@ -2177,7 +2260,7 @@ impl PiDesktopApp {
         );
         let dry_prompt = format!(
             "[Dry-Run Read-Only Preview — DO NOT modify files or run mutating commands; analyze and summarize proposed actions only]\n\n{}",
-            job.prompt
+            job.effective_prompt_with_memory()
         );
         self.submit_prompt_for_session(
             dry_id.clone(),
@@ -2439,5 +2522,119 @@ mod attachment_tests {
         let none_added = format_attachment_feedback(0, 0, 0, 2, false).expect("skip notice");
         assert!(none_added.starts_with("No attachments added:"));
         assert!(none_added.contains("2 unsupported binary or empty file(s)"));
+    }
+
+    fn build_test_stored_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut zip = Vec::new();
+        let mut cd = Vec::new();
+        for &(name, payload) in entries {
+            let local_offset = zip.len() as u32;
+            let nb = name.as_bytes();
+            zip.extend_from_slice(&[0x50, 0x4b, 0x03, 0x04]);
+            zip.extend_from_slice(&20u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&0u32.to_le_bytes());
+            zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            zip.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            zip.extend_from_slice(&0u16.to_le_bytes());
+            zip.extend_from_slice(nb);
+            zip.extend_from_slice(payload);
+
+            cd.extend_from_slice(&[0x50, 0x4b, 0x01, 0x02]);
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_offset.to_le_bytes());
+            cd.extend_from_slice(nb);
+        }
+        let cd_offset = zip.len() as u32;
+        let cd_size = cd.len() as u32;
+        let count = entries.len() as u16;
+        zip.extend_from_slice(&cd);
+        zip.extend_from_slice(&[0x50, 0x4b, 0x05, 0x06]);
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&count.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip
+    }
+
+    #[test]
+    fn classify_extracts_external_pdf_docx_and_xlsx_into_text_chips() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let ext = tempfile::tempdir().expect("ext tempdir");
+
+        let pdf_path = ext.path().join("brief.pdf");
+        let sample_pdf = b"%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n\
+4 0 obj\n<< /Length 43 >>\nstream\nBT /F1 12 Tf 72 720 Td (Hello PDF Drop) Tj ET\nendstream\nendobj\n%%EOF\n";
+        fs::write(&pdf_path, sample_pdf).expect("write pdf");
+
+        let docx_path = ext.path().join("spec.docx");
+        let docx_bytes = build_test_stored_zip(&[(
+            "word/document.xml",
+            b"<w:document><w:body><w:p><w:r><w:t>Hello DOCX Drop</w:t></w:r></w:p></w:body></w:document>",
+        )]);
+        fs::write(&docx_path, docx_bytes).expect("write docx");
+
+        let xlsx_path = ext.path().join("kpi.xlsx");
+        let xlsx_bytes = build_test_stored_zip(&[(
+            "xl/worksheets/sheet1.xml",
+            b"<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Metric</t></is></c></row><row r=\"2\"><c r=\"A2\" t=\"inlineStr\"><is><t>99.9</t></is></c></row></sheetData></worksheet>",
+        )]);
+        fs::write(&xlsx_path, xlsx_bytes).expect("write xlsx");
+
+        let batch = classify_attachment_paths(ws.path(), &[pdf_path, docx_path, xlsx_path]);
+        assert_eq!(batch.skipped_unsupported, 0);
+        assert_eq!(batch.items.len(), 3);
+        match &batch.items[0] {
+            ClassifiedAttachment::ExternalTextChip {
+                display_name,
+                content,
+            } => {
+                assert_eq!(display_name, "brief.pdf");
+                assert!(content.contains("Hello PDF Drop"), "got: {content:?}");
+            }
+            other => panic!("expected ExternalTextChip for pdf, got {other:?}"),
+        }
+        match &batch.items[1] {
+            ClassifiedAttachment::ExternalTextChip {
+                display_name,
+                content,
+            } => {
+                assert_eq!(display_name, "spec.docx");
+                assert!(content.contains("Hello DOCX Drop"), "got: {content:?}");
+            }
+            other => panic!("expected ExternalTextChip for docx, got {other:?}"),
+        }
+        match &batch.items[2] {
+            ClassifiedAttachment::ExternalTextChip {
+                display_name,
+                content,
+            } => {
+                assert_eq!(display_name, "kpi.xlsx");
+                assert!(content.contains("Metric") && content.contains("99.9"));
+            }
+            other => panic!("expected ExternalTextChip for xlsx, got {other:?}"),
+        }
     }
 }

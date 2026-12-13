@@ -24,6 +24,7 @@ impl PiDesktopApp {
         for event in events {
             self.apply_agent_event_for_session_inner(session_id, event, cx);
         }
+        self.publish_remote_host_snapshot();
         if self.session.id == session_id && self.scroll_ui.scroll_pinned {
             self.scroll_ui
                 .transcript_list
@@ -113,6 +114,10 @@ impl PiDesktopApp {
                     self.sync_floating_hud(cx);
                     if name == "desktop"
                         && arguments.get("action").and_then(|v| v.as_str()) == Some("click")
+                        && !arguments
+                            .get("background")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
                     {
                         if let (Some(hx), Some(hy)) = (
                             arguments.get("x").and_then(|v| v.as_f64()),
@@ -623,17 +628,6 @@ impl PiDesktopApp {
             } else {
                 auto_name
             };
-            if !is_dry_run {
-                if let Some(job) = self
-                    .auto_state
-                    .automations
-                    .iter_mut()
-                    .find(|a| a.id == auto_id)
-                {
-                    job.last_run_at = Some(now_secs);
-                    job.last_status = Some(status_text.clone());
-                }
-            }
             if let Some(session_snap) = self.session_ref(session_id).cloned() {
                 let summary = session_snap
                     .messages
@@ -651,6 +645,18 @@ impl PiDesktopApp {
                 } else {
                     "completed".to_string()
                 };
+                if !is_dry_run {
+                    if let Some(job) = self
+                        .auto_state
+                        .automations
+                        .iter_mut()
+                        .find(|a| a.id == auto_id)
+                    {
+                        job.last_run_at = Some(now_secs);
+                        job.last_status = Some(status_text.clone());
+                        job.record_run_memory_entry(now_secs, &run_status, &summary);
+                    }
+                }
                 let usage_est = cnx_runtime::compact::estimate_context_usage(
                     &session_snap.messages,
                     &self.effective_model_id(),
@@ -833,6 +839,20 @@ impl PiDesktopApp {
         }
         if self.preferences.gist_sync.enabled && self.preferences.gist_sync.auto_sync {
             self.sync_remote.gist_sync_dirty_at = Some(desktop_state::now());
+        }
+        self.sync_keep_awake_state();
+        self.publish_remote_host_snapshot();
+        if !was_stopped {
+            let thread_title = self
+                .session_ref(session_id)
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| "Codex Native".into());
+            self.notify_remote_alert_if_configured(
+                false,
+                "turn_completed",
+                status_text,
+                thread_title,
+            );
         }
         cx.notify();
     }

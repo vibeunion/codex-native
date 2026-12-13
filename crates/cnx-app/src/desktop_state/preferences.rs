@@ -180,6 +180,12 @@ pub struct Preferences {
     pub sidebar_sort_mode: SidebarSortMode,
     #[serde(default)]
     pub clone_parent_dir: Option<String>,
+    #[serde(default)]
+    pub recent_reviewed_prs: Vec<RecentReviewedPr>,
+    #[serde(default)]
+    pub keep_awake_enabled: bool,
+    #[serde(default)]
+    pub remote_control: cnx_runtime::RemoteControlConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -406,6 +412,9 @@ impl Default for Preferences {
             thread_notes: HashMap::new(),
             sidebar_sort_mode: SidebarSortMode::Recent,
             clone_parent_dir: None,
+            recent_reviewed_prs: Vec::new(),
+            keep_awake_enabled: false,
+            remote_control: cnx_runtime::RemoteControlConfig::default(),
         }
     }
 }
@@ -583,4 +592,71 @@ pub struct ProjectOverrides {
     pub pinned_files: Vec<String>,
     #[serde(default)]
     pub codex_source_roots: Vec<String>,
+}
+
+#[derive(Default, Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct RecentReviewedPr {
+    pub workspace_key: String,
+    pub number: u64,
+    pub title: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub url: String,
+    pub visited_at: u64,
+}
+
+pub fn record_recent_reviewed_pr(list: &mut Vec<RecentReviewedPr>, entry: RecentReviewedPr) {
+    if entry.number == 0 || entry.workspace_key.trim().is_empty() {
+        return;
+    }
+    list.retain(|existing| {
+        !(existing.number == entry.number && existing.workspace_key == entry.workspace_key)
+    });
+    list.insert(0, entry);
+    if list.len() > 24 {
+        list.truncate(24);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recent_reviewed_prs_deduplicates_mru_and_caps_len() {
+        let mut list = Vec::new();
+        for idx in 1..=26u64 {
+            record_recent_reviewed_pr(
+                &mut list,
+                RecentReviewedPr {
+                    workspace_key: "/repo/a".into(),
+                    number: idx,
+                    title: format!("PR #{idx}"),
+                    head_ref: format!("feat/{idx}"),
+                    base_ref: "main".into(),
+                    url: String::new(),
+                    visited_at: idx,
+                },
+            );
+        }
+        assert_eq!(list.len(), 24);
+        assert_eq!(list[0].number, 26);
+
+        record_recent_reviewed_pr(
+            &mut list,
+            RecentReviewedPr {
+                workspace_key: "/repo/a".into(),
+                number: 10,
+                title: "PR #10 updated".into(),
+                head_ref: "feat/10".into(),
+                base_ref: "main".into(),
+                url: String::new(),
+                visited_at: 99,
+            },
+        );
+        assert_eq!(list.len(), 24);
+        assert_eq!(list[0].number, 10);
+        assert_eq!(list[0].title, "PR #10 updated");
+    }
 }

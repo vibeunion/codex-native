@@ -488,6 +488,9 @@ impl PiDesktopApp {
                 floating_hud_stop_tx: hud_stop_tx,
                 _global_abort_hotkey: global_abort_hotkey,
                 active_automation_tool: None,
+                keep_awake: Arc::new(cnx_runtime::KeepAwakeController::new()),
+                remote_gateway: Arc::new(cnx_runtime::RemoteControlGateway::default()),
+                remote_cmd_poller: None,
             },
             ws_index: ui_state::WorkspaceIndexState {
                 workspace_files: Vec::new(),
@@ -566,6 +569,10 @@ impl PiDesktopApp {
             cx,
         );
         app.spawn_post_init_background_jobs(cx);
+        app.sync_keep_awake_state();
+        if app.preferences.remote_control.enabled {
+            app.sync_remote_control_gateway(cx);
+        }
         if app.preferences.native_tray_enabled {
             app.ensure_native_helper_poller(cx);
         }
