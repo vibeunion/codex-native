@@ -29,7 +29,9 @@ pub use oauth::{
     begin_pkce, exchange_code, refresh_access_token, OAuthCallbackListener, PkceAuthorization,
     ProviderOAuthFlow, ProviderPollResult, ProviderPollStatus,
 };
-pub use store::{AccountCredential, CredentialRecord, CredentialStore, StoredApiKey};
+pub use store::{
+    normalize_api_base_url, AccountCredential, CredentialRecord, CredentialStore, StoredApiKey,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -301,13 +303,15 @@ pub fn shared_auth_http_client() -> Client {
     static CLIENT: std::sync::OnceLock<Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .timeout(Duration::from_secs(30))
-                .pool_idle_timeout(Duration::from_secs(90))
-                .tcp_keepalive(Duration::from_secs(30))
-                .build()
-                .unwrap_or_else(|_| Client::new())
+            crate::proxy::apply_system_pem_roots(
+                Client::builder()
+                    .connect_timeout(Duration::from_secs(10))
+                    .timeout(Duration::from_secs(30))
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .tcp_keepalive(Duration::from_secs(30)),
+            )
+            .build()
+            .unwrap_or_else(|_| Client::new())
         })
         .clone()
 }

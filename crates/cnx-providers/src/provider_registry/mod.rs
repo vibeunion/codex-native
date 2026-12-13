@@ -137,7 +137,10 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
         name: "SenseNova",
         base_url: "https://token.sensenova.cn/v1",
         wire_api: WireApi::ChatCompletions,
-        default_models: &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        default_models: &[
+            ("SenseNova 6.8 Flash", "sensenova-6.8-flash"),
+            ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+        ],
     },
     ChannelPreset {
         id: "kimi",
@@ -291,7 +294,7 @@ pub(super) fn random_suffix() -> String {
 }
 
 pub fn normalize_base_url(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_string()
+    crate::auth::normalize_api_base_url(raw)
 }
 
 pub fn default_endpoint_for_provider(provider: AuthProvider) -> (&'static str, WireApi) {
@@ -1016,5 +1019,81 @@ mod tests {
         let text_model = reg.models.iter().find(|m| m.key == key_text).unwrap();
         assert_eq!(text_model.supports_vision, Some(true));
         assert_eq!(text_model.detected_vision, Some(false));
+    }
+
+    #[test]
+    fn normalize_base_url_strips_endpoint_suffixes_and_deduplicates_channels() {
+        for (raw, expected) in [
+            (
+                "https://token.sensenova.cn/v1",
+                "https://token.sensenova.cn/v1",
+            ),
+            (
+                "https://token.sensenova.cn/v1/",
+                "https://token.sensenova.cn/v1",
+            ),
+            (
+                "https://token.sensenova.cn/v1/chat/completions",
+                "https://token.sensenova.cn/v1",
+            ),
+            (
+                "https://token.sensenova.cn/v1/chat/completions/",
+                "https://token.sensenova.cn/v1",
+            ),
+            (
+                "https://api.openai.com/v1/responses",
+                "https://api.openai.com/v1",
+            ),
+            (
+                "https://api.anthropic.com/v1/messages",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "https://token.sensenova.cn/v1/models",
+                "https://token.sensenova.cn/v1",
+            ),
+        ] {
+            assert_eq!(normalize_base_url(raw), expected);
+        }
+
+        let stored = StoredApiKey {
+            api_key: "sk-test".into(),
+            api_base: Some("https://token.sensenova.cn/v1/chat/completions".into()),
+        };
+        assert!(stored.matches_api_base("https://token.sensenova.cn/v1"));
+        assert!(stored.matches_api_base("https://token.sensenova.cn/v1/chat/completions/"));
+
+        let mut reg = ProviderRegistry::default();
+        let (id1, c1) = reg.upsert_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "SenseNova".into(),
+                base_url: "https://token.sensenova.cn/v1/chat/completions".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 1,
+            },
+            &[("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite")],
+        );
+        assert!(c1);
+        assert_eq!(reg.channels[0].base_url, "https://token.sensenova.cn/v1");
+
+        let (id2, c2) = reg.upsert_channel(
+            ChannelProfile {
+                id: String::new(),
+                name: "SenseNova".into(),
+                base_url: "https://token.sensenova.cn/v1".into(),
+                wire_api: WireApi::ChatCompletions,
+                enabled: true,
+                source: ChannelSource::Manual,
+                created_at: 2,
+            },
+            &[("SenseNova 6.8 Flash", "sensenova-6.8-flash")],
+        );
+        assert!(!c2);
+        assert_eq!(id1, id2);
+        assert_eq!(reg.channels.len(), 1);
+        assert_eq!(reg.models.len(), 2);
     }
 }

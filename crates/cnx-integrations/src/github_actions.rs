@@ -193,7 +193,8 @@ jobs:
           # codex exec --model "$CODEX_MODEL" "$PROMPT"
           python3 - << 'PY'
           import json, os, urllib.request
-          url = os.environ["API_BASE"].rstrip("/") + "/chat/completions"
+          base = os.environ["API_BASE"].rstrip("/")
+          url = base if base.endswith("/chat/completions") else base + "/chat/completions"
           payload = json.dumps({{
               "model": os.environ["CODEX_MODEL"],
               "messages": [

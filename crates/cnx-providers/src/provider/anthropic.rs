@@ -23,7 +23,13 @@ pub(super) fn anthropic_request_url(base: Option<&str>) -> Result<reqwest::Url> 
     {
         bail!("LLM endpoint must be an HTTP(S) URL without credentials, query or fragment");
     }
-    let path = url.path().trim_end_matches('/').to_owned();
+    let raw_path = url.path().trim_end_matches('/');
+    let path = raw_path
+        .strip_suffix("/chat/completions")
+        .or_else(|| raw_path.strip_suffix("/responses"))
+        .or_else(|| raw_path.strip_suffix("/models"))
+        .unwrap_or(raw_path)
+        .to_owned();
     if path.ends_with("/messages") {
         url.set_path(&path);
     } else if path.is_empty() {

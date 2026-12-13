@@ -82,26 +82,29 @@ fn shared_llm_http_client() -> reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::custom(|attempt| {
-                    if attempt.previous().len() >= 5 {
-                        return attempt.error("Too many HTTP redirects");
-                    }
-                    if attempt
-                        .previous()
-                        .last()
-                        .is_some_and(|prev| prev.origin() != attempt.url().origin())
-                    {
-                        return attempt
-                            .error("Refusing cross-origin redirect on authenticated LLM request");
-                    }
-                    attempt.follow()
-                }))
-                .connect_timeout(Duration::from_secs(10))
-                .pool_idle_timeout(Duration::from_secs(90))
-                .tcp_keepalive(Duration::from_secs(30))
-                .build()
-                .expect("failed to initialize the LLM HTTP client")
+            crate::proxy::apply_system_pem_roots(
+                reqwest::Client::builder()
+                    .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                        if attempt.previous().len() >= 5 {
+                            return attempt.error("Too many HTTP redirects");
+                        }
+                        if attempt
+                            .previous()
+                            .last()
+                            .is_some_and(|prev| prev.origin() != attempt.url().origin())
+                        {
+                            return attempt.error(
+                                "Refusing cross-origin redirect on authenticated LLM request",
+                            );
+                        }
+                        attempt.follow()
+                    }))
+                    .connect_timeout(Duration::from_secs(10))
+                    .pool_idle_timeout(Duration::from_secs(90))
+                    .tcp_keepalive(Duration::from_secs(30)),
+            )
+            .build()
+            .expect("failed to initialize the LLM HTTP client")
         })
         .clone()
 }
@@ -306,6 +309,8 @@ impl LlmClient {
         let path = path
             .strip_suffix("/chat/completions")
             .or_else(|| path.strip_suffix("/responses"))
+            .or_else(|| path.strip_suffix("/messages"))
+            .or_else(|| path.strip_suffix("/models"))
             .unwrap_or(path);
         url.set_path(&format!("{path}/models"));
 
@@ -579,7 +584,13 @@ fn request_url(base: Option<&str>) -> Result<reqwest::Url> {
     {
         bail!("LLM endpoint must be an HTTP(S) URL without credentials, query or fragment");
     }
-    let path = url.path().trim_end_matches('/').to_owned();
+    let raw_path = url.path().trim_end_matches('/');
+    let path = raw_path
+        .strip_suffix("/responses")
+        .or_else(|| raw_path.strip_suffix("/messages"))
+        .or_else(|| raw_path.strip_suffix("/models"))
+        .unwrap_or(raw_path)
+        .to_owned();
     if !path.ends_with("/chat/completions") {
         url.set_path(&format!("{path}/chat/completions"));
     } else {
@@ -687,6 +698,11 @@ fn api_message(message: &Message) -> Value {
         json!(message.content)
     };
     let mut encoded = json!({"role": role, "content": content});
+    if message.role == Role::Assistant {
+        if let Some(reasoning) = message.reasoning.as_deref().filter(|s| !s.is_empty()) {
+            encoded["reasoning_content"] = json!(reasoning);
+        }
+    }
     if let Some(calls) = &message.tool_calls {
         encoded["tool_calls"] = json!(calls
             .iter()

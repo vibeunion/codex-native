@@ -285,9 +285,19 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
         return caps(VisionSupport::Supported, &[], None, Some(1_048_576));
     }
 
+    // SenseNova 6.8 Multimodal / Reasoning
+    if id.starts_with("sensenova-6.8") {
+        let ctx = if id.contains("lite") {
+            262_144
+        } else {
+            1_048_576
+        };
+        return caps(VisionSupport::Supported, L_M_H, None, Some(ctx));
+    }
+
     // DeepSeek
-    if id.contains("deepseek-vl") {
-        return caps(VisionSupport::Supported, &[], None, Some(64_000));
+    if contains_any(&id, &["deepseek-vl", "deepseek-flash"]) {
+        return caps(VisionSupport::Supported, L_M_H, None, Some(1_048_576));
     }
     if contains_any(&id, &["deepseek-reasoner", "deepseek-r1"]) {
         return caps(
@@ -326,7 +336,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
     if id.contains("moonshot-v1-vision") {
         return caps(VisionSupport::Supported, &[], None, Some(128_000));
     }
-    if id.contains("kimi-k2-thinking") {
+    if contains_any(&id, &["kimi-k3", "kimi-k2-thinking"]) {
         return caps(
             VisionSupport::Unsupported,
             L_M_H,
