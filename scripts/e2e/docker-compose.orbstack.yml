@@ -1,0 +1,36 @@
+services:
+  cnx-relayd:
+    build:
+      context: ../..
+      dockerfile: crates/cnx-relayd/Dockerfile
+    container_name: cnx-e2e-relayd
+    ports:
+      - "127.0.0.1:18790:8790"
+    environment:
+      RELAY_BIND_ADDR: "0.0.0.0:8790"
+      RELAY_DB_PATH: "/data/cnx-relayd-e2e.db"
+      RELAY_ADMIN_TOKEN: "${RELAY_ADMIN_TOKEN:-cnx-e2e-local-admin}"
+      RELAY_WAL_FLUSH_SECS: "2"
+      RUST_LOG: "info"
+    volumes:
+      - relay_e2e_data:/data
+
+  cnx-sandboxd:
+    build:
+      context: ../..
+      dockerfile: crates/cnx-sandboxd/Dockerfile
+    container_name: cnx-e2e-sandboxd
+    ports:
+      - "127.0.0.1:17433:7433"
+    environment:
+      SANDBOX_BIND_ADDR: "0.0.0.0:7433"
+      SANDBOX_AUTH_TOKEN: "${SANDBOX_AUTH_TOKEN:-cnx-e2e-local-sandbox}"
+      SANDBOX_RUNTIME: "local"
+      SANDBOX_DATA_DIR: "/var/lib/codex-sandbox"
+      RUST_LOG: "info"
+    volumes:
+      - sandbox_e2e_data:/var/lib/codex-sandbox
+
+volumes:
+  relay_e2e_data:
+  sandbox_e2e_data:

@@ -16,7 +16,7 @@ pub(super) fn bootstrap_provider_state(
     let explicit_api_base = std::env::var("OPENAI_BASE_URL")
         .ok()
         .or_else(|| preferences.api_base.clone())
-        .map(|s| s.trim().to_string())
+        .map(|s| cnx_runtime::provider_registry::normalize_base_url(&s))
         .filter(|s| !s.is_empty());
     let initial_api_base = explicit_api_base
         .clone()

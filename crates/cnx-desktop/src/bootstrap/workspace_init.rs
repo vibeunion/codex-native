@@ -289,8 +289,9 @@ impl PiDesktopApp {
             });
         }
         let native_webview = native_webview::NativeWebViewController::new();
+        let headless_test = crate::headless_platform::is_headless_requested();
         let native_tray = native_tray::NativeTrayController::new();
-        if preferences.native_tray_enabled {
+        if preferences.native_tray_enabled && !headless_test {
             let _ = native_tray.start();
         }
         open_external::warm_available_targets_cache();
@@ -573,11 +574,13 @@ impl PiDesktopApp {
         if app.preferences.remote_control.enabled {
             app.sync_remote_control_gateway(cx);
         }
-        if app.preferences.native_tray_enabled {
+        if app.preferences.native_tray_enabled && !headless_test {
             app.ensure_native_helper_poller(cx);
         }
-        window.activate_window();
-        cx.activate(true);
+        if !headless_test {
+            window.activate_window();
+            cx.activate(true);
+        }
         app
     }
 }

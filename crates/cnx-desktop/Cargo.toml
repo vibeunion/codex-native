@@ -25,6 +25,7 @@ cnx-runtime = { path = "../cnx-runtime", default-features = false }
 gpui-kit = { version = "0.12.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 cpal = "0.18.2"
 tokio = { workspace = true }
+futures = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }
