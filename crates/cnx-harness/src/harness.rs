@@ -7,7 +7,6 @@
 use anyhow::{Context, Result};
 use cnx_runtime::{
     ide_context::IdeContextSnapshot,
-    provider_registry::ProviderRegistryStore,
     runtime::{PolicyProfile, RuntimeCapabilities},
     sandbox::{SandboxConfig, SandboxMode},
     session::Session,
@@ -868,13 +867,15 @@ impl HarnessServerCore {
             .and_then(Value::as_bool)
             .unwrap_or(true);
 
-        let (turn_model_config, extra_headers) = resolve_turn_model_config(
+        let resolved_target = cnx_runtime::turn_runner::resolve_runtime_target(
             &self.model_config,
             saved_model.as_deref(),
             saved_provider.as_deref(),
             self.provider_registry_path.as_deref(),
             &self.credential_store_path,
         );
+        let creds_for_turn =
+            cnx_runtime::auth::CredentialStore::new(self.credential_store_path.clone());
 
         let ide_snapshot = self
             .resolve_ide_snapshot_for_turn(params, &turn_workspace)
@@ -937,9 +938,11 @@ impl HarnessServerCore {
                 requested_policy.unwrap_or_else(|| PolicyProfile::default_for_engine(engine));
             let mut spec = cnx_runtime::session_runtime::AgentAssemblySpec::new(
                 turn_workspace.clone(),
-                turn_model_config,
+                resolved_target.model_config.clone(),
             );
             spec.apply_project_codex_defaults = true;
+            spec.extra_headers = resolved_target.extra_headers.clone();
+            spec.prompt_cache_key = Some(thread_for_task.clone());
             spec.policy_options.profile = profile;
             if let Some(sb) = requested_sandbox {
                 spec.policy_options.sandbox_config = sb;
@@ -955,6 +958,9 @@ impl HarnessServerCore {
                 &turn_workspace,
             ));
             spec.mcp_manager = Some(mcp_manager.clone());
+            spec.register_mcp_deferred_threshold =
+                Some(Some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD));
+            spec.steer_queue = Some(steer_queue_for_worker.clone());
 
             let canon_ws =
                 std::fs::canonicalize(&turn_workspace).unwrap_or_else(|_| turn_workspace.clone());
@@ -1111,22 +1117,17 @@ impl HarnessServerCore {
                     ));
                     session.messages.clone()
                 };
-                let mut agent = cnx_runtime::session_runtime::AgentAssembler::assemble(spec);
-                agent.steer_queue = steer_queue_for_worker.clone();
-                if !extra_headers.is_empty() {
-                    agent.client = agent.client.with_extra_headers(extra_headers);
-                }
-                let mcp_stats = mcp_manager.register_tools_into_with_deferred(
-                    &mut agent.tools,
-                    Some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
-                );
-                if mcp_stats.deferred_active_set.is_some() {
-                    agent.deferred_mcp_active_tools = mcp_stats.deferred_active_set;
-                }
+                let agent = cnx_runtime::session_runtime::AgentAssembler::assemble(spec);
+                let failover_opts = resolved_target.failover_options_for_client(&agent.client);
                 let run_handle = tokio::spawn(async move {
-                    let mut messages = messages;
-                    let result = agent.run_turn(&mut messages, event_tx).await;
-                    (result, messages)
+                    cnx_runtime::turn_runner::run_turn_with_failover(
+                        agent,
+                        messages,
+                        event_tx,
+                        creds_for_turn,
+                        failover_opts,
+                    )
+                    .await
                 });
                 if let Ok(mut aborts) = child_aborts_for_worker.lock() {
                     aborts.push(run_handle.abort_handle());
@@ -1412,19 +1413,26 @@ impl HarnessServerCore {
     }
 
     async fn model_list(&self, params: &Value) -> Result<Value> {
-        let mut active_model = self.model_config.model.clone();
-        let mut active_provider = self.model_config.provider.clone();
+        let default_resolved = cnx_runtime::turn_runner::resolve_runtime_target(
+            &self.model_config,
+            None,
+            None,
+            self.provider_registry_path.as_deref(),
+            &self.credential_store_path,
+        );
+        let mut active_model = default_resolved.model_config.model;
+        let mut active_provider = default_resolved.model_config.provider;
         if let Ok(tid) = required_thread_id(params) {
             if let Some(session) = self.sessions.lock().await.get(tid) {
-                let (resolved, _) = resolve_turn_model_config(
+                let resolved = cnx_runtime::turn_runner::resolve_runtime_target(
                     &self.model_config,
                     session.model.as_deref(),
                     session.model_provider.as_deref(),
                     self.provider_registry_path.as_deref(),
                     &self.credential_store_path,
                 );
-                active_model = resolved.model;
-                active_provider = resolved.provider;
+                active_model = resolved.model_config.model;
+                active_provider = resolved.model_config.provider;
             }
         }
         let catalog = cnx_runtime::codex_config::load_default_model_catalog();
@@ -1659,84 +1667,6 @@ impl CodexHarnessServer {
     ) -> Result<()> {
         self.0.run_unix_socket(socket_path, auth_token).await
     }
-}
-
-fn normalize_provider_tag(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "responses" | "openai-responses" | "openai_responses" | "chatgpt" => {
-            "openai-responses".into()
-        }
-        "anthropic" | "anthropic-messages" | "anthropic_messages" => "anthropic-messages".into(),
-        "gemini" | "gemini-native" | "gemini_native" => "gemini-native".into(),
-        "openai" | "openai-compatible" | "openai_compatible" | "chat_completions" => {
-            "openai-compatible".into()
-        }
-        _ => raw.trim().to_string(),
-    }
-}
-
-fn resolve_turn_model_config(
-    base_config: &ModelConfig,
-    selected_model: Option<&str>,
-    selected_provider: Option<&str>,
-    provider_registry_path: Option<&Path>,
-    credential_store_path: &Path,
-) -> (ModelConfig, Vec<(String, String)>) {
-    let clean_model = selected_model.map(str::trim).filter(|s| !s.is_empty());
-    let clean_provider = selected_provider.map(str::trim).filter(|s| !s.is_empty());
-    if clean_model.is_none() && clean_provider.is_none() {
-        return (base_config.clone(), Vec::new());
-    }
-
-    let creds = cnx_runtime::auth::CredentialStore::new(credential_store_path.to_path_buf());
-    let env_fallback = base_config
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    if let (Some(target_model), Some(reg_path)) = (clean_model, provider_registry_path) {
-        if let Ok(registry) = ProviderRegistryStore::for_path(reg_path.to_path_buf()).load() {
-            if let Some(resolved) = registry.resolve_target(target_model, &creds, env_fallback) {
-                let mut headers = Vec::new();
-                if let Some(acct_hdr) = resolved.account_id_header {
-                    headers.push(("chatgpt-account-id".to_string(), acct_hdr));
-                }
-                let mut cfg = ModelConfig {
-                    provider: resolved.wire_api.as_provider_tag().into(),
-                    model: resolved.model_id,
-                    api_base: Some(resolved.base_url),
-                    api_key: resolved
-                        .bearer_token
-                        .or_else(|| base_config.api_key.clone()),
-                    temperature: base_config.temperature,
-                    max_tokens: base_config.max_tokens,
-                };
-                if let Some(prov) = clean_provider {
-                    cfg.provider = normalize_provider_tag(prov);
-                }
-                return (cfg, headers);
-            }
-        }
-    }
-
-    let mut cfg = base_config.clone();
-    if let Some(m) = clean_model {
-        cfg.model = m.to_string();
-    }
-    if let Some(prov) = clean_provider {
-        cfg.provider = normalize_provider_tag(prov);
-        if let Some(auth_prov) = cnx_runtime::auth::AuthProvider::parse(prov) {
-            if cfg.api_key.as_deref().unwrap_or("").trim().is_empty() {
-                if let Ok(records) = creds.load() {
-                    if let Some(record) = records.get(&auth_prov) {
-                        cfg.api_key = Some(record.access_token.clone());
-                    }
-                }
-            }
-        }
-    }
-    (cfg, Vec::new())
 }
 
 fn hydrate_credentials(mut model_config: ModelConfig, default_engine: EngineKind) -> ModelConfig {
@@ -2872,6 +2802,191 @@ mod tests {
         let tool_output = tool_err_rx.await.unwrap();
         assert!(tool_output.contains("CodexStrict"));
         assert!(!tmp.path().join("forbidden.txt").exists());
+        mock_llm.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn turn_start_rotates_provider_pool_accounts_on_401_via_failover() {
+        use cnx_runtime::auth::{AccountCredential, AuthProvider, CredentialStore};
+        use cnx_runtime::provider_registry::{
+            AccountProfile, ManagedModel, ModelOrigin, ModelSource, ProviderRegistry,
+            ProviderRegistryStore, WireApi,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
+
+        let (hdrs_tx, hdrs_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+        let mock_llm = tokio::spawn(async move {
+            // Primary account returns 401 Unauthorized.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf1 = [0u8; 4096];
+            let _ = s1.read(&mut buf1).await.unwrap();
+            s1.write_all(
+                b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"error\":\"bad_token\"}\n\n",
+            )
+            .await
+            .unwrap();
+
+            // Secondary account in pool succeeds and carries chatgpt-account-id.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let mut buf2 = [0u8; 4096];
+            let n2 = s2.read(&mut buf2).await.unwrap();
+            let raw2 = String::from_utf8_lossy(&buf2[..n2]).to_string();
+            let auth_hdr = raw2
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let acct_hdr = raw2
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("chatgpt-account-id:"))
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let _ = hdrs_tx.send((auth_hdr, acct_hdr));
+            write_sse_response(
+                &mut s2,
+                "data: {\"choices\":[{\"delta\":{\"content\":\"pool failover ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .await;
+        });
+
+        // Base config has no explicit API key so Harness resolves the active ProviderPool from providers.json.
+        let server = isolated_harness(tmp.path(), ModelConfig::default());
+        let creds = CredentialStore::new(server.0.credential_store_path.clone());
+        let reg_store =
+            ProviderRegistryStore::for_path(server.0.provider_registry_path.clone().unwrap());
+        let mut reg = ProviderRegistry {
+            accounts: vec![
+                AccountProfile {
+                    id: "acct-1".into(),
+                    provider: AuthProvider::ChatGpt,
+                    label: "Primary".into(),
+                    email: None,
+                    plan: None,
+                    account_id: Some("org-primary".into()),
+                    base_url: api_base.clone(),
+                    wire_api: WireApi::ChatCompletions,
+                    enabled: true,
+                    is_default: true,
+                    created_at: 1,
+                },
+                AccountProfile {
+                    id: "acct-2".into(),
+                    provider: AuthProvider::ChatGpt,
+                    label: "Backup".into(),
+                    email: None,
+                    plan: None,
+                    account_id: Some("org-backup".into()),
+                    base_url: api_base,
+                    wire_api: WireApi::ChatCompletions,
+                    enabled: true,
+                    is_default: false,
+                    created_at: 2,
+                },
+            ],
+            models: vec![ManagedModel {
+                key: "pool:chatgpt::gpt-5.4".into(),
+                model_id: "gpt-5.4".into(),
+                display_name: "GPT-5.4".into(),
+                source: ModelSource::ProviderPool {
+                    provider: AuthProvider::ChatGpt,
+                },
+                enabled: true,
+                origin: ModelOrigin::Builtin,
+                supports_vision: Some(true),
+                detected_vision: None,
+            }],
+            active_model_key: Some("pool:chatgpt::gpt-5.4".into()),
+            ..ProviderRegistry::default()
+        };
+        let _ = &mut reg;
+        reg_store.save(&reg).unwrap();
+        creds
+            .save_account_token(AccountCredential {
+                id: "acct-1".into(),
+                provider: AuthProvider::ChatGpt,
+                access_token: "tok-revoked-1".into(),
+                refresh_token: None,
+                id_token: None,
+                account_id: Some("org-primary".into()),
+                token_type: "Bearer".into(),
+                expires_at: None,
+            })
+            .unwrap();
+        creds
+            .save_account_token(AccountCredential {
+                id: "acct-2".into(),
+                provider: AuthProvider::ChatGpt,
+                access_token: "tok-good-2".into(),
+                refresh_token: None,
+                id_token: None,
+                account_id: Some("org-backup".into()),
+                token_type: "Bearer".into(),
+                expires_at: None,
+            })
+            .unwrap();
+
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let mut client_lines = BufReader::new(client_end).lines();
+        let writer = Arc::new(Mutex::new(BufWriter::new(server_end)));
+
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(1)),
+                    method: "thread/start".into(),
+                    params: json!({"thread_id": "t-pool"}),
+                },
+                writer.clone(),
+            )
+            .await;
+        server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(2)),
+                    method: "turn/start".into(),
+                    params: json!({"thread_id": "t-pool", "input": "hello failover"}),
+                },
+                writer.clone(),
+            )
+            .await;
+
+        while let Ok(Ok(Some(line))) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), client_lines.next_line()).await
+        {
+            let msg: Value = serde_json::from_str(&line).unwrap();
+            if msg["method"] == "turn/completed" {
+                assert_eq!(msg["params"]["ok"], true);
+                break;
+            }
+        }
+
+        let (auth_hdr, acct_hdr) = hdrs_rx.await.unwrap();
+        assert!(auth_hdr.contains("tok-good-2"));
+        assert!(acct_hdr.contains("org-backup"));
+
+        let read = server
+            .handle_request(
+                JsonRpcRequest {
+                    jsonrpc: "2.0".into(),
+                    id: Some(json!(3)),
+                    method: "thread/read".into(),
+                    params: json!({"thread_id": "t-pool"}),
+                },
+                writer,
+            )
+            .await;
+        assert!(read.result.unwrap()["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["content"] == "pool failover ok"));
         mock_llm.await.unwrap();
     }
 

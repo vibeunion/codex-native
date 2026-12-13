@@ -1,6 +1,7 @@
 //! Interactive terminal REPL & subcommands (`cnx-cli`) sharing credentials & sessions with `codex-native`.
 
 use anyhow::Result;
+use cnx_runtime::auth::CredentialStore;
 use cnx_runtime::cli_handoff::{
     append_cli_history, colorize_unified_diff, default_cli_history_path,
     default_shared_sessions_dir, generate_shell_completion, list_shared_sessions, load_cli_history,
@@ -9,14 +10,22 @@ use cnx_runtime::cli_handoff::{
 use cnx_runtime::session::Session;
 use cnx_runtime::types::{AgentEvent, Message, Role};
 use cnx_runtime::{
-    parse_sandbox_and_policy, resolve_model_config_with_profile, AgentAssembler, AgentAssemblySpec,
-    PiAgent, PolicyProfile, SandboxConfig, SandboxMode, ToolApprovalDecision,
+    connect_user_codex_mcp_servers, load_default_codex_approval_rules, parse_sandbox_and_policy,
+    resolve_runtime_target_with_profile, run_turn_with_failover, AgentAssembler, AgentAssemblySpec,
+    PiAgent, PolicyProfile, ResolvedRuntimeTarget, SandboxConfig, SandboxMode, SkillRegistry,
+    ToolApprovalDecision, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
 };
+use std::collections::HashSet;
 use std::io::{self, Write};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-async fn run_single_turn(agent: &PiAgent, messages: &mut Vec<Message>) -> Result<()> {
+async fn run_single_turn_with_failover(
+    agent: PiAgent,
+    messages: &mut Vec<Message>,
+    resolved_target: &ResolvedRuntimeTarget,
+) -> Result<()> {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
     let printer = tokio::spawn(async move {
         while let Some(ev) = rx.recv().await {
@@ -54,7 +63,12 @@ async fn run_single_turn(agent: &PiAgent, messages: &mut Vec<Message>) -> Result
         }
         println!();
     });
-    let res = agent.run_turn(messages, tx).await;
+
+    let failover = resolved_target.failover_options_for_client(&agent.client);
+    let creds = CredentialStore::new(CredentialStore::default_path());
+    let initial = std::mem::take(messages);
+    let (res, updated) = run_turn_with_failover(agent, initial, tx, creds, failover).await;
+    *messages = updated;
     let _ = printer.await;
     res
 }
@@ -82,11 +96,15 @@ async fn main() -> Result<()> {
         }
         CliCommand::Mcp { action } => {
             let mut servers = cnx_runtime::mcp::builtin_presets();
-            if let Some(dir) = cnx_runtime::codex_config::default_codex_dir() {
-                for s in cnx_runtime::mcp::discover_codex_mcp_servers(&dir) {
-                    if !servers.iter().any(|existing| existing.id == s.id) {
-                        servers.push(s);
-                    }
+            let codex_home = cnx_runtime::codex_config::default_codex_dir();
+            for s in cnx_runtime::mcp::discover_all_mcp_servers(&parsed.cwd, codex_home.as_deref())
+                .servers
+            {
+                if !servers
+                    .iter()
+                    .any(|existing| existing.id == s.id || existing.name == s.name)
+                {
+                    servers.push(s);
                 }
             }
             println!("Configured MCP servers ({}):", servers.len());
@@ -98,15 +116,22 @@ async fn main() -> Result<()> {
                 } else {
                     "-"
                 };
+                let src = s.source.as_deref().unwrap_or("preset");
                 println!(
-                    "- {} [{}] enabled={} target={}",
-                    s.name, s.id, s.enabled, target
+                    "- {} [{}] source={} enabled={} target={}",
+                    s.name, s.id, src, s.enabled, target
                 );
             }
             if action.eq_ignore_ascii_case("test") {
+                let mgr = connect_user_codex_mcp_servers(Duration::from_secs(5)).await;
+                let summaries = mgr.server_summaries();
+                let connected = summaries.iter().filter(|(_, _, _, ok)| *ok).count();
+                let tool_total: usize = summaries.iter().map(|(_, _, cnt, _)| *cnt).sum();
                 println!(
-                    "MCP health check: {} enabled server(s) ready for connection.",
-                    servers.iter().filter(|s| s.enabled).count()
+                    "MCP health check: {} enabled entry(ies), {} user MCP server(s) connected ({} tool(s)).",
+                    servers.iter().filter(|s| s.enabled).count(),
+                    connected,
+                    tool_total
                 );
             }
             return Ok(());
@@ -182,8 +207,18 @@ async fn main() -> Result<()> {
         _ => {}
     }
 
-    let cfg =
-        resolve_model_config_with_profile(parsed.model, parsed.api_base, parsed.api_key, None);
+    let resolved_target =
+        resolve_runtime_target_with_profile(parsed.model, parsed.api_base, parsed.api_key, None);
+    let cfg = resolved_target.model_config.clone();
+    let (ws_trusted, risk_files) = cnx_runtime::is_cli_workspace_trusted(&parsed.cwd, parsed.trust);
+    if !ws_trusted && !risk_files.is_empty() {
+        eprintln!(
+            "[trust] Skipping project-local config ({}) in untrusted workspace `{}`; pass `--trust` to enable.",
+            risk_files.join(", "),
+            parsed.cwd.display()
+        );
+    }
+
     if let CliCommand::Review { base } = &parsed.command {
         let diff = cnx_harness::collect_git_diff_for_review(
             &parsed.cwd,
@@ -199,16 +234,20 @@ async fn main() -> Result<()> {
             colorize_unified_diff(&diff.chars().take(4000).collect::<String>())
         );
         let mut review_spec = AgentAssemblySpec::new(&parsed.cwd, cfg);
+        review_spec.apply_project_codex_defaults = ws_trusted;
+        review_spec.extra_headers = resolved_target.extra_headers.clone();
         review_spec.policy_options.profile = PolicyProfile::CodexStrict;
+        review_spec.policy_options.workspace_trusted = ws_trusted;
         review_spec.policy_options.sandbox_config = SandboxConfig {
             mode: SandboxMode::ReadOnly,
             allow_network: false,
             ..Default::default()
         };
+        review_spec.skills = Some(SkillRegistry::with_workspace_skills(&parsed.cwd));
         let agent = AgentAssembler::assemble(review_spec);
         let prompt = cnx_harness::build_structured_review_prompt(&diff);
         let mut msgs = vec![Message::user(prompt)];
-        run_single_turn(&agent, &mut msgs).await?;
+        run_single_turn_with_failover(agent, &mut msgs, &resolved_target).await?;
         return Ok(());
     }
 
@@ -238,6 +277,7 @@ async fn main() -> Result<()> {
     if matches!(parsed.command, CliCommand::McpServer) {
         let sb_cfg = SandboxConfig {
             mode: sandbox_mode,
+            allow_network: sandbox_mode != SandboxMode::ReadOnly,
             ..Default::default()
         };
         return cnx_harness::mcp_server::run_mcp_stdio_server(parsed.cwd, cfg, sb_cfg, policy)
@@ -258,9 +298,11 @@ async fn main() -> Result<()> {
     let stdin_lines = Arc::new(tokio::sync::Mutex::new(
         BufReader::new(tokio::io::stdin()).lines(),
     ));
+    let session_preapproved_keys = Arc::new(Mutex::new(HashSet::<String>::new()));
     let (approval_tx, mut approval_rx) =
         tokio::sync::mpsc::channel::<cnx_runtime::ToolApprovalRequest>(8);
     let approval_stdin = Arc::clone(&stdin_lines);
+    let approval_keys_store = Arc::clone(&session_preapproved_keys);
     tokio::spawn(async move {
         while let Some(req) = approval_rx.recv().await {
             eprintln!(
@@ -278,7 +320,12 @@ async fn main() -> Result<()> {
                 .flatten()
                 .unwrap_or_default();
             let decision = match answer.trim().to_ascii_lowercase().as_str() {
-                "s" | "session" | "a" | "always" => ToolApprovalDecision::AllowForSession,
+                "s" | "session" | "a" | "always" => {
+                    if let Ok(mut guard) = approval_keys_store.lock() {
+                        guard.insert(req.approval_key.clone());
+                    }
+                    ToolApprovalDecision::AllowForSession
+                }
                 "y" | "yes" => ToolApprovalDecision::AllowOnce,
                 _ => ToolApprovalDecision::Deny {
                     reason: Some("Denied in CLI REPL".into()),
@@ -288,19 +335,10 @@ async fn main() -> Result<()> {
         }
     });
 
-    let mut spec = AgentAssemblySpec::new(&parsed.cwd, cfg);
-    spec.policy_options.profile = policy;
-    spec.policy_options.sandbox_config = SandboxConfig {
-        mode: sandbox_mode,
-        allow_network: true,
-        ..Default::default()
-    };
-    spec.tool_approvals = Some(approval_tx);
-    spec.policy_options.audit_log_path = Some(cnx_runtime::default_audit_log_path());
-    spec.policy_options.audit_session_id = session.id.clone();
-    // All engines share the embedded Rust PiAgent execution path; there is
-    // no external process backend anymore.
-    let agent = AgentAssembler::assemble(spec);
+    let mcp_manager = connect_user_codex_mcp_servers(Duration::from_secs(3)).await;
+    let default_approval_rules = load_default_codex_approval_rules();
+    let workspace_skills = SkillRegistry::with_workspace_skills(&parsed.cwd);
+    let audit_log_path = Some(cnx_runtime::default_audit_log_path());
 
     let history_path = default_cli_history_path();
     loop {
@@ -373,7 +411,36 @@ async fn main() -> Result<()> {
         }
         session.messages.push(Message::user(prompt));
 
-        if let Err(err) = run_single_turn(&agent, &mut session.messages).await {
+        // All engines share the embedded Rust PiAgent execution path with
+        // OAuth refresh, multi-account failover, and persisted session approvals.
+        let preapproved = session_preapproved_keys
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut spec = AgentAssemblySpec::new(&parsed.cwd, cfg.clone());
+        spec.apply_project_codex_defaults = ws_trusted;
+        spec.extra_headers = resolved_target.extra_headers.clone();
+        spec.prompt_cache_key = Some(session.id.clone());
+        spec.policy_options.profile = policy;
+        spec.policy_options.workspace_trusted = ws_trusted;
+        spec.policy_options.sandbox_config = SandboxConfig {
+            mode: sandbox_mode,
+            allow_network: sandbox_mode != SandboxMode::ReadOnly,
+            ..Default::default()
+        };
+        spec.policy_options.approval_rules = default_approval_rules.clone();
+        spec.policy_options.preapproved_keys = preapproved;
+        spec.policy_options.audit_log_path = audit_log_path.clone();
+        spec.policy_options.audit_session_id = session.id.clone();
+        spec.skills = Some(workspace_skills.clone());
+        spec.mcp_manager = Some(Arc::clone(&mcp_manager));
+        spec.register_mcp_deferred_threshold = Some(Some(DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD));
+        spec.tool_approvals = Some(approval_tx.clone());
+        let agent = AgentAssembler::assemble(spec);
+
+        if let Err(err) =
+            run_single_turn_with_failover(agent, &mut session.messages, &resolved_target).await
+        {
             eprintln!("Turn error: {err:#}");
         }
         session.updated_at = (cnx_runtime::audit_log::now_unix_secs() as i64) * 1000;

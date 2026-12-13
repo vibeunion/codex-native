@@ -38,6 +38,7 @@ pub struct HeadlessArgs {
     pub profile: Option<String>,
     pub ephemeral: bool,
     pub read_stdin: bool,
+    pub trust: bool,
 }
 
 /// Reads an image file and encodes it into an `ImageAttachment` with inferred MIME type.
@@ -101,6 +102,7 @@ pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<He
     let mut profile = None;
     let mut ephemeral = false;
     let mut read_stdin = false;
+    let mut trust = false;
     let mut positional = Vec::new();
 
     let mut i = 0;
@@ -110,6 +112,7 @@ pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<He
             "--json" => json = true,
             "--staged" => staged = true,
             "--ephemeral" => ephemeral = true,
+            "--trust" => trust = true,
             "-" => read_stdin = true,
             "--cwd" | "-C" => {
                 i += 1;
@@ -217,6 +220,7 @@ pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<He
         profile,
         ephemeral,
         read_stdin,
+        trust,
     })
 }
 
@@ -311,12 +315,14 @@ mod tests {
                 "--profile",
                 "fast-dev",
                 "--ephemeral",
+                "--trust",
             ]
             .map(str::to_string),
         )
         .unwrap();
         assert!(parsed.read_stdin);
         assert!(parsed.ephemeral);
+        assert!(parsed.trust);
         assert_eq!(parsed.images, vec![PathBuf::from("screenshot.png")]);
         assert_eq!(parsed.output_last_message, Some(PathBuf::from("out.txt")));
         assert_eq!(parsed.profile.as_deref(), Some("fast-dev"));

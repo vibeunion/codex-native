@@ -264,8 +264,24 @@ impl LlmClient {
         self.reasoning_effort
     }
 
+    pub fn web_search_enabled(&self) -> bool {
+        self.web_search_enabled
+    }
+
+    pub fn prompt_cache_retention(&self) -> Option<&str> {
+        self.prompt_cache_retention.as_deref()
+    }
+
+    pub fn prompt_cache_key(&self) -> Option<&str> {
+        self.prompt_cache_key.as_deref()
+    }
+
     pub fn service_tier(&self) -> Option<&str> {
         self.service_tier.as_deref()
+    }
+
+    pub fn extra_headers(&self) -> &[(String, String)] {
+        &self.extra_headers
     }
 
     pub async fn fetch_models(&self, api_base: &str, api_key: Option<&str>) -> Result<Vec<String>> {

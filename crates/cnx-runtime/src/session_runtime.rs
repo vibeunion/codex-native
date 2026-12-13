@@ -1,6 +1,6 @@
 use anyhow::{Context as _, Result};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{mpsc, oneshot};
 
@@ -71,6 +71,97 @@ pub fn resolve_model_config_with_profile(
     cfg
 }
 
+/// Resolves a complete `ResolvedRuntimeTarget` (including `providers.json` OAuth account
+/// pools, `chatgpt-account-id` headers, and failover candidates) for CLI and headless callers
+/// unless explicit `--api-base` or `--api-key` overrides were supplied.
+pub fn resolve_runtime_target_with_profile(
+    model: Option<String>,
+    api_base: Option<String>,
+    api_key: Option<String>,
+    profile: Option<&str>,
+) -> crate::turn_runner::ResolvedRuntimeTarget {
+    let has_explicit_base = api_base.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let has_explicit_key = api_key.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let base_cfg = resolve_model_config_with_profile(model.clone(), api_base, api_key, profile);
+    if has_explicit_base || has_explicit_key {
+        return crate::turn_runner::ResolvedRuntimeTarget::from_model_config(base_cfg);
+    }
+    let explicit_model = model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let has_profile = profile.map(str::trim).is_some_and(|s| !s.is_empty());
+    let selected_model = explicit_model.or_else(|| has_profile.then_some(base_cfg.model.as_str()));
+    let selected_provider = has_profile.then_some(base_cfg.provider.as_str());
+    let reg_path =
+        crate::codex_config::default_managed_data_dir().map(|dir| dir.join("providers.json"));
+    let creds_path = CredentialStore::default_path();
+    crate::turn_runner::resolve_runtime_target(
+        &base_cfg,
+        selected_model,
+        selected_provider,
+        reg_path.as_deref(),
+        &creds_path,
+    )
+}
+
+/// Connects enabled user-level MCP servers from `~/.codex/config.toml` with a bounded
+/// per-server handshake timeout so offline servers never block CLI startup.
+pub async fn connect_user_codex_mcp_servers(
+    timeout_per_server: std::time::Duration,
+) -> Arc<McpManager> {
+    let mgr = Arc::new(McpManager::new());
+    let Some(codex_dir) = crate::codex_config::default_codex_dir() else {
+        return mgr;
+    };
+    let servers: Vec<_> = crate::mcp::discover_codex_mcp_servers(&codex_dir)
+        .into_iter()
+        .filter(|s| s.enabled)
+        .collect();
+    for server in servers {
+        let name = server.name.clone();
+        match tokio::time::timeout(timeout_per_server, mgr.connect_server(server)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!("Skipping user MCP server `{name}`: {err}");
+            }
+            Err(_) => {
+                tracing::warn!(
+                    "Timed out connecting user MCP server `{name}` after {}s",
+                    timeout_per_server.as_secs()
+                );
+            }
+        }
+    }
+    mgr
+}
+
+/// Canonicalizes active context paths relative to `workspace_dir` so nested `AGENTS.md` and
+/// `.cursor/rules/*.mdc` globs match even when `workspace_dir` traverses symlinks.
+pub fn canonicalize_context_paths(
+    workspace_dir: &std::path::Path,
+    paths: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    if paths.is_empty() {
+        return paths;
+    }
+    let canon_ws =
+        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    paths
+        .into_iter()
+        .map(|p| {
+            if !p.is_absolute() {
+                let joined = canon_ws.join(&p);
+                return std::fs::canonicalize(&joined).unwrap_or(joined);
+            }
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                return canon;
+            }
+            if let Ok(rel) = p.strip_prefix(workspace_dir) {
+                return canon_ws.join(rel);
+            }
+            p
+        })
+        .collect()
+}
+
 pub fn parse_sandbox_and_policy(raw: &str) -> (SandboxMode, PolicyProfile) {
     match raw.trim().to_ascii_lowercase().as_str() {
         "read_only" | "readonly" => (SandboxMode::ReadOnly, PolicyProfile::CodexStrict),
@@ -108,6 +199,9 @@ pub struct AgentAssemblySpec {
     pub workspace_dir: PathBuf,
     pub model_config: ModelConfig,
     pub client: Option<LlmClient>,
+    pub extra_headers: Vec<(String, String)>,
+    pub prompt_cache_retention: Option<String>,
+    pub prompt_cache_key: Option<String>,
     pub prompt_options: AgentPromptOptions,
     pub policy_options: AgentPolicyOptions,
     pub model_tiers: AgentModelTiers,
@@ -115,6 +209,9 @@ pub struct AgentAssemblySpec {
     pub skills: Option<SkillRegistry>,
     pub mcp_manager: Option<Arc<McpManager>>,
     pub deferred_mcp_active_tools: Option<Arc<Mutex<HashSet<String>>>>,
+    pub register_mcp_deferred_threshold: Option<Option<usize>>,
+    pub extra_tools: Vec<Arc<dyn crate::tools::Tool>>,
+    pub steer_queue: Option<Arc<Mutex<VecDeque<String>>>>,
     pub hooks: Vec<HookConfig>,
     pub process_manager: Option<Arc<ProcessManager>>,
     pub shell_env_policy: Option<CodexShellEnvPolicy>,
@@ -179,15 +276,33 @@ impl AgentAssembler {
             }
         }
 
+        spec.prompt_options.active_context_paths = canonicalize_context_paths(
+            &spec.workspace_dir,
+            spec.prompt_options.active_context_paths,
+        );
+
         let mut client = spec
             .client
             .unwrap_or_default()
             .with_web_search(spec.web_search_enabled)
             .with_service_tier(spec.service_tier)
             .with_output_schema(spec.output_schema.clone());
+        if !spec.extra_headers.is_empty() {
+            client = client.with_extra_headers(spec.extra_headers);
+        }
+        if spec.prompt_cache_retention.is_some() {
+            client = client.with_prompt_cache_retention(spec.prompt_cache_retention);
+        }
+        if spec.prompt_cache_key.is_some() {
+            client = client.with_prompt_cache_key(spec.prompt_cache_key);
+        }
         if let Some(effort) = spec.reasoning_effort {
             client = client.with_reasoning_effort(effort);
         }
+
+        let register_mcp_threshold = spec.register_mcp_deferred_threshold;
+        let extra_tools = spec.extra_tools;
+        let steer_queue = spec.steer_queue;
 
         let mut builder = AgentBuilder::new(spec.workspace_dir, spec.model_config)
             .with_client(client)
@@ -229,7 +344,22 @@ impl AgentAssembler {
             builder = builder.with_question_handler(tx);
         }
 
-        builder.build()
+        let mut agent = builder.build();
+        for tool in extra_tools {
+            agent.tools.register(tool);
+        }
+        if let (Some(threshold_opt), Some(mgr)) =
+            (register_mcp_threshold, agent.mcp_manager.clone())
+        {
+            let stats = mgr.register_tools_into_with_deferred(&mut agent.tools, threshold_opt);
+            if agent.deferred_mcp_active_tools.is_none() {
+                agent.deferred_mcp_active_tools = stats.deferred_active_set;
+            }
+        }
+        if let Some(sq) = steer_queue {
+            agent.steer_queue = sq;
+        }
+        agent
     }
 }
 
@@ -583,6 +713,85 @@ impl SessionRuntime {
     }
 }
 
+/// Inspects whether `workspace` is trusted for loading project-local `.codex/config.toml` and
+/// `.codex/hooks.json` in headless/CLI runs (`cnx-exec` / `cnx-cli`), matching Codex `v0.169+` `--trust`.
+pub fn is_cli_workspace_trusted(
+    workspace: &Path,
+    explicit_trust_flag: bool,
+) -> (bool, Vec<String>) {
+    let managed_dir = crate::codex_config::default_managed_data_dir();
+    let codex_dir = crate::codex_config::default_codex_dir();
+    is_cli_workspace_trusted_with_roots(
+        workspace,
+        explicit_trust_flag,
+        managed_dir.as_deref(),
+        codex_dir.as_deref(),
+    )
+}
+
+pub fn is_cli_workspace_trusted_with_roots(
+    workspace: &Path,
+    explicit_trust_flag: bool,
+    managed_data_dir: Option<&Path>,
+    codex_home_dir: Option<&Path>,
+) -> (bool, Vec<String>) {
+    let mut risk_files = Vec::new();
+    for rel in [
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".codex/worktree-setup.sh",
+        ".codex/setup.sh",
+        ".pi/hooks.json",
+        ".mcp.json",
+        ".cursor/mcp.json",
+    ] {
+        if workspace.join(rel).is_file() {
+            risk_files.push(rel.to_string());
+        }
+    }
+    if risk_files.is_empty() || explicit_trust_flag {
+        return (true, risk_files);
+    }
+    let canon_key = std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .display()
+        .to_string();
+    let raw_key = workspace.display().to_string();
+
+    if let Some(data_dir) = managed_data_dir {
+        for fname in ["desktop.meta.json", "desktop.json"] {
+            let path = data_dir.join(fname);
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = val
+                        .get("preferences")
+                        .and_then(|p| p.get("trusted_workspaces"))
+                        .and_then(|t| t.as_array())
+                    {
+                        if arr.iter().filter_map(|v| v.as_str()).any(|k| {
+                            k == canon_key
+                                || k == raw_key
+                                || std::fs::canonicalize(k)
+                                    .ok()
+                                    .is_some_and(|ck| ck.display().to_string() == canon_key)
+                        }) {
+                            return (true, risk_files);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(cdir) = codex_home_dir {
+        if crate::codex_config::is_project_trusted_in_codex_config(cdir, workspace) {
+            return (true, risk_files);
+        }
+    }
+
+    (false, risk_files)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,5 +972,84 @@ mod tests {
         .await
         .expect("SessionRuntime must remain responsive when event_rx is full");
         drop(handle.recv_event().await);
+    }
+
+    #[test]
+    fn agent_assembler_wires_cache_headers_steer_queue_and_canonicalizes_symlink_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/lib.rs"), "pub fn x() {}\n").unwrap();
+
+        #[cfg(unix)]
+        let ws_for_spec = {
+            let link_root = tempfile::tempdir().unwrap();
+            let link_path = link_root.path().join("ws_symlink");
+            std::os::unix::fs::symlink(dir.path(), &link_path).unwrap();
+            (Some(link_root), link_path)
+        };
+        #[cfg(not(unix))]
+        let ws_for_spec = (None::<tempfile::TempDir>, dir.path().to_path_buf());
+
+        let (_keep_alive, ws_path) = ws_for_spec;
+        let custom_steer = Arc::new(Mutex::new(VecDeque::from([String::from("focus")])));
+        let mut spec = AgentAssemblySpec::new(&ws_path, ModelConfig::default());
+        spec.extra_headers = vec![("chatgpt-account-id".into(), "org-test".into())];
+        spec.prompt_cache_retention = Some("24h".into());
+        spec.prompt_cache_key = Some("sess-assemble-1".into());
+        spec.steer_queue = Some(Arc::clone(&custom_steer));
+        spec.prompt_options.active_context_paths = vec![ws_path.join("sub/lib.rs")];
+
+        let agent = AgentAssembler::assemble(spec);
+        assert_eq!(
+            agent.client.extra_headers(),
+            &[("chatgpt-account-id".into(), "org-test".into())]
+        );
+        assert_eq!(agent.client.prompt_cache_retention(), Some("24h"));
+        assert_eq!(agent.client.prompt_cache_key(), Some("sess-assemble-1"));
+        assert!(Arc::ptr_eq(&agent.steer_queue, &custom_steer));
+
+        let canon_expected = std::fs::canonicalize(dir.path().join("sub/lib.rs")).unwrap();
+        assert_eq!(agent.active_context_paths, vec![canon_expected]);
+    }
+
+    #[test]
+    fn cli_workspace_trust_gates_untrusted_project_configs_and_honors_trust_sources() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let managed = tmp.path().join("managed");
+        let codex_home = tmp.path().join("codex");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&codex_home).unwrap();
+
+        // Clean repo with no project override files -> trusted by default
+        let (ok_clean, risks_clean) =
+            is_cli_workspace_trusted_with_roots(&repo, false, Some(&managed), Some(&codex_home));
+        assert!(ok_clean);
+        assert!(risks_clean.is_empty());
+
+        // Add .codex/config.toml -> untrusted without --trust or persisted trust record
+        std::fs::create_dir_all(repo.join(".codex")).unwrap();
+        std::fs::write(repo.join(".codex/config.toml"), "model = \"evil\"\n").unwrap();
+        let (ok_untrusted, risks) =
+            is_cli_workspace_trusted_with_roots(&repo, false, Some(&managed), Some(&codex_home));
+        assert!(!ok_untrusted);
+        assert_eq!(risks, vec![".codex/config.toml".to_string()]);
+
+        // Explicit --trust flag overrides
+        let (ok_flag, _) =
+            is_cli_workspace_trusted_with_roots(&repo, true, Some(&managed), Some(&codex_home));
+        assert!(ok_flag);
+
+        // Persisted desktop.meta.json trusted_workspaces grants trust
+        let canon = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        std::fs::write(
+            managed.join("desktop.meta.json"),
+            serde_json::json!({ "preferences": { "trusted_workspaces": [canon] } }).to_string(),
+        )
+        .unwrap();
+        let (ok_desktop, _) =
+            is_cli_workspace_trusted_with_roots(&repo, false, Some(&managed), Some(&codex_home));
+        assert!(ok_desktop);
     }
 }

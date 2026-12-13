@@ -1412,6 +1412,40 @@ pub fn save_project_codex_config_toml(workspace: &Path, raw: &str) -> Result<Pat
     Ok(path)
 }
 
+/// Checks whether `<codex_home>/config.toml` declares `[projects."<workspace>"].trust_level = "trusted"`.
+pub fn is_project_trusted_in_codex_config(codex_home: &Path, workspace: &Path) -> bool {
+    let Ok(raw) = read_capped_utf8(&codex_home.join("config.toml"), MAX_CONFIG_TOML_BYTES) else {
+        return false;
+    };
+    let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+        return false;
+    };
+    let Some(projects) = doc.get("projects").and_then(|p| p.as_table()) else {
+        return false;
+    };
+    let canon_key = std::fs::canonicalize(workspace)
+        .unwrap_or_else(|_| workspace.to_path_buf())
+        .display()
+        .to_string();
+    let raw_key = workspace.display().to_string();
+    for (k, entry) in projects {
+        let matches_key = k == &canon_key
+            || k == &raw_key
+            || std::fs::canonicalize(k)
+                .ok()
+                .is_some_and(|ck| ck.display().to_string() == canon_key);
+        if matches_key
+            && entry
+                .get("trust_level")
+                .and_then(|t| t.as_str())
+                .is_some_and(|lvl| lvl.eq_ignore_ascii_case("trusted"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod project_config_tests {
     use super::*;

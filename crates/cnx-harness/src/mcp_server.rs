@@ -74,6 +74,8 @@ pub struct McpServerState {
     pub policy: PolicyProfile,
     pub sessions_dir: PathBuf,
     pub audit_log_path: Option<PathBuf>,
+    pub provider_registry_path: Option<PathBuf>,
+    pub credential_store_path: PathBuf,
     run_lock: Arc<Mutex<()>>,
 }
 
@@ -91,6 +93,9 @@ impl McpServerState {
             policy,
             sessions_dir: default_shared_sessions_dir(),
             audit_log_path: Some(cnx_runtime::default_audit_log_path()),
+            provider_registry_path: cnx_runtime::default_managed_data_dir()
+                .map(|dir| dir.join("providers.json")),
+            credential_store_path: cnx_runtime::auth::CredentialStore::default_path(),
             run_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -166,21 +171,40 @@ async fn execute_codex_turn(
     prompt: &str,
 ) -> Result<(String, String, String)> {
     let _guard = state.run_lock.lock().await;
-    session.model = Some(model_cfg.model.clone());
-    session.model_provider = Some(model_cfg.provider.clone());
+    let resolved_target = cnx_runtime::turn_runner::resolve_runtime_target(
+        &model_cfg,
+        Some(&model_cfg.model),
+        session.model_provider.as_deref(),
+        state.provider_registry_path.as_deref(),
+        &state.credential_store_path,
+    );
+    session.model = Some(resolved_target.model_config.model.clone());
+    session.model_provider = Some(resolved_target.model_config.provider.clone());
     persist_session_sandbox_tag(&mut session, sandbox.mode);
     session.messages.push(Message::user(prompt));
 
-    // Embedded PiAgent execution: the MCP surface shares the same engine as
-    // every other frontend; there is no external process backend.
-    let mut spec =
-        cnx_runtime::session_runtime::AgentAssemblySpec::new(workspace.clone(), model_cfg);
+    // Embedded PiAgent execution: the MCP surface shares the same engine,
+    // OAuth refresh, and account-pool failover as every other frontend.
+    let mut spec = cnx_runtime::session_runtime::AgentAssemblySpec::new(
+        workspace.clone(),
+        resolved_target.model_config.clone(),
+    );
     spec.apply_project_codex_defaults = true;
+    spec.extra_headers = resolved_target.extra_headers.clone();
+    spec.prompt_cache_key = Some(session.id.clone());
     spec.policy_options.profile = state.policy;
     spec.policy_options.sandbox_config = sandbox;
     spec.policy_options.audit_log_path = state.audit_log_path.clone();
     spec.policy_options.audit_session_id = session.id.clone();
+    if state.policy == PolicyProfile::CodexStrict && state.provider_registry_path.is_some() {
+        spec.policy_options.approval_rules = cnx_runtime::load_default_codex_approval_rules();
+    }
+    spec.skills = Some(cnx_runtime::skills::SkillRegistry::with_workspace_skills(
+        &workspace,
+    ));
     let agent = cnx_runtime::session_runtime::AgentAssembler::assemble(spec);
+    let failover_opts = resolved_target.failover_options_for_client(&agent.client);
+    let creds = cnx_runtime::auth::CredentialStore::new(state.credential_store_path.clone());
 
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
     let collector = tokio::spawn(async move {
@@ -193,7 +217,16 @@ async fn execute_codex_turn(
         assistant_text
     });
 
-    agent.run_turn(&mut session.messages, tx).await?;
+    let (turn_res, updated_messages) = cnx_runtime::turn_runner::run_turn_with_failover(
+        agent,
+        session.messages,
+        tx,
+        creds,
+        failover_opts,
+    )
+    .await;
+    session.messages = updated_messages;
+    turn_res?;
     let streamed_text = collector.await.unwrap_or_default();
     let final_reply = session
         .messages
@@ -689,6 +722,8 @@ mod tests {
             PolicyProfile::PiBalanced,
         );
         s.audit_log_path = None;
+        s.provider_registry_path = None;
+        s.credential_store_path = std::env::temp_dir().join("cnx-mcp-test-nonexistent-creds.json");
         s
     }
 
@@ -821,6 +856,8 @@ mod tests {
         );
         state.sessions_dir = dir.path().join("sessions");
         state.audit_log_path = None;
+        state.provider_registry_path = None;
+        state.credential_store_path = dir.path().join("credentials.json");
 
         let turn1 = handle_mcp_jsonrpc_request(
             json!({
@@ -949,6 +986,8 @@ mod tests {
         );
         state.sessions_dir = dir.path().join("sessions");
         state.audit_log_path = None;
+        state.provider_registry_path = None;
+        state.credential_store_path = dir.path().join("credentials.json");
 
         let res_list = handle_mcp_jsonrpc_request(
             json!({"jsonrpc":"2.0","id":10,"method":"resources/list","params":{}}),

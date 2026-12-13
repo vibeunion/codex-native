@@ -47,8 +47,8 @@ Harness forks targeting a runtime that was not compiled.
 Default builds ship both `codex-harness` (`CodexHarnessServer`, `codex_compatible` default) and `cnx-harness` (`PiHarnessServer`, `pi_native` default with `session/*` aliases and `tools/list`). Single-engine builds ship the matching harness binary:
 
 ```bash
-cargo run -p cnx-cli --bin codex-harness
-cargo run -p cnx-cli --bin cnx-harness --no-default-features --features cnx-only
+cargo run -p cnx-cli --bin codex-harness -- --workspace . --model gpt-5.4
+cargo run -p cnx-cli --bin cnx-harness --no-default-features --features cnx-only -- --workspace .
 ```
 
 The server accepts newline-delimited JSON-RPC requests over stdio, TCP, or Unix
@@ -78,10 +78,13 @@ the local credential store.
 All turns — `codex_compatible` and `pi_native` alike — execute through the
 embedded Rust `PiAgent` inside the harness process. Cross-turn context lives
 on the host session transcript, `model/select` updates the thread's active
-model/provider for subsequent turns, steering is drained from the host-side
-steer queue, and `turn/interrupt` deterministically aborts the in-process turn
-task along with its pending approval/question channels and steer registration.
-There is no child process to negotiate with, and the whole runtime is pure Rust.
+model/provider for subsequent turns, expired OAuth account tokens refresh
+automatically and multi-account provider pools rotate on 401/403/429 across
+Desktop, Harness, MCP Server, `cnx-cli`, and `cnx-exec`, steering is drained
+from the host-side steer queue, and `turn/interrupt` deterministically aborts
+the in-process turn task along with its pending approval/question channels and
+steer registration. There is no child process to negotiate with, and the whole
+runtime is pure Rust.
 
 ### Approval & sandbox semantics
 

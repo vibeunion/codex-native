@@ -32,6 +32,21 @@ impl DelegationMode {
     }
 }
 
+/// Parse the reviewer verdict line (`VERDICT: PASS` / `VERDICT: NEEDS_WORK`)
+/// from the first non-empty lines of the review output.
+fn parse_review_verdict(text: &str) -> Option<bool> {
+    for line in text.lines().take(6) {
+        let upper = line.trim().to_ascii_uppercase();
+        if upper.contains("NEEDS_WORK") {
+            return Some(true);
+        }
+        if upper.contains("VERDICT") && upper.contains("PASS") {
+            return Some(false);
+        }
+    }
+    None
+}
+
 pub fn schema() -> Value {
     json!({
         "type": "function",
@@ -52,7 +67,8 @@ pub fn schema() -> Value {
                         "description": "Optional second-agent collaborative review: after all workers finish, an independent reviewer agent audits their combined output and appends its verdict to the report.",
                         "properties": {
                             "model_tier": {"type": "string", "enum": ["inherit", "fast", "strong"], "description": "Model tier for the reviewer agent; 'strong' (default) gives an independent stronger second opinion"},
-                            "prompt": {"type": "string", "description": "Optional extra review instructions (e.g. focus areas); the reviewer always receives the workers' reports"}
+                            "prompt": {"type": "string", "description": "Optional extra review instructions (e.g. focus areas); the reviewer always receives the workers' reports"},
+                            "max_rounds": {"type": "integer", "description": "Optional rework rounds when the reviewer verdict is NEEDS_WORK (default 1, max 2). Workers resume their persisted transcripts/worktrees with the review feedback and are re-reviewed."}
                         }
                     },
                     "tasks": {
@@ -73,6 +89,7 @@ pub fn schema() -> Value {
     })
 }
 
+#[derive(Clone)]
 struct TaskSpec {
     label: String,
     prompt: String,
@@ -85,6 +102,7 @@ struct TaskSpec {
 struct ReviewSpec {
     model_tier: String,
     prompt: Option<String>,
+    max_rounds: u32,
 }
 
 fn parse_review_spec(raw: Option<&Value>) -> Result<Option<ReviewSpec>> {
@@ -113,7 +131,21 @@ fn parse_review_spec(raw: Option<&Value>) -> Result<Option<ReviewSpec>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    Ok(Some(ReviewSpec { model_tier, prompt }))
+    let max_rounds = match obj.get("max_rounds") {
+        None | Some(Value::Null) => 1,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .ok_or_else(|| {
+                anyhow::anyhow!("delegate_agents review max_rounds must be a non-negative integer")
+            })?
+            .min(2) as u32,
+        _ => bail!("delegate_agents review max_rounds must be a non-negative integer"),
+    };
+    Ok(Some(ReviewSpec {
+        model_tier,
+        prompt,
+        max_rounds,
+    }))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -196,6 +228,612 @@ impl Drop for WorktreeCleanupGuard {
             let _ = crate::worktree::remove_thread_worktree(&repo, &wt, Some(&branch), true);
         }
     }
+}
+
+struct WaveResult {
+    reports: Vec<String>,
+    failed: bool,
+    interrupted: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_wave(
+    parent: &PiAgent,
+    mode: DelegationMode,
+    workflow_id: &str,
+    task_data: &[TaskSpec],
+    specs_with_prompts: Vec<(usize, TaskSpec, String)>,
+    snapshot: &mut WorkflowSnapshot,
+    cancellation: &mut tokio::sync::watch::Receiver<bool>,
+    discovered_profiles: &[crate::workspace_context::SubagentProfile],
+    event_tx: &mpsc::Sender<AgentEvent>,
+) -> WaveResult {
+    let rework_only = !specs_with_prompts.is_empty();
+    let prompt_overrides: std::collections::HashMap<usize, String> = specs_with_prompts
+        .into_iter()
+        .map(|(i, _spec, p)| (i, p))
+        .collect();
+    // Futures are owned by this invocation. Dropping the parent's run drops
+    // every in-flight request; no detached worker or channel-drain survives it.
+    type WorkerFutureOut = (usize, bool, Result<WorkerOutcome>);
+    let mut children: FuturesUnordered<
+        std::pin::Pin<Box<dyn std::future::Future<Output = WorkerFutureOut> + Send>>,
+    > = FuturesUnordered::new();
+    let (updates_tx, mut updates_rx) = mpsc::channel(64);
+    for (index, spec) in task_data.iter().enumerate() {
+        if rework_only && !prompt_overrides.contains_key(&index) {
+            continue;
+        }
+        let spec = spec.clone();
+        let profile = spec.profile.as_deref().and_then(|target| {
+            discovered_profiles
+                .iter()
+                .find(|candidate| candidate.name.eq_ignore_ascii_case(target))
+        });
+        let mut child = parent.clone();
+        child.tool_checkpoints = None;
+        child.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+        child.model_config = match spec.model_tier.as_str() {
+            "fast" => parent
+                .fast_model_config
+                .clone()
+                .unwrap_or_else(|| parent.model_config.clone()),
+            "strong" => parent
+                .strong_model_config
+                .clone()
+                .unwrap_or_else(|| parent.model_config.clone()),
+            _ => parent.model_config.clone(),
+        };
+        let worker_id = spec
+            .resume_worker_id
+            .clone()
+            .unwrap_or_else(|| format!("{workflow_id}-w{index}"));
+        let resumed_state = match spec.resume_worker_id.clone() {
+            Some(wid) => tokio::task::spawn_blocking(move || load_subagent_run(&wid))
+                .await
+                .unwrap_or(None),
+            None => None,
+        };
+        let child_model_name = child.model_config.model.clone();
+        snapshot.stages[0].nodes[index].model_id = Some(child_model_name.clone());
+        snapshot.stages[0].nodes[index].worker_id = Some(worker_id.clone());
+        let max_iters = profile
+            .and_then(|p| p.max_turns)
+            .map(|turns| parent.max_iterations.min(turns.max(1)))
+            .unwrap_or_else(|| {
+                if mode == DelegationMode::WorktreeWrite {
+                    parent.max_iterations.min(12)
+                } else {
+                    parent.max_iterations.min(6)
+                }
+            });
+        child.max_iterations = max_iters;
+
+        let mut wt_info: Option<crate::worktree::WorktreeInfo> = None;
+        let mut wt_cleanup_guard: Option<WorktreeCleanupGuard> = None;
+        if mode == DelegationMode::WorktreeWrite {
+            let existing_wt = resumed_state
+                .as_ref()
+                .and_then(|s| s.worktree_path.as_deref())
+                .map(PathBuf::from)
+                .filter(|p| p.exists());
+            let (info, newly_created) = if let Some(reused_path) = existing_wt {
+                let branch = resumed_state
+                    .as_ref()
+                    .and_then(|s| s.branch_name.clone())
+                    .unwrap_or_else(|| format!("resumed-{worker_id}"));
+                let repo_for_branch = parent.workspace_dir.clone();
+                let base_branch = tokio::task::spawn_blocking(move || {
+                    crate::worktree::current_branch(&repo_for_branch)
+                        .unwrap_or_else(|_| "main".into())
+                })
+                .await
+                .unwrap_or_else(|_| "main".into());
+                (
+                    crate::worktree::WorktreeInfo {
+                        path: reused_path,
+                        branch,
+                        base_branch,
+                    },
+                    false,
+                )
+            } else {
+                let wt_slug = format!("swarm-{workflow_id}-w{index}");
+                let repo_for_wt = parent.workspace_dir.clone();
+                let created = match tokio::task::spawn_blocking(move || {
+                    crate::worktree::create_thread_worktree(&repo_for_wt, &wt_slug)
+                })
+                .await
+                .context("create_thread_worktree join error")
+                .and_then(|r| r)
+                {
+                    Ok(info) => info,
+                    Err(err) => {
+                        snapshot.stages[0].nodes[index].status = Status::Failed;
+                        snapshot.stages[0].nodes[index].detail =
+                            preview(&format!("Failed to create worker worktree: {err:#}"));
+                        snapshot.revision += 1;
+                        emit(event_tx, snapshot).await;
+                        let fut = async move {
+                            (
+                                index,
+                                false,
+                                Err(anyhow::anyhow!("Failed to create worker worktree: {err:#}")),
+                            )
+                        };
+                        children.push(Box::pin(fut));
+                        continue;
+                    }
+                };
+                (created, true)
+            };
+            if newly_created {
+                wt_cleanup_guard = Some(WorktreeCleanupGuard {
+                    repo_dir: parent.workspace_dir.clone(),
+                    worktree_path: info.path.clone(),
+                    branch: info.branch.clone(),
+                    armed: true,
+                });
+            }
+            snapshot.stages[0].nodes[index].worktree_path =
+                Some(info.path.to_string_lossy().to_string());
+            snapshot.stages[0].nodes[index].branch_name = Some(info.branch.clone());
+            child.workspace_dir = info.path.clone();
+            child.tools = writable_tools_for_worktree(&info.path, parent, profile);
+            wt_info = Some(info);
+        } else {
+            child.tools = read_only_tools_for_profile(parent, profile);
+        }
+
+        let prompt = prompt_overrides
+            .get(&index)
+            .cloned()
+            .unwrap_or_else(|| spec.prompt.clone());
+        let verify_cmd = spec.verify_cmd.clone();
+        let base_role_hint = match mode {
+            DelegationMode::ReadOnly => {
+                "You are a read-only specialist working for a parent coding agent. Inspect and reason about the workspace, but never edit files, run destructive commands, or delegate further. Return concise evidence and recommendations to the parent."
+            }
+            DelegationMode::WorktreeWrite => {
+                "You are an autonomous implementation worker running inside your own isolated Git worktree. Edit only files relevant to your slice using apply_patch / edit_file / write_file, run focused tests with bash if helpful, never delegate further, and summarize the changes and verification status clearly."
+            }
+        };
+        let system_prompt = match profile.filter(|p| !p.system_prompt.is_empty()) {
+            Some(p) => format!("{}\n\n{base_role_hint}", p.system_prompt),
+            None => base_role_hint.to_string(),
+        };
+        let updates_tx = updates_tx.clone();
+        let (node_reg, mut node_cancel, mut node_steer_rx) = parent
+            .workflow_controls
+            .register_node(snapshot.id.clone(), format!("agent-{index}"));
+        let child_steer_queue = child.steer_queue.clone();
+        let child_sandbox = child.sandbox_config.clone();
+        let child_env_policy = child.shell_env_policy.clone();
+        let child_policy_profile = child.policy_profile;
+        let child_desktop_ctrl = child.desktop_control_enabled;
+        let child_guard_enabled = child.enforce_dangerous_command_guard;
+        let child_approval_rules = Arc::clone(&child.approval_rules);
+        let child_mcp_manager = child.mcp_manager.clone();
+        let child_tool_approvals = child.tool_approvals.clone();
+        let resumed_history = resumed_state.map(|s| s.messages);
+        let worker_id_clone = worker_id.clone();
+        let child_model_tag = child_model_name.clone();
+        let worker_fut = async move {
+            let _node_reg = node_reg;
+            let mut wt_cleanup_guard = wt_cleanup_guard;
+            let mut child_messages = match resumed_history {
+                Some(mut prev) if !prev.is_empty() => {
+                    prev.push(Message::user(prompt));
+                    prev
+                }
+                _ => vec![Message::system(system_prompt), Message::user(prompt)],
+            };
+            let (child_tx, mut child_rx) = mpsc::channel(32);
+            let mut node_interrupted = false;
+            let run_result = if *node_cancel.borrow() {
+                node_interrupted = true;
+                Err(anyhow::anyhow!("Subagent stopped by user"))
+            } else {
+                let mut cancel_watch_active = true;
+                let mut run = child.run_turn_inner(&mut child_messages, child_tx, false);
+                let deadline = tokio::time::sleep(parent.delegation_timeout);
+                tokio::pin!(deadline);
+                loop {
+                    tokio::select! {
+                        result = &mut run => break result,
+                        _ = &mut deadline => break Err(anyhow::anyhow!("specialist exceeded {:?}", parent.delegation_timeout)),
+                        res = node_cancel.changed(), if cancel_watch_active => {
+                            if *node_cancel.borrow() {
+                                node_interrupted = true;
+                                break Err(anyhow::anyhow!("Subagent stopped by user"));
+                            }
+                            if res.is_err() {
+                                cancel_watch_active = false;
+                            }
+                        }
+                        Some(steer_msg) = node_steer_rx.recv() => {
+                            if let Ok(mut q) = child_steer_queue.lock() {
+                                q.push_back(steer_msg.clone());
+                            }
+                            let _ = updates_tx
+                                .send((index, AgentEvent::SteerInjected { content: steer_msg }))
+                                .await;
+                        }
+                        Some(event) = child_rx.recv() => {
+                            if matches!(
+                                &event,
+                                AgentEvent::TextDelta(_)
+                                    | AgentEvent::ToolCallStarted { .. }
+                                    | AgentEvent::ToolCallFinished { .. }
+                            ) {
+                                let _ = updates_tx.send((index, event)).await;
+                            }
+                        }
+                    }
+                }
+            };
+            let outcome = match run_result {
+                Ok(()) => {
+                    let mut reply = child_messages
+                        .iter()
+                        .rev()
+                        .find(|message| message.role == crate::types::Role::Assistant)
+                        .map(|message| message.content.clone())
+                        .unwrap_or_else(|| "No conclusion returned.".into());
+                    if let Some(info) = wt_info {
+                        let test_summary = if let Some(cmd) = verify_cmd {
+                            let summary = run_verify_command(
+                                &info.path,
+                                &cmd,
+                                child_sandbox,
+                                &child_env_policy,
+                                child_policy_profile,
+                                child_desktop_ctrl,
+                                child_guard_enabled,
+                                &child_approval_rules,
+                                child_mcp_manager.as_ref(),
+                                child_tool_approvals.as_ref(),
+                            )
+                            .await;
+                            reply.push_str(&format!("\n\n[Verify: {cmd}]\n{summary}"));
+                            Some(summary)
+                        } else {
+                            None
+                        };
+                        let (diff_stat, patch_preview, changes) =
+                            collect_worktree_diff_summary(&info.path).await;
+                        if let Some(stat) = &diff_stat {
+                            reply.push_str(&format!(
+                                "\n\n[Worktree Diff ({})]\n{stat}",
+                                info.branch
+                            ));
+                        }
+                        let wt_path_str = info.path.to_string_lossy().to_string();
+                        if let Some(guard) = wt_cleanup_guard.as_mut() {
+                            guard.armed = false;
+                        }
+                        let persist_run = PersistedSubagentRun {
+                            worker_id: worker_id_clone.clone(),
+                            worktree_path: Some(wt_path_str.clone()),
+                            branch_name: Some(info.branch.clone()),
+                            messages: child_messages,
+                        };
+                        let _ = tokio::task::spawn_blocking(move || {
+                            save_subagent_run(&persist_run);
+                        })
+                        .await;
+                        reply.push_str(&format!(
+                            "\n\n[worker_id: {worker_id_clone} | model: {child_model_tag}]"
+                        ));
+                        Ok(WorkerOutcome {
+                            report: reply,
+                            worktree_path: Some(wt_path_str),
+                            branch_name: Some(info.branch),
+                            diff_stat,
+                            patch_preview,
+                            test_summary,
+                            changes,
+                        })
+                    } else {
+                        let persist_run = PersistedSubagentRun {
+                            worker_id: worker_id_clone.clone(),
+                            worktree_path: None,
+                            branch_name: None,
+                            messages: child_messages,
+                        };
+                        let _ = tokio::task::spawn_blocking(move || {
+                            save_subagent_run(&persist_run);
+                        })
+                        .await;
+                        reply.push_str(&format!(
+                            "\n\n[worker_id: {worker_id_clone} | model: {child_model_tag}]"
+                        ));
+                        Ok(WorkerOutcome {
+                            report: reply,
+                            worktree_path: None,
+                            branch_name: None,
+                            diff_stat: None,
+                            patch_preview: None,
+                            test_summary: None,
+                            changes: Vec::new(),
+                        })
+                    }
+                }
+                Err(err) => Err(err),
+            };
+            (index, node_interrupted, outcome)
+        };
+        children.push(Box::pin(worker_fut));
+    }
+    drop(updates_tx);
+
+    const SNAPSHOT_DELTA_THROTTLE: std::time::Duration = std::time::Duration::from_millis(80);
+    let mut reports = vec![String::new(); task_data.len()];
+    let mut failed = false;
+    let mut interrupted = false;
+    let mut last_delta_emit = std::time::Instant::now()
+        .checked_sub(SNAPSHOT_DELTA_THROTTLE)
+        .unwrap_or_else(std::time::Instant::now);
+    let mut snapshot_dirty = false;
+    while !children.is_empty() {
+        let (index, node_interrupted, result) = tokio::select! {
+            biased;
+            _ = cancellation.changed() => {
+                // Drop in-flight HTTP/tool futures before publishing interruption.
+                children.clear();
+                snapshot.interrupt();
+                for (index, node) in snapshot.stages[0].nodes.iter().enumerate() {
+                    if node.status == Status::Interrupted {
+                        reports[index] = "Stopped by user; no final result was produced.".into();
+                    }
+                }
+                interrupted = true;
+                break;
+            }
+            Some(update) = children.next() => update,
+            _ = tokio::time::sleep(SNAPSHOT_DELTA_THROTTLE), if snapshot_dirty => {
+                snapshot.revision += 1;
+                emit(event_tx, snapshot).await;
+                last_delta_emit = std::time::Instant::now();
+                snapshot_dirty = false;
+                continue;
+            }
+            Some((index, event)) = updates_rx.recv() => {
+                let node = &mut snapshot.stages[0].nodes[index];
+                if node.status == Status::Running {
+                    let is_text_delta = matches!(event, AgentEvent::TextDelta(_));
+                    match event {
+                        AgentEvent::TextDelta(text) => {
+                            node.detail.push_str(&text);
+                            node.detail = preview(&node.detail);
+                        }
+                        AgentEvent::ToolCallStarted {
+                            name, arguments, ..
+                        } => {
+                            let target_hint = ["command", "path", "file", "query", "pattern"]
+                                .iter()
+                                .find_map(|k| arguments.get(*k).and_then(|v| v.as_str()))
+                                .map(|s| {
+                                    let trimmed = s.trim();
+                                    if trimmed.chars().count() > 48 {
+                                        format!(" ({}...)", trimmed.chars().take(48).collect::<String>())
+                                    } else if !trimmed.is_empty() {
+                                        format!(" ({trimmed})")
+                                    } else {
+                                        String::new()
+                                    }
+                                })
+                                .unwrap_or_default();
+                            node.detail.push_str(&format!("\n[Running tool: {name}{target_hint}]\n"));
+                            node.detail = preview(&node.detail);
+                        }
+                        AgentEvent::ToolCallFinished { name, is_error, .. } => {
+                            let status = if is_error { "error" } else { "ok" };
+                            node.detail.push_str(&format!("\n[Tool done: {name} ({status})]\n"));
+                            node.detail = preview(&node.detail);
+                        }
+                        AgentEvent::SteerInjected { content } => {
+                            node.detail.push_str(&format!("\n[Steered: {content}]\n"));
+                            node.detail = preview(&node.detail);
+                        }
+                        _ => {}
+                    }
+                    if !is_text_delta || last_delta_emit.elapsed() >= SNAPSHOT_DELTA_THROTTLE {
+                        snapshot.revision += 1;
+                        emit(event_tx, snapshot).await;
+                        last_delta_emit = std::time::Instant::now();
+                        snapshot_dirty = false;
+                    } else {
+                        snapshot_dirty = true;
+                    }
+                }
+                continue;
+            }
+        };
+        match result {
+            Ok(outcome) => {
+                reports[index] = outcome.report.clone();
+                let node = &mut snapshot.stages[0].nodes[index];
+                node.status = Status::Completed;
+                node.detail = preview(&outcome.report);
+                if outcome.worktree_path.is_some() {
+                    node.worktree_path = outcome.worktree_path;
+                    node.branch_name = outcome.branch_name;
+                }
+                node.diff_stat = outcome.diff_stat;
+                node.patch_preview = outcome.patch_preview;
+                node.test_summary = outcome.test_summary;
+                snapshot.changes.extend(outcome.changes);
+            }
+            Err(_) if node_interrupted => {
+                reports[index] = "Stopped by user; no final result was produced.".into();
+                snapshot.stages[0].nodes[index].status = Status::Interrupted;
+                snapshot.stages[0].nodes[index].detail = reports[index].clone();
+            }
+            Err(error) => {
+                failed = true;
+                reports[index] = format!("Worker failed: {error:#}");
+                snapshot.stages[0].nodes[index].status = Status::Failed;
+                snapshot.stages[0].nodes[index].detail = preview(&reports[index]);
+            }
+        }
+        snapshot.stages[0].progress.as_mut().unwrap().settled += 1;
+        snapshot.revision += 1;
+        emit(event_tx, snapshot).await;
+        last_delta_emit = std::time::Instant::now();
+        snapshot_dirty = false;
+    }
+
+    WaveResult {
+        reports,
+        failed,
+        interrupted,
+    }
+}
+
+/// Run one independent review round: spawn a read-only reviewer agent that
+/// audits the workers' combined output, stream its text into a dedicated
+/// workflow node, and append the verdict to `report`. Returns the verdict
+/// text and whether the reviewer requested rework (NEEDS_WORK).
+async fn run_review(
+    parent: &PiAgent,
+    spec: &ReviewSpec,
+    report: &mut String,
+    snapshot: &mut WorkflowSnapshot,
+    event_tx: &mpsc::Sender<AgentEvent>,
+    round: u32,
+) -> (String, bool) {
+    let review_node_index = snapshot.stages[0].nodes.len();
+    let reviewer_model = match spec.model_tier.as_str() {
+        "fast" => parent
+            .fast_model_config
+            .clone()
+            .unwrap_or_else(|| parent.model_config.clone()),
+        "inherit" => parent.model_config.clone(),
+        _ => parent
+            .strong_model_config
+            .clone()
+            .unwrap_or_else(|| parent.model_config.clone()),
+    };
+    snapshot.stages[0].nodes.push(Node {
+        id: format!("reviewer-{round}"),
+        label: if round == 0 {
+            "Review".into()
+        } else {
+            format!("Review round {}", round + 1)
+        },
+        kind: NodeKind::Agent,
+        avatar_index: Some(review_node_index as i32),
+        status: Status::Running,
+        detail: String::new(),
+        worktree_path: None,
+        branch_name: None,
+        diff_stat: None,
+        patch_preview: None,
+        test_summary: None,
+        model_id: Some(reviewer_model.model.clone()),
+        worker_id: None,
+    });
+    snapshot.revision += 1;
+    emit(event_tx, snapshot).await;
+
+    let mut reviewer = parent.clone();
+    reviewer.tool_checkpoints = None;
+    reviewer.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+    reviewer.model_config = reviewer_model;
+    reviewer.max_iterations = parent.max_iterations.min(4);
+    reviewer.tools = read_only_tools_for_profile(parent, None);
+
+    let extra = spec
+        .prompt
+        .as_deref()
+        .map(|p| format!("\n\nAdditional review instructions from the parent agent:\n{p}"))
+        .unwrap_or_default();
+    let review_prompt = format!(
+        "You are an independent reviewer agent. A team of worker agents just completed the tasks below. Audit their combined output critically: identify correctness issues, missing verification, inconsistencies between workers, and risks the parent agent should know before acting on these results. Be concise and evidence-based; do not edit files or delegate further.\n\nIMPORTANT: start your response with exactly one verdict line: `VERDICT: PASS` if the work is acceptable as-is, or `VERDICT: NEEDS_WORK` if workers must rework specific issues. After the verdict line, give your detailed findings.\n\n## Worker reports\n{report}{extra}"
+    );
+    let reviewer_messages = vec![
+        Message::system(
+            "You are a meticulous read-only reviewer working for a parent coding agent. Never edit files, run destructive commands, or delegate further.",
+        ),
+        Message::user(review_prompt),
+    ];
+    let (reviewer_tx, mut reviewer_rx) = mpsc::channel(32);
+    // The reviewer task owns its transcript; the final transcript is
+    // returned alongside the outcome so the verdict can be extracted
+    // without borrow conflicts.
+    let review_task = tokio::spawn(async move {
+        let mut msgs = reviewer_messages;
+        let result = reviewer.run_turn_inner(&mut msgs, reviewer_tx, false).await;
+        (result, msgs)
+    });
+    let deadline = tokio::time::sleep(parent.delegation_timeout);
+    tokio::pin!(deadline);
+    tokio::pin!(review_task);
+    let mut review_result: Option<(Result<()>, Vec<Message>)> = None;
+    let task_open = true;
+    loop {
+        tokio::select! {
+            result = &mut review_task, if task_open => {
+                match result {
+                    Ok((outcome, msgs)) => {
+                        review_result = Some((outcome, msgs));
+                    }
+                    Err(join_err) => {
+                        review_result = Some((Err(anyhow::anyhow!("reviewer task join error: {join_err}")), Vec::new()));
+                    }
+                }
+                break;
+            }
+            _ = &mut deadline => break,
+            Some(event) = reviewer_rx.recv() => {
+                if let AgentEvent::TextDelta(text) = event {
+                    let node = &mut snapshot.stages[0].nodes[review_node_index];
+                    node.detail.push_str(&text);
+                    node.detail = preview(&node.detail);
+                    snapshot.revision += 1;
+                    emit(event_tx, snapshot).await;
+                }
+            }
+        }
+    }
+    if review_result.is_none() {
+        // Timed out: stop polling the reviewer and drop its in-flight work.
+        review_task.abort();
+    }
+    let node = &mut snapshot.stages[0].nodes[review_node_index];
+    let (verdict_out, needs_rework) = match review_result {
+        Some((Ok(()), msgs)) => {
+            let verdict = msgs
+                .iter()
+                .rev()
+                .find(|message| message.role == crate::types::Role::Assistant)
+                .map(|message| message.content.clone())
+                .unwrap_or_else(|| "Reviewer returned no verdict.".into());
+            let needs_work = parse_review_verdict(&verdict).unwrap_or(false);
+            node.status = Status::Completed;
+            node.detail = preview(&verdict);
+            report.push_str(&format!("\n\n## Review\n{verdict}"));
+            (verdict, needs_work)
+        }
+        Some((Err(err), _)) => {
+            let msg = format!("Reviewer agent failed: {err:#}");
+            node.status = Status::Failed;
+            node.detail = preview(&format!("Reviewer failed: {err:#}"));
+            report.push_str(&format!("\n\n## Review\n{msg}"));
+            (msg, false)
+        }
+        None => {
+            let msg = "Reviewer agent timed out; no verdict produced.".to_string();
+            node.status = Status::Failed;
+            node.detail = "Reviewer timed out.".into();
+            report.push_str(&format!("\n\n## Review\n{msg}"));
+            (msg, false)
+        }
+    };
+    snapshot.revision += 1;
+    emit(event_tx, snapshot).await;
+    (verdict_out, needs_rework)
 }
 
 pub async fn execute(
@@ -371,402 +1009,21 @@ pub async fn execute(
     .await
     .context("discover_subagent_profiles join error")?;
 
-    // Futures are owned by this invocation. Dropping the parent's run drops
-    // every in-flight request; no detached worker or channel-drain survives it.
-    let mut children = FuturesUnordered::new();
-    let (updates_tx, mut updates_rx) = mpsc::channel(64);
-    for (index, spec) in task_data.iter().enumerate() {
-        let profile = spec.profile.as_deref().and_then(|target| {
-            discovered_profiles
-                .iter()
-                .find(|candidate| candidate.name.eq_ignore_ascii_case(target))
-        });
-        let mut child = parent.clone();
-        child.tool_checkpoints = None;
-        child.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-        child.model_config = match spec.model_tier.as_str() {
-            "fast" => parent
-                .fast_model_config
-                .clone()
-                .unwrap_or_else(|| parent.model_config.clone()),
-            "strong" => parent
-                .strong_model_config
-                .clone()
-                .unwrap_or_else(|| parent.model_config.clone()),
-            _ => parent.model_config.clone(),
-        };
-        let worker_id = spec
-            .resume_worker_id
-            .clone()
-            .unwrap_or_else(|| format!("{workflow_id}-w{index}"));
-        let resumed_state = match spec.resume_worker_id.clone() {
-            Some(wid) => tokio::task::spawn_blocking(move || load_subagent_run(&wid))
-                .await
-                .unwrap_or(None),
-            None => None,
-        };
-        let child_model_name = child.model_config.model.clone();
-        snapshot.stages[0].nodes[index].model_id = Some(child_model_name.clone());
-        snapshot.stages[0].nodes[index].worker_id = Some(worker_id.clone());
-        let max_iters = profile
-            .and_then(|p| p.max_turns)
-            .map(|turns| parent.max_iterations.min(turns.max(1)))
-            .unwrap_or_else(|| {
-                if mode == DelegationMode::WorktreeWrite {
-                    parent.max_iterations.min(12)
-                } else {
-                    parent.max_iterations.min(6)
-                }
-            });
-        child.max_iterations = max_iters;
-
-        let mut wt_info: Option<crate::worktree::WorktreeInfo> = None;
-        let mut wt_cleanup_guard: Option<WorktreeCleanupGuard> = None;
-        if mode == DelegationMode::WorktreeWrite {
-            let existing_wt = resumed_state
-                .as_ref()
-                .and_then(|s| s.worktree_path.as_deref())
-                .map(PathBuf::from)
-                .filter(|p| p.exists());
-            let (info, newly_created) = if let Some(reused_path) = existing_wt {
-                let branch = resumed_state
-                    .as_ref()
-                    .and_then(|s| s.branch_name.clone())
-                    .unwrap_or_else(|| format!("resumed-{worker_id}"));
-                let repo_for_branch = parent.workspace_dir.clone();
-                let base_branch = tokio::task::spawn_blocking(move || {
-                    crate::worktree::current_branch(&repo_for_branch)
-                        .unwrap_or_else(|_| "main".into())
-                })
-                .await
-                .unwrap_or_else(|_| "main".into());
-                (
-                    crate::worktree::WorktreeInfo {
-                        path: reused_path,
-                        branch,
-                        base_branch,
-                    },
-                    false,
-                )
-            } else {
-                let wt_slug = format!("swarm-{workflow_id}-w{index}");
-                let repo_for_wt = parent.workspace_dir.clone();
-                let created = tokio::task::spawn_blocking(move || {
-                    crate::worktree::create_thread_worktree(&repo_for_wt, &wt_slug)
-                })
-                .await
-                .context("create_thread_worktree join error")??;
-                (created, true)
-            };
-            if newly_created {
-                wt_cleanup_guard = Some(WorktreeCleanupGuard {
-                    repo_dir: parent.workspace_dir.clone(),
-                    worktree_path: info.path.clone(),
-                    branch: info.branch.clone(),
-                    armed: true,
-                });
-            }
-            snapshot.stages[0].nodes[index].worktree_path =
-                Some(info.path.to_string_lossy().to_string());
-            snapshot.stages[0].nodes[index].branch_name = Some(info.branch.clone());
-            child.workspace_dir = info.path.clone();
-            child.tools = writable_tools_for_worktree(&info.path, parent, profile);
-            wt_info = Some(info);
-        } else {
-            child.tools = read_only_tools_for_profile(parent, profile);
-        }
-
-        let prompt = spec.prompt.clone();
-        let verify_cmd = spec.verify_cmd.clone();
-        let base_role_hint = match mode {
-            DelegationMode::ReadOnly => {
-                "You are a read-only specialist working for a parent coding agent. Inspect and reason about the workspace, but never edit files, run destructive commands, or delegate further. Return concise evidence and recommendations to the parent."
-            }
-            DelegationMode::WorktreeWrite => {
-                "You are an autonomous implementation worker running inside your own isolated Git worktree. Edit only files relevant to your slice using apply_patch / edit_file / write_file, run focused tests with bash if helpful, never delegate further, and summarize the changes and verification status clearly."
-            }
-        };
-        let system_prompt = match profile.filter(|p| !p.system_prompt.is_empty()) {
-            Some(p) => format!("{}\n\n{base_role_hint}", p.system_prompt),
-            None => base_role_hint.to_string(),
-        };
-        let updates_tx = updates_tx.clone();
-        let (node_reg, mut node_cancel, mut node_steer_rx) = parent
-            .workflow_controls
-            .register_node(snapshot.id.clone(), format!("agent-{index}"));
-        let child_steer_queue = child.steer_queue.clone();
-        let child_sandbox = child.sandbox_config.clone();
-        let child_env_policy = child.shell_env_policy.clone();
-        let child_policy_profile = child.policy_profile;
-        let child_desktop_ctrl = child.desktop_control_enabled;
-        let child_guard_enabled = child.enforce_dangerous_command_guard;
-        let child_approval_rules = Arc::clone(&child.approval_rules);
-        let child_mcp_manager = child.mcp_manager.clone();
-        let child_tool_approvals = child.tool_approvals.clone();
-        let resumed_history = resumed_state.map(|s| s.messages);
-        let worker_id_clone = worker_id.clone();
-        let child_model_tag = child_model_name.clone();
-        children.push(async move {
-            let _node_reg = node_reg;
-            let mut wt_cleanup_guard = wt_cleanup_guard;
-            let mut child_messages = match resumed_history {
-                Some(mut prev) if !prev.is_empty() => {
-                    prev.push(Message::user(prompt));
-                    prev
-                }
-                _ => vec![Message::system(system_prompt), Message::user(prompt)],
-            };
-            let (child_tx, mut child_rx) = mpsc::channel(32);
-            let mut node_interrupted = false;
-            let run_result = if *node_cancel.borrow() {
-                node_interrupted = true;
-                Err(anyhow::anyhow!("Subagent stopped by user"))
-            } else {
-                let mut cancel_watch_active = true;
-                let mut run = child.run_turn_inner(&mut child_messages, child_tx, false);
-                let deadline = tokio::time::sleep(parent.delegation_timeout);
-                tokio::pin!(deadline);
-                loop {
-                    tokio::select! {
-                        result = &mut run => break result,
-                        _ = &mut deadline => break Err(anyhow::anyhow!("specialist exceeded {:?}", parent.delegation_timeout)),
-                        res = node_cancel.changed(), if cancel_watch_active => {
-                            if *node_cancel.borrow() {
-                                node_interrupted = true;
-                                break Err(anyhow::anyhow!("Subagent stopped by user"));
-                            }
-                            if res.is_err() {
-                                cancel_watch_active = false;
-                            }
-                        }
-                        Some(steer_msg) = node_steer_rx.recv() => {
-                            if let Ok(mut q) = child_steer_queue.lock() {
-                                q.push_back(steer_msg.clone());
-                            }
-                            let _ = updates_tx
-                                .send((index, AgentEvent::SteerInjected { content: steer_msg }))
-                                .await;
-                        }
-                        Some(event) = child_rx.recv() => {
-                            if matches!(
-                                &event,
-                                AgentEvent::TextDelta(_)
-                                    | AgentEvent::ToolCallStarted { .. }
-                                    | AgentEvent::ToolCallFinished { .. }
-                            ) {
-                                let _ = updates_tx.send((index, event)).await;
-                            }
-                        }
-                    }
-                }
-            };
-            let outcome = match run_result {
-                Ok(()) => {
-                    let mut reply = child_messages
-                        .iter()
-                        .rev()
-                        .find(|message| message.role == crate::types::Role::Assistant)
-                        .map(|message| message.content.clone())
-                        .unwrap_or_else(|| "No conclusion returned.".into());
-                    if let Some(info) = wt_info {
-                        let test_summary = if let Some(cmd) = verify_cmd {
-                            let summary = run_verify_command(
-                                &info.path,
-                                &cmd,
-                                child_sandbox,
-                                &child_env_policy,
-                                child_policy_profile,
-                                child_desktop_ctrl,
-                                child_guard_enabled,
-                                &child_approval_rules,
-                                child_mcp_manager.as_ref(),
-                                child_tool_approvals.as_ref(),
-                            )
-                            .await;
-                            reply.push_str(&format!("\n\n[Verify: {cmd}]\n{summary}"));
-                            Some(summary)
-                        } else {
-                            None
-                        };
-                        let (diff_stat, patch_preview, changes) =
-                            collect_worktree_diff_summary(&info.path).await;
-                        if let Some(stat) = &diff_stat {
-                            reply.push_str(&format!("\n\n[Worktree Diff ({})]\n{stat}", info.branch));
-                        }
-                        let wt_path_str = info.path.to_string_lossy().to_string();
-                        if let Some(guard) = wt_cleanup_guard.as_mut() {
-                            guard.armed = false;
-                        }
-                        let persist_run = PersistedSubagentRun {
-                            worker_id: worker_id_clone.clone(),
-                            worktree_path: Some(wt_path_str.clone()),
-                            branch_name: Some(info.branch.clone()),
-                            messages: child_messages,
-                        };
-                        let _ = tokio::task::spawn_blocking(move || {
-                            save_subagent_run(&persist_run);
-                        })
-                        .await;
-                        reply.push_str(&format!(
-                            "\n\n[worker_id: {worker_id_clone} | model: {child_model_tag}]"
-                        ));
-                        Ok(WorkerOutcome {
-                            report: reply,
-                            worktree_path: Some(wt_path_str),
-                            branch_name: Some(info.branch),
-                            diff_stat,
-                            patch_preview,
-                            test_summary,
-                            changes,
-                        })
-                    } else {
-                        let persist_run = PersistedSubagentRun {
-                            worker_id: worker_id_clone.clone(),
-                            worktree_path: None,
-                            branch_name: None,
-                            messages: child_messages,
-                        };
-                        let _ = tokio::task::spawn_blocking(move || {
-                            save_subagent_run(&persist_run);
-                        })
-                        .await;
-                        reply.push_str(&format!(
-                            "\n\n[worker_id: {worker_id_clone} | model: {child_model_tag}]"
-                        ));
-                        Ok(WorkerOutcome {
-                            report: reply,
-                            worktree_path: None,
-                            branch_name: None,
-                            diff_stat: None,
-                            patch_preview: None,
-                            test_summary: None,
-                            changes: Vec::new(),
-                        })
-                    }
-                }
-                Err(err) => Err(err),
-            };
-            (index, node_interrupted, outcome)
-        });
-    }
-    drop(updates_tx);
-
-    const SNAPSHOT_DELTA_THROTTLE: std::time::Duration = std::time::Duration::from_millis(80);
-    let mut reports = vec![String::new(); task_data.len()];
-    let mut failed = false;
-    let mut interrupted = false;
-    let mut last_delta_emit = std::time::Instant::now()
-        .checked_sub(SNAPSHOT_DELTA_THROTTLE)
-        .unwrap_or_else(std::time::Instant::now);
-    let mut snapshot_dirty = false;
-    while !children.is_empty() {
-        let (index, node_interrupted, result) = tokio::select! {
-            biased;
-            _ = cancellation.changed() => {
-                // Drop in-flight HTTP/tool futures before publishing interruption.
-                children.clear();
-                snapshot.interrupt();
-                for (index, node) in snapshot.stages[0].nodes.iter().enumerate() {
-                    if node.status == Status::Interrupted {
-                        reports[index] = "Stopped by user; no final result was produced.".into();
-                    }
-                }
-                interrupted = true;
-                break;
-            }
-            Some(update) = children.next() => update,
-            _ = tokio::time::sleep(SNAPSHOT_DELTA_THROTTLE), if snapshot_dirty => {
-                snapshot.revision += 1;
-                emit(event_tx, &snapshot).await;
-                last_delta_emit = std::time::Instant::now();
-                snapshot_dirty = false;
-                continue;
-            }
-            Some((index, event)) = updates_rx.recv() => {
-                let node = &mut snapshot.stages[0].nodes[index];
-                if node.status == Status::Running {
-                    let is_text_delta = matches!(event, AgentEvent::TextDelta(_));
-                    match event {
-                        AgentEvent::TextDelta(text) => {
-                            node.detail.push_str(&text);
-                            node.detail = preview(&node.detail);
-                        }
-                        AgentEvent::ToolCallStarted {
-                            name, arguments, ..
-                        } => {
-                            let target_hint = ["command", "path", "file", "query", "pattern"]
-                                .iter()
-                                .find_map(|k| arguments.get(*k).and_then(|v| v.as_str()))
-                                .map(|s| {
-                                    let trimmed = s.trim();
-                                    if trimmed.chars().count() > 48 {
-                                        format!(" ({}...)", trimmed.chars().take(48).collect::<String>())
-                                    } else if !trimmed.is_empty() {
-                                        format!(" ({trimmed})")
-                                    } else {
-                                        String::new()
-                                    }
-                                })
-                                .unwrap_or_default();
-                            node.detail.push_str(&format!("\n[Running tool: {name}{target_hint}]\n"));
-                            node.detail = preview(&node.detail);
-                        }
-                        AgentEvent::ToolCallFinished { name, is_error, .. } => {
-                            let status = if is_error { "error" } else { "ok" };
-                            node.detail.push_str(&format!("\n[Tool done: {name} ({status})]\n"));
-                            node.detail = preview(&node.detail);
-                        }
-                        AgentEvent::SteerInjected { content } => {
-                            node.detail.push_str(&format!("\n[Steered: {content}]\n"));
-                            node.detail = preview(&node.detail);
-                        }
-                        _ => {}
-                    }
-                    if !is_text_delta || last_delta_emit.elapsed() >= SNAPSHOT_DELTA_THROTTLE {
-                        snapshot.revision += 1;
-                        emit(event_tx, &snapshot).await;
-                        last_delta_emit = std::time::Instant::now();
-                        snapshot_dirty = false;
-                    } else {
-                        snapshot_dirty = true;
-                    }
-                }
-                continue;
-            }
-        };
-        match result {
-            Ok(outcome) => {
-                reports[index] = outcome.report.clone();
-                let node = &mut snapshot.stages[0].nodes[index];
-                node.status = Status::Completed;
-                node.detail = preview(&outcome.report);
-                if outcome.worktree_path.is_some() {
-                    node.worktree_path = outcome.worktree_path;
-                    node.branch_name = outcome.branch_name;
-                }
-                node.diff_stat = outcome.diff_stat;
-                node.patch_preview = outcome.patch_preview;
-                node.test_summary = outcome.test_summary;
-                snapshot.changes.extend(outcome.changes);
-            }
-            Err(_) if node_interrupted => {
-                reports[index] = "Stopped by user; no final result was produced.".into();
-                snapshot.stages[0].nodes[index].status = Status::Interrupted;
-                snapshot.stages[0].nodes[index].detail = reports[index].clone();
-            }
-            Err(error) => {
-                failed = true;
-                reports[index] = format!("Worker failed: {error:#}");
-                snapshot.stages[0].nodes[index].status = Status::Failed;
-                snapshot.stages[0].nodes[index].detail = preview(&reports[index]);
-            }
-        }
-        snapshot.stages[0].progress.as_mut().unwrap().settled += 1;
-        snapshot.revision += 1;
-        emit(event_tx, &snapshot).await;
-        last_delta_emit = std::time::Instant::now();
-        snapshot_dirty = false;
-    }
+    let wave = run_worker_wave(
+        parent,
+        mode,
+        &workflow_id,
+        &task_data,
+        Vec::new(),
+        &mut snapshot,
+        &mut cancellation,
+        &discovered_profiles,
+        event_tx,
+    )
+    .await;
+    let mut reports = wave.reports;
+    let mut failed = wave.failed;
+    let interrupted = wave.interrupted;
 
     snapshot.status = if interrupted {
         Status::Interrupted
@@ -785,134 +1042,103 @@ pub async fn execute(
         .join("\n\n");
 
     // Second-agent collaborative review: an independent reviewer agent audits
-    // the combined worker output once every worker has settled. The reviewer
-    // runs read-only with its own model tier so its perspective is genuinely
-    // independent of the workers; its verdict is appended to the report and
-    // surfaced as a dedicated workflow node.
+    // the combined worker output once every worker has settled. When the
+    // verdict is NEEDS_WORK and workers run in worktree_write mode, resume
+    // the workers' persisted transcripts with the review feedback and
+    // re-review, up to `review.max_rounds` rounds.
     if let Some(spec) = review_spec
         .as_ref()
         .filter(|_| !interrupted && reports.iter().any(|r| !r.trim().is_empty()))
     {
-        let review_node_index = snapshot.stages[0].nodes.len();
-        let reviewer_model = match spec.model_tier.as_str() {
-            "fast" => parent
-                .fast_model_config
-                .clone()
-                .unwrap_or_else(|| parent.model_config.clone()),
-            "inherit" => parent.model_config.clone(),
-            _ => parent
-                .strong_model_config
-                .clone()
-                .unwrap_or_else(|| parent.model_config.clone()),
-        };
-        snapshot.stages[0].nodes.push(Node {
-            id: "reviewer".into(),
-            label: "Review".into(),
-            kind: NodeKind::Agent,
-            avatar_index: Some(review_node_index as i32),
-            status: Status::Running,
-            detail: String::new(),
-            worktree_path: None,
-            branch_name: None,
-            diff_stat: None,
-            patch_preview: None,
-            test_summary: None,
-            model_id: Some(reviewer_model.model.clone()),
-            worker_id: None,
-        });
-        snapshot.revision += 1;
-        emit(event_tx, &snapshot).await;
-
-        let mut reviewer = parent.clone();
-        reviewer.tool_checkpoints = None;
-        reviewer.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-        reviewer.model_config = reviewer_model;
-        reviewer.max_iterations = parent.max_iterations.min(4);
-        reviewer.tools = read_only_tools_for_profile(parent, None);
-
-        let extra = spec
-            .prompt
-            .as_deref()
-            .map(|p| format!("\n\nAdditional review instructions from the parent agent:\n{p}"))
-            .unwrap_or_default();
-        let review_prompt = format!(
-            "You are an independent reviewer agent. A team of worker agents just completed the tasks below. Audit their combined output critically: identify correctness issues, missing verification, inconsistencies between workers, and risks the parent agent should know before acting on these results. Be concise and evidence-based; do not edit files or delegate further.\n\n## Worker reports\n{report}{extra}"
-        );
-        let reviewer_messages = vec![
-            Message::system(
-                "You are a meticulous read-only reviewer working for a parent coding agent. Never edit files, run destructive commands, or delegate further.",
-            ),
-            Message::user(review_prompt),
-        ];
-        let (reviewer_tx, mut reviewer_rx) = mpsc::channel(32);
-        // The reviewer task owns its transcript; the final transcript is
-        // returned alongside the outcome so the verdict can be extracted
-        // without borrow conflicts.
-        let review_task = tokio::spawn(async move {
-            let mut msgs = reviewer_messages;
-            let result = reviewer.run_turn_inner(&mut msgs, reviewer_tx, false).await;
-            (result, msgs)
-        });
-        let deadline = tokio::time::sleep(parent.delegation_timeout);
-        tokio::pin!(deadline);
-        tokio::pin!(review_task);
-        let mut review_result: Option<(Result<()>, Vec<Message>)> = None;
-        let task_open = true;
+        let mut round = 0u32;
         loop {
-            tokio::select! {
-                result = &mut review_task, if task_open => {
-                    match result {
-                        Ok((outcome, msgs)) => {
-                            review_result = Some((outcome, msgs));
-                        }
-                        Err(join_err) => {
-                            review_result = Some((Err(anyhow::anyhow!("reviewer task join error: {join_err}")), Vec::new()));
-                        }
-                    }
-                    break;
+            let (_verdict_text, needs_work) =
+                run_review(parent, spec, &mut report, &mut snapshot, event_tx, round).await;
+            round += 1;
+            let can_rework = mode == DelegationMode::WorktreeWrite
+                && needs_work
+                && round <= spec.max_rounds
+                && !interrupted;
+            if !can_rework {
+                break;
+            }
+
+            // Resume workers whose worker_ids were persisted, feeding the
+            // review feedback back as the new prompt so they rework in place.
+            let feedback = _verdict_text.clone();
+            let mut rework_specs: Vec<(usize, TaskSpec, String)> = Vec::new();
+            for (index, task) in task_data.iter().enumerate() {
+                let wid = task
+                    .resume_worker_id
+                    .clone()
+                    .unwrap_or_else(|| format!("{workflow_id}-w{index}"));
+                let has_run = tokio::task::spawn_blocking({
+                    let wid = wid.clone();
+                    move || load_subagent_run(&wid).is_some()
+                })
+                .await
+                .unwrap_or(false);
+                if !has_run {
+                    continue;
                 }
-                _ = &mut deadline => break,
-                Some(event) = reviewer_rx.recv() => {
-                    if let AgentEvent::TextDelta(text) = event {
-                        let node = &mut snapshot.stages[0].nodes[review_node_index];
-                        node.detail.push_str(&text);
-                        node.detail = preview(&node.detail);
-                        snapshot.revision += 1;
-                        emit(event_tx, &snapshot).await;
-                    }
+                let mut spec_clone = task.clone();
+                spec_clone.resume_worker_id = Some(wid);
+                let rework_prompt = format!(
+                    "The independent reviewer rejected the previous round of work. Rework your slice to address every finding below, then re-verify.\n\n## Review findings\n{feedback}\n\n## Original task\n{}",
+                    task.prompt
+                );
+                rework_specs.push((index, spec_clone, rework_prompt));
+            }
+            if rework_specs.is_empty() {
+                break;
+            }
+
+            report.push_str(&format!(
+                "\n\n## Rework round {round}\nReviewer requested changes; resuming {} worker(s) with feedback.\n",
+                rework_specs.len()
+            ));
+
+            // Reset node status for reworked workers so the wave can re-run them.
+            for (index, _, _) in &rework_specs {
+                let node = &mut snapshot.stages[0].nodes[*index];
+                node.status = Status::Running;
+                node.detail.push_str(&format!(
+                    "\n[Rework round {round}: addressing review findings]\n"
+                ));
+            }
+            snapshot.stages[0].progress.as_mut().unwrap().settled -= rework_specs.len() as u64;
+            snapshot.revision += 1;
+            emit(event_tx, &snapshot).await;
+
+            let wave = run_worker_wave(
+                parent,
+                mode,
+                &workflow_id,
+                &task_data,
+                rework_specs,
+                &mut snapshot,
+                &mut cancellation,
+                &discovered_profiles,
+                event_tx,
+            )
+            .await;
+            for (i, r) in wave.reports.into_iter().enumerate() {
+                if !r.is_empty() {
+                    reports[i] = r;
                 }
             }
-        }
-        if review_result.is_none() {
-            // Timed out: stop polling the reviewer and drop its in-flight work.
-            review_task.abort();
-        }
-        let node = &mut snapshot.stages[0].nodes[review_node_index];
-        match review_result {
-            Some((Ok(()), msgs)) => {
-                let verdict = msgs
-                    .iter()
-                    .rev()
-                    .find(|message| message.role == crate::types::Role::Assistant)
-                    .map(|message| message.content.clone())
-                    .unwrap_or_else(|| "Reviewer returned no verdict.".into());
-                node.status = Status::Completed;
-                node.detail = preview(&verdict);
-                report.push_str(&format!("\n\n## Review\n{verdict}"));
+            failed = failed || wave.failed;
+            if wave.interrupted {
+                break;
             }
-            Some((Err(err), _)) => {
-                node.status = Status::Failed;
-                node.detail = preview(&format!("Reviewer failed: {err:#}"));
-                report.push_str(&format!("\n\n## Review\nReviewer agent failed: {err:#}"));
-            }
-            None => {
-                node.status = Status::Failed;
-                node.detail = "Reviewer timed out.".into();
-                report.push_str("\n\n## Review\nReviewer agent timed out; no verdict produced.");
-            }
+            // Refresh the worker report sections before re-review.
+            report = task_data
+                .iter()
+                .enumerate()
+                .map(|(index, spec)| format!("## {}\n{}", spec.label, reports[index]))
+                .collect::<Vec<_>>()
+                .join("\n\n");
         }
-        snapshot.revision += 1;
-        emit(event_tx, &snapshot).await;
     }
 
     let sub_hooks = parent.effective_hooks();
@@ -1603,6 +1829,47 @@ mod tests {
     }
 
     #[test]
+    fn parse_review_verdict_reads_verdict_line() {
+        assert_eq!(
+            parse_review_verdict("VERDICT: PASS\nLooks good."),
+            Some(false)
+        );
+        assert_eq!(
+            parse_review_verdict("VERDICT: NEEDS_WORK\nMissing tests."),
+            Some(true)
+        );
+        assert_eq!(
+            parse_review_verdict("\n\nVERDICT: NEEDS_WORK extra words"),
+            Some(true)
+        );
+        assert_eq!(parse_review_verdict("no verdict here"), None);
+        assert_eq!(parse_review_verdict(""), None);
+    }
+
+    #[test]
+    fn parse_review_spec_max_rounds_defaults_one_and_caps_two() {
+        let default = parse_review_spec(Some(&json!({}))).unwrap().unwrap();
+        assert_eq!(default.max_rounds, 1);
+
+        let two = parse_review_spec(Some(&json!({ "max_rounds": 2 })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(two.max_rounds, 2);
+
+        let capped = parse_review_spec(Some(&json!({ "max_rounds": 99 })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(capped.max_rounds, 2);
+
+        let zero = parse_review_spec(Some(&json!({ "max_rounds": 0 })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(zero.max_rounds, 0);
+
+        assert!(parse_review_spec(Some(&json!({ "max_rounds": "2" }))).is_err());
+    }
+
+    #[test]
     fn parse_review_spec_defaults_strong_tier_and_validates_input() {
         assert!(parse_review_spec(None).unwrap().is_none());
         assert!(parse_review_spec(Some(&Value::Null)).unwrap().is_none());
@@ -1612,6 +1879,7 @@ mod tests {
             .expect("present");
         assert_eq!(bare.model_tier, "strong");
         assert!(bare.prompt.is_none());
+        assert_eq!(bare.max_rounds, 1);
 
         let full = parse_review_spec(Some(&json!({
             "model_tier": "fast",
