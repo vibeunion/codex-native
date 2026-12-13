@@ -423,6 +423,33 @@ pub fn builtin_offline_marketplace_index() -> MarketplaceIndex {
                 inline_content: None,
             },
             MarketplaceItem {
+                id: "openxml-word".into(),
+                kind: MarketplaceItemKind::Plugin,
+                name: ".NET Native OpenXML Word Engine".into(),
+                name_zh: ".NET Native OpenXML Word 排版引擎".into(),
+                name_en: ".NET Native OpenXML Word Engine".into(),
+                description: "Optional .NET 10 NativeAOT OpenXML plugin for publication-grade Word (.docx) generation, template filling, validation, and sanitization.".into(),
+                description_zh: "可选 .NET 10 NativeAOT OpenXML 插件：零运行时依赖生成高水准排版 Word (.docx) 文档、公文/报告模板填充、修订脱敏与 ECMA-376 规范校验。".into(),
+                description_en: "Optional .NET 10 NativeAOT OpenXML plugin for publication-grade Word (.docx) generation, template filling, validation, and sanitization.".into(),
+                category: "Office & Documents".into(),
+                category_zh: "文档与办公".into(),
+                category_en: "Office & Documents".into(),
+                version: "1.0.0".into(),
+                author: "codex-native".into(),
+                path: "plugins/openxml-word/.codex-plugin/plugin.json".into(),
+                repository: None,
+                tags: vec![
+                    "openxml".into(),
+                    "word".into(),
+                    "docx".into(),
+                    "dotnet-native".into(),
+                    "office".into(),
+                    "plugin".into(),
+                ],
+                mcp: None,
+                inline_content: None,
+            },
+            MarketplaceItem {
                 id: "openai-codex-skills".into(),
                 kind: MarketplaceItemKind::Plugin,
                 name: "OpenAI Skills Curated".into(),
@@ -444,6 +471,26 @@ pub fn builtin_offline_marketplace_index() -> MarketplaceIndex {
             },
         ],
     }
+}
+
+/// Extract the plugin directory relative path when a marketplace `Plugin` item points
+/// directly at a plugin manifest inside a multi-plugin marketplace repository
+/// (for example `"plugins/openxml-word/.codex-plugin/plugin.json"` -> `"plugins/openxml-word"`).
+pub fn plugin_subpath_from_manifest_path(rel_path: &str) -> Option<String> {
+    let normalized = rel_path.trim().replace('\\', "/");
+    let trimmed = normalized.trim_matches('/');
+    let dir = trimmed
+        .strip_suffix("/.codex-plugin/plugin.json")
+        .or_else(|| trimmed.strip_suffix("/plugin.json"))?;
+    if dir.is_empty()
+        || dir.starts_with('.')
+        || dir
+            .split('/')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return None;
+    }
+    Some(dir.to_string())
 }
 
 pub fn load_cached_index(path: &Path) -> Option<MarketplaceIndex> {
@@ -825,5 +872,20 @@ mod tests {
         .await
         .unwrap();
         assert!(installed.is_file());
+
+        assert!(idx.items.iter().any(|i| i.id == "openxml-word"));
+        assert_eq!(
+            plugin_subpath_from_manifest_path("plugins/openxml-word/.codex-plugin/plugin.json")
+                .as_deref(),
+            Some("plugins/openxml-word")
+        );
+        assert_eq!(
+            plugin_subpath_from_manifest_path("plugins/openai-skills.json"),
+            None
+        );
+        assert_eq!(
+            plugin_subpath_from_manifest_path("../evil/.codex-plugin/plugin.json"),
+            None
+        );
     }
 }

@@ -31,11 +31,23 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             }
             *count += 1;
             anyhow::ensure!(*count <= 8192, "Plugin file count exceeds safety limit");
+            let src_path = entry.path();
             let target = dst.join(entry.file_name());
             if file_type.is_dir() {
-                copy_inner(&entry.path(), &target, depth + 1, count)?;
+                copy_inner(&src_path, &target, depth + 1, count)?;
             } else if file_type.is_file() {
-                fs::copy(entry.path(), &target)?;
+                fs::copy(&src_path, &target)?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if src_path.extension().and_then(|e| e.to_str()) == Some("sh") {
+                        if let Ok(meta) = fs::metadata(&target) {
+                            let mut perms = meta.permissions();
+                            perms.set_mode(perms.mode() | 0o755);
+                            let _ = fs::set_permissions(&target, perms);
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -89,6 +101,15 @@ pub fn sync_git_marketplace_to_managed(
         .iter_mut()
         .find(|m| m.name == updated_mp.name)
     {
+        if !updated_mp.sparse_paths.is_empty() && !existing.sparse_paths.is_empty() {
+            let mut merged = existing.sparse_paths.clone();
+            for sp in &updated_mp.sparse_paths {
+                if !merged.contains(sp) {
+                    merged.push(sp.clone());
+                }
+            }
+            updated_mp.sparse_paths = merged;
+        }
         *existing = updated_mp;
     } else {
         state.marketplaces.push(updated_mp);
@@ -263,8 +284,24 @@ fn sync_git_marketplace_into_cache_dir(
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .filter(|s| !s.is_empty());
 
+    let scan_roots: Vec<PathBuf> = if mp.sparse_paths.is_empty() {
+        vec![tmp_dir.clone()]
+    } else {
+        let scoped: Vec<PathBuf> = mp
+            .sparse_paths
+            .iter()
+            .map(|sp| tmp_dir.join(sp))
+            .filter(|p| p.is_dir())
+            .collect();
+        if scoped.is_empty() {
+            vec![tmp_dir.clone()]
+        } else {
+            scoped
+        }
+    };
+
     let installed_plugins =
-        install_plugins_from_dir_into_cache(&tmp_dir, cache_root, &mp.name, &mp.source)?;
+        install_plugins_from_roots_into_cache(&scan_roots, cache_root, &mp.name, &mp.source)?;
 
     let _ = fs::remove_dir_all(&tmp_dir);
     Ok(MarketplaceSyncOutcome {
@@ -280,9 +317,23 @@ fn install_plugins_from_dir_into_cache(
     mp_name: &str,
     source_label: &str,
 ) -> Result<Vec<String>> {
+    install_plugins_from_roots_into_cache(
+        &[source_dir.to_path_buf()],
+        cache_root,
+        mp_name,
+        source_label,
+    )
+}
+
+fn install_plugins_from_roots_into_cache(
+    roots: &[PathBuf],
+    cache_root: &Path,
+    mp_name: &str,
+    source_label: &str,
+) -> Result<Vec<String>> {
     let mp_seg = validate_plugin_segment(mp_name, "marketplace")?;
     let mut installed_plugins = Vec::new();
-    let mut stack = vec![source_dir.to_path_buf()];
+    let mut stack = roots.to_vec();
     let mut visited_dirs = 0usize;
     while let Some(dir) = stack.pop() {
         visited_dirs += 1;
@@ -336,6 +387,7 @@ fn install_plugins_from_dir_into_cache(
         );
     }
     installed_plugins.sort();
+    installed_plugins.dedup();
     Ok(installed_plugins)
 }
 
@@ -456,7 +508,28 @@ pub fn install_marketplace_from_url_to_managed(
     git_ref: Option<&str>,
     proxy: &ProxyConfig,
 ) -> Result<MarketplaceSyncOutcome> {
-    let mp =
+    install_marketplace_plugin_subpath_to_managed(
+        managed_plugins_root,
+        name_opt,
+        repo_url,
+        git_ref,
+        None,
+        proxy,
+    )
+}
+
+pub fn install_marketplace_plugin_subpath_to_managed(
+    managed_plugins_root: &Path,
+    name_opt: Option<&str>,
+    repo_url: &str,
+    git_ref: Option<&str>,
+    plugin_subpath: Option<&str>,
+    proxy: &ProxyConfig,
+) -> Result<MarketplaceSyncOutcome> {
+    let mut mp =
         build_git_marketplace_config(name_opt, repo_url, git_ref, CodexPluginSource::ManagedLocal);
+    if let Some(sub) = plugin_subpath.map(str::trim).filter(|s| !s.is_empty()) {
+        mp.sparse_paths = vec![sub.to_string()];
+    }
     sync_git_marketplace_to_managed(managed_plugins_root, &mp, proxy)
 }

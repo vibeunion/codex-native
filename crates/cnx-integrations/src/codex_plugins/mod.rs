@@ -95,8 +95,8 @@ pub use discovery::{
 pub use migration::{migrate_codex_plugins_to_managed, CodexPluginMigrationReport};
 pub use sync::{
     install_local_plugins_to_managed, install_marketplace_from_url,
-    install_marketplace_from_url_to_managed, sync_git_marketplace, sync_git_marketplace_to_managed,
-    MarketplaceSyncOutcome,
+    install_marketplace_from_url_to_managed, install_marketplace_plugin_subpath_to_managed,
+    sync_git_marketplace, sync_git_marketplace_to_managed, MarketplaceSyncOutcome,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -619,5 +619,58 @@ source = "https://github.com/example/curated.git"
         assert_eq!(snap.plugins[0].name, "local-helper");
         assert_eq!(snap.plugins[0].skills.len(), 1);
         assert!(snap.plugins[0].enabled_in_codex_config);
+    }
+
+    #[test]
+    fn installs_single_plugin_subpath_from_multi_plugin_git_marketplace() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("multi-mp");
+        for name in ["dev-quality-pack", "openxml-word"] {
+            let pdir = repo.join("plugins").join(name);
+            fs::create_dir_all(pdir.join(".codex-plugin")).unwrap();
+            fs::write(
+                pdir.join(".codex-plugin/plugin.json"),
+                format!(r#"{{"name":"{name}","version":"1.0.0","description":"{name}"}}"#),
+            )
+            .unwrap();
+        }
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "test@example.com"]);
+        git(&["config", "user.name", "Test"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+
+        let managed_root = tmp.path().join("managed-plugins");
+        let missing_codex = tmp.path().join("no-codex");
+        let outcome = install_marketplace_plugin_subpath_to_managed(
+            &managed_root,
+            Some("curated-mp"),
+            repo.to_str().unwrap(),
+            None,
+            Some("plugins/openxml-word"),
+            &ProxyConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(outcome.installed_plugins, vec!["openxml-word@curated-mp"]);
+
+        let snap = discover_managed_and_external_codex_plugins(
+            Some(&managed_root),
+            Some(&missing_codex),
+            true,
+        );
+        assert_eq!(snap.plugins.len(), 1);
+        assert_eq!(snap.plugins[0].name, "openxml-word");
+        assert_eq!(
+            snap.marketplaces[0].sparse_paths,
+            vec!["plugins/openxml-word"]
+        );
     }
 }
