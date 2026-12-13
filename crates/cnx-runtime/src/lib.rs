@@ -134,13 +134,16 @@ pub use provider::{
 };
 pub use proxy::{clear_mirror_health_cache, probe_github_mirrors, MirrorProbeResult, ProxyConfig};
 pub use remote_control::{
-    build_remote_image_thumbnail, build_webhook_payload, default_remote_devices_path,
-    detect_reachable_urls, normalize_remote_image_attachments, qr::QrMatrix as RemoteQrMatrix,
-    send_remote_webhook_notification, PairedRemoteDevice, PendingPairingChallenge,
-    QueuedRemoteCommand, ReachableRemoteUrls, RemoteApprovalAction, RemoteAudioTranscriber,
+    build_relay_pairing_url, build_remote_image_thumbnail, build_webhook_payload,
+    default_relay_e2ee_key_path, default_remote_devices_path, detect_reachable_urls,
+    fetch_relay_quota_http, normalize_remote_image_attachments, probe_network_cached,
+    probe_network_interfaces_now, qr::QrMatrix as RemoteQrMatrix, refresh_network_probe_cache,
+    send_remote_webhook_notification, NetworkProbeSnapshot, PairedRemoteDevice,
+    PendingPairingChallenge, QueuedRemoteCommand, ReachableRemoteUrls, RelayClientSnapshot,
+    RelayConnectionState, RelayE2eeKey, RemoteApprovalAction, RemoteAudioTranscriber,
     RemoteControlConfig, RemoteControlGateway, RemoteHostSnapshot, RemoteImagePreview,
     RemoteInboundCommand, RemoteMessageView, RemotePendingApprovalView, RemotePendingQuestionView,
-    RemoteQuestionOptionView, RemoteQuestionPromptView, RemoteThreadSummary,
+    RemoteQrChannel, RemoteQuestionOptionView, RemoteQuestionPromptView, RemoteThreadSummary,
     DEFAULT_REMOTE_CONTROL_PORT, MAX_REMOTE_AUDIO_BYTES, MAX_REMOTE_IMAGES_PER_TURN,
 };
 pub use remote_sandbox::{

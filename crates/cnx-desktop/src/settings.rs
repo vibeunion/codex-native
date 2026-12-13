@@ -18,6 +18,7 @@ mod field_motion;
 mod general;
 mod integrations;
 mod providers;
+mod remote_card;
 mod select_motion;
 #[cfg(test)]
 use activity::suggest_approval_prefix_from_audit;

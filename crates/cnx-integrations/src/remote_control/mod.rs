@@ -1,8 +1,12 @@
-//! Mobile Remote Control state machine, pairing token management, and notification models.
+//! Mobile Remote Control state machine, pairing token management, multi-NIC / Tailscale probe,
+//! zero-trust E2EE cloud relay client, and notification models.
 
+pub mod e2ee;
+pub mod net_probe;
 pub mod push_notify;
 pub mod pwa_ui;
 pub mod qr;
+pub mod relay_client;
 pub mod ws_http;
 
 use anyhow::{bail, Result};
@@ -19,11 +23,55 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use url::Url;
 
+pub use e2ee::{build_relay_pairing_url, default_relay_e2ee_key_path, RelayE2eeKey};
+pub use net_probe::{
+    probe_network_cached, probe_network_interfaces_now, refresh_network_probe_cache,
+    NetworkProbeSnapshot,
+};
 pub use push_notify::send_remote_webhook_notification;
+pub use relay_client::{fetch_relay_quota_http, RelayClientSnapshot, RelayConnectionState};
 
 pub const DEFAULT_REMOTE_CONTROL_PORT: u16 = 8788;
 const PAIRING_TTL_SECS: u64 = 300;
 const MAX_FAILED_ATTEMPTS_PER_MINUTE: usize = 8;
+
+/// Four zero-manual-typing QR code channel tabs in Desktop Settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteQrChannel {
+    #[default]
+    Lan,
+    Tailscale,
+    RelayPro,
+    Custom,
+}
+
+impl RemoteQrChannel {
+    pub const ALL: [RemoteQrChannel; 4] = [
+        RemoteQrChannel::Lan,
+        RemoteQrChannel::Tailscale,
+        RemoteQrChannel::RelayPro,
+        RemoteQrChannel::Custom,
+    ];
+
+    pub fn label_zh(&self) -> &'static str {
+        match self {
+            Self::Lan => "局域网 Wi-Fi",
+            Self::Tailscale => "Tailscale 组网",
+            Self::RelayPro => "Pro 云中继",
+            Self::Custom => "自定义域名",
+        }
+    }
+
+    pub fn label_en(&self) -> &'static str {
+        match self {
+            Self::Lan => "LAN Wi-Fi",
+            Self::Tailscale => "Tailscale Mesh",
+            Self::RelayPro => "Pro Cloud Relay",
+            Self::Custom => "Custom Domain",
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -32,6 +80,10 @@ pub struct RemoteControlConfig {
     pub bind_port: u16,
     pub allow_lan_or_tailscale: bool,
     pub advertise_host: String,
+    pub qr_channel: RemoteQrChannel,
+    pub relay_enabled: bool,
+    pub relay_endpoint: String,
+    pub relay_upgrade_url: String,
     pub push_webhook_url: String,
     pub push_on_approval: bool,
     pub push_on_completion: bool,
@@ -44,10 +96,28 @@ impl Default for RemoteControlConfig {
             bind_port: DEFAULT_REMOTE_CONTROL_PORT,
             allow_lan_or_tailscale: true,
             advertise_host: String::new(),
+            qr_channel: RemoteQrChannel::Lan,
+            relay_enabled: false,
+            relay_endpoint: String::new(),
+            relay_upgrade_url: String::new(),
             push_webhook_url: String::new(),
             push_on_approval: true,
             push_on_completion: true,
         }
+    }
+}
+
+pub fn format_custom_advertise_url(raw_host: &str, port: u16) -> Option<String> {
+    let host = raw_host.trim().trim_end_matches('/');
+    if host.is_empty() {
+        return None;
+    }
+    if host.contains("://") {
+        Some(host.to_string())
+    } else if host.contains(':') {
+        Some(format!("http://{host}"))
+    } else {
+        Some(format!("http://{host}:{port}"))
     }
 }
 
@@ -58,33 +128,46 @@ pub fn detect_reachable_urls(port: u16, allow_lan_or_tailscale: bool) -> Reachab
         port
     };
     let loopback_url = format!("http://localhost:{p}");
-    let _ = allow_lan_or_tailscale;
+    if !allow_lan_or_tailscale {
+        return ReachableRemoteUrls {
+            loopback_url,
+            lan_url: None,
+            tailscale_url: None,
+            custom_url: None,
+            probe: NetworkProbeSnapshot::default(),
+        };
+    }
+    let probe = net_probe::probe_network_cached();
+    let lan_url = probe.primary_lan_url(p);
+    let tailscale_url = probe.primary_tailscale_url(p);
     ReachableRemoteUrls {
         loopback_url,
-        lan_url: None,
-        tailscale_url: None,
+        lan_url,
+        tailscale_url,
+        custom_url: None,
+        probe,
     }
 }
 
 impl RemoteControlConfig {
-    pub fn reachable_urls(&self) -> ReachableRemoteUrls {
-        let p = if self.bind_port == 0 {
+    pub fn effective_port(&self) -> u16 {
+        if self.bind_port == 0 {
             DEFAULT_REMOTE_CONTROL_PORT
         } else {
             self.bind_port
-        };
+        }
+    }
+
+    pub fn reachable_urls(&self) -> ReachableRemoteUrls {
+        let p = self.effective_port();
         let mut urls = detect_reachable_urls(p, self.allow_lan_or_tailscale);
-        let host = self.advertise_host.trim().trim_end_matches('/');
-        if self.allow_lan_or_tailscale && !host.is_empty() {
-            let formatted = if host.contains("://") {
-                host.to_string()
-            } else if host.contains(':') {
-                format!("http://{host}")
-            } else {
-                format!("http://{host}:{p}")
-            };
-            urls.lan_url = Some(formatted.clone());
-            urls.tailscale_url = Some(formatted);
+        if self.allow_lan_or_tailscale {
+            if let Some(custom) = format_custom_advertise_url(&self.advertise_host, p) {
+                if urls.lan_url.is_none() {
+                    urls.lan_url = Some(custom.clone());
+                }
+                urls.custom_url = Some(custom);
+            }
         }
         urls
     }
@@ -118,14 +201,28 @@ pub struct ReachableRemoteUrls {
     pub loopback_url: String,
     pub lan_url: Option<String>,
     pub tailscale_url: Option<String>,
+    #[serde(default)]
+    pub custom_url: Option<String>,
+    #[serde(default)]
+    pub probe: NetworkProbeSnapshot,
 }
 
 impl ReachableRemoteUrls {
     pub fn preferred_qr_base_url(&self) -> &str {
-        self.tailscale_url
+        self.custom_url
             .as_deref()
+            .or(self.tailscale_url.as_deref())
             .or(self.lan_url.as_deref())
             .unwrap_or(&self.loopback_url)
+    }
+
+    pub fn direct_url_for_channel(&self, channel: RemoteQrChannel) -> Option<&str> {
+        match channel {
+            RemoteQrChannel::Lan => self.lan_url.as_deref(),
+            RemoteQrChannel::Tailscale => self.tailscale_url.as_deref(),
+            RemoteQrChannel::Custom => self.custom_url.as_deref(),
+            RemoteQrChannel::RelayPro => None,
+        }
     }
 }
 
@@ -378,6 +475,8 @@ pub(crate) enum GatewayBroadcastEvent {
 
 struct GatewayInner {
     devices_store_path: PathBuf,
+    e2ee_key_path: PathBuf,
+    e2ee_key: RelayE2eeKey,
     devices: Vec<PairedRemoteDevice>,
     active_challenge: Option<PendingPairingChallenge>,
     failed_attempts: HashMap<String, Vec<u64>>,
@@ -386,10 +485,13 @@ struct GatewayInner {
     audio_transcriber: Option<RemoteAudioTranscriber>,
     listening_addr: Option<SocketAddr>,
     listener_task: Option<JoinHandle<()>>,
+    relay_task: Option<JoinHandle<()>>,
+    relay_active_spec: Option<(String, String)>,
 }
 
 pub struct RemoteControlGateway {
     inner: Mutex<GatewayInner>,
+    relay_status: Arc<Mutex<RelayClientSnapshot>>,
     broadcast_tx: broadcast::Sender<GatewayBroadcastEvent>,
 }
 
@@ -411,6 +513,29 @@ pub(crate) fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+pub(crate) fn restrict_owner_only_permissions(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+pub(crate) fn write_text_owner_only(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, text.as_bytes())?;
+    restrict_owner_only_permissions(&tmp);
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 fn sha256_hex(raw: &str) -> String {
@@ -444,19 +569,8 @@ fn random_alnum_token(len: usize) -> String {
 }
 
 fn persist_devices_atomic(path: &Path, devices: &[PairedRemoteDevice]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(devices)?;
-    std::fs::write(&tmp, data)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    let data = serde_json::to_string_pretty(devices)?;
+    write_text_owner_only(path, &data)
 }
 
 impl RemoteControlGateway {
@@ -465,10 +579,22 @@ impl RemoteControlGateway {
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let e2ee_key_path = devices_store_path
+            .with_file_name("relay_e2ee")
+            .with_extension("key");
+        let e2ee_key = RelayE2eeKey::load_or_create(&e2ee_key_path)
+            .unwrap_or_else(|_| RelayE2eeKey::generate());
+        let fp = e2ee_key.fingerprint_short();
         let (broadcast_tx, _) = broadcast::channel(64);
+        let relay_status = Arc::new(Mutex::new(RelayClientSnapshot {
+            e2ee_fingerprint: fp,
+            ..Default::default()
+        }));
         Self {
             inner: Mutex::new(GatewayInner {
                 devices_store_path,
+                e2ee_key_path,
+                e2ee_key,
                 devices,
                 active_challenge: None,
                 failed_attempts: HashMap::new(),
@@ -477,13 +603,165 @@ impl RemoteControlGateway {
                 audio_transcriber: None,
                 listening_addr: None,
                 listener_task: None,
+                relay_task: None,
+                relay_active_spec: None,
             }),
+            relay_status,
             broadcast_tx,
         }
     }
 
     pub(crate) fn subscribe_events(&self) -> broadcast::Receiver<GatewayBroadcastEvent> {
         self.broadcast_tx.subscribe()
+    }
+
+    pub fn e2ee_key(&self) -> RelayE2eeKey {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .e2ee_key
+            .clone()
+    }
+
+    pub fn e2ee_key_path(&self) -> PathBuf {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .e2ee_key_path
+            .clone()
+    }
+
+    pub fn rotate_e2ee_key(&self) -> Result<RelayE2eeKey> {
+        let key_path = self.e2ee_key_path();
+        let next = RelayE2eeKey::rotate_and_save(&key_path)?;
+        let fp = next.fingerprint_short();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.e2ee_key = next.clone();
+            guard.active_challenge = Some(new_pairing_challenge(PAIRING_TTL_SECS));
+        }
+        {
+            let mut st = self.relay_status.lock().unwrap_or_else(|e| e.into_inner());
+            st.e2ee_fingerprint = fp;
+            st.updated_at = unix_now_secs();
+        }
+        Ok(next)
+    }
+
+    pub(crate) fn relay_status_arc(&self) -> Arc<Mutex<RelayClientSnapshot>> {
+        Arc::clone(&self.relay_status)
+    }
+
+    pub fn relay_status(&self) -> RelayClientSnapshot {
+        self.relay_status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn stop_relay_tunnel(&self) {
+        let prev = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.relay_active_spec = None;
+            guard.relay_task.take()
+        };
+        if let Some(task) = prev {
+            task.abort();
+        }
+        let mut st = self.relay_status.lock().unwrap_or_else(|e| e.into_inner());
+        st.state = RelayConnectionState::Disabled;
+        st.connected_clients = 0;
+        st.last_error = None;
+        st.updated_at = unix_now_secs();
+    }
+
+    pub fn sync_relay_tunnel(
+        self: &Arc<Self>,
+        cfg: &RemoteControlConfig,
+        license_key: Option<&str>,
+    ) {
+        if !cfg.enabled || !cfg.relay_enabled {
+            self.stop_relay_tunnel();
+            return;
+        }
+        let endpoint = cfg.relay_endpoint.trim().to_string();
+        let key = license_key.unwrap_or("").trim().to_string();
+        if endpoint.is_empty() || key.is_empty() {
+            let prev = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                guard.relay_active_spec = None;
+                guard.relay_task.take()
+            };
+            if let Some(task) = prev {
+                task.abort();
+            }
+            let mut st = self.relay_status.lock().unwrap_or_else(|e| e.into_inner());
+            st.state = RelayConnectionState::Disabled;
+            st.endpoint = endpoint.clone();
+            st.last_error = Some(if endpoint.is_empty() {
+                "请填写 Pro 云中继节点地址".into()
+            } else {
+                "请填入 cnxp_ 激活码以连接云中继".into()
+            });
+            st.updated_at = unix_now_secs();
+            return;
+        }
+
+        let spec = (endpoint.clone(), key.clone());
+        let prev = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.relay_active_spec.as_ref() == Some(&spec)
+                && guard
+                    .relay_task
+                    .as_ref()
+                    .is_some_and(|handle| !handle.is_finished())
+            {
+                if guard
+                    .active_challenge
+                    .as_ref()
+                    .is_none_or(|c| c.expires_at <= unix_now_secs())
+                {
+                    guard.active_challenge = Some(new_pairing_challenge(PAIRING_TTL_SECS));
+                }
+                return;
+            }
+            guard.relay_active_spec = Some(spec);
+            if guard
+                .active_challenge
+                .as_ref()
+                .is_none_or(|c| c.expires_at <= unix_now_secs())
+            {
+                guard.active_challenge = Some(new_pairing_challenge(PAIRING_TTL_SECS));
+            }
+            guard.relay_task.take()
+        };
+        if let Some(old_task) = prev {
+            old_task.abort();
+        }
+
+        let handle = relay_client::spawn_relay_tunnel_loop(
+            Arc::clone(self),
+            endpoint,
+            key,
+            Arc::clone(&self.relay_status),
+        );
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.relay_task = Some(handle);
+    }
+
+    pub fn force_reconnect_relay(
+        self: &Arc<Self>,
+        cfg: &RemoteControlConfig,
+        license_key: Option<&str>,
+    ) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.relay_active_spec = None;
+            if let Some(old) = guard.relay_task.take() {
+                old.abort();
+            }
+        }
+        self.sync_relay_tunnel(cfg, license_key);
     }
 
     pub fn listening_addr(&self) -> Option<SocketAddr> {
@@ -501,11 +779,7 @@ impl RemoteControlGateway {
         self: &Arc<Self>,
         cfg: &RemoteControlConfig,
     ) -> Result<SocketAddr> {
-        let port = if cfg.bind_port == 0 {
-            DEFAULT_REMOTE_CONTROL_PORT
-        } else {
-            cfg.bind_port
-        };
+        let port = cfg.effective_port();
         let ip = if cfg.allow_lan_or_tailscale {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
         } else {
@@ -516,7 +790,7 @@ impl RemoteControlGateway {
         if self.listening_addr() == Some(target_addr) {
             return Ok(target_addr);
         }
-        self.stop();
+        self.stop_local_listener();
 
         let (local_addr, handle) =
             ws_http::spawn_gateway_listener(Arc::clone(self), target_addr).await?;
@@ -533,16 +807,21 @@ impl RemoteControlGateway {
         Ok(local_addr)
     }
 
-    pub fn stop(&self) {
+    fn stop_local_listener(&self) {
         let prev_task = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.listening_addr = None;
             guard.listener_task.take()
         };
-        let _ = self.broadcast_tx.send(GatewayBroadcastEvent::Shutdown);
         if let Some(task) = prev_task {
             task.abort();
         }
+    }
+
+    pub fn stop(&self) {
+        self.stop_local_listener();
+        self.stop_relay_tunnel();
+        let _ = self.broadcast_tx.send(GatewayBroadcastEvent::Shutdown);
     }
 
     pub fn issue_pairing_challenge(&self) -> PendingPairingChallenge {
@@ -575,6 +854,35 @@ impl RemoteControlGateway {
             return None;
         }
         let pair_url = format!("{clean}/#pair={}", challenge.nonce);
+        let matrix = qr::QrMatrix::encode(pair_url.as_bytes()).ok()?;
+        Some((pair_url, challenge, matrix))
+    }
+
+    pub fn active_pairing_qr_for_channel(
+        &self,
+        channel: RemoteQrChannel,
+        cfg: &RemoteControlConfig,
+        urls: &ReachableRemoteUrls,
+    ) -> Option<(String, PendingPairingChallenge, qr::QrMatrix)> {
+        let challenge = self.active_pairing_challenge()?;
+        let pair_url = match channel {
+            RemoteQrChannel::Lan | RemoteQrChannel::Tailscale | RemoteQrChannel::Custom => {
+                let base = urls
+                    .direct_url_for_channel(channel)?
+                    .trim()
+                    .trim_end_matches('/');
+                if base.is_empty() {
+                    return None;
+                }
+                format!("{base}/#mode=direct&pair={}", challenge.nonce)
+            }
+            RemoteQrChannel::RelayPro => {
+                let relay_snap = self.relay_status();
+                let room = relay_snap.quota.as_ref()?.room_slug.as_str();
+                let key = self.e2ee_key();
+                e2ee::build_relay_pairing_url(&cfg.relay_endpoint, room, &key, &challenge.nonce)?
+            }
+        };
         let matrix = qr::QrMatrix::encode(pair_url.as_bytes()).ok()?;
         Some((pair_url, challenge, matrix))
     }
@@ -865,6 +1173,64 @@ mod tests {
         );
         assert!(gw.revoke_device(&dev.device_id));
         assert!(gw.authenticate_token(&raw_token, None).is_none());
+    }
+
+    #[test]
+    fn four_channel_qr_switcher_and_e2ee_key_rotation_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = RemoteControlGateway::new(dir.path().join("remote_devices.json"));
+        let challenge = gw.issue_pairing_challenge();
+
+        let urls = ReachableRemoteUrls {
+            loopback_url: "http://localhost:8788".into(),
+            lan_url: Some("http://localhost:8788".into()),
+            tailscale_url: Some("http://localhost:8789".into()),
+            custom_url: Some("http://localhost:9443".into()),
+            probe: NetworkProbeSnapshot::default(),
+        };
+        let cfg = RemoteControlConfig {
+            enabled: true,
+            relay_enabled: true,
+            relay_endpoint: "ws://localhost:8790".into(),
+            ..Default::default()
+        };
+
+        let (lan_qr, _, _) = gw
+            .active_pairing_qr_for_channel(RemoteQrChannel::Lan, &cfg, &urls)
+            .unwrap();
+        assert!(lan_qr.starts_with("http://localhost:8788/#mode=direct&pair="));
+        assert!(lan_qr.contains(&challenge.nonce));
+
+        let (ts_qr, _, _) = gw
+            .active_pairing_qr_for_channel(RemoteQrChannel::Tailscale, &cfg, &urls)
+            .unwrap();
+        assert!(ts_qr.starts_with("http://localhost:8789/#mode=direct&pair="));
+
+        assert!(gw
+            .active_pairing_qr_for_channel(RemoteQrChannel::RelayPro, &cfg, &urls)
+            .is_none());
+        {
+            let mut st = gw.relay_status.lock().unwrap();
+            st.quota = Some(cnx_protocol::relay_api::RelayQuotaSnapshot {
+                key_id: "k1234".into(),
+                tier: cnx_protocol::relay_api::RelayTier::Pro,
+                room_slug: "rm-fixed99".into(),
+                monthly_quota_bytes: 1024 * 1024,
+                used_bytes: 0,
+                max_frame_bytes: 1024 * 1024,
+                expires_at: unix_now_secs() + 3600,
+                max_hosts: 2,
+                max_clients: 4,
+            });
+        }
+        let (relay_qr, _, _) = gw
+            .active_pairing_qr_for_channel(RemoteQrChannel::RelayPro, &cfg, &urls)
+            .unwrap();
+        assert!(relay_qr.starts_with("http://localhost:8790/#room=rm-fixed99&k="));
+
+        let old_fp = gw.e2ee_key().fingerprint_short();
+        let rotated = gw.rotate_e2ee_key().unwrap();
+        assert_ne!(rotated.fingerprint_short(), old_fp);
     }
 
     #[test]

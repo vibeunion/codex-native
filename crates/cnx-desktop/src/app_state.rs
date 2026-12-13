@@ -351,6 +351,9 @@ pub(crate) struct SyncRemoteInputs {
     pub(crate) remote_ctrl_port_input: Entity<InputState>,
     pub(crate) remote_ctrl_host_input: Entity<InputState>,
     pub(crate) remote_ctrl_webhook_input: Entity<InputState>,
+    pub(crate) remote_ctrl_relay_url_input: Entity<InputState>,
+    pub(crate) remote_ctrl_relay_key_input: Entity<InputState>,
+    pub(crate) remote_ctrl_relay_upgrade_input: Entity<InputState>,
 }
 
 pub(crate) struct SyncRemoteState {
