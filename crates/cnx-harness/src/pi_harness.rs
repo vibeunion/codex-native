@@ -318,7 +318,12 @@ mod tests {
         // The Pi-native harness runs turns on the embedded Rust PiAgent.
         // Without provider credentials the turn must terminate quickly while
         // releasing the turn handle and steer queue registrations.
-        let server = PiHarnessServer::new(".", ModelConfig::default());
+        let tmp = tempfile::tempdir().unwrap();
+        let mut server = PiHarnessServer::new(tmp.path(), ModelConfig::default());
+        server.0.provider_registry_path = None;
+        server.0.credential_store_path = tmp.path().join("credentials.json");
+        server.0.audit_log_path = None;
+        server.0.load_external_codex_rules = false;
         let output = sink_writer();
         let started = server
             .handle_request(

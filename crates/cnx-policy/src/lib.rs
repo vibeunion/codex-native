@@ -21,6 +21,7 @@ pub use output_spool::{
     DEFAULT_TOOL_OUTPUT_INLINE_LIMIT,
 };
 pub use runtime::{
-    evaluate_tool_policy, evaluate_tool_policy_with_rules, ApprovalRule, ApprovalRuleAction,
-    ApprovalRuleScope, ApprovalRuleSource, PolicyProfile, RuntimeCapabilities, ToolPolicyVerdict,
+    assess_tool_approval_risk, evaluate_tool_policy, evaluate_tool_policy_with_rules,
+    ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope,
+    ApprovalRuleSource, PolicyProfile, RuntimeCapabilities, ToolPolicyVerdict,
 };

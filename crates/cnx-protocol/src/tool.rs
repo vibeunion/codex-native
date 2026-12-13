@@ -59,6 +59,19 @@ impl ToolRegistry {
         self.tools.push(tool);
     }
 
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.tools.len();
+        self.tools.retain(|existing| existing.name() != name);
+        self.tools.len() != before
+    }
+
+    pub fn retain<F>(&mut self, f: F)
+    where
+        F: FnMut(&Arc<dyn Tool>) -> bool,
+    {
+        self.tools.retain(f);
+    }
+
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.iter().find(|t| t.name() == name).cloned()
     }

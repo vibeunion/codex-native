@@ -95,6 +95,7 @@ pub struct CliArgs {
     pub api_base: Option<String>,
     pub api_key: Option<String>,
     pub sandbox: String,
+    pub trust: bool,
 }
 
 pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs> {
@@ -106,6 +107,7 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs
     let mut sandbox = "workspace_write".to_string();
     let mut review_base = "HEAD".to_string();
     let mut clean_cache = false;
+    let mut trust = false;
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0;
@@ -140,8 +142,11 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs
             "--clean" => {
                 clean_cache = true;
             }
+            "--trust" => {
+                trust = true;
+            }
             "--help" | "-h" => {
-                bail!("Usage: cnx-cli [resume [id] | fork <id> | list | review [--base <ref>] | apply <session_id> | mcp [list|test] | lsp [path] | completion <zsh|bash|fish> | doctor [--clean]] [--cd <dir>] [--model <id>] [--sandbox <read_only|workspace_write|danger_full_access>]");
+                bail!("Usage: cnx-cli [resume [id] | fork <id> | list | review [--base <ref>] | apply <session_id> | mcp [list|test] | lsp [path] | completion <zsh|bash|fish> | doctor [--clean]] [--cd <dir>] [--model <id>] [--sandbox <read_only|workspace_write|danger_full_access>] [--trust]");
             }
             other if other.starts_with('-') => {
                 bail!("Unknown flag: {other}");
@@ -203,6 +208,7 @@ pub fn parse_cli_args<I: IntoIterator<Item = String>>(args: I) -> Result<CliArgs
         api_base,
         api_key,
         sandbox,
+        trust,
     })
 }
 
@@ -350,8 +356,13 @@ mod tests {
         assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
         assert_eq!(parsed.sandbox, "read_only");
 
-        let parsed_doc =
-            parse_cli_args(["doctor", "--clean"].into_iter().map(str::to_string)).unwrap();
+        let parsed_doc = parse_cli_args(
+            ["doctor", "--clean", "--trust"]
+                .into_iter()
+                .map(str::to_string),
+        )
+        .unwrap();
         assert_eq!(parsed_doc.command, CliCommand::Doctor { clean: true });
+        assert!(parsed_doc.trust);
     }
 }

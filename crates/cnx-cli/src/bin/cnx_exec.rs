@@ -5,19 +5,22 @@ use cnx_harness::headless::{
     build_structured_review_prompt, collect_git_diff_for_review, load_image_attachment_from_path,
     parse_ai_review_findings, parse_headless_args, validate_json_against_schema, HeadlessCommand,
 };
+use cnx_runtime::auth::CredentialStore;
 use cnx_runtime::types::{AgentEvent, Message, Role};
 use cnx_runtime::{
-    parse_sandbox_and_policy, resolve_model_config_with_profile, AgentAssembler, AgentAssemblySpec,
-    SandboxConfig,
+    connect_user_codex_mcp_servers, load_default_codex_approval_rules, parse_sandbox_and_policy,
+    resolve_runtime_target_with_profile, run_turn_with_failover, AgentAssembler, AgentAssemblySpec,
+    SandboxConfig, SandboxMode, SkillRegistry, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
 };
 use serde_json::{json, Value};
+use std::time::Duration;
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = parse_headless_args(raw_args)?;
 
-    let cfg = resolve_model_config_with_profile(
+    let resolved_target = resolve_runtime_target_with_profile(
         parsed.model.clone(),
         parsed.api_base.clone(),
         parsed.api_key.clone(),
@@ -67,17 +70,36 @@ async fn main() -> Result<()> {
         }
     }
 
-    let mut spec = AgentAssemblySpec::new(&parsed.cwd, cfg);
+    let mcp_manager = connect_user_codex_mcp_servers(Duration::from_secs(3)).await;
+    let exec_session_id = format!("exec-{}", cnx_runtime::audit_log::now_unix_secs());
+    let (ws_trusted, risk_files) = cnx_runtime::is_cli_workspace_trusted(&parsed.cwd, parsed.trust);
+    if !ws_trusted && !risk_files.is_empty() {
+        eprintln!(
+            "[trust] Skipping project-local config ({}) in untrusted workspace `{}`; pass `--trust` to enable.",
+            risk_files.join(", "),
+            parsed.cwd.display()
+        );
+    }
+
+    let mut spec = AgentAssemblySpec::new(&parsed.cwd, resolved_target.model_config.clone());
+    spec.apply_project_codex_defaults = ws_trusted;
+    spec.extra_headers = resolved_target.extra_headers.clone();
+    spec.prompt_cache_key = Some(exec_session_id.clone());
     spec.max_iterations = Some(parsed.max_turns);
     spec.policy_options.profile = policy;
-    if parsed.ephemeral {
-        spec.policy_options.audit_log_path = None;
-    }
+    spec.policy_options.workspace_trusted = ws_trusted;
+    spec.policy_options.approval_rules = load_default_codex_approval_rules();
+    spec.policy_options.audit_log_path =
+        (!parsed.ephemeral).then(cnx_runtime::default_audit_log_path);
+    spec.policy_options.audit_session_id = exec_session_id;
     spec.policy_options.sandbox_config = SandboxConfig {
         mode: sandbox_mode,
-        allow_network: true,
+        allow_network: sandbox_mode != SandboxMode::ReadOnly,
         ..Default::default()
     };
+    spec.skills = Some(SkillRegistry::with_workspace_skills(&parsed.cwd));
+    spec.mcp_manager = Some(mcp_manager);
+    spec.register_mcp_deferred_threshold = Some(Some(DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD));
     if let Some(schema_path) = &parsed.output_schema {
         let schema_raw = std::fs::read_to_string(schema_path)
             .with_context(|| format!("Failed to read schema file {}", schema_path.display()))?;
@@ -86,6 +108,8 @@ async fn main() -> Result<()> {
         spec.output_schema = Some(schema);
     }
     let agent = AgentAssembler::assemble(spec);
+    let failover_opts = resolved_target.failover_options_for_client(&agent.client);
+    let creds = CredentialStore::new(CredentialStore::default_path());
 
     let mut first_msg = Message::user(prompt);
     if !parsed.images.is_empty() {
@@ -95,7 +119,7 @@ async fn main() -> Result<()> {
         }
         first_msg.images = Some(attachments);
     }
-    let mut messages = vec![first_msg];
+    let messages = vec![first_msg];
     let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
     let emit_json = parsed.json;
 
@@ -109,7 +133,8 @@ async fn main() -> Result<()> {
         }
     });
 
-    let outcome = agent.run_turn(&mut messages, tx).await;
+    let (outcome, messages) =
+        run_turn_with_failover(agent, messages, tx, creds, failover_opts).await;
     let _ = printer.await;
     outcome?;
 

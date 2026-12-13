@@ -351,15 +351,35 @@ pub fn discover_instructions_for_paths(
     }
 
     // Nested directory-scoped AGENTS.md / AGENTS.override.md / CLAUDE.md along active paths.
+    let canonicalize_within_workspace = |raw_path: &Path| -> PathBuf {
+        if !raw_path.is_absolute() {
+            let joined = ws_canon.join(raw_path);
+            return fs::canonicalize(&joined).unwrap_or(joined);
+        }
+        if let Ok(canon) = fs::canonicalize(raw_path) {
+            return canon;
+        }
+        if let Ok(rel) = raw_path.strip_prefix(workspace_dir) {
+            return ws_canon.join(rel);
+        }
+        let mut cursor = raw_path;
+        while let Some(parent) = cursor.parent() {
+            if let Ok(canon_parent) = fs::canonicalize(parent) {
+                if let Ok(tail) = raw_path.strip_prefix(parent) {
+                    return canon_parent.join(tail);
+                }
+                break;
+            }
+            cursor = parent;
+        }
+        raw_path.to_path_buf()
+    };
+
     let mut rel_active_strings: Vec<String> = Vec::new();
     let mut seen_nested_dirs = std::collections::HashSet::new();
     let mut nested_dirs: Vec<PathBuf> = Vec::new();
     for raw_path in active_paths {
-        let abs = if raw_path.is_absolute() {
-            raw_path.clone()
-        } else {
-            ws_canon.join(raw_path)
-        };
+        let abs = canonicalize_within_workspace(raw_path);
         if let Ok(rel) = abs.strip_prefix(&ws_canon) {
             let rel_str = rel.to_string_lossy().replace('\\', "/");
             if !rel_str.is_empty() {
@@ -1407,6 +1427,22 @@ mod tests {
         assert!(web_active
             .iter()
             .any(|i| i.label == ".cursor/rules/frontend.mdc"));
+
+        #[cfg(unix)]
+        {
+            let link_parent = tempdir().unwrap();
+            let symlink_ws = link_parent.path().join("ws_link");
+            std::os::unix::fs::symlink(ws.path(), &symlink_ws).unwrap();
+            let unsaved_draft_via_symlink = symlink_ws.join("packages/web/src/DraftUnsaved.tsx");
+            let via_symlink =
+                discover_instructions_for_paths(&symlink_ws, None, &[unsaved_draft_via_symlink]);
+            assert!(via_symlink
+                .iter()
+                .any(|i| i.label == "packages/web/AGENTS.md"));
+            assert!(via_symlink
+                .iter()
+                .any(|i| i.label == ".cursor/rules/frontend.mdc"));
+        }
     }
 
     #[test]
