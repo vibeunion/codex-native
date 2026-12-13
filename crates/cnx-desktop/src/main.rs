@@ -24,6 +24,7 @@ mod execution;
 mod file_summary;
 mod floating_hud;
 mod generative_ui;
+mod headless_platform;
 mod installer;
 mod interactions;
 mod mermaid;
@@ -49,6 +50,7 @@ mod transcript_scroll;
 mod ui_action;
 mod ui_primitives;
 mod ui_state;
+mod ui_test_driver;
 mod voice_input;
 mod workbench;
 mod workflow_pane;
@@ -299,7 +301,13 @@ fn main() {
     }
     #[cfg(feature = "nsh-ui")]
     nsh_runtime::init_ui_sets();
-    let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let headless_test = headless_platform::is_headless_requested();
+    let application = if headless_test {
+        headless_platform::headless_application()
+    } else {
+        gpui_kit::application()
+    }
+    .with_assets(gpui_kit::assets::AllAssets);
     let cli_sender_urls = cli_sender.clone();
     application.on_open_urls(move |urls| {
         for url in urls {
@@ -313,13 +321,16 @@ fn main() {
     application.run(move |cx| {
         gpui_kit::init(cx);
         interactions::bind_keys(cx);
+        let initial_bounds = if headless_test || cx.primary_display().is_none() {
+            Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(800.)))
+        } else {
+            Bounds::centered(None, size(px(1200.), px(800.)), cx)
+        };
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1200.), px(800.)),
-                cx,
-            ))),
+            window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
             window_min_size: Some(size(px(480.), px(640.))),
+            focus: !headless_test,
+            show: !headless_test,
             titlebar: Some(TitlebarOptions {
                 title: Some(identity.brand_name.clone().into()),
                 appears_transparent: true,
@@ -331,6 +342,7 @@ fn main() {
             cx.new(|cx| projects::DesktopShell::new(window, cx))
         })
         .expect("open workbench");
+        ui_test_driver::maybe_start(window_handle, view.clone(), cx);
         let view_cli = view.clone();
         cx.spawn(async move |cx| {
             while let Some(url) = url_receiver.recv().await {

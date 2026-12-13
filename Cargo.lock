@@ -1245,6 +1245,7 @@ dependencies = [
  "cnx-protocol",
  "cnx-runtime",
  "cpal",
+ "futures",
  "global-hotkey",
  "gpui-kit",
  "libc",

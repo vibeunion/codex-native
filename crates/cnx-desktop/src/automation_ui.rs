@@ -68,6 +68,16 @@ impl GlobalAbortHotkey {
         tokio::sync::mpsc::UnboundedReceiver<GlobalHotkeyEventKind>,
     ) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        if crate::headless_platform::is_headless_requested() {
+            return (
+                Self {
+                    registered: false,
+                    quick_ask_registered: false,
+                    voice_ptt_registered: false,
+                },
+                rx,
+            );
+        }
         HOTKEY_QUICK_ASK_ENABLED.store(enable_quick_ask, std::sync::atomic::Ordering::Release);
         HOTKEY_VOICE_PTT_ENABLED.store(enable_voice_ptt, std::sync::atomic::Ordering::Release);
 

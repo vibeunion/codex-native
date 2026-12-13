@@ -748,6 +748,10 @@ impl DesktopShell {
         shell
     }
 
+    pub(crate) fn current_app(&self) -> Entity<PiDesktopApp> {
+        self.current.clone()
+    }
+
     fn build_project_tree_groups(&self, cx: &App) -> Vec<ProjectTreeGroup> {
         let active_dir = self.current.read(cx).workspace_dir.clone();
         let mut groups = Vec::with_capacity(self.roots.len());

@@ -249,12 +249,19 @@ pub fn parse_cli_launch_args<I: IntoIterator<Item = String>>(args: I) -> CliLaun
     payload
 }
 
+pub fn is_single_instance_ipc_disabled() -> bool {
+    std::env::var_os("CNX_DISABLE_SINGLE_INSTANCE_IPC").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes")
+    })
+}
+
 #[cfg(unix)]
 pub fn try_forward_to_running_instance(socket_path: &Path, payload: &CliLaunchPayload) -> bool {
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
-    if payload.new_window || payload.is_empty() {
+    if is_single_instance_ipc_disabled() || payload.new_window || payload.is_empty() {
         return false;
     }
     let Ok(mut stream) = UnixStream::connect(socket_path) else {
@@ -285,7 +292,7 @@ pub fn try_forward_to_running_instance(_socket_path: &Path, payload: &CliLaunchP
     use std::io::Write;
     use std::net::TcpStream;
 
-    if payload.new_window || payload.is_empty() {
+    if is_single_instance_ipc_disabled() || payload.new_window || payload.is_empty() {
         return false;
     }
     let port_file = default_windows_ipc_port_path();
@@ -327,6 +334,10 @@ pub fn start_ipc_listener(
 ) {
     use std::io::Read;
     use std::os::unix::net::UnixListener;
+
+    if is_single_instance_ipc_disabled() {
+        return;
+    }
 
     std::thread::Builder::new()
         .name("codex-native-ipc".into())
@@ -376,6 +387,10 @@ pub fn start_ipc_listener(
 ) {
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
+
+    if is_single_instance_ipc_disabled() {
+        return;
+    }
 
     fn constant_time_str_eq(a: &str, b: &str) -> bool {
         let (a, b) = (a.as_bytes(), b.as_bytes());
