@@ -383,6 +383,50 @@ mod tests {
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    /// Reads one HTTP/1.1 request through `Content-Length` before the caller replies.
+    ///
+    /// `PiAgent` posts the system prompt and every tool schema. That body is larger
+    /// than one 4096-byte read. Answering early makes Windows reset the socket
+    /// (os error 10054) while the client is still sending, so the failure is a
+    /// transport error rather than HTTP 401 and account failover never runs.
+    async fn read_full_http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut buf = Vec::new();
+        loop {
+            let mut chunk = [0u8; 8192];
+            let n = socket.read(&mut chunk).await.expect("read HTTP request");
+            assert!(n > 0, "EOF before the HTTP request was complete");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|b| b == b"\r\n\r\n") {
+                let header_end = end + 4;
+                let headers = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .expect("Content-Length");
+                if buf.len() >= header_end + len {
+                    return (headers, buf[header_end..header_end + len].to_vec());
+                }
+            }
+            assert!(buf.len() <= 8 * 1024 * 1024, "HTTP request exceeded 8 MiB");
+        }
+    }
+
+    fn http_header_value<'a>(headers: &'a str, name: &str) -> &'a str {
+        headers
+            .lines()
+            .find(|line| {
+                line.len() > name.len()
+                    && line.as_bytes().get(name.len()) == Some(&b':')
+                    && line[..name.len()].eq_ignore_ascii_case(name)
+            })
+            .map(|line| line[name.len() + 1..].trim())
+            .unwrap_or("")
+    }
+
     #[test]
     fn failover_error_predicates_classify_auth_and_transient_errors() {
         assert!(is_retryable_auth_or_limit_error(&anyhow::anyhow!(
@@ -439,40 +483,27 @@ mod tests {
         let (seen_hdrs_tx, seen_hdrs_rx) =
             tokio::sync::oneshot::channel::<(String, String, String)>();
         let server = tokio::spawn(async move {
-            // Request 1 (primary account): returns 401 Unauthorized.
+            // Request 1 (primary account): returns 401 only after the body is consumed.
             let (mut s1, _) = listener.accept().await.unwrap();
-            let mut buf1 = [0u8; 4096];
-            let n1 = s1.read(&mut buf1).await.unwrap();
-            let raw1 = String::from_utf8_lossy(&buf1[..n1]).to_string();
-            let auth1 = raw1
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let (headers1, body1) = read_full_http_request(&mut s1).await;
+            let auth1 = http_header_value(&headers1, "authorization").to_string();
+            let primary_body_len = body1.len();
             s1.write_all(
                 b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 27\r\nConnection: close\r\n\r\n{\"error\":\"token_revoked\"}\n\n",
             )
             .await
             .unwrap();
+            let _ = s1.shutdown().await;
+            assert!(
+                primary_body_len > 4096,
+                "agent chat body is {primary_body_len} bytes; one 4096-byte read cannot finish it"
+            );
 
             // Request 2 (fallback account): succeeds with SSE reply and carries chatgpt-account-id.
             let (mut s2, _) = listener.accept().await.unwrap();
-            let mut buf2 = [0u8; 4096];
-            let n2 = s2.read(&mut buf2).await.unwrap();
-            let raw2 = String::from_utf8_lossy(&buf2[..n2]).to_string();
-            let auth2 = raw2
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let acct2 = raw2
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("chatgpt-account-id:"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
+            let (headers2, _body2) = read_full_http_request(&mut s2).await;
+            let auth2 = http_header_value(&headers2, "authorization").to_string();
+            let acct2 = http_header_value(&headers2, "chatgpt-account-id").to_string();
             let _ = seen_hdrs_tx.send((auth1, auth2, acct2));
             let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"recovered on backup\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
             let resp = format!(
@@ -481,6 +512,7 @@ mod tests {
                 sse
             );
             s2.write_all(resp.as_bytes()).await.unwrap();
+            let _ = s2.shutdown().await;
         });
 
         let mut agent = PiAgent::new(
