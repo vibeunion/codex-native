@@ -928,6 +928,7 @@ impl PiDesktopApp {
         let gist_passphrase_input = new_masked_input(t.ph_gist_passphrase, window, cx);
         let gist_token_input = new_masked_input(t.ph_gist_token, window, cx);
         let remote_token_input = new_masked_input("SANDBOX_BEARER_TOKEN", window, cx);
+        let remote_ctrl_relay_key_input = new_masked_input("cnxp_<key_id>_<secret>", window, cx);
         self.sync_remote.inputs = Some(app_state::SyncRemoteInputs {
             proxy_http_input: new_prefilled_input(
                 "http://127.0.0.1:7890",
@@ -1051,6 +1052,19 @@ impl PiDesktopApp {
                 window,
                 cx,
             ),
+            remote_ctrl_relay_url_input: new_prefilled_input(
+                "wss://<your-relay-node>:8790",
+                non_empty(&preferences.remote_control.relay_endpoint),
+                window,
+                cx,
+            ),
+            remote_ctrl_relay_key_input: remote_ctrl_relay_key_input.clone(),
+            remote_ctrl_relay_upgrade_input: new_prefilled_input(
+                "Optional Renewal / Billing Page URL",
+                non_empty(&preferences.remote_control.relay_upgrade_url),
+                window,
+                cx,
+            ),
         });
         cx.spawn_in(window, async move |this, cx| {
             let secrets = cx
@@ -1065,6 +1079,10 @@ impl PiDesktopApp {
                         store.get_named_secret("gist_sync_token").ok().flatten(),
                         store
                             .get_named_secret("remote_sandbox_token")
+                            .ok()
+                            .flatten(),
+                        store
+                            .get_named_secret("remote_relay_license_key")
                             .ok()
                             .flatten(),
                     )
@@ -1084,6 +1102,12 @@ impl PiDesktopApp {
                 if let Some(val) = secrets.2 {
                     if remote_token_input.read(cx).value().is_empty() {
                         remote_token_input.update(cx, |s, cx| s.set_value(val, window, cx));
+                    }
+                }
+                if let Some(val) = secrets.3 {
+                    if remote_ctrl_relay_key_input.read(cx).value().is_empty() {
+                        remote_ctrl_relay_key_input
+                            .update(cx, |s, cx| s.set_value(val, window, cx));
                     }
                 }
             });

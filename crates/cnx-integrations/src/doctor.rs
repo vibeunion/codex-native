@@ -44,6 +44,7 @@ pub struct RemoteDoctorInput {
     pub gateway_listening_addr: Option<SocketAddr>,
     pub paired_device_count: Option<usize>,
     pub keep_awake_active: Option<bool>,
+    pub relay_snapshot: Option<crate::remote_control::RelayClientSnapshot>,
     pub whisper_cli_path: Option<PathBuf>,
     pub whisper_model_path: Option<PathBuf>,
     pub direct_remote: Option<cnx_sandbox::ssh_bridge::DirectRemoteConfig>,
@@ -341,12 +342,27 @@ pub fn build_remote_and_voice_checks(remote: Option<&RemoteDoctorInput>) -> Vec<
             let urls = cfg.reachable_urls();
             let qr_base = urls.preferred_qr_base_url();
             let listen_opt = remote.and_then(|r| r.gateway_listening_addr);
-            let lan_missing_host =
-                cfg.allow_lan_or_tailscale && cfg.advertise_host.trim().is_empty();
+            let relay_opt = remote.and_then(|r| r.relay_snapshot.as_ref());
+            let relay_billing_warn = relay_opt.is_some_and(|s| {
+                s.state.needs_billing_action()
+                    || s.state == crate::remote_control::RelayConnectionState::AuthFailed
+            });
+            let no_external_reachability = urls.lan_url.is_none()
+                && urls.tailscale_url.is_none()
+                && urls.custom_url.is_none()
+                && !cfg.relay_enabled;
             let sleep_tag = if remote.and_then(|r| r.keep_awake_active).unwrap_or(false) {
                 "sleep-guard active"
             } else {
                 "sleep-guard auto-on-run"
+            };
+            let relay_tag = if cfg.relay_enabled {
+                match relay_opt {
+                    Some(rs) => format!(" · Relay {}", rs.state.label_zh()),
+                    None => " · Relay enabled".into(),
+                }
+            } else {
+                String::new()
             };
             let (status, remediation) = if listen_opt.is_none() {
                 (
@@ -364,11 +380,23 @@ pub fn build_remote_and_voice_checks(remote: Option<&RemoteDoctorInput>) -> Vec<
                         devices_path.display()
                     )),
                 )
-            } else if lan_missing_host {
+            } else if relay_billing_warn {
                 (
                     DoctorCheckStatus::Warn,
                     Some(
-                        "Fill in Advertised LAN IP or Tailscale hostname in Settings -> Remote Control so mobile QR codes do not point to localhost."
+                        relay_opt
+                            .and_then(|r| r.last_error.clone())
+                            .unwrap_or_else(|| {
+                                "Renew or upgrade your Pro Cloud Relay cnxp_ license in Settings -> Remote Control."
+                                    .into()
+                            }),
+                    ),
+                )
+            } else if no_external_reachability {
+                (
+                    DoctorCheckStatus::Warn,
+                    Some(
+                        "No active LAN/Tailscale IP detected; connect to Wi-Fi/Tailscale, enable Pro Cloud Relay, or fill in Custom Domain in Settings -> Remote Control."
                             .into(),
                     ),
                 )
@@ -383,7 +411,7 @@ pub fn build_remote_and_voice_checks(remote: Option<&RemoteDoctorInput>) -> Vec<
                 label: "Mobile Remote Control Gateway".into(),
                 status,
                 detail: format!(
-                    "Listening {listen_str} · QR base {qr_base} · {paired_count} paired device(s) · {sleep_tag}"
+                    "Listening {listen_str} · QR base {qr_base}{relay_tag} · {paired_count} paired device(s) · {sleep_tag}"
                 ),
                 remediation,
             });
@@ -782,16 +810,17 @@ mod tests {
     }
 
     #[test]
-    fn remote_and_voice_checks_flag_missing_lan_host_and_pass_when_configured() {
+    fn remote_and_voice_checks_flag_loopback_only_or_expired_relay_and_pass_when_reachable() {
         let warn_checks = build_remote_and_voice_checks(Some(&RemoteDoctorInput {
             remote_config: Some(crate::remote_control::RemoteControlConfig {
                 enabled: true,
                 bind_port: 8788,
-                allow_lan_or_tailscale: true,
+                allow_lan_or_tailscale: false,
                 advertise_host: String::new(),
+                relay_enabled: false,
                 ..Default::default()
             }),
-            gateway_listening_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8788)),
+            gateway_listening_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8788)),
             paired_device_count: Some(1),
             keep_awake_active: Some(true),
             ..Default::default()
@@ -801,11 +830,34 @@ mod tests {
             .find(|c| c.id == "remote_control")
             .expect("remote_control check");
         assert_eq!(rc_warn.status, DoctorCheckStatus::Warn);
-        assert!(rc_warn
+
+        let relay_warn = build_remote_and_voice_checks(Some(&RemoteDoctorInput {
+            remote_config: Some(crate::remote_control::RemoteControlConfig {
+                enabled: true,
+                bind_port: 8788,
+                allow_lan_or_tailscale: true,
+                relay_enabled: true,
+                relay_endpoint: "ws://localhost:8790".into(),
+                ..Default::default()
+            }),
+            gateway_listening_addr: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 8788)),
+            relay_snapshot: Some(crate::remote_control::RelayClientSnapshot {
+                state: crate::remote_control::RelayConnectionState::QuotaExceeded,
+                last_error: Some("Quota Exceeded (4002)".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }));
+        let rc_relay = relay_warn
+            .iter()
+            .find(|c| c.id == "remote_control")
+            .unwrap();
+        assert_eq!(rc_relay.status, DoctorCheckStatus::Warn);
+        assert!(rc_relay
             .remediation
             .as_deref()
             .unwrap_or("")
-            .contains("Advertised LAN IP"));
+            .contains("4002"));
 
         let ok_checks = build_remote_and_voice_checks(Some(&RemoteDoctorInput {
             remote_config: Some(crate::remote_control::RemoteControlConfig {

@@ -113,6 +113,232 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn select_remote_qr_channel(
+        &mut self,
+        channel: cnx_runtime::RemoteQrChannel,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.remote_control.qr_channel = channel;
+        if self
+            .native_ui
+            .remote_gateway
+            .active_pairing_challenge()
+            .is_none()
+        {
+            let _ = self.native_ui.remote_gateway.issue_pairing_challenge();
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn rescan_remote_network_interfaces(&mut self, cx: &mut Context<Self>) {
+        let worker = cx
+            .background_executor()
+            .spawn(async move { cnx_runtime::refresh_network_probe_cache() });
+        cx.spawn(async move |this, cx| {
+            let snap = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                let lan_summary = snap
+                    .lan_ipv4s
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "none".into());
+                let ts_summary = snap
+                    .tailscale_magic_dns
+                    .clone()
+                    .or_else(|| snap.tailscale_ipv4s.first().cloned())
+                    .unwrap_or_else(|| "none".into());
+                this.sync_remote.remote_ctrl_notice = if this.language == Language::Chinese {
+                    format!("网卡嗅探完成 — 局域网: {lan_summary} · Tailscale: {ts_summary}")
+                } else {
+                    format!(
+                        "Network probe refreshed — LAN: {lan_summary} · Tailscale: {ts_summary}"
+                    )
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_remote_relay_enabled(&mut self, checked: bool, cx: &mut Context<Self>) {
+        self.preferences.remote_control.relay_enabled = checked;
+        if checked {
+            self.preferences.remote_control.qr_channel = cnx_runtime::RemoteQrChannel::RelayPro;
+        }
+        self.sync_remote_relay_tunnel_from_store(false, cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_remote_relay_license_and_connect(&mut self, cx: &mut Context<Self>) {
+        let mut typed_key = None;
+        if let Some(sr) = self.sync_remote.inputs.as_ref() {
+            self.preferences.remote_control.relay_endpoint = sr
+                .remote_ctrl_relay_url_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            self.preferences.remote_control.relay_upgrade_url = sr
+                .remote_ctrl_relay_upgrade_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            typed_key = Some(
+                sr.remote_ctrl_relay_key_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string(),
+            );
+        }
+        self.preferences.remote_control.relay_enabled = true;
+        self.preferences.remote_control.qr_channel = cnx_runtime::RemoteQrChannel::RelayPro;
+        if !self.preferences.remote_control.enabled {
+            self.preferences.remote_control.enabled = true;
+        }
+
+        if let Some(key_str) = typed_key {
+            let key_for_save = key_str.clone();
+            cx.background_executor()
+                .spawn(async move {
+                    let store = CredentialStore::new(CredentialStore::default_path());
+                    let _ = store.save_named_secret("remote_relay_license_key", &key_for_save);
+                })
+                .detach();
+            let gw = self.native_ui.remote_gateway.clone();
+            let cfg = self.preferences.remote_control.clone();
+            self.runtime.spawn(async move {
+                gw.force_reconnect_relay(&cfg, Some(&key_str));
+            });
+        } else {
+            self.sync_remote_relay_tunnel_from_store(true, cx);
+        }
+
+        self.sync_remote_control_gateway(cx);
+        self.spawn_relay_status_ui_watcher(cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn rotate_remote_relay_e2ee_key_action(&mut self, cx: &mut Context<Self>) {
+        match self.native_ui.remote_gateway.rotate_e2ee_key() {
+            Ok(new_key) => {
+                let fp = new_key.fingerprint_short();
+                self.sync_remote.remote_ctrl_notice = if self.language == Language::Chinese {
+                    format!("已轮换本地 256-bit E2EE 主密钥 (新指纹: {fp})，旧配对链接已失效")
+                } else {
+                    format!("Rotated local 256-bit E2EE master key (fingerprint: {fp})")
+                };
+            }
+            Err(err) => {
+                self.sync_remote.remote_ctrl_notice = format!("E2EE key rotation error: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_remote_relay_upgrade_url_action(&mut self, cx: &mut Context<Self>) {
+        let custom_upgrade = self
+            .preferences
+            .remote_control
+            .relay_upgrade_url
+            .trim()
+            .to_string();
+        let target = if !custom_upgrade.is_empty() {
+            Some(custom_upgrade)
+        } else {
+            cnx_runtime::remote_control::e2ee::normalize_relay_web_origin(
+                &self.preferences.remote_control.relay_endpoint,
+            )
+        };
+        if let Some(url) = target {
+            let _ = crate::open_external::open_external_url(&url);
+        } else {
+            self.sync_remote.remote_ctrl_notice = self
+                .tr(
+                    "请先配置 Pro 云中继节点或续费页面地址",
+                    "Configure the Pro Cloud Relay endpoint or renewal URL first",
+                )
+                .into();
+            cx.notify();
+        }
+    }
+
+    fn sync_remote_relay_tunnel_from_store(&self, force_reconnect: bool, cx: &mut Context<Self>) {
+        if !self.preferences.remote_control.enabled
+            || !self.preferences.remote_control.relay_enabled
+        {
+            self.native_ui.remote_gateway.stop_relay_tunnel();
+            return;
+        }
+        let inline_key = self
+            .sync_remote
+            .inputs
+            .as_ref()
+            .map(|sr| {
+                sr.remote_ctrl_relay_key_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_string()
+            })
+            .filter(|s| !s.is_empty());
+        let gw = self.native_ui.remote_gateway.clone();
+        let cfg = self.preferences.remote_control.clone();
+        let rt = self.runtime;
+        cx.spawn(async move |this, cx| {
+            let key_opt = match inline_key {
+                Some(k) => Some(k),
+                None => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            CredentialStore::new(CredentialStore::default_path())
+                                .get_named_secret("remote_relay_license_key")
+                                .ok()
+                                .flatten()
+                        })
+                        .await
+                }
+            };
+            rt.spawn(async move {
+                if force_reconnect {
+                    gw.force_reconnect_relay(&cfg, key_opt.as_deref());
+                } else {
+                    gw.sync_relay_tunnel(&cfg, key_opt.as_deref());
+                }
+            });
+            let _ = this.update(cx, |this, cx| {
+                this.spawn_relay_status_ui_watcher(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn spawn_relay_status_ui_watcher(&self, cx: &mut Context<Self>) {
+        let gw = self.native_ui.remote_gateway.clone();
+        cx.spawn(async move |this, cx| {
+            let mut prev = gw.relay_status();
+            for _ in 0..25 {
+                cx.background_executor()
+                    .timer(Duration::from_millis(240))
+                    .await;
+                let cur = gw.relay_status();
+                if cur != prev {
+                    prev = cur;
+                    let ok = this.update(cx, |_, cx| cx.notify()).is_ok();
+                    if !ok {
+                        return;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(crate) fn save_remote_control_settings(&mut self, cx: &mut Context<Self>) {
         if let Some(sr) = self.sync_remote.inputs.as_ref() {
             if let Ok(port) = sr
@@ -134,6 +360,18 @@ impl PiDesktopApp {
                 .to_string();
             self.preferences.remote_control.push_webhook_url = sr
                 .remote_ctrl_webhook_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            self.preferences.remote_control.relay_endpoint = sr
+                .remote_ctrl_relay_url_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            self.preferences.remote_control.relay_upgrade_url = sr
+                .remote_ctrl_relay_upgrade_input
                 .read(cx)
                 .value()
                 .trim()
@@ -260,6 +498,7 @@ impl PiDesktopApp {
         self.sync_remote_audio_transcriber(&voice_cfg);
         self.publish_remote_host_snapshot();
         self.ensure_remote_command_poller(cx);
+        self.sync_remote_relay_tunnel_from_store(false, cx);
 
         let gw = self.native_ui.remote_gateway.clone();
         let cfg = self.preferences.remote_control.clone();
@@ -758,6 +997,7 @@ impl PiDesktopApp {
             gateway_listening_addr: self.native_ui.remote_gateway.listening_addr(),
             paired_device_count: Some(self.native_ui.remote_gateway.paired_devices().len()),
             keep_awake_active: Some(self.native_ui.keep_awake.is_active()),
+            relay_snapshot: Some(self.native_ui.remote_gateway.relay_status()),
             whisper_cli_path: Some(voice_cfg.binary_path),
             whisper_model_path: voice_cfg.model_path,
             direct_remote: Some(self.preferences.direct_remote.clone()),
