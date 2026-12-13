@@ -774,10 +774,10 @@ impl HarnessServerCore {
             .filter(|s| !s.is_empty())
         {
             let snap_path = Path::new(snap_ws);
-            let canon_turn = std::fs::canonicalize(turn_workspace)
+            let canon_turn = cnx_protocol::paths::canonicalize_clean(turn_workspace)
                 .unwrap_or_else(|_| turn_workspace.to_path_buf());
-            let canon_snap =
-                std::fs::canonicalize(snap_path).unwrap_or_else(|_| snap_path.to_path_buf());
+            let canon_snap = cnx_protocol::paths::canonicalize_clean(snap_path)
+                .unwrap_or_else(|_| snap_path.to_path_buf());
             if canon_snap != canon_turn && !canon_turn.starts_with(&canon_snap) {
                 return None;
             }
@@ -962,16 +962,16 @@ impl HarnessServerCore {
                 Some(Some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD));
             spec.steer_queue = Some(steer_queue_for_worker.clone());
 
-            let canon_ws =
-                std::fs::canonicalize(&turn_workspace).unwrap_or_else(|_| turn_workspace.clone());
+            let canon_ws = cnx_protocol::paths::canonicalize_clean(&turn_workspace)
+                .unwrap_or_else(|_| turn_workspace.clone());
             let resolve_ctx_path = |raw: &str| -> PathBuf {
                 let p = Path::new(raw);
                 let candidate = if p.is_absolute() {
-                    p.to_path_buf()
+                    cnx_protocol::paths::strip_windows_verbatim_path(p.to_path_buf())
                 } else {
-                    canon_ws.join(p)
+                    cnx_protocol::paths::join_relative_components(&canon_ws, p)
                 };
-                std::fs::canonicalize(&candidate).unwrap_or(candidate)
+                cnx_protocol::paths::canonicalize_clean(&candidate).unwrap_or(candidate)
             };
             let mut active_ctx_paths: Vec<PathBuf> =
                 turn_files.iter().map(|f| resolve_ctx_path(f)).collect();

@@ -3,7 +3,9 @@
 //! On macOS, spawns `/usr/bin/caffeinate -i -w <current_pid>` so the kernel automatically
 //! reaps the power assertion if the host process exits or crashes unexpectedly.
 
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 
 pub struct KeepAwakeController {
