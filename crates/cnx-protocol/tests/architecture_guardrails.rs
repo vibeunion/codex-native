@@ -385,6 +385,13 @@ fn architecture_guardrails() {
         &["gpui", "gpui-kit", "cnx-desktop", "cnx-app"],
         &mut failures,
     );
+    let relayd_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-relayd",
+        "cnx-relayd",
+        &["gpui", "gpui-kit", "cnx-desktop", "cnx-app", "cnx-runtime"],
+        &mut failures,
+    );
     for legacy_rel in [
         "crates/cnx-runtime/src/audit_log.rs",
         "crates/cnx-runtime/src/auth.rs",
@@ -1136,6 +1143,7 @@ fn architecture_guardrails() {
     println!("cnx-cli SCCs: {cli_sccs}");
     println!("cnx-desktop SCCs: {desktop_sccs}");
     println!("cnx-sandboxd SCCs: {daemon_sccs}");
+    println!("cnx-relayd SCCs: {relayd_sccs}");
     println!("cnx-mcp/src/lib.rs lines: {mcp_lines}");
     println!("agent/mod.rs run_turn_inner lines: {run_turn_lines}");
     println!("agent/mod.rs non-test lines: {agent_non_test_lines}");

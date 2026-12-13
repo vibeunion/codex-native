@@ -1,0 +1,20 @@
+services:
+  cnx-relayd:
+    build:
+      context: ../..
+      dockerfile: crates/cnx-relayd/Dockerfile
+    container_name: cnx-relayd
+    restart: unless-stopped
+    ports:
+      - "8790:8790"
+    environment:
+      RELAY_BIND_ADDR: "0.0.0.0:8790"
+      RELAY_DB_PATH: "/data/cnx-relayd.db"
+      RELAY_ADMIN_TOKEN: "${RELAY_ADMIN_TOKEN:-change-me-in-production}"
+      RELAY_WAL_FLUSH_SECS: "10"
+      RUST_LOG: "info"
+    volumes:
+      - relay_data:/data
+
+volumes:
+  relay_data:

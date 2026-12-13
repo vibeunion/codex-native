@@ -1298,11 +1298,15 @@ dependencies = [
  "regex",
  "reqwest",
  "rusqlite",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "toml 1.2.3+spec-1.1.0",
  "url",
 ]
@@ -1376,6 +1380,25 @@ dependencies = [
  "tokio",
  "toml 1.2.3+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "cnx-relayd"
+version = "0.4.2"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "cnx-integrations",
+ "cnx-protocol",
+ "rand 0.10.4",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -8135,6 +8158,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
+ "log",
  "once_cell",
  "ring",
  "rustls-pki-types",
