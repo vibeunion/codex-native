@@ -213,6 +213,15 @@ pub fn parse_mcp_json(
     base_dir: Option<&Path>,
     source_tag: &str,
 ) -> McpDiscoveryResult {
+    parse_mcp_json_for_os(raw_json, base_dir, source_tag, std::env::consts::OS)
+}
+
+pub fn parse_mcp_json_for_os(
+    raw_json: &str,
+    base_dir: Option<&Path>,
+    source_tag: &str,
+    target_os: &str,
+) -> McpDiscoveryResult {
     let Ok(doc) = serde_json::from_str::<Value>(raw_json) else {
         return McpDiscoveryResult::default();
     };
@@ -263,11 +272,21 @@ pub fn parse_mcp_json(
             .unwrap_or_default()
     };
 
+    let os_override_key = match target_os {
+        "windows" => Some("windows"),
+        "macos" => Some("macos"),
+        "linux" => Some("linux"),
+        _ => None,
+    };
+
     let mut result = McpDiscoveryResult::default();
     for (name, val) in servers_obj {
         let Some(cfg) = val.as_object() else {
             continue;
         };
+        let os_cfg = os_override_key
+            .and_then(|k| cfg.get(k))
+            .and_then(Value::as_object);
         let enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
         let url = cfg
             .get("url")
@@ -275,9 +294,9 @@ pub fn parse_mcp_json(
             .map(str::trim)
             .unwrap_or("")
             .to_string();
-        let raw_command = cfg
-            .get("command")
-            .and_then(Value::as_str)
+        let raw_command = os_cfg
+            .and_then(|o| o.get("command").and_then(Value::as_str))
+            .or_else(|| cfg.get("command").and_then(Value::as_str))
             .map(str::trim)
             .unwrap_or("");
         let command = resolve_plugin_path(raw_command);
@@ -297,7 +316,11 @@ pub fn parse_mcp_json(
         } else {
             McpTransport::Stdio
         };
-        let args: Vec<String> = json_string_array(cfg, "args")
+        let raw_args = os_cfg
+            .filter(|o| o.contains_key("args"))
+            .map(|o| json_string_array(o, "args"))
+            .unwrap_or_else(|| json_string_array(cfg, "args"));
+        let args: Vec<String> = raw_args
             .into_iter()
             .map(|arg| resolve_plugin_path(&arg))
             .collect();

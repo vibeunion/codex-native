@@ -2138,14 +2138,17 @@ impl PiDesktopApp {
                             .and_then(|s| s.git_clone_url())
                             .unwrap_or_else(|| repo.clone())
                     });
+                let plugin_subpath =
+                    cnx_runtime::marketplace::plugin_subpath_from_manifest_path(&item.path);
                 let ext_codex_home = cnx_runtime::codex_config::default_codex_dir();
                 let auto_sync = self.preferences.codex_auto_sync_enabled;
                 let worker = self.runtime.spawn_blocking(move || {
-                    let outcome = cnx_runtime::install_marketplace_from_url_to_managed(
+                    let outcome = cnx_runtime::install_marketplace_plugin_subpath_to_managed(
                         &managed_root,
                         None,
                         &plugin_repo,
                         None,
+                        plugin_subpath.as_deref(),
                         &proxy,
                     )?;
                     let snap = cnx_runtime::discover_managed_and_external_codex_plugins(
@@ -2161,20 +2164,60 @@ impl PiDesktopApp {
                         this.sync_remote.marketplace_installing_id = None;
                         match res {
                             Ok(Ok((outcome, snap))) => {
+                                let mut to_connect = Vec::new();
+                                for srv in snap
+                                    .active_mcp_servers(&this.preferences.codex_plugin_overrides)
+                                {
+                                    let from_installed = srv
+                                        .source
+                                        .as_deref()
+                                        .and_then(|s| s.strip_prefix("codex_plugin:"))
+                                        .is_some_and(|pid| {
+                                            outcome.installed_plugins.iter().any(|p| p == pid)
+                                        });
+                                    if !from_installed {
+                                        continue;
+                                    }
+                                    if let Some(existing) = this
+                                        .preferences
+                                        .mcp_servers
+                                        .iter_mut()
+                                        .find(|e| e.id == srv.id || e.name == srv.name)
+                                    {
+                                        existing.command = srv.command.clone();
+                                        existing.args = srv.args.clone();
+                                        existing.cwd = srv.cwd.clone();
+                                        existing.env = srv.env.clone();
+                                        existing.enabled = srv.enabled;
+                                    } else {
+                                        this.preferences.mcp_servers.push(srv.clone());
+                                    }
+                                    if srv.enabled {
+                                        to_connect.push(srv);
+                                    }
+                                }
+                                for srv in to_connect {
+                                    let mgr = this.mcp_manager.clone();
+                                    this.runtime.spawn(async move {
+                                        let _ = mgr.connect_server(srv).await;
+                                    });
+                                }
                                 this.codex_eco.codex_plugins = Some(snap);
                                 this.rebuild_skill_registry();
-                                this.sync_remote.marketplace_notice =
-                                    if this.language == Language::Chinese {
-                                        format!(
-                                            "已同步插件「{display_name}」（{} 个插件可用）",
-                                            outcome.installed_plugins.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "Synced plugin '{display_name}' ({} plugin(s) ready)",
-                                            outcome.installed_plugins.len()
-                                        )
-                                    };
+                                this.persist_active_session();
+                                this.sync_remote.marketplace_notice = if this.language
+                                    == Language::Chinese
+                                {
+                                    format!(
+                                        "已安装可选插件「{display_name}」（{} 个插件已启用）",
+                                        outcome.installed_plugins.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Installed plugin '{display_name}' ({} plugin(s) ready)",
+                                        outcome.installed_plugins.len()
+                                    )
+                                };
                             }
                             Ok(Err(err)) => this.sync_remote.marketplace_notice = err.to_string(),
                             Err(err) => this.sync_remote.marketplace_notice = err.to_string(),

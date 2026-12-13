@@ -63,11 +63,11 @@ pub use codex_plugins::{
     default_managed_plugins_dir, discover_codex_plugins, discover_default_codex_plugins,
     discover_managed_and_external_codex_plugins, discover_managed_plugins,
     install_local_plugins_to_managed, install_marketplace_from_url,
-    install_marketplace_from_url_to_managed, migrate_codex_plugins_to_managed,
-    set_managed_plugin_enabled, sync_git_marketplace, sync_git_marketplace_to_managed,
-    CodexMarketplaceConfig, CodexMarketplaceSourceType, CodexPluginCompatibility,
-    CodexPluginMigrationReport, CodexPluginSnapshot, CodexPluginSource, DiscoveredCodexPlugin,
-    MarketplaceSyncOutcome,
+    install_marketplace_from_url_to_managed, install_marketplace_plugin_subpath_to_managed,
+    migrate_codex_plugins_to_managed, set_managed_plugin_enabled, sync_git_marketplace,
+    sync_git_marketplace_to_managed, CodexMarketplaceConfig, CodexMarketplaceSourceType,
+    CodexPluginCompatibility, CodexPluginMigrationReport, CodexPluginSnapshot, CodexPluginSource,
+    DiscoveredCodexPlugin, MarketplaceSyncOutcome,
 };
 pub use codex_rules::{
     codex_rules_to_approval_rules, import_codex_approval_rules, load_codex_approval_rules,

@@ -657,3 +657,45 @@ async fn sse_client_and_streamable_http_fallback_work_end_to_end() {
     mgr.disconnect_server("auto-fb");
     h2.abort();
 }
+
+#[test]
+fn parse_mcp_json_applies_os_specific_command_and_args_overrides() {
+    let raw = r#"{
+        "mcpServers": {
+            "openxml-word": {
+                "command": "sh",
+                "args": ["${CODEX_PLUGIN_ROOT}/scripts/cnx-openxml.sh", "mcp"],
+                "windows": {
+                    "command": "powershell.exe",
+                    "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${CODEX_PLUGIN_ROOT}/scripts/cnx-openxml.ps1", "mcp"]
+                }
+            }
+        }
+    }"#;
+    let base = std::path::Path::new("/plugins/openxml-word");
+    let mac = discovery::parse_mcp_json_for_os(
+        raw,
+        Some(base),
+        "codex_plugin:openxml-word@curated",
+        "macos",
+    );
+    assert_eq!(mac.servers.len(), 1);
+    assert_eq!(mac.servers[0].command, "sh");
+    assert_eq!(
+        mac.servers[0].args,
+        vec!["/plugins/openxml-word/scripts/cnx-openxml.sh", "mcp"]
+    );
+
+    let win = discovery::parse_mcp_json_for_os(
+        raw,
+        Some(base),
+        "codex_plugin:openxml-word@curated",
+        "windows",
+    );
+    assert_eq!(win.servers.len(), 1);
+    assert_eq!(win.servers[0].command, "powershell.exe");
+    assert_eq!(
+        win.servers[0].args[4],
+        "/plugins/openxml-word/scripts/cnx-openxml.ps1"
+    );
+}
