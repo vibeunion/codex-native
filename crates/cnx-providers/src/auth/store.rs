@@ -88,13 +88,32 @@ pub struct StoredApiKey {
     pub api_base: Option<String>,
 }
 
+pub fn normalize_api_base_url(raw: &str) -> String {
+    let mut trimmed = raw.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in ["/chat/completions", "/responses", "/messages", "/models"] {
+        if lower.ends_with(suffix) {
+            let cut = trimmed.len().saturating_sub(suffix.len());
+            let prefix = trimmed[..cut].trim_end_matches('/');
+            if prefix
+                .find("://")
+                .is_some_and(|scheme_idx| prefix.len() > scheme_idx + 3)
+            {
+                trimmed = prefix;
+                break;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
 impl StoredApiKey {
     pub fn matches_api_base(&self, api_base: &str) -> bool {
         let Some(saved) = self.api_base.as_deref() else {
             return false;
         };
-        let saved = saved.trim().trim_end_matches('/');
-        let current = api_base.trim().trim_end_matches('/');
+        let saved = normalize_api_base_url(saved);
+        let current = normalize_api_base_url(api_base);
         !saved.is_empty() && saved == current
     }
 }

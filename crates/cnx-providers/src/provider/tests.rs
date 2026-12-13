@@ -557,3 +557,44 @@ fn retry_after_huge_float_does_not_panic_and_anthropic_caches_messages() {
     let arr = body["messages"].as_array().unwrap();
     assert_eq!(arr[0]["content"][0]["cache_control"]["type"], "ephemeral");
 }
+
+#[test]
+fn cross_endpoint_suffixes_normalize_and_assistant_reasoning_content_roundtrips() {
+    assert_eq!(
+        request_url(Some("https://token.sensenova.cn/v1/chat/completions"))
+            .unwrap()
+            .as_str(),
+        "https://token.sensenova.cn/v1/chat/completions"
+    );
+    assert_eq!(
+        request_url(Some("https://token.sensenova.cn/v1/responses"))
+            .unwrap()
+            .as_str(),
+        "https://token.sensenova.cn/v1/chat/completions"
+    );
+    assert_eq!(
+        super::responses::responses_request_url(Some("https://api.openai.com/v1/chat/completions"))
+            .unwrap()
+            .as_str(),
+        "https://api.openai.com/v1/responses"
+    );
+    assert_eq!(
+        super::anthropic::anthropic_request_url(Some(
+            "https://api.anthropic.com/v1/chat/completions"
+        ))
+        .unwrap()
+        .as_str(),
+        "https://api.anthropic.com/v1/messages"
+    );
+
+    let mut assistant = Message::assistant("");
+    assistant.reasoning = Some("analyzing workspace".into());
+    assistant.tool_calls = Some(vec![cnx_protocol::types::ToolCall {
+        id: "call_1".into(),
+        name: "write_file".into(),
+        arguments: serde_json::json!({"path": "a.txt", "content": "ok"}),
+    }]);
+    let encoded = super::api_message(&assistant);
+    assert_eq!(encoded["reasoning_content"], "analyzing workspace");
+    assert_eq!(encoded["tool_calls"][0]["function"]["name"], "write_file");
+}

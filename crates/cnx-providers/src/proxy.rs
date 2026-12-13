@@ -394,6 +394,46 @@ fn apply_proxy_settings(
     Ok(builder)
 }
 
+pub fn apply_system_pem_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    static SYSTEM_PEM_BUNDLE: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let pem_opt = SYSTEM_PEM_BUNDLE.get_or_init(|| {
+        let mut candidates: Vec<std::path::PathBuf> = Vec::with_capacity(5);
+        if let Some(env_path) = std::env::var_os("SSL_CERT_FILE") {
+            if !env_path.is_empty() {
+                candidates.push(std::path::PathBuf::from(env_path));
+            }
+        }
+        for path in [
+            "/etc/ssl/cert.pem",
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/opt/homebrew/etc/ca-certificates/cert.pem",
+        ] {
+            candidates.push(std::path::PathBuf::from(path));
+        }
+        for cand in candidates {
+            if let Ok(bytes) = std::fs::read(&cand) {
+                if bytes.len() > 256
+                    && reqwest::Certificate::from_pem_bundle(&bytes)
+                        .is_ok_and(|certs| !certs.is_empty())
+                {
+                    return Some(bytes);
+                }
+            }
+        }
+        None
+    });
+
+    if let Some(pem_bytes) = pem_opt.as_deref() {
+        if let Ok(certs) = reqwest::Certificate::from_pem_bundle(pem_bytes) {
+            if !certs.is_empty() {
+                return builder.tls_certs_only(certs);
+            }
+        }
+    }
+    builder
+}
+
 impl ProxyConfig {
     pub fn build_reqwest_client(&self, timeout_secs: u64) -> Result<reqwest::Client> {
         self.build_reqwest_client_with_connect_timeout(timeout_secs, 10)
@@ -422,12 +462,14 @@ impl ProxyConfig {
             }
         }
 
-        let builder = reqwest::Client::builder()
-            .timeout(Duration::from_secs(norm_timeout))
-            .connect_timeout(Duration::from_secs(norm_connect))
-            .pool_idle_timeout(Duration::from_secs(90))
-            .tcp_keepalive(Duration::from_secs(30))
-            .user_agent("codex-native/0.2");
+        let builder = apply_system_pem_roots(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(norm_timeout))
+                .connect_timeout(Duration::from_secs(norm_connect))
+                .pool_idle_timeout(Duration::from_secs(90))
+                .tcp_keepalive(Duration::from_secs(30))
+                .user_agent("codex-native/0.2"),
+        );
         let builder = apply_proxy_settings(
             builder,
             &key.http_proxy,
@@ -539,11 +581,13 @@ pub async fn fetch_public_url_guarded(
 
     for hop in 0..=MAX_REDIRECTS {
         let validated = validate_public_http_url(&current_raw)?;
-        let mut builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(Duration::from_secs(norm_timeout))
-            .connect_timeout(Duration::from_secs(norm_connect))
-            .user_agent("codex-native/0.2");
+        let mut builder = apply_system_pem_roots(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(norm_timeout))
+                .connect_timeout(Duration::from_secs(norm_connect))
+                .user_agent("codex-native/0.2"),
+        );
         builder = apply_proxy_settings(builder, &http_proxy, &https_proxy, &all_proxy, &no_proxy)?;
 
         if !has_transport_proxy {
