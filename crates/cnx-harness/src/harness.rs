@@ -1874,27 +1874,54 @@ mod tests {
         server
     }
 
-    async fn read_http_json_request(socket: &mut tokio::net::TcpStream) -> Value {
+    /// Reads one HTTP/1.1 request through `Content-Length` before the caller replies.
+    ///
+    /// A harness turn posts the system prompt and every tool schema. That body is
+    /// larger than one socket read. Replying after a single 4096-byte `read` leaves
+    /// the client blocked in its upload on Windows, so the 401 never surfaces and
+    /// account failover does not run.
+    async fn read_full_http_request(socket: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
         let mut buf = Vec::new();
         loop {
-            let mut chunk = [0u8; 4096];
-            let n = socket.read(&mut chunk).await.unwrap();
-            assert!(n > 0);
+            let mut chunk = [0u8; 8192];
+            let n = socket.read(&mut chunk).await.expect("read HTTP request");
+            assert!(n > 0, "EOF before the HTTP request was complete");
             buf.extend_from_slice(&chunk[..n]);
             if let Some(end) = buf.windows(4).position(|b| b == b"\r\n\r\n") {
-                let hdrs = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-                let len: usize = hdrs
+                let header_end = end + 4;
+                let headers = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len = headers
                     .lines()
-                    .find_map(|l| l.strip_prefix("content-length:"))
-                    .unwrap()
-                    .trim()
-                    .parse()
-                    .unwrap();
-                if buf.len() >= end + 4 + len {
-                    return serde_json::from_slice(&buf[end + 4..end + 4 + len]).unwrap();
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap())
+                    })
+                    .expect("Content-Length");
+                if buf.len() >= header_end + len {
+                    let body = buf[header_end..header_end + len].to_vec();
+                    return (headers, body);
                 }
             }
+            assert!(buf.len() <= 8 * 1024 * 1024, "HTTP request exceeded 8 MiB");
         }
+    }
+
+    fn http_header_value<'a>(headers: &'a str, name: &str) -> &'a str {
+        headers
+            .lines()
+            .find(|line| {
+                line.len() > name.len()
+                    && line.as_bytes().get(name.len()) == Some(&b':')
+                    && line[..name.len()].eq_ignore_ascii_case(name)
+            })
+            .map(|line| line[name.len() + 1..].trim())
+            .unwrap_or("")
+    }
+
+    async fn read_http_json_request(socket: &mut tokio::net::TcpStream) -> Value {
+        let (_headers, body) = read_full_http_request(socket).await;
+        serde_json::from_slice(&body).unwrap()
     }
 
     async fn write_sse_response(socket: &mut tokio::net::TcpStream, sse_body: &str) {
@@ -2817,41 +2844,31 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_base = format!("http://{}/v1", listener.local_addr().unwrap());
 
-        let (hdrs_tx, hdrs_rx) = tokio::sync::oneshot::channel::<(String, String)>();
+        let (hdrs_tx, hdrs_rx) = tokio::sync::oneshot::channel::<(String, String, usize)>();
         let mock_llm = tokio::spawn(async move {
-            // Primary account returns 401 Unauthorized.
+            // Primary account returns 401 only after the full request is consumed.
             let (mut s1, _) = listener.accept().await.unwrap();
-            let mut buf1 = [0u8; 4096];
-            let _ = s1.read(&mut buf1).await.unwrap();
+            let (_headers, body) = read_full_http_request(&mut s1).await;
+            let primary_body_len = body.len();
             s1.write_all(
                 b"HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: 23\r\nConnection: close\r\n\r\n{\"error\":\"bad_token\"}\n\n",
             )
             .await
             .unwrap();
+            let _ = s1.shutdown().await;
 
             // Secondary account in pool succeeds and carries chatgpt-account-id.
             let (mut s2, _) = listener.accept().await.unwrap();
-            let mut buf2 = [0u8; 4096];
-            let n2 = s2.read(&mut buf2).await.unwrap();
-            let raw2 = String::from_utf8_lossy(&buf2[..n2]).to_string();
-            let auth_hdr = raw2
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("authorization:"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let acct_hdr = raw2
-                .lines()
-                .find(|l| l.to_ascii_lowercase().starts_with("chatgpt-account-id:"))
-                .unwrap_or_default()
-                .trim()
-                .to_string();
-            let _ = hdrs_tx.send((auth_hdr, acct_hdr));
+            let (headers, _body) = read_full_http_request(&mut s2).await;
+            let auth_hdr = http_header_value(&headers, "authorization").to_string();
+            let acct_hdr = http_header_value(&headers, "chatgpt-account-id").to_string();
+            let _ = hdrs_tx.send((auth_hdr, acct_hdr, primary_body_len));
             write_sse_response(
                 &mut s2,
                 "data: {\"choices\":[{\"delta\":{\"content\":\"pool failover ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
             )
             .await;
+            let _ = s2.shutdown().await;
         });
 
         // Base config has no explicit API key so Harness resolves the active ProviderPool from providers.json.
@@ -2967,7 +2984,11 @@ mod tests {
             }
         }
 
-        let (auth_hdr, acct_hdr) = hdrs_rx.await.unwrap();
+        let (auth_hdr, acct_hdr, primary_body_len) = hdrs_rx.await.unwrap();
+        assert!(
+            primary_body_len > 4096,
+            "harness chat body is {primary_body_len} bytes; one 4096-byte read cannot finish it"
+        );
         assert!(auth_hdr.contains("tok-good-2"));
         assert!(acct_hdr.contains("org-backup"));
 
