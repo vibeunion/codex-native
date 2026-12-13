@@ -142,22 +142,22 @@ pub fn canonicalize_context_paths(
     if paths.is_empty() {
         return paths;
     }
-    let canon_ws =
-        std::fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let canon_ws = cnx_protocol::paths::canonicalize_clean(workspace_dir)
+        .unwrap_or_else(|_| workspace_dir.to_path_buf());
     paths
         .into_iter()
         .map(|p| {
             if !p.is_absolute() {
-                let joined = canon_ws.join(&p);
-                return std::fs::canonicalize(&joined).unwrap_or(joined);
+                let joined = cnx_protocol::paths::join_relative_components(&canon_ws, &p);
+                return cnx_protocol::paths::canonicalize_clean(&joined).unwrap_or(joined);
             }
-            if let Ok(canon) = std::fs::canonicalize(&p) {
+            if let Ok(canon) = cnx_protocol::paths::canonicalize_clean(&p) {
                 return canon;
             }
             if let Ok(rel) = p.strip_prefix(workspace_dir) {
-                return canon_ws.join(rel);
+                return cnx_protocol::paths::join_relative_components(&canon_ws, rel);
             }
-            p
+            cnx_protocol::paths::strip_windows_verbatim_path(p)
         })
         .collect()
 }
@@ -752,7 +752,7 @@ pub fn is_cli_workspace_trusted_with_roots(
     if risk_files.is_empty() || explicit_trust_flag {
         return (true, risk_files);
     }
-    let canon_key = std::fs::canonicalize(workspace)
+    let canon_key = cnx_protocol::paths::canonicalize_clean(workspace)
         .unwrap_or_else(|_| workspace.to_path_buf())
         .display()
         .to_string();
@@ -771,7 +771,7 @@ pub fn is_cli_workspace_trusted_with_roots(
                         if arr.iter().filter_map(|v| v.as_str()).any(|k| {
                             k == canon_key
                                 || k == raw_key
-                                || std::fs::canonicalize(k)
+                                || cnx_protocol::paths::canonicalize_clean(Path::new(k))
                                     .ok()
                                     .is_some_and(|ck| ck.display().to_string() == canon_key)
                         }) {
@@ -1008,7 +1008,8 @@ mod tests {
         assert_eq!(agent.client.prompt_cache_key(), Some("sess-assemble-1"));
         assert!(Arc::ptr_eq(&agent.steer_queue, &custom_steer));
 
-        let canon_expected = std::fs::canonicalize(dir.path().join("sub/lib.rs")).unwrap();
+        let canon_expected =
+            cnx_protocol::paths::canonicalize_clean(&dir.path().join("sub/lib.rs")).unwrap();
         assert_eq!(agent.active_context_paths, vec![canon_expected]);
     }
 
@@ -1042,7 +1043,10 @@ mod tests {
         assert!(ok_flag);
 
         // Persisted desktop.meta.json trusted_workspaces grants trust
-        let canon = std::fs::canonicalize(&repo).unwrap().display().to_string();
+        let canon = cnx_protocol::paths::canonicalize_clean(&repo)
+            .unwrap()
+            .display()
+            .to_string();
         std::fs::write(
             managed.join("desktop.meta.json"),
             serde_json::json!({ "preferences": { "trusted_workspaces": [canon] } }).to_string(),

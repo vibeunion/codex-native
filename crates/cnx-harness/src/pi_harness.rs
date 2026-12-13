@@ -8,10 +8,9 @@
 use crate::harness::{HarnessConfig, HarnessServerCore, JsonRpcRequest, JsonRpcResponse};
 use anyhow::Result;
 use cnx_runtime::{types::EngineKind, ModelConfig};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+#[cfg(unix)]
+use std::path::Path;
+use std::{path::PathBuf, sync::Arc};
 use tokio::{
     io::{AsyncWrite, BufWriter},
     sync::Mutex,

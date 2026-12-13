@@ -1054,8 +1054,12 @@ impl PiDesktopApp {
         let rel_for_worker = rel_path.clone();
         let sheet_query = sheet_name;
         let worker = self.runtime.spawn_blocking(move || {
-            let root = std::fs::canonicalize(&ws)?;
-            let target = std::fs::canonicalize(root.join(&rel_for_worker))?;
+            let root = cnx_protocol::paths::canonicalize_clean(&ws)?;
+            let joined = cnx_protocol::paths::join_relative_components(
+                &root,
+                std::path::Path::new(&rel_for_worker),
+            );
+            let target = cnx_protocol::paths::canonicalize_clean(&joined)?;
             anyhow::ensure!(target.starts_with(&root), "XLSX path escapes workspace");
             cnx_runtime::XlsxReader::extract_preview_from_file(&target, Some(&sheet_query), 200)
         });
@@ -1147,8 +1151,12 @@ impl PiDesktopApp {
             self.overlay_ui.right_panel_tab = RightPanelTab::Files;
             self.review_ui.review_visible = true;
             let worker = self.runtime.spawn_blocking(move || {
-                let root = std::fs::canonicalize(&ws)?;
-                let target = std::fs::canonicalize(root.join(&rel_path))?;
+                let root = cnx_protocol::paths::canonicalize_clean(&ws)?;
+                let joined = cnx_protocol::paths::join_relative_components(
+                    &root,
+                    std::path::Path::new(&rel_path),
+                );
+                let target = cnx_protocol::paths::canonicalize_clean(&joined)?;
                 anyhow::ensure!(target.starts_with(&root), "PDF path escapes workspace");
                 cnx_runtime::extract_pdf_preview(&target, 48_000)
             });
@@ -1189,8 +1197,12 @@ impl PiDesktopApp {
             self.review_ui.review_visible = true;
             let rel_for_worker = rel_path.clone();
             let worker = self.runtime.spawn_blocking(move || {
-                let root = std::fs::canonicalize(&ws)?;
-                let target = std::fs::canonicalize(root.join(&rel_for_worker))?;
+                let root = cnx_protocol::paths::canonicalize_clean(&ws)?;
+                let joined = cnx_protocol::paths::join_relative_components(
+                    &root,
+                    std::path::Path::new(&rel_for_worker),
+                );
+                let target = cnx_protocol::paths::canonicalize_clean(&joined)?;
                 anyhow::ensure!(target.starts_with(&root), "XLSX path escapes workspace");
                 cnx_runtime::XlsxReader::extract_preview_from_file(&target, None, 200)
             });
@@ -1255,8 +1267,12 @@ impl PiDesktopApp {
             self.review_ui.review_visible = true;
             let rel_for_worker = rel_path.clone();
             let worker = self.runtime.spawn_blocking(move || {
-                let root = std::fs::canonicalize(&ws)?;
-                let target = std::fs::canonicalize(root.join(&rel_for_worker))?;
+                let root = cnx_protocol::paths::canonicalize_clean(&ws)?;
+                let joined = cnx_protocol::paths::join_relative_components(
+                    &root,
+                    std::path::Path::new(&rel_for_worker),
+                );
+                let target = cnx_protocol::paths::canonicalize_clean(&joined)?;
                 anyhow::ensure!(target.starts_with(&root), "DOCX path escapes workspace");
                 let text = cnx_runtime::DocxReader::extract_text_from_file(&target)?;
                 let blocks = file_browser::parse_markdown_preview(&text);

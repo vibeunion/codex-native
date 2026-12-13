@@ -1,6 +1,6 @@
 pub use crate::skills::discovery::discover_skills;
-use cnx_protocol::paths::read_contained_utf8;
 pub use cnx_protocol::paths::user_home_dir;
+use cnx_protocol::paths::{canonicalize_clean, join_relative_components, read_contained_utf8};
 use cnx_protocol::util::slugify;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -255,7 +255,7 @@ fn read_contained_utf8_with_canon(
     max_bytes: usize,
 ) -> Option<(PathBuf, String)> {
     use std::io::Read;
-    let canonical_target = fs::canonicalize(candidate).ok()?;
+    let canonical_target = canonicalize_clean(candidate).ok()?;
     if !canonical_target.starts_with(canonical_root) {
         return None;
     }
@@ -296,7 +296,7 @@ pub fn discover_instructions_for_paths(
 
     if let Some(home) = user_home {
         let codex_dir = home.join(".codex");
-        if let Ok(codex_canon) = fs::canonicalize(&codex_dir) {
+        if let Ok(codex_canon) = canonicalize_clean(&codex_dir) {
             for file_name in ["AGENTS.md", "AGENTS.override.md"] {
                 if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
                     break;
@@ -324,12 +324,13 @@ pub fn discover_instructions_for_paths(
         }
     }
 
-    let ws_canon = fs::canonicalize(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
+    let ws_canon =
+        canonicalize_clean(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     for rel in INSTRUCTION_CANDIDATES {
         if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
             break;
         }
-        let candidate = workspace_dir.join(rel);
+        let candidate = join_relative_components(workspace_dir, Path::new(rel));
         let remaining = MAX_INSTRUCTION_TOTAL_BYTES - total_bytes;
         let cap = MAX_INSTRUCTION_FILE_BYTES.min(remaining);
         if let Some((canon, content)) = read_contained_utf8_with_canon(&ws_canon, &candidate, cap) {
@@ -353,26 +354,26 @@ pub fn discover_instructions_for_paths(
     // Nested directory-scoped AGENTS.md / AGENTS.override.md / CLAUDE.md along active paths.
     let canonicalize_within_workspace = |raw_path: &Path| -> PathBuf {
         if !raw_path.is_absolute() {
-            let joined = ws_canon.join(raw_path);
-            return fs::canonicalize(&joined).unwrap_or(joined);
+            let joined = join_relative_components(&ws_canon, raw_path);
+            return canonicalize_clean(&joined).unwrap_or(joined);
         }
-        if let Ok(canon) = fs::canonicalize(raw_path) {
+        if let Ok(canon) = canonicalize_clean(raw_path) {
             return canon;
         }
         if let Ok(rel) = raw_path.strip_prefix(workspace_dir) {
-            return ws_canon.join(rel);
+            return join_relative_components(&ws_canon, rel);
         }
         let mut cursor = raw_path;
         while let Some(parent) = cursor.parent() {
-            if let Ok(canon_parent) = fs::canonicalize(parent) {
+            if let Ok(canon_parent) = canonicalize_clean(parent) {
                 if let Ok(tail) = raw_path.strip_prefix(parent) {
-                    return canon_parent.join(tail);
+                    return join_relative_components(&canon_parent, tail);
                 }
                 break;
             }
             cursor = parent;
         }
-        raw_path.to_path_buf()
+        cnx_protocol::paths::strip_windows_verbatim_path(raw_path.to_path_buf())
     };
 
     let mut rel_active_strings: Vec<String> = Vec::new();
@@ -589,7 +590,7 @@ pub fn read_workspace_instruction_file(
 }
 
 fn ensure_contained_non_symlink_parent(boundary: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
-    let canon_boundary = fs::canonicalize(boundary)?;
+    let canon_boundary = canonicalize_clean(boundary)?;
     fs::create_dir_all(dir)?;
     if fs::symlink_metadata(dir)
         .map(|m| m.file_type().is_symlink())
@@ -597,7 +598,7 @@ fn ensure_contained_non_symlink_parent(boundary: &Path, dir: &Path) -> anyhow::R
     {
         anyhow::bail!("Target directory must not be a symlink");
     }
-    let canon_dir = fs::canonicalize(dir)?;
+    let canon_dir = canonicalize_clean(dir)?;
     anyhow::ensure!(
         canon_dir.starts_with(&canon_boundary),
         "Target directory escapes workspace boundary"

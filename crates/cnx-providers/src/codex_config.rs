@@ -1423,7 +1423,7 @@ pub fn is_project_trusted_in_codex_config(codex_home: &Path, workspace: &Path) -
     let Some(projects) = doc.get("projects").and_then(|p| p.as_table()) else {
         return false;
     };
-    let canon_key = std::fs::canonicalize(workspace)
+    let canon_key = cnx_protocol::paths::canonicalize_clean(workspace)
         .unwrap_or_else(|_| workspace.to_path_buf())
         .display()
         .to_string();
@@ -1431,7 +1431,7 @@ pub fn is_project_trusted_in_codex_config(codex_home: &Path, workspace: &Path) -
     for (k, entry) in projects {
         let matches_key = k == &canon_key
             || k == &raw_key
-            || std::fs::canonicalize(k)
+            || cnx_protocol::paths::canonicalize_clean(Path::new(k))
                 .ok()
                 .is_some_and(|ck| ck.display().to_string() == canon_key);
         if matches_key
