@@ -315,7 +315,7 @@ fn default_policy_profile() -> PolicyProfile {
 }
 
 fn default_max_iterations() -> usize {
-    100
+    0
 }
 
 fn deserialize_max_iterations<'de, D>(deserializer: D) -> Result<usize, D::Error>
@@ -324,10 +324,11 @@ where
 {
     use serde::Deserialize as _;
     let raw = usize::deserialize(deserializer)?;
+    // `0` represents "Unlimited" (Codex Desktop default); migrate legacy `15` default to `0`.
     if raw == 0 || raw == 15 {
-        Ok(default_max_iterations())
+        Ok(0)
     } else {
-        Ok(raw.clamp(5, 300))
+        Ok(raw.clamp(5, 500))
     }
 }
 fn default_ui_font_size() -> u8 {
@@ -407,7 +408,7 @@ impl Default for Preferences {
             dlp_guard_enabled: true,
             mcp_deferred_loading: true,
             session_budget_usd: None,
-            max_agent_iterations: 100,
+            max_agent_iterations: 0,
             marketplace_repo: String::new(),
             sound_chime_enabled: true,
             prompt_cache_retention: String::new(),
@@ -547,9 +548,11 @@ pub fn apply_safe_settings_bundle_json(
     prefs.keybinding_overrides = bundle.keybinding_overrides;
     prefs.personality = bundle.personality;
     prefs.custom_personality_note = bundle.custom_personality_note;
-    if bundle.max_agent_iterations > 0 {
-        prefs.max_agent_iterations = bundle.max_agent_iterations;
-    }
+    prefs.max_agent_iterations = if bundle.max_agent_iterations == 0 {
+        0
+    } else {
+        bundle.max_agent_iterations.clamp(5, 500)
+    };
     let mut imported_items = 0usize;
     for mut auto in bundle.automations {
         if auto.id.trim().is_empty() {
@@ -674,5 +677,25 @@ mod tests {
         assert_eq!(list.len(), 24);
         assert_eq!(list[0].number, 10);
         assert_eq!(list[0].title, "PR #10 updated");
+    }
+
+    #[test]
+    fn max_agent_iterations_defaults_to_unlimited_and_migrates_legacy_fifteen() {
+        assert_eq!(Preferences::default().max_agent_iterations, 0);
+
+        let empty: Preferences = serde_json::from_str("{}").expect("empty json");
+        assert_eq!(empty.max_agent_iterations, 0);
+
+        let legacy: Preferences =
+            serde_json::from_str(r#"{"max_agent_iterations": 15}"#).expect("legacy 15");
+        assert_eq!(legacy.max_agent_iterations, 0);
+
+        let unlimited: Preferences =
+            serde_json::from_str(r#"{"max_agent_iterations": 0}"#).expect("explicit 0");
+        assert_eq!(unlimited.max_agent_iterations, 0);
+
+        let explicit_cap: Preferences =
+            serde_json::from_str(r#"{"max_agent_iterations": 50}"#).expect("explicit 50");
+        assert_eq!(explicit_cap.max_agent_iterations, 50);
     }
 }

@@ -387,7 +387,12 @@ impl PiDesktopApp {
         spec.prompt_cache_retention = cache_retention.clone();
         spec.prompt_cache_key = Some(session_id.clone());
         spec.service_tier = service_tier.clone();
-        spec.max_iterations = Some(self.preferences.max_agent_iterations.clamp(5, 300));
+        let configured_iters = self.preferences.max_agent_iterations;
+        spec.max_iterations = Some(if configured_iters == 0 {
+            0
+        } else {
+            configured_iters.clamp(5, 500)
+        });
 
         spec.prompt_options.personality = self.preferences.personality;
         spec.prompt_options.custom_personality_note =

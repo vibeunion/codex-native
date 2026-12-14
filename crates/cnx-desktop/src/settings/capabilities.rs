@@ -685,8 +685,8 @@ impl PiDesktopApp {
                                     .text_size(self.ui_text(12.))
                                     .font_medium()
                                     .child(self.tr(
-                                        "单轮最大工具迭代 & 会话预算上限",
-                                        "Max Iterations & Session Budget Cap",
+                                        "单轮工具步数上限 & 会话预算护栏",
+                                        "Turn Step Cap & Session Budget Guard",
                                     )),
                             )
                             .child(
@@ -694,8 +694,8 @@ impl PiDesktopApp {
                                     .text_size(self.ui_text(11.))
                                     .text_color(rgba(c.foreground_subtle))
                                     .child(self.tr(
-                                        "限制单轮工具最大步数，以及可选的单轮预估美元预算上限（超限自动暂停）。",
-                                        "Cap max tool iterations per turn and optional USD budget cap (auto-pauses when reached).",
+                                        "默认“无限制”（对齐 Codex Desktop：自然收敛 + 80% 上下文自动压缩 + 死循环检测）；也可按需设步数或美元预算上限。",
+                                        "Unlimited by default (Codex Desktop behavior: natural convergence + 80% auto-compaction + doom-loop guard), or set an optional step/USD cap.",
                                     )),
                             ),
                     )
@@ -704,12 +704,17 @@ impl PiDesktopApp {
                             .h_flex()
                             .items_center()
                             .gap(px(6.))
-                            .children([30usize, 60, 100, 200].into_iter().map(|n| {
+                            .children([0usize, 50, 100, 200].into_iter().map(|n| {
+                                let label = if n == 0 {
+                                    self.tr("无限制", "Unlimited").to_string()
+                                } else {
+                                    format!("{n}")
+                                };
                                 Button::new(format!("max-iter-{n}"))
                                     .ghost()
                                     .xsmall()
                                     .selected(self.preferences.max_agent_iterations == n)
-                                    .child(format!("{n}"))
+                                    .child(label)
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.set_max_agent_iterations(n, cx);
                                     }))
