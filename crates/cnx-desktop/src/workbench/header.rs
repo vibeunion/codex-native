@@ -144,7 +144,14 @@ impl PiDesktopApp {
             match self.sidebar.selected_nav {
                 "skills" => self.t().skills_tools.into(),
                 "automations" => self.t().automations.into(),
-                _ => self.session.title.clone(),
+                _ => {
+                    let clean = cnx_protocol::clean_session_title_text(&self.session.title, 56);
+                    if clean.is_empty() {
+                        self.session.title.clone()
+                    } else {
+                        clean
+                    }
+                }
             }
         };
         let sidebar_open = self.sidebar.sidebar_visible && !self.settings_ui.show_settings;

@@ -158,7 +158,7 @@ impl PiAgent {
             tools,
             skills,
             client: LlmClient::new(),
-            max_iterations: 15,
+            max_iterations: 100,
             delegation_timeout: Duration::from_secs(90),
             workflow_controls: Default::default(),
             tool_checkpoints: None,

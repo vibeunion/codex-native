@@ -402,6 +402,15 @@ fn notice_role(tone: ErrorBannerTone) -> Role {
     }
 }
 
+pub(crate) fn parse_iteration_limit_error(err: &str) -> Option<usize> {
+    let trimmed = err.trim();
+    if let Some(rest) = trimmed.strip_prefix("Reached maximum iteration limit of ") {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        return digits.parse::<usize>().ok();
+    }
+    None
+}
+
 impl PiDesktopApp {
     pub(super) fn codex_import_notice(
         &self,
@@ -691,8 +700,22 @@ impl PiDesktopApp {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let text = self.run_error.clone()?;
-        let tone = error_banner_tone(self.run_stopped);
+        let raw_text = self.run_error.clone()?;
+        let iter_limit = parse_iteration_limit_error(&raw_text);
+        let (text, tone, retry_label) = if let Some(limit) = iter_limit {
+            let msg = if self.language == Language::Chinese {
+                format!("已达到单轮工具步数上限（{limit} 步），点击“继续”可接着当前进度执行")
+            } else {
+                format!("Reached tool iteration limit ({limit} steps). Click Continue to resume.")
+            };
+            (msg, error_banner_tone(true), self.tr("继续", "Continue"))
+        } else {
+            (
+                raw_text,
+                error_banner_tone(self.run_stopped),
+                self.tr("重试", "Retry"),
+            )
+        };
         Some(
             column(width, empty)
                 .id("run-notice")
@@ -727,7 +750,7 @@ impl PiDesktopApp {
                         .child(NoticeAction {
                             id: "retry-run",
                             button: retry_button(
-                                self.tr("重试", "Retry"),
+                                retry_label,
                                 self.ui_text(14.),
                                 self.is_executing,
                                 colors,
@@ -748,6 +771,11 @@ impl PiDesktopApp {
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     if dismiss_error(&mut this.run_error, this.is_executing) {
+                                        if let Some(ts) = this.task_states.get_mut(&this.session.id)
+                                        {
+                                            ts.error = None;
+                                        }
+                                        this.notify_sidebar(cx);
                                         this.scroll_ui.root_focus.focus(window, cx);
                                         cx.notify();
                                     }

@@ -30,5 +30,6 @@ pub use types::{
     WireApi,
 };
 pub use util::{
-    contains_ignore_case, new_task_id, unix_timestamp_now, validate_json_against_schema,
+    clean_session_title_text, contains_ignore_case, new_task_id, unix_timestamp_now,
+    validate_json_against_schema,
 };

@@ -570,15 +570,12 @@ fn derive_title_from_messages(messages: &[Message]) -> Option<String> {
     let first_user = messages
         .iter()
         .find(|m| m.role == Role::User && !m.content.trim().is_empty())?;
-    let collapsed: String = first_user
-        .content
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if collapsed.is_empty() {
+    let cleaned = crate::util::clean_session_title_text(&first_user.content, 60);
+    if cleaned.is_empty() {
         return None;
     }
-    Some(truncate_chars(&collapsed, 60))
+    let _ = truncate_chars;
+    Some(cleaned)
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
