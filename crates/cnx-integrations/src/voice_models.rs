@@ -33,7 +33,7 @@ pub fn builtin_whisper_presets() -> Vec<WhisperModelPreset> {
             size_hint: "59 MB",
             sha256: Some("422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"),
             github_release_fallback_url: Some(
-                "https://github.com/vibeunion/codex-native/releases/latest/download/ggml-base-q5_1.bin",
+                "https://github.com/vibeunion/codex-native/releases/download/deps-v1/ggml-base-q5_1.bin",
             ),
         },
         WhisperModelPreset {
@@ -238,6 +238,9 @@ mod tests {
             ..Default::default()
         };
         let cands = whisper_model_download_candidates(&base_q5, &proxy);
+        assert!(cands
+            .iter()
+            .any(|u| u.ends_with("/releases/download/deps-v1/ggml-base-q5_1.bin")));
         assert!(cands
             .iter()
             .any(|u| u.starts_with("https://hf-mirror.com/")));

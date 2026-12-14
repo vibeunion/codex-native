@@ -55,6 +55,60 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
     }
 }
 
+fn is_companion_or_metadata_asset(name_lower: &str) -> bool {
+    name_lower == "latest.json"
+        || name_lower.starts_with("coreutils")
+        || name_lower.starts_with("ggml-")
+        || name_lower.starts_with("whisper")
+        || name_lower.starts_with("office-cli")
+        || name_lower.starts_with("calc-cli")
+        || name_lower.starts_with("cnx-openxml")
+}
+
+pub fn select_checksum_asset(
+    assets: &[ReleaseAsset],
+    matched_asset: Option<&ReleaseAsset>,
+) -> Option<ReleaseAsset> {
+    if let Some(manifest) = assets.iter().find(|a| {
+        let l = a.name.to_ascii_lowercase();
+        matches!(
+            l.as_str(),
+            "sha256sums" | "sha256sums.txt" | "checksums.txt" | "checksums" | "sha256sum.txt"
+        )
+    }) {
+        return Some(manifest.clone());
+    }
+
+    if let Some(target) = matched_asset {
+        let exact_sidecar = format!("{}.sha256", target.name.to_ascii_lowercase());
+        if let Some(sidecar) = assets
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase() == exact_sidecar)
+        {
+            return Some(sidecar.clone());
+        }
+    }
+
+    let foreign_sidecar_suffixes = [
+        ".exe.sha256",
+        ".dmg.sha256",
+        ".zip.sha256",
+        ".msi.sha256",
+        ".bin.sha256",
+        ".tar.gz.sha256",
+        ".appimage.sha256",
+        ".deb.sha256",
+    ];
+    assets
+        .iter()
+        .find(|a| {
+            let l = a.name.to_ascii_lowercase();
+            (l.contains("sha256") || l.contains("checksum"))
+                && !foreign_sidecar_suffixes.iter().any(|sfx| l.ends_with(sfx))
+        })
+        .cloned()
+}
+
 pub fn select_platform_asset(
     assets: &[ReleaseAsset],
     os: &str,
@@ -70,7 +124,11 @@ pub fn select_platform_asset(
     let mut best: Option<(usize, &ReleaseAsset)> = None;
     for asset in assets {
         let name = asset.name.to_ascii_lowercase();
-        if name.contains("sha256") || name.contains("checksum") || name.ends_with(".sig") {
+        if name.contains("sha256")
+            || name.contains("checksum")
+            || name.ends_with(".sig")
+            || is_companion_or_metadata_asset(&name)
+        {
             continue;
         }
         let os_ok = match os_l.as_str() {
@@ -265,13 +323,7 @@ fn parse_release_json(text: &str, current_version: &str) -> Result<UpdateCheckRe
 
     let matched_asset =
         select_platform_asset(&assets, std::env::consts::OS, std::env::consts::ARCH);
-    let checksum_asset = assets
-        .iter()
-        .find(|a| {
-            let l = a.name.to_ascii_lowercase();
-            l.contains("sha256") || l.contains("checksum")
-        })
-        .cloned();
+    let checksum_asset = select_checksum_asset(&assets, matched_asset.as_ref());
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -456,13 +508,7 @@ async fn try_check_via_releases_html(
 
     let matched_asset =
         select_platform_asset(&assets, std::env::consts::OS, std::env::consts::ARCH);
-    let checksum_asset = assets
-        .iter()
-        .find(|a| {
-            let l = a.name.to_ascii_lowercase();
-            l.contains("sha256") || l.contains("checksum")
-        })
-        .cloned();
+    let checksum_asset = select_checksum_asset(&assets, matched_asset.as_ref());
 
     Ok(UpdateCheckResult {
         current_version: current_version.to_string(),
@@ -779,6 +825,73 @@ mod tests {
         assert!(!names.contains(&"codex-native-windows-x64.exe"));
         assert!(names.contains(&"codex-native-windows-x64-setup.exe"));
         assert!(names.contains(&"codex-native-windows-x64.zip"));
+    }
+
+    #[test]
+    fn companion_binaries_and_foreign_sidecar_checksums_are_ignored() {
+        assert!(!is_newer_version("0.4.3", "deps-v1"));
+        let assets = vec![
+            ReleaseAsset {
+                name: "coreutils-windows-x64.exe".into(),
+                download_url: "coreutils".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "coreutils-windows-x64.exe.sha256".into(),
+                download_url: "coreutils-sha".into(),
+                size: 10,
+            },
+            ReleaseAsset {
+                name: "ggml-base-q5_1.bin".into(),
+                download_url: "ggml".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "ggml-base-q5_1.bin.sha256".into(),
+                download_url: "ggml-sha".into(),
+                size: 10,
+            },
+            ReleaseAsset {
+                name: "codex-native-windows-x64-setup.exe".into(),
+                download_url: "win-setup".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "codex-native-windows-x64-setup.exe.sha256".into(),
+                download_url: "win-setup-sha".into(),
+                size: 10,
+            },
+            ReleaseAsset {
+                name: "codex-native-macos-arm64.dmg".into(),
+                download_url: "mac-dmg".into(),
+                size: 100,
+            },
+            ReleaseAsset {
+                name: "SHA256SUMS".into(),
+                download_url: "sums".into(),
+                size: 20,
+            },
+        ];
+
+        let win_asset = select_platform_asset(&assets, "windows", "x86_64").unwrap();
+        assert_eq!(win_asset.name, "codex-native-windows-x64-setup.exe");
+
+        let mac_asset = select_platform_asset(&assets, "macos", "aarch64").unwrap();
+        assert_eq!(mac_asset.name, "codex-native-macos-arm64.dmg");
+        let mac_cs = select_checksum_asset(&assets, Some(&mac_asset)).unwrap();
+        assert_eq!(mac_cs.name, "SHA256SUMS");
+
+        // When SHA256SUMS is absent, macOS must not pick Windows `.exe.sha256` sidecar.
+        let without_sums: Vec<ReleaseAsset> = assets
+            .into_iter()
+            .filter(|a| a.name != "SHA256SUMS")
+            .collect();
+        assert!(select_checksum_asset(&without_sums, Some(&mac_asset)).is_none());
+        let win_sidecar = select_checksum_asset(&without_sums, Some(&win_asset)).unwrap();
+        assert_eq!(
+            win_sidecar.name,
+            "codex-native-windows-x64-setup.exe.sha256"
+        );
     }
 
     async fn serve_bytes_once(status: &str, content_type: &str, body: Vec<u8>) -> String {

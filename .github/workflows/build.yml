@@ -365,22 +365,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Upload Whisper model
-        uses: actions/upload-artifact@v7
-        with:
-          name: whisper-base-q5_1-model
-          path: ${{ runner.temp }}/whisper-model/ggml-base-q5_1.bin
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload Microsoft Coreutils
-        uses: actions/upload-artifact@v7
-        with:
-          name: microsoft-coreutils-x64
-          path: ${{ runner.temp }}/coreutils/coreutils.exe
-          if-no-files-found: error
-          retention-days: 14
-
   release:
     name: Publish GitHub Release Assets
     if: startsWith(github.ref, 'refs/tags/v')
@@ -410,26 +394,10 @@ jobs:
           name: codex-native-windows-x64-bundle
           path: dist
 
-      - name: Download Whisper model
-        uses: actions/download-artifact@v8
-        with:
-          name: whisper-base-q5_1-model
-          path: dist
-
-      - name: Download Microsoft Coreutils
-        uses: actions/download-artifact@v8
-        with:
-          name: microsoft-coreutils-x64
-          path: dist
-
       - name: Prepare release assets
         shell: bash
         run: |
-          mv dist/coreutils.exe dist/coreutils-windows-x64.exe
           cd dist
-          sha256sum codex-native-windows-x64-setup.exe > codex-native-windows-x64-setup.exe.sha256
-          sha256sum ggml-base-q5_1.bin > ggml-base-q5_1.bin.sha256
-          sha256sum coreutils-windows-x64.exe > coreutils-windows-x64.exe.sha256
           sha256sum \
             codex-native-macos-arm64.dmg \
             codex-native-windows-x64-setup.exe \
@@ -517,18 +485,14 @@ jobs:
         with:
           fail_on_unmatched_files: true
           generate_release_notes: true
+          make_latest: "legacy"
           body_path: ${{ steps.ctfile.outputs.body_path }}
           files: |
             dist/latest.json
             dist/codex-native-macos-arm64.dmg
             dist/codex-native-windows-x64-setup.exe
-            dist/codex-native-windows-x64-setup.exe.sha256
             dist/codex-native-windows-x64.zip
             dist/SHA256SUMS
-            dist/ggml-base-q5_1.bin
-            dist/ggml-base-q5_1.bin.sha256
-            dist/coreutils-windows-x64.exe
-            dist/coreutils-windows-x64.exe.sha256
             ${{ steps.ctfile.outputs.links_file }}
 
       - name: Publish CTFile links to job summary
