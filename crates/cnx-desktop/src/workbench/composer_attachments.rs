@@ -514,6 +514,21 @@ impl PiDesktopApp {
         )
         .rounded(px(16.))
         .when(empty, |card| {
+            let standalone = self.is_standalone_active_workspace();
+            let ws_label = if standalone {
+                self.tr("无项目独立会话", "Standalone Chat").to_string()
+            } else {
+                projects::project_name(&self.workspace_dir)
+            };
+            let ws_tooltip = if standalone {
+                self.tr(
+                    "无项目独立会话（无需绑定本地目录，随时可移入项目）",
+                    "Standalone chat without a project folder (can be moved into a project anytime)",
+                )
+                .to_string()
+            } else {
+                self.workspace_dir.display().to_string()
+            };
             card.bg(if Theme::global(cx).is_dark() {
                 rgb(0x222222)
             } else {
@@ -521,26 +536,318 @@ impl PiDesktopApp {
             })
             .shadow_xs()
             .child(
-                composer_context_header().child(
-                    self.project_menu(
-                        composer_workspace_button(
-                            projects::project_name(&self.workspace_dir),
-                            self.ui_text(14.),
-                            c,
-                        )
-                        .custom(
-                            ButtonCustomVariant::new(cx)
-                                .color(rgba(0x00000000).into())
-                                .foreground(rgb(c.text_primary).into())
-                                .hover(rgba(c.workflow_node_hover).into())
-                                .active(rgba(c.workflow_node_hover).into()),
-                        )
-                        .tooltip(self.workspace_dir.display().to_string()),
+                composer_context_header()
+                    .child(
+                        self.project_menu(
+                            composer_workspace_button(ws_label, self.ui_text(14.), c)
+                                .custom(
+                                    ButtonCustomVariant::new(cx)
+                                        .color(rgba(0x00000000).into())
+                                        .foreground(rgb(c.text_primary).into())
+                                        .hover(rgba(c.workflow_node_hover).into())
+                                        .active(rgba(c.workflow_node_hover).into()),
+                                )
+                                .tooltip(ws_tooltip),
+                            cx,
+                        ),
+                    )
+                    .child(self.composer_execution_target_button(
+                        "composer-exec-target",
+                        standalone,
+                        false,
+                        c,
                         cx,
-                    ),
-                ),
+                    )),
             )
         })
+    }
+
+    pub(super) fn composer_execution_target_button(
+        &self,
+        id: &'static str,
+        standalone: bool,
+        include_branch: bool,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_target = self.effective_draft_execution_target();
+        let font_size = self.ui_text(if include_branch { 13. } else { 13.5 });
+        let active_branch = self.review.active_branch.trim().to_string();
+        let branch_list: Vec<String> = self.review.branches.iter().take(20).cloned().collect();
+        let has_active_wt = self.session.worktree_path.is_some();
+        let (icon, label_text, accent_fg) = match active_target {
+            crate::ui_state::DraftExecutionTarget::Local => {
+                let base = self.tr("本地", "Local");
+                let lbl = if include_branch && !standalone && !active_branch.is_empty() {
+                    format!("{base} · {active_branch}")
+                } else {
+                    base.to_string()
+                };
+                (Glyph::SquareTerminal, lbl, rgba(c.foreground_subtle))
+            }
+            crate::ui_state::DraftExecutionTarget::Worktree => {
+                let lbl = match self.session.worktree_branch.as_deref() {
+                    Some(br) if !br.is_empty() => {
+                        format!("{} · {br}", self.tr("工作树", "Worktree"))
+                    }
+                    _ if has_active_wt => {
+                        format!("{} · Detached", self.tr("工作树", "Worktree"))
+                    }
+                    _ => self.tr("工作树", "Worktree").to_string(),
+                };
+                (Glyph::GitBranch, lbl, rgb(c.link))
+            }
+            crate::ui_state::DraftExecutionTarget::Cloud => (
+                Glyph::ExternalLink,
+                self.tr("远程", "Cloud").to_string(),
+                rgb(c.link),
+            ),
+        };
+        let app = cx.entity().downgrade();
+        let local_lbl = self.tr("本地工作区 (Local)", "Local checkout");
+        let wt_lbl = if standalone {
+            self.tr(
+                "隔离工作树 (Worktree · 需选择 Git 项目)",
+                "Isolated Worktree (requires Git project)",
+            )
+        } else {
+            self.tr(
+                "隔离工作树 (Worktree · 拷贝 .worktreeinclude)",
+                "Isolated Worktree (copies .worktreeinclude)",
+            )
+        };
+        let cloud_lbl = if self.remote_sandbox_plugin_enabled() {
+            self.tr("远程容器沙箱 (Cloud)", "Cloud Sandbox")
+        } else if self.preferences.direct_remote.enabled {
+            self.tr("远程主机 (Cloud / SSH)", "Remote Host (Cloud / SSH)")
+        } else {
+            self.tr("远程环境 (Cloud · 配置…)", "Cloud / Remote (Configure…)")
+        };
+        let apply_wt_lbl = self.tr("应用工作树改动到主分支", "Apply Worktree to Base");
+        let is_detached = self
+            .session
+            .worktree_branch
+            .as_deref()
+            .unwrap_or("")
+            .is_empty();
+        let create_br_lbl = self.tr("在此创建分支 (Create branch here)", "Create branch here");
+        let handoff_local_lbl = self.tr(
+            "移交改动回本地工作区 (Handoff → Local)",
+            "Handoff Changes to Local",
+        );
+        let can_handoff_to_wt = !self.review.files.is_empty();
+        let handoff_wt_lbl = self.tr(
+            "移交当前改动到工作树 (Handoff → Worktree)",
+            "Handoff Changes to Worktree",
+        );
+        let restore_sub_lbl = self.tr("恢复归档工作树快照", "Restore Archived Worktree");
+        let branch_sub_lbl = if active_branch.is_empty() {
+            self.tr("切换 Git 分支", "Switch Git Branch").to_string()
+        } else {
+            format!("{}: {active_branch}", self.tr("Git 分支", "Git Branch"))
+        };
+        let tooltip = self.tr(
+            "选择执行环境与分支：Local / Worktree / Cloud",
+            "Execution environment & branch: Local / Worktree / Cloud",
+        );
+
+        Button::new(id)
+            .ghost()
+            .small()
+            .h(px(28.))
+            .min_w_0()
+            .max_w(px(if include_branch { 196. } else { 220. }))
+            .pl(px(if include_branch { 8. } else { 10. }))
+            .pr(px(if include_branch { 6. } else { 8. }))
+            .border_1()
+            .border_color(rgba(0x00000000))
+            .rounded(px(if include_branch { 8. } else { 14. }))
+            .disabled(self.is_executing)
+            .when(!include_branch, |b| {
+                b.custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(rgba(0x00000000).into())
+                        .foreground(rgb(c.text_primary).into())
+                        .hover(rgba(c.workflow_node_hover).into())
+                        .active(rgba(c.workflow_node_hover).into()),
+                )
+            })
+            .tooltip(tooltip)
+            .accessibility_label(tooltip)
+            .child(
+                div()
+                    .h_flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(font_size)
+                    .line_height(relative(1.5))
+                    .font_normal()
+                    .whitespace_nowrap()
+                    .text_color(if include_branch {
+                        rgba(c.foreground_subtle)
+                    } else {
+                        rgb(c.text_primary)
+                    })
+                    .child(
+                        Icon::new(icon)
+                            .size(px(14.))
+                            .flex_shrink_0()
+                            .text_color(accent_fg),
+                    )
+                    .child(div().min_w_0().truncate().child(label_text))
+                    .child(
+                        Icon::new(Glyph::ChevronDown)
+                            .size(px(13.))
+                            .flex_shrink_0()
+                            .text_color(rgba(c.foreground_subtlest)),
+                    ),
+            )
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, window, cx| {
+                let app_local = app.clone();
+                let app_wt = app.clone();
+                let app_cloud = app.clone();
+                let app_apply_wt = app.clone();
+                let app_branch = app.clone();
+                let cur_br = active_branch.clone();
+                let branches_for_sub = branch_list.clone();
+                menu.item(
+                    PopupMenuItem::new(local_lbl)
+                        .checked(active_target == crate::ui_state::DraftExecutionTarget::Local)
+                        .on_click(move |_, window, cx| {
+                            let _ = app_local.update(cx, |this, cx| {
+                                this.select_draft_execution_target(
+                                    crate::ui_state::DraftExecutionTarget::Local,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(wt_lbl)
+                        .checked(active_target == crate::ui_state::DraftExecutionTarget::Worktree)
+                        .disabled(standalone)
+                        .on_click(move |_, window, cx| {
+                            let _ = app_wt.update(cx, |this, cx| {
+                                this.select_draft_execution_target(
+                                    crate::ui_state::DraftExecutionTarget::Worktree,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(cloud_lbl)
+                        .checked(active_target == crate::ui_state::DraftExecutionTarget::Cloud)
+                        .on_click(move |_, window, cx| {
+                            let _ = app_cloud.update(cx, |this, cx| {
+                                this.select_draft_execution_target(
+                                    crate::ui_state::DraftExecutionTarget::Cloud,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .when(
+                    active_target == crate::ui_state::DraftExecutionTarget::Worktree
+                        && has_active_wt,
+                    |menu| {
+                        let app_mk_br = app_apply_wt.clone();
+                        let app_to_local = app_apply_wt.clone();
+                        menu.separator()
+                            .when(is_detached, |m| {
+                                m.item(PopupMenuItem::new(create_br_lbl).on_click(
+                                    move |_, _, cx| {
+                                        let _ = app_mk_br.update(cx, |this, cx| {
+                                            this.create_branch_in_active_worktree_action(None, cx);
+                                        });
+                                    },
+                                ))
+                            })
+                            .item(PopupMenuItem::new(handoff_local_lbl).on_click(
+                                move |_, _, cx| {
+                                    let _ = app_to_local.update(cx, |this, cx| {
+                                        this.handoff_active_worktree_to_local_action(cx);
+                                    });
+                                },
+                            ))
+                            .item(PopupMenuItem::new(apply_wt_lbl).on_click(move |_, _, cx| {
+                                let _ = app_apply_wt.update(cx, |this, cx| {
+                                    this.apply_active_worktree(cx);
+                                });
+                            }))
+                    },
+                )
+                .when(
+                    !standalone && active_target == crate::ui_state::DraftExecutionTarget::Local,
+                    |menu| {
+                        let app_to_wt = app_branch.clone();
+                        let archived = Self::recent_archived_worktree_snapshots(6);
+                        let app_restore = app_branch.clone();
+                        menu.when(can_handoff_to_wt, |m| {
+                            m.separator()
+                                .item(PopupMenuItem::new(handoff_wt_lbl).on_click(
+                                    move |_, _, cx| {
+                                        let _ = app_to_wt.update(cx, |this, cx| {
+                                            this.handoff_active_session_to_worktree(true, cx);
+                                        });
+                                    },
+                                ))
+                        })
+                        .when(!branches_for_sub.is_empty(), |m| {
+                            m.separator().submenu(
+                                branch_sub_lbl.clone(),
+                                window,
+                                cx,
+                                move |mut sub, _, _| {
+                                    for br in branches_for_sub.iter() {
+                                        let br_owned = br.clone();
+                                        let br_app = app_branch.clone();
+                                        sub = sub.item(
+                                            PopupMenuItem::new(br_owned.clone())
+                                                .checked(cur_br == br_owned)
+                                                .on_click(move |_, _, cx| {
+                                                    let target_br = br_owned.clone();
+                                                    let _ = br_app.update(cx, |this, cx| {
+                                                        this.switch_review_branch(target_br, cx);
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    sub
+                                },
+                            )
+                        })
+                        .when(!archived.is_empty(), |m| {
+                            m.submenu(restore_sub_lbl, window, cx, move |mut sub, _, _| {
+                                for snap in &archived {
+                                    let sid_snap = snap.id.clone();
+                                    let lbl = format!(
+                                        "{} ({})",
+                                        snap.worktree_name,
+                                        if snap.has_changes { "+patch" } else { "clean" }
+                                    );
+                                    let r_app = app_restore.clone();
+                                    sub = sub.item(PopupMenuItem::new(lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = r_app.update(cx, |this, cx| {
+                                                this.restore_archived_worktree_snapshot_action(
+                                                    sid_snap.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ));
+                                }
+                                sub
+                            })
+                        })
+                    },
+                )
+            })
     }
 
     pub(super) fn append_composer_attachments(
@@ -910,9 +1217,11 @@ impl PiDesktopApp {
                                         .children(attached_pasted.iter().enumerate().map(
                                             |(idx, chip)| {
                                                 let cid_toggle = chip.id.clone();
+                                                let cid_inline_quick = chip.id.clone();
                                                 let cid_rm = chip.id.clone();
                                                 let is_open = self.draft_state.expanded_pasted_snippet_id.as_deref() == Some(chip.id.as_str());
                                                 let is_file_chip = chip.id.starts_with("file-");
+                                                let expand_tip = self.tr("展开到输入框", "Show in text field");
                                                 let label = if is_file_chip {
                                                     format!("{} · {}L", chip.title, chip.line_count)
                                                 } else {
@@ -921,11 +1230,11 @@ impl PiDesktopApp {
                                                 div()
                                                     .id(format!("composer-pasted-chip-{idx}"))
                                                     .h(px(24.))
-                                                    .max_w(px(260.))
+                                                    .max_w(px(280.))
                                                     .min_w_0()
                                                     .h_flex()
                                                     .items_center()
-                                                    .gap(px(4.))
+                                                    .gap(px(3.))
                                                     .pl(px(8.))
                                                     .pr(px(4.))
                                                     .rounded_full()
@@ -978,6 +1287,32 @@ impl PiDesktopApp {
                                                                 this.notify_composer(cx);
                                                             })),
                                                     )
+                                                    .when(!is_file_chip, |pill| {
+                                                        pill.child(
+                                                            Button::new(format!("composer-pasted-expand-{idx}"))
+                                                                .ghost()
+                                                                .small()
+                                                                .h(px(18.))
+                                                                .px(px(4.))
+                                                                .rounded_full()
+                                                                .tooltip(expand_tip)
+                                                                .accessibility_label(expand_tip)
+                                                                .disabled(composer_busy)
+                                                                .child(
+                                                                    div()
+                                                                        .text_size(px(10.))
+                                                                        .text_color(rgb(c.link))
+                                                                        .child(self.tr("展开", "Edit")),
+                                                                )
+                                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                                    this.expand_pasted_snippet_into_composer(
+                                                                        &cid_inline_quick,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                })),
+                                                        )
+                                                    })
                                                     .child(
                                                         Button::new(format!("composer-pasted-rm-{idx}"))
                                                             .ghost()

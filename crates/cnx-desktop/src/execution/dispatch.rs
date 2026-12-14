@@ -228,6 +228,21 @@ impl PiDesktopApp {
         if self.is_executing {
             return;
         }
+        #[cfg(feature = "codex-harness")]
+        if let (Some(tid), Some(bin)) = (
+            self.session
+                .codex_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            self.native_ui.codex_engine_status.binary_path.clone(),
+        ) {
+            let ws = self.active_workspace_dir();
+            self.runtime.spawn(async move {
+                let _ = cnx_runtime::compact_codex_thread_via_app_server(&bin, &ws, &tid).await;
+            });
+        }
         let routed = self
             .preferences
             .model_routing
@@ -351,6 +366,10 @@ impl PiDesktopApp {
             && self.active_draft_images().is_empty()
             && self.active_draft_pasted_snippets().is_empty()
         {
+            if self.active_pending_approval().is_some() {
+                let sid = self.session.id.clone();
+                self.resolve_tool_approval(&sid, cnx_runtime::ToolApprovalDecision::AllowOnce, cx);
+            }
             return;
         }
         self.input_state
@@ -1187,6 +1206,102 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
+                crate::workbench::SlashCommand::OpenDiff { scope } => {
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
+                    if scope
+                        .as_deref()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("last") || s == "本轮")
+                    {
+                        self.review.mode = crate::review::ReviewMode::LastTurn;
+                    }
+                    self.refresh_review(cx);
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenSkills => {
+                    self.sidebar.selected_nav = "skills";
+                    self.skill_prompt.skills_tab = 0;
+                    self.settings_ui.show_settings = false;
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenPlugins => {
+                    self.sidebar.selected_nav = "skills";
+                    self.skill_prompt.skills_tab = 2;
+                    self.settings_ui.show_settings = false;
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenSideChat => {
+                    crate::popout_window::open_quick_ask_window(
+                        cx.entity().downgrade(),
+                        self.language,
+                        cx,
+                    );
+                    return;
+                }
+                crate::workbench::SlashCommand::ShowBackgroundPs => {
+                    let mut rows = Vec::new();
+                    for (sid, run) in &self.active_runs {
+                        let title = self
+                            .session_summaries
+                            .get(sid)
+                            .map(|s| s.title.as_str())
+                            .unwrap_or(sid.as_str());
+                        rows.push(format!(
+                            "- **Run** `{title}` — {} ({}s)",
+                            run.status_message,
+                            run.started_at.elapsed().as_secs()
+                        ));
+                    }
+                    if self.terminal_ui.terminal_visible {
+                        rows.push("- **Integrated Terminal** active in bottom drawer".to_string());
+                    }
+                    if rows.is_empty() {
+                        rows.push(
+                            self.tr(
+                                "- 当前没有运行中的后台任务或本地开发服务。",
+                                "- No active background runs or local dev servers.",
+                            )
+                            .to_string(),
+                        );
+                    }
+                    self.session.messages.push(Message::assistant(format!(
+                        "**{}**\n{}",
+                        self.tr("后台进程与运行状态 (/ps)", "Background Processes (/ps)"),
+                        rows.join("\n")
+                    )));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::StopActiveRun => {
+                    if self.is_executing {
+                        self.stop_run(cx);
+                    } else {
+                        self.status_message = self
+                            .tr("当前没有正在执行的任务", "No active run to stop")
+                            .into();
+                        cx.notify();
+                    }
+                    return;
+                }
+                crate::workbench::SlashCommand::ToggleVim { enabled } => {
+                    let next = enabled.unwrap_or(!self.preferences.vim_composer_mode);
+                    self.preferences.vim_composer_mode = next;
+                    self.persist_active_session();
+                    self.status_message = if self.language == Language::Chinese {
+                        format!(
+                            "输入框 Vim 模式：{}",
+                            if next { "已开启" } else { "已关闭" }
+                        )
+                    } else {
+                        format!("Composer Vim mode: {}", if next { "ON" } else { "OFF" })
+                    };
+                    cx.notify();
+                    return;
+                }
             }
         } else if let Some(rest_cmd) = prompt.trim_start().strip_prefix('/') {
             let (name_tok, args) = rest_cmd
@@ -1202,11 +1317,31 @@ impl PiDesktopApp {
             }
         }
 
-        let skills = self
+        let mut skills = self
             .draft_state
             .draft_skills
             .remove(&self.session.id)
             .unwrap_or_default();
+        if prompt.contains("@plugin/") || prompt.contains("@plugin:") {
+            for raw_tok in prompt.split_whitespace() {
+                let tok = raw_tok.trim_matches(|c: char| ",.;:!?()[]{}".contains(c));
+                if let Some(pid) = tok
+                    .strip_prefix("@plugin/")
+                    .or_else(|| tok.strip_prefix("@plugin:"))
+                {
+                    if !pid.is_empty() {
+                        for sk in self.skill_registry.all() {
+                            if sk.plugin_id.as_deref().is_some_and(|p| {
+                                p.eq_ignore_ascii_case(pid) || p.starts_with(&format!("{pid}@"))
+                            }) && !skills.contains(&sk.id)
+                            {
+                                skills.push(sk.id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let files = self
             .draft_state
             .draft_files

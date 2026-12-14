@@ -611,6 +611,12 @@ impl PiDesktopApp {
                     existing_codex_thread_id,
                     preapproved_keys: codex_preapproved,
                     steer_queue: agent.steer_queue.clone(),
+                    interrupt_flag: self
+                        .active_runs
+                        .get(&session_id)
+                        .map(|r| Arc::clone(&r.codex_interrupt))
+                        .unwrap_or_default(),
+                    personality: Some(self.preferences.personality),
                     tool_approvals: Some(codex_approval_tx),
                     question_handler: Some(codex_question_tx),
                 })

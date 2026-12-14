@@ -1043,38 +1043,42 @@ impl PiDesktopApp {
             .use_keyed_state("draft-prompts-scroll", cx, |_, _| ScrollHandle::new())
             .read(cx)
             .clone();
-        let actions = DRAFT_SUGGESTED_PROMPTS
-            .iter()
-            .enumerate()
-            .map(|(ordinal, item)| {
-                let label = self.tr(item.label_zh, item.label_en);
-                let prompt = self.tr(item.prompt_zh, item.prompt_en).to_string();
-                let id: SharedString = format!("suggested-prompt-{}", item.id).into();
-                draft_prompts::PromptAction {
-                    id: id.clone(),
-                    button: Button::new(id)
-                        .tooltip(prompt.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.input_state.update(cx, |input, cx| {
-                                input.set_value(prompt.clone(), window, cx);
-                            });
-                            this.draft_state
-                                .drafts
-                                .insert(this.session.id.clone(), prompt.clone());
-                            this.persist_active_session();
-                            this.focus_composer(window, cx);
-                        })),
-                    label,
-                    glyph: item.glyph,
-                    font_size: self.ui_text(14.),
-                    colors: *c,
-                    disabled: self.is_executing,
-                    reduced_motion: self.preferences.reduced_motion,
-                    ordinal,
-                    scroll: scroll.clone(),
-                    outer_scroll: outer_scroll.clone(),
-                }
-            });
+        let resolved = resolve_repo_aware_draft_prompts(
+            self.is_standalone_active_workspace(),
+            self.review.files.len(),
+            self.review.total_additions,
+            self.review.total_deletions,
+            self.language == Language::Chinese,
+        );
+        let actions = resolved.into_iter().enumerate().map(|(ordinal, item)| {
+            let label = item.label;
+            let prompt = item.prompt;
+            let id: SharedString = format!("suggested-prompt-{}", item.id).into();
+            draft_prompts::PromptAction {
+                id: id.clone(),
+                button: Button::new(id)
+                    .tooltip(prompt.clone())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.input_state.update(cx, |input, cx| {
+                            input.set_value(prompt.clone(), window, cx);
+                        });
+                        this.draft_state
+                            .drafts
+                            .insert(this.session.id.clone(), prompt.clone());
+                        this.persist_active_session();
+                        this.focus_composer(window, cx);
+                    })),
+                label,
+                glyph: item.glyph,
+                font_size: self.ui_text(14.),
+                colors: *c,
+                disabled: self.is_executing,
+                reduced_motion: self.preferences.reduced_motion,
+                ordinal,
+                scroll: scroll.clone(),
+                outer_scroll: outer_scroll.clone(),
+            }
+        });
         Some(
             draft_prompts::wrapper()
                 .child(

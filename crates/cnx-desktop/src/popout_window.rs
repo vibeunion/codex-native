@@ -6,7 +6,7 @@ use cnx_runtime::{Message, Role};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::{ActiveTheme, Icon, Selectable, Sizable, StyledExt, Theme};
+use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, Theme};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 use std::path::PathBuf;
@@ -763,8 +763,26 @@ pub struct QuickAskView {
     app: WeakEntity<crate::PiDesktopApp>,
     language: Language,
     input: Entity<InputState>,
+    attached_files: Vec<String>,
+    attached_skills: Vec<String>,
+    attached_images: Vec<cnx_runtime::ImageAttachment>,
+    appshot_busy: bool,
     notice: String,
     _sub: Subscription,
+}
+
+fn detect_quick_ask_trigger(val: &str) -> Option<(char, usize, String)> {
+    let last_ws = val
+        .rfind(char::is_whitespace)
+        .map(|idx| idx + 1)
+        .unwrap_or(0);
+    let tok = &val[last_ws..];
+    let first = tok.chars().next()?;
+    if (first == '@' || first == '$') && !tok[first.len_utf8()..].contains(char::is_whitespace) {
+        Some((first, last_ws, tok[first.len_utf8()..].to_lowercase()))
+    } else {
+        None
+    }
 }
 
 impl QuickAskView {
@@ -774,15 +792,18 @@ impl QuickAskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let _ = app.update(cx, |main_app, cx| {
+            main_app.ensure_workspace_files_loaded(cx);
+        });
         let ph = match language {
-            Language::Chinese => "快速向 Codex 提问（Enter 发送到当前/新线程）...",
-            Language::English => "Quick Ask Codex (Enter to send to active/new thread)...",
+            Language::Chinese => "快速提问（支持 @文件、$技能，Enter 发送）...",
+            Language::English => "Quick Ask Codex (@file, $skill, Enter to send)...",
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(ph));
-        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.submit(window, cx);
-            }
+        let sub = cx.subscribe_in(&input, window, |this, _, event, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.submit(window, cx),
+            InputEvent::Change => cx.notify(),
+            _ => {}
         });
         input.update(cx, |state, cx| {
             state.focus(window, cx);
@@ -791,19 +812,112 @@ impl QuickAskView {
             app,
             language,
             input,
+            attached_files: Vec::new(),
+            attached_skills: Vec::new(),
+            attached_images: Vec::new(),
+            appshot_busy: false,
             notice: String::new(),
             _sub: sub,
         }
     }
 
-    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = self.input.read(cx).value().trim().to_string();
-        if prompt.is_empty() {
+    fn apply_autocomplete_token(
+        &mut self,
+        trigger: char,
+        token_start: usize,
+        value_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.input.read(cx).value().to_string();
+        let prefix = if token_start <= current.len() {
+            &current[..token_start]
+        } else {
+            current.as_str()
+        };
+        let next_val = prefix.to_string();
+        self.input.update(cx, |s, cx| {
+            s.set_value(next_val, window, cx);
+            s.focus(window, cx);
+        });
+        if trigger == '@' {
+            if !self.attached_files.contains(&value_id) {
+                self.attached_files.push(value_id);
+            }
+        } else if trigger == '$' && !self.attached_skills.contains(&value_id) {
+            self.attached_skills.push(value_id);
+        }
+        cx.notify();
+    }
+
+    fn capture_appshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.appshot_busy {
             return;
         }
+        self.appshot_busy = true;
+        self.notice = match self.language {
+            Language::Chinese => "请点击目标应用窗口...".into(),
+            Language::English => "Click target window...".into(),
+        };
+        cx.notify();
+        let win_handle = window.window_handle();
+        let worker = crate::shared_desktop_runtime()
+            .spawn_blocking(crate::screenshot_capture::capture_window_appshot);
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win_handle, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.appshot_busy = false;
+                    match res {
+                        Ok(Ok(Some(shot))) => {
+                            let badge = shot.context_badge();
+                            if this.attached_images.len() < 6 {
+                                this.attached_images.push(shot.image);
+                            }
+                            if let Some(tag) = badge {
+                                let cur = this.input.read(cx).value().to_string();
+                                if !cur.contains(&tag) {
+                                    let next = if cur.trim().is_empty() {
+                                        format!("{tag} ")
+                                    } else {
+                                        format!("{tag} {cur}")
+                                    };
+                                    this.input.update(cx, |s, cx| {
+                                        s.set_value(next, window, cx);
+                                        s.focus(window, cx);
+                                    });
+                                }
+                            }
+                            this.notice.clear();
+                        }
+                        Ok(Ok(None)) => {
+                            this.notice.clear();
+                        }
+                        Ok(Err(err)) => {
+                            this.notice = err.to_string();
+                        }
+                        Err(err) => {
+                            this.notice = err.to_string();
+                        }
+                    }
+                    cx.notify();
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.input.read(cx).value().trim().to_string();
+        if prompt.is_empty() && self.attached_images.is_empty() {
+            return;
+        }
+        let skills = std::mem::take(&mut self.attached_skills);
+        let files = std::mem::take(&mut self.attached_files);
+        let images = std::mem::take(&mut self.attached_images);
         let app_weak = self.app.clone();
         let res = app_weak.update(cx, |app, cx| {
-            app.submit_quick_ask_prompt(prompt.clone(), cx);
+            app.submit_quick_ask_with_attachments(prompt.clone(), skills, files, images, cx);
         });
         match res {
             Ok(()) => {
@@ -828,14 +942,66 @@ impl Render for QuickAskView {
         } else {
             ThemeColors::light()
         };
-        let send_label = match self.language {
-            Language::Chinese => "发送",
-            Language::English => "Ask",
+        let is_zh = self.language == Language::Chinese;
+        let send_label = if is_zh { "发送" } else { "Ask" };
+        let title_label = if is_zh {
+            "Quick Ask 快速伴随窗 (⌥Space)"
+        } else {
+            "Quick Ask Companion (⌥Space)"
         };
-        let title_label = match self.language {
-            Language::Chinese => "Quick Ask 快速浮窗",
-            Language::English => "Quick Ask Launcher",
+        let appshot_tip = if is_zh {
+            "抓取应用窗口 (Appshot)"
+        } else {
+            "Capture Window (Appshot)"
         };
+
+        let current_val = self.input.read(cx).value().to_string();
+        let suggestions: Vec<(char, usize, String, String)> =
+            if let Some((trig, start_idx, q)) = detect_quick_ask_trigger(&current_val) {
+                if let Some(main_ent) = self.app.upgrade() {
+                    let app_ref = main_ent.read(cx);
+                    if trig == '@' {
+                        app_ref
+                            .ws_index
+                            .workspace_files
+                            .iter()
+                            .filter(|f| q.is_empty() || f.to_lowercase().contains(&q))
+                            .take(6)
+                            .map(|f| ('@', start_idx, f.clone(), format!("@{f}")))
+                            .collect()
+                    } else {
+                        app_ref
+                            .skill_registry
+                            .all()
+                            .iter()
+                            .filter(|s| {
+                                q.is_empty()
+                                    || s.id.to_lowercase().contains(&q)
+                                    || s.name.to_lowercase().contains(&q)
+                                    || s.name_en.to_lowercase().contains(&q)
+                            })
+                            .take(6)
+                            .map(|s| {
+                                (
+                                    '$',
+                                    start_idx,
+                                    s.id.clone(),
+                                    format!("${}", s.localized_name(is_zh)),
+                                )
+                            })
+                            .collect()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+
+        let has_chips = !self.attached_files.is_empty()
+            || !self.attached_skills.is_empty()
+            || !self.attached_images.is_empty();
+
         div()
             .v_flex()
             .size_full()
@@ -860,7 +1026,7 @@ impl Render for QuickAskView {
                         row.child(
                             div()
                                 .text_size(px(11.))
-                                .text_color(rgb(colors.workflow_error))
+                                .text_color(rgb(colors.link))
                                 .child(self.notice.clone()),
                         )
                     }),
@@ -872,6 +1038,17 @@ impl Render for QuickAskView {
                     .items_center()
                     .child(div().flex_1().child(Input::new(&self.input)))
                     .child(
+                        Button::new("quick-ask-appshot-btn")
+                            .secondary()
+                            .small()
+                            .disabled(self.appshot_busy)
+                            .tooltip(appshot_tip)
+                            .child(if is_zh { "窗口抓图" } else { "Appshot" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.capture_appshot(window, cx);
+                            })),
+                    )
+                    .child(
                         Button::new("quick-ask-submit-btn")
                             .primary()
                             .small()
@@ -881,6 +1058,84 @@ impl Render for QuickAskView {
                             })),
                     ),
             )
+            .when(!suggestions.is_empty(), |col| {
+                col.child(div().h_flex().flex_wrap().gap(px(4.)).children(
+                    suggestions.into_iter().enumerate().map(
+                        |(idx, (trig, start_idx, val_id, display_lbl))| {
+                            Button::new(format!("qa-sug-{idx}"))
+                                .secondary()
+                                .xsmall()
+                                .child(
+                                    div()
+                                        .max_w(px(210.))
+                                        .truncate()
+                                        .text_size(px(11.))
+                                        .child(display_lbl),
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.apply_autocomplete_token(
+                                        trig,
+                                        start_idx,
+                                        val_id.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                        },
+                    ),
+                ))
+            })
+            .when(has_chips, |col| {
+                col.child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .children(self.attached_files.iter().cloned().enumerate().map(
+                            |(idx, f)| {
+                                let rm = f.clone();
+                                Button::new(format!("qa-chip-f-{idx}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .child(format!("@{f} ×"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.attached_files.retain(|x| x != &rm);
+                                        cx.notify();
+                                    }))
+                            },
+                        ))
+                        .children(self.attached_skills.iter().cloned().enumerate().map(
+                            |(idx, s)| {
+                                let rm = s.clone();
+                                Button::new(format!("qa-chip-s-{idx}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .child(format!("${s} ×"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.attached_skills.retain(|x| x != &rm);
+                                        cx.notify();
+                                    }))
+                            },
+                        ))
+                        .when(!self.attached_images.is_empty(), |row| {
+                            let img_count = self.attached_images.len();
+                            row.child(
+                                Button::new("qa-chip-imgs")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(if is_zh {
+                                        format!("Appshot ×{img_count} (点击移除)")
+                                    } else {
+                                        format!("Appshot ×{img_count} ×")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.attached_images.clear();
+                                        cx.notify();
+                                    })),
+                            )
+                        }),
+                )
+            })
     }
 }
 
@@ -892,12 +1147,12 @@ pub fn open_quick_ask_window(
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(560.), px(116.)),
+            size(px(620.), px(164.)),
             cx,
         ))),
         focus: true,
         show: true,
-        is_resizable: false,
+        is_resizable: true,
         ..Default::default()
     };
     let _ = cx.open_window(options, |window, cx| {

@@ -25,6 +25,45 @@ pub(crate) struct AttachmentBatch {
     pub(crate) skipped_unsupported: usize,
 }
 
+pub(crate) fn try_wrap_selection_with_pasted_url(
+    current: &str,
+    selection: std::ops::Range<usize>,
+    pasted: &str,
+) -> Option<(String, usize)> {
+    let url = pasted.trim();
+    if url.is_empty()
+        || url.chars().any(char::is_whitespace)
+        || !(url.starts_with("http://") || url.starts_with("https://"))
+        || url.len() <= 8
+    {
+        return None;
+    }
+    if selection.start >= selection.end
+        || selection.end > current.len()
+        || !current.is_char_boundary(selection.start)
+        || !current.is_char_boundary(selection.end)
+    {
+        return None;
+    }
+    let selected = &current[selection.clone()];
+    let sel_trimmed = selected.trim();
+    if sel_trimmed.is_empty()
+        || selected.contains('\n')
+        || selected.contains('\r')
+        || sel_trimmed.starts_with("http://")
+        || sel_trimmed.starts_with("https://")
+    {
+        return None;
+    }
+    let replacement = format!("[{selected}]({url})");
+    let cursor = selection.start + replacement.len();
+    let mut out = String::with_capacity(current.len() - selection.len() + replacement.len());
+    out.push_str(&current[..selection.start]);
+    out.push_str(&replacement);
+    out.push_str(&current[selection.end..]);
+    Some((out, cursor))
+}
+
 pub(crate) fn classify_attachment_paths(
     ws: &std::path::Path,
     paths: &[PathBuf],
@@ -251,15 +290,40 @@ impl PiDesktopApp {
         }
         self.ws_index.workspace_files_loading = true;
         let ws = self.workspace_dir.clone();
+        let extra_roots: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         let lsp_mgr = self.ws_ops.lsp_manager.clone();
         let probe = self.runtime.spawn(async move {
             let ws_scan = ws.clone();
             let (files, mut symbols) = tokio::task::spawn_blocking(move || {
-                let files = workbench::mentions::collect_workspace_files(&ws_scan, 2000);
+                let mut files = workbench::mentions::collect_workspace_files(&ws_scan, 2000);
                 let sym_slice = &files[..files.len().min(400)];
-                let symbols = workbench::mentions::collect_workspace_symbols_from_files(
+                let mut symbols = workbench::mentions::collect_workspace_symbols_from_files(
                     &ws_scan, sym_slice, 400,
                 );
+                for (label, extra_root) in
+                    crate::review::labeled_extra_roots(&ws_scan, &extra_roots)
+                {
+                    let extra_files =
+                        workbench::mentions::collect_workspace_files(&extra_root, 600);
+                    let extra_sym_slice = &extra_files[..extra_files.len().min(120)];
+                    let extra_syms = workbench::mentions::collect_workspace_symbols_from_files(
+                        &extra_root,
+                        extra_sym_slice,
+                        120,
+                    );
+                    for ef in extra_files {
+                        files.push(format!("[{label}]/{ef}"));
+                    }
+                    for mut es in extra_syms {
+                        es.file_path = format!("[{label}]/{}", es.file_path);
+                        symbols.push(es);
+                    }
+                }
                 (files, symbols)
             })
             .await
@@ -786,44 +850,74 @@ impl PiDesktopApp {
     pub(crate) fn handle_composer_clipboard_paste(
         &mut self,
         item: &gpui::ClipboardItem,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.is_session_executing(&self.session.id) {
-            return false;
-        }
         let has_media_or_paths = item.entries().iter().any(|entry| match entry {
             gpui::ClipboardEntry::Image(_) => true,
             gpui::ClipboardEntry::ExternalPaths(ext) => !ext.paths().is_empty(),
             gpui::ClipboardEntry::String(_) => false,
         });
-        if !has_media_or_paths {
-            return false;
-        }
-        let mut attached_image = false;
-        for entry in item.entries() {
-            match entry {
-                gpui::ClipboardEntry::Image(img) => {
-                    if self.attach_image_bytes(&img.bytes, img.format.extension(), cx) {
-                        attached_image = true;
-                    }
-                }
-                gpui::ClipboardEntry::ExternalPaths(ext) => {
-                    let _ = self.attach_external_paths(ext.paths(), cx);
-                }
-                gpui::ClipboardEntry::String(_) => {}
+        if has_media_or_paths {
+            if self.is_session_executing(&self.session.id) {
+                return false;
             }
+            let mut attached_image = false;
+            for entry in item.entries() {
+                match entry {
+                    gpui::ClipboardEntry::Image(img) => {
+                        if self.attach_image_bytes(&img.bytes, img.format.extension(), cx) {
+                            attached_image = true;
+                        }
+                    }
+                    gpui::ClipboardEntry::ExternalPaths(ext) => {
+                        let _ = self.attach_external_paths(ext.paths(), cx);
+                    }
+                    gpui::ClipboardEntry::String(_) => {}
+                }
+            }
+            if attached_image {
+                self.clear_attachment_notice(cx);
+            }
+            return true;
         }
-        if attached_image {
-            self.clear_attachment_notice(cx);
+
+        let Some(win) = window else {
+            return false;
+        };
+        let Some(text) = item.text() else {
+            return false;
+        };
+        let (current_val, sel_range) = {
+            let state = self.input_state.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        if let Some((wrapped, cursor)) =
+            try_wrap_selection_with_pasted_url(&current_val, sel_range, &text)
+        {
+            self.input_state.update(cx, |inp, cx| {
+                inp.set_value(wrapped.clone(), win, cx);
+                inp.set_selected_range(cursor..cursor, cx);
+            });
+            self.draft_state
+                .drafts
+                .insert(self.session.id.clone(), wrapped);
+            self.notify_composer(cx);
+            cx.notify();
+            return true;
         }
-        true
+        if crate::interactions::should_collapse_pasted_text(&text) {
+            self.attach_pasted_text_chip(text, cx);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn paste_image_from_clipboard(&mut self, cx: &mut Context<Self>) {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
-        let handled = self.handle_composer_clipboard_paste(&item, cx);
+        let handled = self.handle_composer_clipboard_paste(&item, None, cx);
         if !handled && self.run_error.is_none() {
             let msg = self
                 .tr("剪贴板中未检测到图片。", "No image found in clipboard.")
@@ -961,10 +1055,14 @@ impl PiDesktopApp {
             )
             .into();
         cx.notify();
+        let max_keep = self.preferences.max_managed_worktrees;
+        let protected = self.collect_protected_worktree_paths();
+        let snapshots_dir = Self::worktree_snapshots_dir();
         cx.spawn_in(window, async move |this, cx| {
             let result = rt
                 .spawn_blocking(move || {
-                    let info = cnx_runtime::worktree::create_thread_worktree(&ws, &new_id)?;
+                    let info =
+                        cnx_runtime::worktree::create_detached_thread_worktree(&ws, &new_id)?;
                     let setup_res = if trusted {
                         Some(cnx_runtime::worktree::run_worktree_setup_script(
                             &ws, &info.path,
@@ -972,6 +1070,14 @@ impl PiDesktopApp {
                     } else {
                         None
                     };
+                    let mut prot = protected;
+                    prot.push(info.path.clone());
+                    let _ = cnx_runtime::worktree::enforce_managed_worktree_quota(
+                        &ws,
+                        max_keep,
+                        &prot,
+                        &snapshots_dir,
+                    );
                     anyhow::Ok((info, setup_res))
                 })
                 .await;
@@ -991,13 +1097,19 @@ impl PiDesktopApp {
                             " (untrusted: setup skipped)",
                         ),
                     };
+                    let disp_br = if info.branch.is_empty() {
+                        "Detached HEAD"
+                    } else {
+                        info.branch.as_str()
+                    };
                     this.new_conversation(window, cx);
                     this.session.worktree_path = Some(info.path.to_string_lossy().into_owned());
-                    this.session.worktree_branch = Some(info.branch.clone());
+                    this.session.worktree_branch =
+                        (!info.branch.is_empty()).then(|| info.branch.clone());
                     this.session.base_branch = Some(info.base_branch);
                     this.persist_active_session();
                     this.status_message = if this.language == Language::Chinese {
-                        format!("已创建 Worktree 隔离线程：{}{}", info.branch, setup_note)
+                        format!("已创建隔离 Worktree 线程（{disp_br}）{setup_note}")
                     } else {
                         format!("Created worktree thread: {}{}", info.branch, setup_note)
                     };
@@ -1011,6 +1123,185 @@ impl PiDesktopApp {
                     this.run_error = Some(format!("Worktree task failed: {err}"));
                     cx.notify();
                 }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn worktree_snapshots_dir() -> PathBuf {
+        desktop_state::state_root().join("worktree-snapshots")
+    }
+
+    pub(crate) fn collect_protected_worktree_paths(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(ref p) = self.session.worktree_path {
+            out.push(PathBuf::from(p));
+        }
+        for s in self.session_history.values() {
+            if self.active_runs.contains_key(&s.id) {
+                if let Some(ref p) = s.worktree_path {
+                    out.push(PathBuf::from(p));
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn recent_archived_worktree_snapshots(
+        limit: usize,
+    ) -> Vec<cnx_runtime::worktree::WorktreeArchivedSnapshot> {
+        let mut all = cnx_runtime::worktree::list_archived_worktree_snapshots(
+            &Self::worktree_snapshots_dir(),
+        );
+        all.truncate(limit);
+        all
+    }
+
+    pub fn create_branch_in_active_worktree_action(
+        &mut self,
+        branch_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(wt_raw) = self.session.worktree_path.clone() else {
+            return;
+        };
+        let wt_path = PathBuf::from(wt_raw);
+        let slug: String = self
+            .session
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(16)
+            .collect();
+        let target_branch = branch_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                let short_ts = desktop_state::now() % 100_000;
+                format!(
+                    "codex/{}-{short_ts}",
+                    if slug.is_empty() { "task" } else { &slug }
+                )
+            });
+        let worker = self.runtime.spawn_blocking(move || {
+            cnx_runtime::worktree::create_branch_in_worktree(&wt_path, &target_branch)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(created)) => {
+                        this.session.worktree_branch = Some(created.clone());
+                        this.persist_active_session();
+                        this.refresh_review(cx);
+                        this.status_message = if this.language == Language::Chinese {
+                            format!("已在当前 Worktree 创建并检出分支：{created}")
+                        } else {
+                            format!("Created branch in Worktree: {created}")
+                        };
+                    }
+                    Ok(Err(err)) => this.run_error = Some(err.to_string()),
+                    Err(err) => this.run_error = Some(err.to_string()),
+                }
+                this.notify_composer(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn handoff_active_worktree_to_local_action(&mut self, cx: &mut Context<Self>) {
+        let Some(wt_raw) = self.session.worktree_path.clone() else {
+            return;
+        };
+        let wt_path = PathBuf::from(wt_raw);
+        let wt_branch = self.session.worktree_branch.clone();
+        let repo_dir = self.workspace_dir.clone();
+        self.status_message = self
+            .tr(
+                "正在将 Worktree 改动移交回本地工作区...",
+                "Handing off Worktree changes back to Local checkout...",
+            )
+            .into();
+        cx.notify();
+        let worker = self.runtime.spawn_blocking(move || {
+            cnx_runtime::worktree::handoff_worktree_changes_to_local(
+                &repo_dir,
+                &wt_path,
+                true,
+                wt_branch.as_deref(),
+            )
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok((patch_bytes, untracked_n))) => {
+                        this.session.worktree_path = None;
+                        this.session.worktree_branch = None;
+                        this.project_nav.draft_execution_target =
+                            crate::ui_state::DraftExecutionTarget::Local;
+                        this.persist_active_session();
+                        this.refresh_review(cx);
+                        this.status_message = if this.language == Language::Chinese {
+                            format!(
+                                "已移交回本地工作区（补丁 {patch_bytes} B，新文件 {untracked_n} 个）"
+                            )
+                        } else {
+                            format!(
+                                "Handed off Worktree to Local ({patch_bytes} B patch, {untracked_n} untracked)"
+                            )
+                        };
+                    }
+                    Ok(Err(err)) => this.run_error = Some(err.to_string()),
+                    Err(err) => this.run_error = Some(err.to_string()),
+                }
+                this.notify_composer(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn restore_archived_worktree_snapshot_action(
+        &mut self,
+        snapshot_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let snaps = cnx_runtime::worktree::list_archived_worktree_snapshots(
+            &Self::worktree_snapshots_dir(),
+        );
+        let Some(snap) = snaps.into_iter().find(|s| s.id == snapshot_id) else {
+            return;
+        };
+        let repo_dir = self.workspace_dir.clone();
+        let worker = self.runtime.spawn_blocking(move || {
+            cnx_runtime::worktree::restore_worktree_from_snapshot(&repo_dir, &snap)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(info)) => {
+                        this.session.worktree_path = Some(info.path.to_string_lossy().into_owned());
+                        this.session.worktree_branch = None;
+                        this.session.base_branch = Some(info.base_branch);
+                        this.project_nav.draft_execution_target =
+                            crate::ui_state::DraftExecutionTarget::Worktree;
+                        this.persist_active_session();
+                        this.refresh_review(cx);
+                        this.status_message = this
+                            .tr(
+                                "已从自动归档快照恢复隔离 Worktree",
+                                "Restored isolated Worktree from archived snapshot",
+                            )
+                            .into();
+                    }
+                    Ok(Err(err)) => this.run_error = Some(err.to_string()),
+                    Err(err) => this.run_error = Some(err.to_string()),
+                }
+                this.notify_composer(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -1225,6 +1516,378 @@ impl PiDesktopApp {
             start_new,
             start_worktree,
         });
+    }
+
+    pub(crate) fn is_standalone_active_workspace(&self) -> bool {
+        projects::is_standalone_workspace(&self.workspace_dir)
+    }
+
+    pub(crate) fn toggle_recents_collapse(&mut self, cx: &mut Context<Self>) {
+        self.project_nav.recents_collapsed = !self.project_nav.recents_collapsed;
+        self.notify_sidebar(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn start_standalone_conversation(&mut self, cx: &mut Context<Self>) {
+        let root = projects::ensure_standalone_workspace_dir();
+        cx.emit(projects::ProjectEvent::OpenProjectThread {
+            root,
+            session_id: None,
+            start_new: true,
+            start_worktree: false,
+        });
+    }
+
+    pub(crate) fn move_session_to_project_action(
+        &mut self,
+        session_id: String,
+        target_root: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        cx.emit(projects::ProjectEvent::MoveSessionToProject {
+            session_id,
+            target_root,
+        });
+    }
+
+    pub(crate) fn take_session_for_project_move(
+        &mut self,
+        session_id: &str,
+        target_root: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Session> {
+        if self.is_session_executing(session_id) {
+            return None;
+        }
+        let _ = self.ensure_session_loaded(session_id);
+        let mut moved = if self.session.id == session_id {
+            self.session.clone()
+        } else {
+            self.session_history.get(session_id).cloned()?
+        };
+        moved.cwd = Some(target_root.to_string_lossy().into_owned());
+        moved.worktree_path = None;
+        moved.worktree_branch = None;
+        moved.base_branch = None;
+        moved.updated_at = desktop_state::now() as i64 * 1000;
+        self.delete_conversation(session_id, window, cx);
+        self.persist_active_session_sync();
+        Some(moved)
+    }
+
+    pub(crate) fn adopt_moved_session(
+        &mut self,
+        moved: Session,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_active_session_draft(cx);
+        let moved_id = moved.id.clone();
+        let moved_title = moved.title.clone();
+        let prev = std::mem::replace(&mut self.session, moved);
+        if !prev.messages.is_empty() || self.is_session_executing(&prev.id) {
+            self.session_summaries.insert(
+                prev.id.clone(),
+                desktop_state::SessionSummary::from_session(&prev),
+            );
+            self.session_history.insert(prev.id.clone(), prev);
+        } else {
+            self.conversations.retain(|entry| entry.id != prev.id);
+            self.session_summaries.remove(&prev.id);
+            self.session_history.remove(&prev.id);
+        }
+        self.session_summaries.insert(
+            moved_id.clone(),
+            desktop_state::SessionSummary::from_session(&self.session),
+        );
+        self.touch_session_lru(&moved_id);
+        self.conversations.retain(|entry| entry.id != moved_id);
+        for entry in &mut self.conversations {
+            entry.is_active = false;
+        }
+        self.conversations.insert(
+            0,
+            ConversationItem {
+                id: moved_id,
+                title: moved_title,
+                is_active: true,
+            },
+        );
+        self.workflow_pane = None;
+        self.scroll_ui.transcript_list = self.new_transcript_list(cx);
+        self.scroll_ui.scroll_pinned = true;
+        self.scroll_ui.transcript_visible_limit = workbench::DEFAULT_TRANSCRIPT_VISIBLE_LIMIT;
+        self.scroll_ui.transcript_window_anchor = None;
+        self.clear_session_ephemeral_ui_caches();
+        self.input_state.update(cx, |input, cx| {
+            input.clean(window, cx);
+            input.focus(window, cx);
+        });
+        self.project_nav.draft_execution_target = crate::ui_state::DraftExecutionTarget::Local;
+        self.settings_ui.show_settings = false;
+        self.sidebar.selected_nav = "chat";
+        self.persist_active_session_sync();
+        self.refresh_review(cx);
+        self.status_message = if self.language == Language::Chinese {
+            format!("已将会话移入项目：{}", self.workspace_name())
+        } else {
+            format!("Moved thread to project: {}", self.workspace_name())
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn effective_draft_execution_target(&self) -> crate::ui_state::DraftExecutionTarget {
+        if self.session.remote_sandbox_id.is_some() {
+            crate::ui_state::DraftExecutionTarget::Cloud
+        } else if self.session.worktree_branch.is_some() {
+            crate::ui_state::DraftExecutionTarget::Worktree
+        } else {
+            self.project_nav.draft_execution_target
+        }
+    }
+
+    pub(crate) fn select_draft_execution_target(
+        &mut self,
+        target: crate::ui_state::DraftExecutionTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_executing {
+            return;
+        }
+        match target {
+            crate::ui_state::DraftExecutionTarget::Local => {
+                self.project_nav.draft_execution_target =
+                    crate::ui_state::DraftExecutionTarget::Local;
+                if self.session.messages.is_empty() {
+                    if let Some(wt_path) = self.session.worktree_path.take() {
+                        let branch = self.session.worktree_branch.take();
+                        self.session.base_branch = None;
+                        let _ = cnx_runtime::worktree::remove_thread_worktree(
+                            &self.workspace_dir,
+                            std::path::Path::new(&wt_path),
+                            branch.as_deref(),
+                            true,
+                        );
+                    }
+                    self.session.remote_sandbox_id = None;
+                    self.session.remote_sandbox_endpoint = None;
+                    self.persist_active_session();
+                    self.refresh_review(cx);
+                } else if self.session.worktree_path.is_some()
+                    || self.session.remote_sandbox_id.is_some()
+                {
+                    self.session.worktree_path = None;
+                    self.session.worktree_branch = None;
+                    self.session.base_branch = None;
+                    self.session.remote_sandbox_id = None;
+                    self.session.remote_sandbox_endpoint = None;
+                    self.persist_active_session();
+                    self.refresh_review(cx);
+                }
+                self.status_message = self
+                    .tr(
+                        "执行环境：本地工作区 (Local)",
+                        "Execution target: Local checkout",
+                    )
+                    .into();
+                self.notify_composer(cx);
+                cx.notify();
+            }
+            crate::ui_state::DraftExecutionTarget::Worktree => {
+                if self.is_standalone_active_workspace() {
+                    self.status_message = self
+                        .tr(
+                            "无项目独立会话不包含 Git 仓库，请先选择项目目录再使用 Worktree。",
+                            "Standalone chat has no Git repository; choose a project folder first.",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
+                }
+                if self.session.worktree_branch.is_some() {
+                    self.project_nav.draft_execution_target =
+                        crate::ui_state::DraftExecutionTarget::Worktree;
+                    self.notify_composer(cx);
+                    cx.notify();
+                    return;
+                }
+                self.project_nav.draft_execution_target =
+                    crate::ui_state::DraftExecutionTarget::Worktree;
+                self.session.remote_sandbox_id = None;
+                self.session.remote_sandbox_endpoint = None;
+                let sid = self.session.id.clone();
+                let ws = self.workspace_dir.clone();
+                let trusted = self.is_workspace_trusted(&ws);
+                let rt = self.runtime;
+                self.status_message = self
+                    .tr(
+                        "正在创建隔离 Worktree（自动同步 .worktreeinclude）...",
+                        "Creating isolated Worktree (hydrating .worktreeinclude)...",
+                    )
+                    .into();
+                self.notify_composer(cx);
+                cx.notify();
+                let sid_worker = sid.clone();
+                let max_keep = self.preferences.max_managed_worktrees;
+                let protected = self.collect_protected_worktree_paths();
+                let snapshots_dir = Self::worktree_snapshots_dir();
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = rt
+                        .spawn_blocking(move || {
+                            let info = cnx_runtime::worktree::create_detached_thread_worktree(
+                                &ws,
+                                &sid_worker,
+                            )?;
+                            let setup_res = if trusted {
+                                Some(cnx_runtime::worktree::run_worktree_setup_script(
+                                    &ws, &info.path,
+                                ))
+                            } else {
+                                None
+                            };
+                            let mut prot = protected;
+                            prot.push(info.path.clone());
+                            let _ = cnx_runtime::worktree::enforce_managed_worktree_quota(
+                                &ws,
+                                max_keep,
+                                &prot,
+                                &snapshots_dir,
+                            );
+                            anyhow::Ok((info, setup_res))
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        match result {
+                            Ok(Ok((info, setup_res))) => {
+                                if let Some(Err(err)) = setup_res {
+                                    this.run_error = Some(err.to_string());
+                                }
+                                let br_opt = (!info.branch.is_empty()).then(|| info.branch.clone());
+                                if this.session.id == sid {
+                                    this.session.worktree_path =
+                                        Some(info.path.to_string_lossy().into_owned());
+                                    this.session.worktree_branch = br_opt;
+                                    this.session.base_branch = Some(info.base_branch);
+                                    this.persist_active_session();
+                                    this.refresh_review(cx);
+                                } else if let Some(hist) = this.session_history.get_mut(&sid) {
+                                    hist.worktree_path =
+                                        Some(info.path.to_string_lossy().into_owned());
+                                    hist.worktree_branch = br_opt;
+                                    hist.base_branch = Some(info.base_branch);
+                                    this.persist_active_session();
+                                }
+                                this.status_message = if this.language == Language::Chinese {
+                                    "已切换到隔离 Worktree（Detached HEAD，可随时按需创建分支）"
+                                        .into()
+                                } else {
+                                    "Switched to isolated Worktree (Detached HEAD)".into()
+                                };
+                            }
+                            Ok(Err(err)) => {
+                                this.project_nav.draft_execution_target =
+                                    crate::ui_state::DraftExecutionTarget::Local;
+                                this.run_error = Some(err.to_string());
+                            }
+                            Err(err) => {
+                                this.project_nav.draft_execution_target =
+                                    crate::ui_state::DraftExecutionTarget::Local;
+                                this.run_error = Some(format!("Worktree task failed: {err}"));
+                            }
+                        }
+                        this.notify_composer(cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            crate::ui_state::DraftExecutionTarget::Cloud => {
+                if self.remote_sandbox_plugin_enabled() {
+                    let preserved_draft = self.input_state.read(cx).value().to_string();
+                    self.project_nav.draft_execution_target =
+                        crate::ui_state::DraftExecutionTarget::Cloud;
+                    let dir = self.workspace_dir.clone();
+                    let standalone = self.is_standalone_active_workspace();
+                    let worker = cx.background_executor().spawn(async move {
+                        if standalone {
+                            return None;
+                        }
+                        let mut cmd = std::process::Command::new("git");
+                        cmd.args(["remote", "get-url", "origin"]).current_dir(&dir);
+                        crate::file_browser::run_std_command_bounded(
+                            &mut cmd,
+                            "git remote get-url",
+                            std::time::Duration::from_secs(5),
+                            16 * 1024,
+                        )
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    });
+                    cx.spawn_in(window, async move |this, cx| {
+                        let repo_url = worker.await;
+                        let _ = this.update_in(cx, |this, window, cx| {
+                            this.new_remote_sandbox_conversation(repo_url, window, cx);
+                            if !preserved_draft.trim().is_empty() {
+                                this.input_state.update(cx, |input, cx| {
+                                    input.set_value(preserved_draft.clone(), window, cx);
+                                });
+                                this.draft_state
+                                    .drafts
+                                    .insert(this.session.id.clone(), preserved_draft);
+                            }
+                        });
+                    })
+                    .detach();
+                } else if self.preferences.direct_remote.enabled {
+                    self.project_nav.draft_execution_target =
+                        crate::ui_state::DraftExecutionTarget::Cloud;
+                    if self.session.messages.is_empty() {
+                        if let Some(wt_path) = self.session.worktree_path.take() {
+                            let branch = self.session.worktree_branch.take();
+                            self.session.base_branch = None;
+                            let _ = cnx_runtime::worktree::remove_thread_worktree(
+                                &self.workspace_dir,
+                                std::path::Path::new(&wt_path),
+                                branch.as_deref(),
+                                true,
+                            );
+                        }
+                        self.persist_active_session();
+                    }
+                    self.status_message = if self.language == Language::Chinese {
+                        format!(
+                            "执行环境：远程主机 ({})",
+                            self.preferences.direct_remote.target
+                        )
+                    } else {
+                        format!(
+                            "Execution target: Remote ({})",
+                            self.preferences.direct_remote.target
+                        )
+                    };
+                    self.notify_composer(cx);
+                    cx.notify();
+                } else {
+                    self.settings_ui.show_settings = true;
+                    self.settings_ui.settings_section =
+                        crate::ui_primitives::SettingsSection::AgentConfig;
+                    self.settings_ui
+                        .settings_expanded_cards
+                        .insert("advanced-remote");
+                    self.status_message = self
+                        .tr(
+                            "请先配置远程容器沙箱或 SSH 远程执行以启用 Cloud 模式。",
+                            "Configure Remote Sandbox or SSH execution to use Cloud mode.",
+                        )
+                        .into();
+                    cx.notify();
+                }
+            }
+        }
     }
 
     pub(crate) fn set_sandbox_mode(
@@ -2310,6 +2973,10 @@ impl PiDesktopApp {
         self.auto_state.automation_trigger_kind = tpl.trigger_kind;
         self.auto_state.automation_use_worktree = tpl.use_worktree;
         self.auto_state.automation_reuse_thread = false;
+        self.auto_state.automation_form_workspace =
+            Some(self.active_workspace_dir().to_string_lossy().into_owned());
+        self.auto_state.automation_form_model = None;
+        self.auto_state.automation_form_effort = None;
         if let Some(a) = self.auto_state.inputs.as_ref() {
             let (n_in, p_in, m_in, c_in, f_in) = (
                 a.automation_name.clone(),
@@ -2442,9 +3109,40 @@ impl PiDesktopApp {
 #[cfg(test)]
 mod attachment_tests {
     use super::{
-        classify_attachment_paths, format_attachment_feedback, fs, ClassifiedAttachment,
-        MAX_IMAGE_ATTACHMENT_BYTES,
+        classify_attachment_paths, format_attachment_feedback, fs,
+        try_wrap_selection_with_pasted_url, ClassifiedAttachment, MAX_IMAGE_ATTACHMENT_BYTES,
     };
+
+    #[test]
+    fn wraps_non_url_selection_as_markdown_link_on_http_paste() {
+        let text = "See official docs for details";
+        let start = text.find("official docs").unwrap();
+        let end = start + "official docs".len();
+        let (wrapped, cursor) =
+            try_wrap_selection_with_pasted_url(text, start..end, " https://openai.com/codex ")
+                .expect("should wrap selection");
+        assert_eq!(
+            wrapped,
+            "See [official docs](https://openai.com/codex) for details"
+        );
+        assert_eq!(
+            &wrapped[..cursor],
+            "See [official docs](https://openai.com/codex)"
+        );
+
+        // Selecting an existing URL should replace rather than double-wrap.
+        let with_url = "Visit https://old.example.com now";
+        let u_start = with_url.find("https://").unwrap();
+        let u_end = u_start + "https://old.example.com".len();
+        assert!(try_wrap_selection_with_pasted_url(
+            with_url,
+            u_start..u_end,
+            "https://new.example.com"
+        )
+        .is_none());
+        assert!(try_wrap_selection_with_pasted_url(text, start..start, "https://x.com").is_none());
+        assert!(try_wrap_selection_with_pasted_url(text, start..end, "not a url").is_none());
+    }
 
     #[test]
     fn classify_handles_workspace_file_external_text_image_dir_and_binary() {

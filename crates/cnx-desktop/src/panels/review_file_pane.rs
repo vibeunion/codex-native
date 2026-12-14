@@ -833,8 +833,39 @@ impl PiDesktopApp {
                             })
                             .child(if self.review_ui.review_all_files_mode {
                                 self.review_all_files_body(files, colors, cx)
-                            } else if self.review.selected.is_some() {
-                                self.review_diff_body(colors, cx)
+                            } else if let Some(sel) = self.review.selected.clone() {
+                                if self.preferences.collapse_test_files_by_default
+                                    && self.review_ui.review_collapsed_files.contains(&sel)
+                                    && review::is_test_file_path(&sel)
+                                {
+                                    div()
+                                        .p_3()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(rgba(colors.foreground_subtle))
+                                                .child(self.tr(
+                                                    "测试文件已按默认规则折叠",
+                                                    "Test file collapsed by default",
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("review-expand-selected-test-file")
+                                                .outline()
+                                                .xsmall()
+                                                .child(self.tr("展开 Diff", "Expand Diff"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_review_file_collapsed(&sel, cx);
+                                                })),
+                                        )
+                                        .into_any_element()
+                                } else {
+                                    self.review_diff_body(colors, cx)
+                                }
                             } else {
                                 self.review_status_surface(
                                     colors,

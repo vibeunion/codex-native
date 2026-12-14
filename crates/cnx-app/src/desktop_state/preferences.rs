@@ -179,6 +179,8 @@ pub struct Preferences {
     pub preferred_terminal_shell: String,
     #[serde(default)]
     pub diff_word_wrap: bool,
+    #[serde(default = "default_true")]
+    pub collapse_test_files_by_default: bool,
     #[serde(default)]
     pub thread_notes: HashMap<String, String>,
     #[serde(default)]
@@ -191,6 +193,14 @@ pub struct Preferences {
     pub keep_awake_enabled: bool,
     #[serde(default)]
     pub remote_control: cnx_runtime::RemoteControlConfig,
+    #[serde(default)]
+    pub preferred_open_target: Option<String>,
+    #[serde(default = "default_max_managed_worktrees")]
+    pub max_managed_worktrees: usize,
+}
+
+const fn default_max_managed_worktrees() -> usize {
+    15
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -429,12 +439,15 @@ impl Default for Preferences {
             pinned_message_ids: HashMap::new(),
             preferred_terminal_shell: String::new(),
             diff_word_wrap: false,
+            collapse_test_files_by_default: true,
             thread_notes: HashMap::new(),
             sidebar_sort_mode: SidebarSortMode::Recent,
             clone_parent_dir: None,
             recent_reviewed_prs: Vec::new(),
             keep_awake_enabled: false,
             remote_control: cnx_runtime::RemoteControlConfig::default(),
+            preferred_open_target: None,
+            max_managed_worktrees: default_max_managed_worktrees(),
         }
     }
 }
@@ -481,6 +494,7 @@ pub struct DesktopSettingsBundle {
     pub theme: ThemePreference,
     pub ui_font_size_px: u8,
     pub diff_word_wrap: bool,
+    pub collapse_test_files_by_default: Option<bool>,
     pub sidebar_sort_mode: SidebarSortMode,
     pub vim_composer_mode: bool,
     pub auto_compact_enabled: bool,
@@ -508,6 +522,7 @@ pub fn export_safe_settings_bundle_json(
         theme: prefs.theme,
         ui_font_size_px: prefs.ui_font_size_px,
         diff_word_wrap: prefs.diff_word_wrap,
+        collapse_test_files_by_default: Some(prefs.collapse_test_files_by_default),
         sidebar_sort_mode: prefs.sidebar_sort_mode,
         vim_composer_mode: prefs.vim_composer_mode,
         auto_compact_enabled: prefs.auto_compact_enabled,
@@ -540,6 +555,9 @@ pub fn apply_safe_settings_bundle_json(
         prefs.ui_font_size_px = bundle.ui_font_size_px;
     }
     prefs.diff_word_wrap = bundle.diff_word_wrap;
+    if let Some(collapse_tests) = bundle.collapse_test_files_by_default {
+        prefs.collapse_test_files_by_default = collapse_tests;
+    }
     prefs.sidebar_sort_mode = bundle.sidebar_sort_mode;
     prefs.vim_composer_mode = bundle.vim_composer_mode;
     prefs.auto_compact_enabled = bundle.auto_compact_enabled;

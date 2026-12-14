@@ -1199,6 +1199,40 @@ impl PiDesktopApp {
                         let continues_work = cw.continues_work.get(msg_index).copied().unwrap_or(false);
                         let is_find_hit = fms.contains(message.id.as_str());
                         let is_find_active = af == Some(message.id.as_str());
+                        let summary_key = msg_index + (window_start - cw.summary_start);
+                        let turn_summary = cw.file_summaries.get(&summary_key);
+                        let has_workflows = this
+                            .task_states
+                            .get(&this.session.id)
+                            .is_some_and(|st| {
+                                st.workflows.iter().any(|w| w.parent_message_id == message.id)
+                            });
+                        let wg_entry = cw.work_groups.get(&msg_index);
+                        let wg_expanded = match wg_entry {
+                            Some(work_group::WorkGroupMembership::Head(cluster)) => {
+                                this.transcript_ui.expanded_tools.contains(&cluster.group_key)
+                                    || this.aux_ui.tool_errors_only_filter
+                                    || is_find_hit
+                            }
+                            Some(work_group::WorkGroupMembership::Member { group_key, .. }) => {
+                                this.transcript_ui.expanded_tools.contains(group_key)
+                                    || this.aux_ui.tool_errors_only_filter
+                                    || is_find_hit
+                            }
+                            None => true,
+                        };
+                        if matches!(wg_entry, Some(work_group::WorkGroupMembership::Member { .. }))
+                            && !wg_expanded
+                            && !has_workflows
+                            && turn_summary.is_none()
+                        {
+                            return div().into_any_element();
+                        }
+                        let show_msg_body = match wg_entry {
+                            Some(work_group::WorkGroupMembership::Head(_)) => wg_expanded,
+                            Some(work_group::WorkGroupMembership::Member { .. }) => wg_expanded,
+                            None => true,
+                        };
                         let mut row = div()
                             .w_full()
                             .max_w(conversation_composer_width(content_width))
@@ -1206,7 +1240,7 @@ impl PiDesktopApp {
                             .px(transcript_turn_padding(content_width))
                             .v_flex()
                             .items_stretch()
-                            .gap(px(20.))
+                            .gap(px(12.))
                             .pt(transcript_row_top(
                                 global_index,
                                 message.role == cnx_runtime::Role::User,
@@ -1222,8 +1256,18 @@ impl PiDesktopApp {
                                     .border_1()
                                     .border_color(rgb(colors_copy.link))
                                     .bg(rgba(colors_copy.selected))
-                            })
-                            .child(this.message(
+                            });
+                        if let Some(work_group::WorkGroupMembership::Head(cluster)) = wg_entry {
+                            row = row.child(this.work_group_summary_bar(
+                                cluster,
+                                wg_expanded,
+                                &colors_copy,
+                                window,
+                                cx,
+                            ));
+                        }
+                        if show_msg_body {
+                            row = row.child(this.message(
                                 message,
                                 &cw.render_index,
                                 content_width,
@@ -1231,6 +1275,7 @@ impl PiDesktopApp {
                                 window,
                                 cx,
                             ));
+                        }
                         if let Some(state) = this.task_states.get(&this.session.id) {
                             for workflow in state
                                 .workflows
@@ -1240,8 +1285,7 @@ impl PiDesktopApp {
                                 row = row.child(this.workflow_card(workflow, &colors_copy, cx));
                             }
                         }
-                        let summary_key = msg_index + (window_start - cw.summary_start);
-                        if let Some(summary) = cw.file_summaries.get(&summary_key) {
+                        if let Some(summary) = turn_summary {
                             row = row.child(this.file_summary_panel(
                                 &summary.turn_id,
                                 &summary.changes,
@@ -1551,6 +1595,7 @@ impl PiDesktopApp {
                 && cached.last_msg_len == last_msg_len
                 && cached.last_tool_len == last_tool_len
                 && cached.task_changes_len == task_changes_len
+                && cached.session_executing == self.is_executing
                 && cached.window_start == ws
                 && cached.window_end == we
             {
@@ -1562,6 +1607,7 @@ impl PiDesktopApp {
             task_state,
             self.scroll_ui.transcript_visible_limit,
             self.scroll_ui.transcript_window_anchor,
+            self.is_executing,
         ));
         *cache = Some(built.clone());
         built

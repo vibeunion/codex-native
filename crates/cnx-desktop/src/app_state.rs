@@ -415,6 +415,7 @@ pub(crate) struct ReviewUiState {
     pub(crate) ai_commit_busy: bool,
     pub(crate) review_all_files_mode: bool,
     pub(crate) review_collapsed_files: HashSet<String>,
+    pub(crate) review_manually_expanded_files: HashSet<String>,
     pub(crate) review_all_diffs: HashMap<String, Vec<review::DiffHunk>>,
     pub(crate) review_patch_path_input: Entity<InputState>,
     pub(crate) review_image_path: Option<String>,
@@ -477,6 +478,9 @@ pub(crate) struct AutomationState {
     pub(crate) automations: Vec<desktop_state::Automation>,
     pub(crate) automation_form: bool,
     pub(crate) automation_editing: Option<String>,
+    pub(crate) automation_form_workspace: Option<String>,
+    pub(crate) automation_form_model: Option<String>,
+    pub(crate) automation_form_effort: Option<String>,
     pub(crate) automation_error: String,
     pub(crate) timer: Option<Task<()>>,
     pub(crate) inputs: Option<AutomationInputs>,
@@ -536,6 +540,8 @@ pub(crate) struct SkillPromptInputs {
 }
 
 pub(crate) struct SkillPromptState {
+    pub(crate) skills_tab: u8,
+    pub(crate) skill_add_drawer_open: bool,
     pub(crate) disabled_skills: HashSet<String>,
     pub(crate) skill_editor_open: bool,
     pub(crate) skill_editing_path: Option<PathBuf>,
@@ -685,6 +691,7 @@ pub(crate) struct DevPreviewState {
     pub(crate) preview_snapshot_bytes: Option<Vec<u8>>,
     pub(crate) preview_snapshot_image: Option<Arc<gpui_kit::Image>>,
     pub(crate) preview_pins: Vec<cnx_runtime::VisualPin>,
+    pub(crate) preview_pending_pin: Option<(f32, f32)>,
     pub(crate) preview_viewport: cnx_runtime::PreviewViewport,
     pub(crate) preview_console_errors: Vec<String>,
     pub(crate) preview_failed_requests: Vec<String>,

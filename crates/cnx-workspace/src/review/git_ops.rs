@@ -704,6 +704,23 @@ pub async fn discard_file(workspace: &Path, rel_path: &str, mode: ReviewMode) ->
         ReviewMode::Unstaged => {
             git(workspace, &["checkout", "--", &clean]).await?;
         }
+        ReviewMode::LastTurn => {
+            if git(workspace, &["ls-files", "--error-unmatch", "--", &clean])
+                .await
+                .is_ok()
+            {
+                let _ = unstage_file(workspace, &clean).await;
+                git(workspace, &["checkout", "HEAD", "--", &clean]).await?;
+            } else {
+                let full = workspace.join(&clean);
+                let root = tokio::fs::canonicalize(workspace).await?;
+                if let Ok(canon) = tokio::fs::canonicalize(&full).await {
+                    if canon.starts_with(&root) && tokio::fs::metadata(&canon).await?.is_file() {
+                        tokio::fs::remove_file(&canon).await?;
+                    }
+                }
+            }
+        }
         ReviewMode::Branch => {
             anyhow::bail!("Branch comparison diffs cannot be discarded as working-tree files");
         }

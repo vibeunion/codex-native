@@ -34,6 +34,7 @@ pub(crate) struct ActiveRun {
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingUserQuestion>,
     pub steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+    pub codex_interrupt: Arc<std::sync::atomic::AtomicBool>,
     pub automation_source: Option<(String, String)>,
     pub live_tool_outputs: HashMap<String, String>,
     pub reasoning_started_at: HashMap<String, std::time::Instant>,
@@ -531,6 +532,7 @@ impl PiDesktopApp {
                 pending_approval: None,
                 pending_question: None,
                 steer_queue: Arc::default(),
+                codex_interrupt: Arc::default(),
                 automation_source: None,
                 live_tool_outputs: HashMap::new(),
                 reasoning_started_at: HashMap::new(),
@@ -597,12 +599,18 @@ impl PiDesktopApp {
                 run.status_message = resolving_label;
             }
         }
+        let (files, extra_folder_block) = self.expand_additional_workspace_attached_files(files);
+        let final_prompt = if let Some(extra_blk) = extra_folder_block {
+            format!("{extra_blk}\n\n{}", prompt_with_ide.trim())
+        } else {
+            prompt_with_ide.trim().to_string()
+        };
         let mut inserted_msg_id = String::new();
         if let Some(target) = self.session_mut(&session_id) {
             if let Some(title) = new_title {
                 target.title = title;
             }
-            let msg = Message::user_with_attachments(prompt_with_ide.trim(), skills, files, images);
+            let msg = Message::user_with_attachments(&final_prompt, skills, files, images);
             inserted_msg_id = msg.id.clone();
             target.messages.push(msg);
             target.updated_at = desktop_state::now() as i64 * 1000;
@@ -876,6 +884,7 @@ impl PiDesktopApp {
                 pending_approval: None,
                 pending_question: None,
                 steer_queue: Arc::default(),
+                codex_interrupt: Arc::default(),
                 automation_source: None,
                 live_tool_outputs: HashMap::new(),
                 reasoning_started_at: HashMap::new(),
@@ -1127,8 +1136,13 @@ impl PiDesktopApp {
             )
             .into();
         if let Some(run) = self.active_runs.get_mut(session_id) {
+            run.codex_interrupt
+                .store(true, std::sync::atomic::Ordering::Release);
             if let Some(task) = run.abort_handle.take() {
-                task.abort();
+                self.runtime.spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(280)).await;
+                    task.abort();
+                });
             }
             if let Some(mut pending) = run.pending_approval.take() {
                 if let Some(tx) = pending.responder.take() {

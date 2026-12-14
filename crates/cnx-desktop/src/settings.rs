@@ -752,7 +752,11 @@ impl PiDesktopApp {
                 let item_index = index;
                 index += 1;
                 let label = section.label(self.language);
-                let selected = self.settings_ui.settings_section == section;
+                let selected = self.settings_ui.settings_section == section
+                    || (section == Section::General
+                        && self.settings_ui.settings_section == Section::Appearance)
+                    || (section == Section::Activity
+                        && self.settings_ui.settings_section == Section::AgentConfig);
                 let id = format!("settings-section-{item_index}");
                 let button = settings_section_button(
                     id.clone(),
@@ -1609,12 +1613,7 @@ mod tests {
             groups[0],
             (
                 "basics",
-                &[
-                    Section::General,
-                    Section::Appearance,
-                    Section::Providers,
-                    Section::Shortcuts,
-                ][..]
+                &[Section::General, Section::Providers, Section::Shortcuts][..]
             )
         );
         assert_eq!(
@@ -1624,13 +1623,9 @@ mod tests {
                 &[Section::AgentCapabilities, Section::Subagents][..]
             )
         );
-        assert_eq!(
-            groups[2],
-            (
-                "data-and-stats",
-                &[Section::AgentConfig, Section::Activity][..]
-            )
-        );
+        assert_eq!(groups[2], ("data-and-stats", &[Section::Activity][..]));
+        let total_nav_items: usize = groups.iter().map(|(_, s)| s.len()).sum();
+        assert_eq!(total_nav_items, 6);
         assert!(groups
             .iter()
             .any(|(_, sections)| sections.contains(&Section::AgentCapabilities)));

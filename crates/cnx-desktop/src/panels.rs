@@ -431,7 +431,13 @@ impl PiDesktopApp {
         self.review_ui.review_visible = true;
         self.scroll_ui.root_focus.focus(window, cx);
         let ws = self.active_workspace_dir();
-        let Some(relative) = review::workspace_relative_path(&ws, &file) else {
+        let extra_roots: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let Some(relative) = review::multi_repo_relative_path(&ws, &extra_roots, &file) else {
             self.review.generation += 1;
             self.review.loading = false;
             self.review.selected = None;
@@ -509,17 +515,20 @@ impl PiDesktopApp {
                                         .unwrap_or_default();
                                     this.review.set_diff(next_diff);
                                     this.review.selected = next_sel;
+                                    (this.review.total_additions, this.review.total_deletions) =
+                                        review::count_unified_diff_lines(&snap.diff);
                                     this.review.active_branch = format!("remote:{}", snap.branch);
                                     this.review.branches = vec![this.review.active_branch.clone()];
                                     this.review.upstream_sync = None;
                                     this.review.tags.clear();
                                     this.review.submodules.clear();
                                     this.review.pr_status = None;
+                                    this.sync_default_collapsed_test_files();
                                 }
                                 Ok(Err(err)) => this.review.error = Some(err.to_string()),
                                 Err(err) => this.review.error = Some(err.to_string()),
                             }
-                            this.notify_review(cx);
+                            cx.notify();
                         });
                     })
                     .detach();
@@ -529,7 +538,20 @@ impl PiDesktopApp {
             }
         }
         let workspace = self.active_workspace_dir();
+        let extra_roots: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         let mode = self.review.mode;
+        let last_turn_paths = (mode == review::ReviewMode::LastTurn).then(|| {
+            let refs: Vec<&cnx_runtime::Message> = self.session.messages.iter().collect();
+            crate::file_summary::collect_latest_turn_touched_files(
+                &refs,
+                self.task_states.get(&self.session.id),
+            )
+        });
         let selected = self.review.selected.clone();
         let custom_base = self.review_ui.review_custom_base_ref.clone();
         let ignore_ws = self.review.ignore_whitespace;
@@ -541,13 +563,15 @@ impl PiDesktopApp {
             ) = tokio::join!(
                 async {
                     tokio::join!(
-                        review::snapshot_with_options_and_context(
+                        review::snapshot_multi_roots_scoped(
                             &workspace,
+                            &extra_roots,
                             mode,
                             selected,
                             custom_base.as_deref(),
                             ignore_ws,
                             context_lines,
+                            last_turn_paths.as_deref(),
                         ),
                         review::branch_state(&workspace),
                         review::fetch_pr_status(&workspace),
@@ -599,6 +623,8 @@ impl PiDesktopApp {
                         this.review.conflict_hunks = snapshot.conflict_hunks;
                         this.review.selected = snapshot.selected;
                         this.review.set_diff(snapshot.diff);
+                        this.review.total_additions = snapshot.total_additions;
+                        this.review.total_deletions = snapshot.total_deletions;
                         this.review.active_hunk_index = 0;
                         this.review.branches = branches;
                         this.review.active_branch = active_branch;
@@ -608,6 +634,7 @@ impl PiDesktopApp {
                         this.review.upstream_sync = upstream_sync;
                         this.review.tags = tags;
                         this.review.submodules = submodules;
+                        this.sync_default_collapsed_test_files();
                         this.refresh_review_image_diff_if_needed(cx);
                     }
                     Ok((
@@ -622,6 +649,8 @@ impl PiDesktopApp {
                         submodules,
                     )) => {
                         this.review.error = Some(error.to_string());
+                        this.review.total_additions = 0;
+                        this.review.total_deletions = 0;
                         this.review.branches = branches;
                         this.review.active_branch = active_branch;
                         this.review.pr_status = pr_status;
@@ -632,9 +661,13 @@ impl PiDesktopApp {
                         this.review.submodules = submodules;
                         this.refresh_review_image_diff_if_needed(cx);
                     }
-                    Err(error) => this.review.error = Some(error.to_string()),
+                    Err(error) => {
+                        this.review.error = Some(error.to_string());
+                        this.review.total_additions = 0;
+                        this.review.total_deletions = 0;
+                    }
                 }
-                this.notify_review(cx);
+                cx.notify();
             });
         })
         .detach();
@@ -800,15 +833,33 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn stage_review_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let extras: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         self.run_review_git_op(
-            move |ws| async move { review::stage_file(&ws, &path).await },
+            move |ws| async move {
+                let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &path);
+                review::stage_file(&repo, &rel).await
+            },
             cx,
         );
     }
 
     pub(crate) fn unstage_review_file(&mut self, path: String, cx: &mut Context<Self>) {
+        let extras: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         self.run_review_git_op(
-            move |ws| async move { review::unstage_file(&ws, &path).await },
+            move |ws| async move {
+                let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &path);
+                review::unstage_file(&repo, &rel).await
+            },
             cx,
         );
     }
@@ -819,8 +870,17 @@ impl PiDesktopApp {
         mode: review::ReviewMode,
         cx: &mut Context<Self>,
     ) {
+        let extras: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         self.run_review_git_op(
-            move |ws| async move { review::discard_file(&ws, &path, mode).await },
+            move |ws| async move {
+                let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &path);
+                review::discard_file(&repo, &rel, mode).await
+            },
             cx,
         );
     }
@@ -836,12 +896,21 @@ impl PiDesktopApp {
             return;
         };
         let hunks = review::parse_unified_diff(&self.review.diff);
-        let Some(hunk) = hunks.get(hunk_idx) else {
+        let Some(hunk) = hunks.get(hunk_idx).cloned() else {
             return;
         };
-        let patch = review::build_hunk_patch(&file_path, hunk);
+        let extras: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
         self.run_review_git_op(
-            move |ws| async move { review::apply_hunk_patch(&ws, &patch, cached, reverse).await },
+            move |ws| async move {
+                let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &file_path);
+                let patch = review::build_hunk_patch(&rel, &hunk);
+                review::apply_hunk_patch(&repo, &patch, cached, reverse).await
+            },
             cx,
         );
     }
@@ -1041,83 +1110,6 @@ impl PiDesktopApp {
                         this.review_ui.review_action_notice = this
                             .tr("已推送到远程分支", "Pushed branch to remote")
                             .into();
-                    }
-                    Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
-                    Err(err) => this.review_ui.review_action_notice = err.to_string(),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub(crate) fn create_review_pr(&mut self, cx: &mut Context<Self>) {
-        if self.review_ui.review_action_busy {
-            return;
-        }
-        let title = self
-            .review_ui
-            .review_pr_title_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let body_note = self
-            .aux_ui
-            .session_linked_issues
-            .get(&self.session.id)
-            .map(|n| format!("Closes #{n}"))
-            .unwrap_or_default();
-        if self.remote_sandbox_plugin_enabled() {
-            if let Some(sid) = self.session.remote_sandbox_id.clone() {
-                if let Ok(client) = self.current_remote_sandbox_client(cx) {
-                    self.review_ui.review_action_busy = true;
-                    self.review_ui.review_action_notice.clear();
-                    let body_arg = body_note.clone();
-                    let worker = self
-                        .runtime
-                        .spawn(async move { client.git_create_pr(&sid, &title, &body_arg).await });
-                    cx.spawn(async move |this, cx| {
-                        let res = worker.await;
-                        let _ = this.update(cx, |this, cx| {
-                            this.review_ui.review_action_busy = false;
-                            match res {
-                                Ok(Ok(url)) => {
-                                    this.review_ui.review_action_notice =
-                                        format!("Remote PR: {url}");
-                                }
-                                Ok(Err(err)) => {
-                                    this.review_ui.review_action_notice = err.to_string()
-                                }
-                                Err(err) => this.review_ui.review_action_notice = err.to_string(),
-                            }
-                            cx.notify();
-                        });
-                    })
-                    .detach();
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        self.review_ui.review_action_busy = true;
-        self.review_ui.review_action_notice.clear();
-        let workspace = self.active_workspace_dir();
-        let worker = self.runtime.spawn(async move {
-            review::create_pull_request(&workspace, &title, &body_note).await
-        });
-        cx.spawn(async move |this, cx| {
-            let res = worker.await;
-            let _ = this.update(cx, |this, cx| {
-                this.review_ui.review_action_busy = false;
-                match res {
-                    Ok(Ok(url)) => {
-                        this.review_ui.review_action_notice = if url.is_empty() {
-                            this.tr("PR 创建成功", "Pull Request created").into()
-                        } else {
-                            format!("PR: {url}")
-                        };
                     }
                     Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
                     Err(err) => this.review_ui.review_action_notice = err.to_string(),

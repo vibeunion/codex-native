@@ -123,6 +123,66 @@ impl ExternalTarget {
         }
     }
 
+    pub fn short_label(self, is_zh: bool) -> &'static str {
+        match self {
+            Self::Finder => {
+                if cfg!(target_os = "macos") {
+                    if is_zh {
+                        "访达"
+                    } else {
+                        "Finder"
+                    }
+                } else if is_zh {
+                    "文件"
+                } else {
+                    "Files"
+                }
+            }
+            Self::Terminal => {
+                if is_zh {
+                    "终端"
+                } else {
+                    "Terminal"
+                }
+            }
+            Self::IntelliJ => "IDEA",
+            other => other.label(is_zh),
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Cursor => "cursor",
+            Self::VsCode => "vscode",
+            Self::Zed => "zed",
+            Self::Windsurf => "windsurf",
+            Self::IntelliJ => "intellij",
+            Self::RustRover => "rustrover",
+            Self::Xcode => "xcode",
+            Self::Ghostty => "ghostty",
+            Self::ITerm2 => "iterm2",
+            Self::Finder => "finder",
+            Self::Terminal => "terminal",
+        }
+    }
+
+    pub fn from_key(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cursor" => Some(Self::Cursor),
+            "vscode" | "code" => Some(Self::VsCode),
+            "zed" => Some(Self::Zed),
+            "windsurf" => Some(Self::Windsurf),
+            "intellij" | "idea" => Some(Self::IntelliJ),
+            "rustrover" => Some(Self::RustRover),
+            "xcode" => Some(Self::Xcode),
+            "ghostty" => Some(Self::Ghostty),
+            "iterm2" | "iterm" => Some(Self::ITerm2),
+            "finder" | "explorer" | "files" => Some(Self::Finder),
+            "terminal" => Some(Self::Terminal),
+            _ => None,
+        }
+    }
+
     fn cli_name(self) -> Option<&'static str> {
         match self {
             Self::Cursor => Some("cursor"),

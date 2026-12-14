@@ -21,6 +21,11 @@ gpui_kit::actions!(
         FindInThread,
         ToggleShortcutsModal,
         TogglePromptHistorySearch,
+        ToggleQuickAsk,
+        ToggleActivityView,
+        CycleModelQuick,
+        OpenProjectPicker,
+        EditPromptExternal,
         ZoomIn,
         ZoomOut,
         ZoomReset
@@ -58,6 +63,28 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary_key!("f"), FindInThread, Some("Desktop")),
         KeyBinding::new(primary_key!("/"), ToggleShortcutsModal, Some("Desktop")),
         KeyBinding::new("ctrl-r", TogglePromptHistorySearch, Some("Desktop")),
+        KeyBinding::new("alt-space", ToggleQuickAsk, Some("Desktop")),
+        KeyBinding::new(primary_key!("shift-space"), ToggleQuickAsk, Some("Desktop")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-u"
+            } else {
+                "ctrl-alt-u"
+            },
+            ToggleActivityView,
+            Some("Desktop"),
+        ),
+        KeyBinding::new("ctrl-shift-m", CycleModelQuick, Some("Desktop")),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-shift-o"
+            } else {
+                "ctrl-alt-shift-o"
+            },
+            OpenProjectPicker,
+            Some("Desktop"),
+        ),
+        KeyBinding::new("ctrl-g", EditPromptExternal, Some("Desktop")),
         KeyBinding::new(primary_key!("="), ZoomIn, Some("Desktop")),
         KeyBinding::new(primary_key!("-"), ZoomOut, Some("Desktop")),
         KeyBinding::new(primary_key!("0"), ZoomReset, Some("Desktop")),
@@ -375,24 +402,24 @@ impl SettingsSection {
 
     pub(crate) fn label(self, language: Language) -> &'static str {
         match (self, language) {
-            (Self::General, Language::Chinese) => "常规",
+            (Self::General, Language::Chinese) => "常规与外观",
             (Self::Appearance, Language::Chinese) => "外观",
-            (Self::Providers, Language::Chinese) => "模型服务",
+            (Self::Providers, Language::Chinese) => "模型与账号",
             (Self::AgentConfig, Language::Chinese) => "高级与同步",
-            (Self::AgentCapabilities, Language::Chinese) => "扩展与规则",
-            (Self::Subagents, Language::Chinese) => "子代理与指令",
+            (Self::AgentCapabilities, Language::Chinese) => "环境与扩展",
+            (Self::Subagents, Language::Chinese) => "多代理与指令",
             (Self::Skills, Language::Chinese) => "技能",
             (Self::Shortcuts, Language::Chinese) => "快捷键",
-            (Self::Activity, Language::Chinese) => "用量",
+            (Self::Activity, Language::Chinese) => "用量与同步",
             (Self::General, _) => "General",
             (Self::Appearance, _) => "Appearance",
-            (Self::Providers, _) => "Model providers",
+            (Self::Providers, _) => "Models & Accounts",
             (Self::AgentConfig, _) => "Advanced & Sync",
-            (Self::AgentCapabilities, _) => "Extensions & Rules",
-            (Self::Subagents, _) => "Subagents & Prompts",
+            (Self::AgentCapabilities, _) => "Environments & MCP",
+            (Self::Subagents, _) => "Agents & Prompts",
             (Self::Skills, _) => "Skills",
             (Self::Shortcuts, _) => "Shortcuts",
-            (Self::Activity, _) => "Usage",
+            (Self::Activity, _) => "Usage & Sync",
         }
     }
 
@@ -411,14 +438,13 @@ impl SettingsSection {
     }
 }
 
-/// Settings navigation grouped by user mental model.
+/// Consolidated 6-item official Codex Desktop settings navigation.
 pub(crate) fn settings_nav_groups() -> [(&'static str, &'static [SettingsSection]); 3] {
     [
         (
             "basics",
             &[
                 SettingsSection::General,
-                SettingsSection::Appearance,
                 SettingsSection::Providers,
                 SettingsSection::Shortcuts,
             ],
@@ -430,10 +456,7 @@ pub(crate) fn settings_nav_groups() -> [(&'static str, &'static [SettingsSection
                 SettingsSection::Subagents,
             ],
         ),
-        (
-            "data-and-stats",
-            &[SettingsSection::AgentConfig, SettingsSection::Activity],
-        ),
+        ("data-and-stats", &[SettingsSection::Activity]),
     ]
 }
 

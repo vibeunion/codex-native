@@ -1469,6 +1469,64 @@ impl PiDesktopApp {
                                         )
                                         .size_full(),
                                     ),
+                                )
+                                .children(
+                                    self.dev_preview
+                                        .preview_pins
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(pin_idx, pin)| {
+                                            div()
+                                                .id(format!("ds-canvas-pin-{pin_idx}"))
+                                                .absolute()
+                                                .left(relative(pin.x_norm.clamp(0.02, 0.98)))
+                                                .top(relative(pin.y_norm.clamp(0.04, 0.96)))
+                                                .ml(px(-11.))
+                                                .mt(px(-11.))
+                                                .w(px(22.))
+                                                .h(px(22.))
+                                                .rounded_full()
+                                                .bg(rgb(colors.link))
+                                                .border_2()
+                                                .border_color(rgb(0xffffff))
+                                                .shadow_md()
+                                                .h_flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .font_semibold()
+                                                .text_color(rgb(0xffffff))
+                                                .child(format!("{}", pin_idx + 1))
+                                        }),
+                                )
+                                .when_some(
+                                    self.dev_preview.preview_pending_pin,
+                                    |canvas_div, (px_norm, py_norm)| {
+                                        let next_num = self.dev_preview.preview_pins.len() + 1;
+                                        canvas_div.child(
+                                            div()
+                                                .id("ds-canvas-pending-pin")
+                                                .absolute()
+                                                .left(relative(px_norm.clamp(0.02, 0.98)))
+                                                .top(relative(py_norm.clamp(0.04, 0.96)))
+                                                .ml(px(-12.))
+                                                .mt(px(-12.))
+                                                .w(px(24.))
+                                                .h(px(24.))
+                                                .rounded_full()
+                                                .bg(rgb(colors.workflow_active))
+                                                .border_2()
+                                                .border_color(rgb(0xffffff))
+                                                .shadow_md()
+                                                .h_flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(10.5))
+                                                .font_semibold()
+                                                .text_color(rgb(0xffffff))
+                                                .child(format!("{next_num}")),
+                                        )
+                                    },
                                 ),
                         )
                         .when_some(self.dev_preview.preview_last_dom_hit.as_ref().filter(|h| !h.selector.is_empty()), |box_div, hit| {
@@ -1491,19 +1549,45 @@ impl PiDesktopApp {
                             )
                         })
                         .when_some(self.dev_preview.inputs.as_ref(), |box_div, dp_inputs| {
+                            let next_num = self.dev_preview.preview_pins.len() + 1;
+                            let coord_badge = if let Some((px_norm, py_norm)) =
+                                self.dev_preview.preview_pending_pin
+                            {
+                                format!("#{next_num} @({:.0}%, {:.0}%)", px_norm * 100.0, py_norm * 100.0)
+                            } else {
+                                self.tr("点击上方画面打点", "Click canvas to pin").to_string()
+                            };
                             box_div.child(
                                 div()
                                     .h_flex()
                                     .items_center()
-                                    .gap(px(4.))
-                                    .child(div().w(px(52.)).child(Input::new(&dp_inputs.preview_pin_x_input).h(px(26.))))
-                                    .child(div().w(px(52.)).child(Input::new(&dp_inputs.preview_pin_y_input).h(px(26.))))
-                                    .child(div().flex_1().child(Input::new(&dp_inputs.preview_pin_note_input).h(px(26.))))
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(7.))
+                                            .py(px(3.))
+                                            .rounded(px(6.))
+                                            .bg(rgba(colors.card_user_bg))
+                                            .text_size(px(10.5))
+                                            .font_medium()
+                                            .text_color(if self.dev_preview.preview_pending_pin.is_some() {
+                                                rgb(colors.workflow_active)
+                                            } else {
+                                                rgba(colors.foreground_subtle)
+                                            })
+                                            .child(coord_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .child(Input::new(&dp_inputs.preview_pin_note_input).h(px(26.))),
+                                    )
                                     .child(
                                         Button::new("ds-add-pin-btn")
                                             .secondary()
                                             .xsmall()
-                                            .child(self.tr("打点", "+ Pin"))
+                                            .child(self.tr("+ 添加批注", "+ Add Pin"))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.add_preview_visual_pin(window, cx);
                                             })),
@@ -1514,7 +1598,7 @@ impl PiDesktopApp {
                             box_div.child(
                                 div()
                                     .v_flex()
-                                    .gap(px(2.))
+                                    .gap(px(3.))
                                     .children(self.dev_preview.preview_pins.iter().enumerate().map(|(i, p)| {
                                         let sel = p
                                             .selector
@@ -1523,16 +1607,40 @@ impl PiDesktopApp {
                                             .map(|s| format!(" [`{s}`]"))
                                             .unwrap_or_default();
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(rgba(colors.foreground_subtle))
-                                            .child(format!(
-                                                "#{} ({:.0}%, {:.0}%){} {}",
-                                                i + 1,
-                                                p.x_norm * 100.0,
-                                                p.y_norm * 100.0,
-                                                sel,
-                                                p.note
-                                            ))
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.))
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(rgba(colors.card_user_bg))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgba(colors.foreground_subtle))
+                                                    .child(format!(
+                                                        "#{} ({:.0}%, {:.0}%){} {}",
+                                                        i + 1,
+                                                        p.x_norm * 100.0,
+                                                        p.y_norm * 100.0,
+                                                        sel,
+                                                        p.note
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(format!("ds-del-pin-{i}"))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(Glyph::X)
+                                                    .tooltip(self.tr("移除该批注", "Remove pin"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.remove_preview_visual_pin(i, cx);
+                                                    })),
+                                            )
                                     })),
                             )
                         })

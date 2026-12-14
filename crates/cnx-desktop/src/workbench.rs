@@ -1,7 +1,8 @@
 use super::*;
 use crate::ui_primitives::{
-    Dismiss, EmergencyStop, FindInThread, FocusComposer, NewTask, PasteImage, Settings,
-    SettingsSection, TogglePlanMode, TogglePromptHistorySearch, ToggleReview, ToggleSearch,
+    CycleModelQuick, Dismiss, EditPromptExternal, EmergencyStop, FindInThread, FocusComposer,
+    NewTask, OpenProjectPicker, PasteImage, Settings, SettingsSection, ToggleActivityView,
+    TogglePlanMode, TogglePromptHistorySearch, ToggleQuickAsk, ToggleReview, ToggleSearch,
     ToggleShortcutsModal, ToggleSidebar, ToggleTerminal, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::StatefulInteractiveElement;
@@ -9,6 +10,7 @@ use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
+mod activity_center;
 mod approval_card;
 mod automations_view;
 mod chat;
@@ -34,6 +36,7 @@ mod sidebar_search;
 mod skills_view;
 pub(crate) mod slash_commands;
 mod views;
+pub(crate) mod work_group;
 pub(crate) use presentation::ReasoningSummaryRoll;
 pub(super) use presentation::*;
 
@@ -757,11 +760,13 @@ pub(crate) struct CachedTranscriptWindow {
     pub(crate) window_start: usize,
     pub(crate) window_end: usize,
     pub(crate) task_changes_len: usize,
+    pub(crate) session_executing: bool,
     pub(crate) visible_msg_indices: Vec<usize>,
     pub(crate) continues_work: Vec<bool>,
     pub(crate) render_index: CachedTranscriptRenderIndex,
     pub(crate) summary_start: usize,
     pub(crate) file_summaries: std::collections::HashMap<usize, crate::file_summary::TurnSummary>,
+    pub(crate) work_groups: std::collections::HashMap<usize, work_group::WorkGroupMembership>,
 }
 
 fn build_cached_transcript_window(
@@ -769,6 +774,7 @@ fn build_cached_transcript_window(
     task_state: Option<&crate::task_state::TaskState>,
     limit: usize,
     anchor: Option<usize>,
+    session_executing: bool,
 ) -> CachedTranscriptWindow {
     let mut visible_msg_indices = Vec::with_capacity(session.messages.len());
     let mut visible_messages: Vec<&Message> = Vec::with_capacity(session.messages.len());
@@ -818,6 +824,14 @@ fn build_cached_transcript_window(
     } else {
         crate::file_summary::by_row(&visible_messages[summary_start..window_end], task_state)
     };
+    let work_groups = work_group::compute_work_groups(
+        &session.id,
+        &visible_messages,
+        window_start,
+        window_end,
+        &render_index.completed_tool_ids,
+        session_executing,
+    );
     let (last_msg_len, last_tool_len) = session
         .messages
         .last()
@@ -839,11 +853,13 @@ fn build_cached_transcript_window(
         window_start,
         window_end,
         task_changes_len: task_state.map_or(0, |s| s.file_changes.len()),
+        session_executing,
         visible_msg_indices,
         continues_work,
         render_index,
         summary_start,
         file_summaries,
+        work_groups,
     }
 }
 
@@ -1430,6 +1446,7 @@ impl Render for PiDesktopApp {
                     .unwrap_or_else(|| self.review_view(&colors, cx))
             } else {
                 match self.sidebar.selected_nav {
+                    "activity" => self.activity_center_view(&colors, cx),
                     "skills" => {
                         self.ensure_skill_prompt_inputs(window, cx);
                         self.ensure_sync_remote_inputs(window, cx);
@@ -1509,26 +1526,47 @@ impl Render for PiDesktopApp {
                 cx.listener(|this, _: &PasteImage, _, cx| this.paste_image_from_clipboard(cx)),
             )
             .on_action(cx.listener(|this, _: &TogglePlanMode, _, cx| this.toggle_plan_mode(cx)))
-            .on_action(cx.listener(|this, _: &FindInThread, window, cx| {
-                this.toggle_thread_find(window, cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &FindInThread, window, cx| {
+                    this.toggle_thread_find(window, cx)
+                }),
+            )
             .on_action(cx.listener(|this, _: &ToggleShortcutsModal, window, cx| {
-                this.toggle_shortcuts_modal(window, cx);
+                this.toggle_shortcuts_modal(window, cx)
             }))
             .on_action(
                 cx.listener(|this, _: &TogglePromptHistorySearch, window, cx| {
-                    this.toggle_prompt_history_search(window, cx);
+                    this.toggle_prompt_history_search(window, cx)
                 }),
             )
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                this.adjust_ui_zoom_action(Some(1), cx);
+            .on_action(cx.listener(|this, _: &ToggleQuickAsk, _, cx| {
+                crate::popout_window::open_quick_ask_window(
+                    cx.entity().downgrade(),
+                    this.language,
+                    cx,
+                );
             }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                this.adjust_ui_zoom_action(Some(-1), cx);
+            .on_action(cx.listener(|this, _: &ToggleActivityView, _, cx| {
+                this.toggle_activity_view_action(cx)
             }))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
-                this.adjust_ui_zoom_action(None, cx);
+            .on_action(cx.listener(|this, _: &CycleModelQuick, window, cx| {
+                this.cycle_model_quick_action(window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenProjectPicker, window, cx| {
+                this.open_project_picker_action(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &EditPromptExternal, window, cx| {
+                this.edit_prompt_external_action(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ZoomIn, _, cx| this.adjust_ui_zoom_action(Some(1), cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ZoomOut, _, cx| this.adjust_ui_zoom_action(Some(-1), cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ZoomReset, _, cx| this.adjust_ui_zoom_action(None, cx)),
+            )
             .on_action(cx.listener(|this, _: &EmergencyStop, _, cx| {
                 if this.is_executing {
                     this.stop_run(cx);
@@ -1602,6 +1640,15 @@ impl Render for PiDesktopApp {
                     .is_focused(window)
                 {
                     this.focus_composer(window, cx);
+                    return;
+                }
+                if this.active_pending_approval().is_some() {
+                    let sid = this.session.id.clone();
+                    this.resolve_tool_approval(
+                        &sid,
+                        cnx_runtime::ToolApprovalDecision::Deny { reason: None },
+                        cx,
+                    );
                     return;
                 }
                 if this.workflow_pane_active() {
@@ -1802,13 +1849,8 @@ fn sync_component_theme(colors: &ThemeColors, font_size: Pixels, cx: &mut Contex
     palette.popover_foreground = palette.foreground;
     palette.ring = rgba(colors.dock_border_active).into();
     palette.list = palette.popover;
-    // Searchable Select rows use the component accent token for their
-    // highlighted/selected background, not `list_hover`. Project it to the
-    // reference menu-hover surface so keyboard and pointer states stay neutral.
     palette.accent = rgb(colors.menu_hover).into();
     palette.accent_foreground = palette.foreground;
-    // Select/Combobox popup rows use the reference menu-hover surface, not the
-    // semi-transparent page selection token.
     palette.list_hover = rgb(colors.menu_hover).into();
     palette.list_active = palette.list_hover;
     if Theme::global(cx).colors == palette && Theme::global(cx).font_size == font_size {
@@ -1821,89 +1863,7 @@ fn sync_component_theme(colors: &ThemeColors, font_size: Pixels, cx: &mut Contex
     });
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ContextHeavyItem {
-    pub message_id: String,
-    pub label: String,
-    pub tokens: usize,
-    pub pct: f32,
-    pub preview: String,
-    pub can_fold_tool: bool,
-}
-
-pub(crate) fn compute_context_heavy_items(
-    messages: &[cnx_runtime::Message],
-    limit: usize,
-) -> Vec<ContextHeavyItem> {
-    let mut raw_items: Vec<(String, String, usize, String, bool)> = Vec::new();
-    let mut total_tokens = 0usize;
-    for msg in messages {
-        if let Some(tr) = msg.tool_result.as_ref() {
-            let chars = tr.output.chars().count();
-            let tok = (chars / 4).max(1);
-            total_tokens = total_tokens.saturating_add(tok);
-            let preview: String = tr
-                .output
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(48)
-                .collect();
-            let err_tag = if tr.is_error { " [err]" } else { "" };
-            raw_items.push((
-                msg.id.clone(),
-                format!("Tool:{}{}", tr.name, err_tag),
-                tok,
-                preview,
-                tr.output.len() > 240,
-            ));
-        } else {
-            let mut chars = msg.content.chars().count();
-            if let Some(r) = msg.reasoning.as_ref() {
-                chars = chars.saturating_add(r.chars().count());
-            }
-            if chars == 0 {
-                continue;
-            }
-            let tok = (chars / 4).max(1);
-            total_tokens = total_tokens.saturating_add(tok);
-            let role_lbl = match msg.role {
-                cnx_runtime::Role::User => "User",
-                cnx_runtime::Role::Assistant => "Assistant",
-                cnx_runtime::Role::System => "System",
-                cnx_runtime::Role::Tool => "Tool",
-            };
-            let preview: String = msg
-                .content
-                .lines()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("")
-                .trim()
-                .chars()
-                .take(48)
-                .collect();
-            raw_items.push((msg.id.clone(), role_lbl.to_string(), tok, preview, false));
-        }
-    }
-    raw_items.sort_by_key(|a| std::cmp::Reverse(a.2));
-    raw_items.truncate(limit.max(1));
-    let denom = total_tokens.max(1) as f32;
-    raw_items
-        .into_iter()
-        .map(
-            |(message_id, label, tokens, preview, can_fold_tool)| ContextHeavyItem {
-                message_id,
-                label,
-                tokens,
-                pct: (tokens as f32 / denom) * 100.0,
-                preview,
-                can_fold_tool,
-            },
-        )
-        .collect()
-}
+pub(crate) use presentation::compute_context_heavy_items;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ThreadOutlineItem {
@@ -3336,17 +3296,33 @@ mod tests {
     #[test]
     fn draft_suggested_prompts_match_reference_contract() {
         assert_eq!(DRAFT_SUGGESTED_PROMPTS.len(), 4);
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].id, "weekly-report");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].label_zh, "周报总结");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].label_en, "Weekly report");
+        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].id, "review-changes");
+        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].label_zh, "代码审查");
+        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].label_en, "Review changes");
         assert_eq!(DRAFT_SUGGESTED_PROMPTS[1].id, "bug-fix");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[1].label_zh, "报错修复");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[2].id, "make-ppt");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[3].id, "idle-tasks");
+        assert_eq!(DRAFT_SUGGESTED_PROMPTS[1].label_zh, "定位修错");
+        assert_eq!(DRAFT_SUGGESTED_PROMPTS[2].id, "arch-map");
+        assert_eq!(DRAFT_SUGGESTED_PROMPTS[3].id, "add-tests");
         for prompt in DRAFT_SUGGESTED_PROMPTS {
             assert!(!prompt.prompt_zh.is_empty());
             assert!(!prompt.prompt_en.is_empty());
         }
+
+        let clean = super::resolve_repo_aware_draft_prompts(false, 0, 0, 0, true);
+        assert_eq!(clean.len(), 4);
+        assert_eq!(clean[0].id, "review-changes");
+        assert_eq!(clean[2].id, "arch-map");
+
+        let dirty = super::resolve_repo_aware_draft_prompts(false, 3, 42, 11, true);
+        assert_eq!(dirty.len(), 4);
+        assert_eq!(dirty[0].id, "review-changes");
+        assert!(dirty[0].label.as_ref().contains("+42 -11"));
+        assert_eq!(dirty[3].id, "draft-commit");
+
+        let standalone = super::resolve_repo_aware_draft_prompts(true, 5, 10, 2, false);
+        assert_eq!(standalone.len(), 4);
+        assert_eq!(standalone[0].id, "quick-script");
+        assert_eq!(standalone[1].id, "tech-design");
     }
 
     #[test]

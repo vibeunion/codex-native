@@ -1619,15 +1619,27 @@ impl PiDesktopApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let md = github::export_session_markdown(&session);
-                    std::fs::write(&dest, md).map(|()| dest)
+                    let (redacted_session, redacted_count) =
+                        github::redact_session_for_sharing(&session);
+                    let md = github::export_session_markdown(&redacted_session);
+                    std::fs::write(&dest, md).map(|()| (dest, redacted_count))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(dest) => {
+                    Ok((dest, redacted_count)) => {
+                        let suffix = if redacted_count > 0 {
+                            if this.language == Language::Chinese {
+                                format!("（已自动脱敏 {redacted_count} 处敏感密钥）")
+                            } else {
+                                format!(" (auto-redacted {redacted_count} secret(s))")
+                            }
+                        } else {
+                            String::new()
+                        };
                         this.aux_ui.export_notice =
-                            format!("Exported Markdown: {}", dest.display());
+                            format!("Exported Markdown: {}{suffix}", dest.display());
+                        this.status_message = this.aux_ui.export_notice.clone();
                     }
                     Err(err) => this.aux_ui.export_notice = err.to_string(),
                 }
@@ -1673,14 +1685,26 @@ impl PiDesktopApp {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let html = github::export_session_html(&session);
-                    std::fs::write(&dest, html).map(|()| dest)
+                    let (redacted_session, redacted_count) =
+                        github::redact_session_for_sharing(&session);
+                    let html = github::export_session_html(&redacted_session);
+                    std::fs::write(&dest, html).map(|()| (dest, redacted_count))
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(dest) => {
-                        this.aux_ui.export_notice = format!("Exported HTML: {}", dest.display());
+                    Ok((dest, redacted_count)) => {
+                        let suffix = if redacted_count > 0 {
+                            if this.language == Language::Chinese {
+                                format!("（已自动脱敏 {redacted_count} 处敏感密钥）")
+                            } else {
+                                format!(" (auto-redacted {redacted_count} secret(s))")
+                            }
+                        } else {
+                            String::new()
+                        };
+                        this.aux_ui.export_notice =
+                            format!("Exported HTML: {}{suffix}", dest.display());
                         this.status_message = this.aux_ui.export_notice.clone();
                     }
                     Err(err) => this.aux_ui.export_notice = err.to_string(),
@@ -1692,13 +1716,17 @@ impl PiDesktopApp {
     }
 
     pub fn share_active_session_gist(&mut self, cx: &mut Context<Self>) {
-        let md = github::export_session_markdown(&self.session);
-        let filename = format!("codex-session-{}.md", self.session.id);
-        let desc = format!("Codex Native session: {}", self.session.title);
+        let (redacted_session, redacted_count) = github::redact_session_for_sharing(&self.session);
+        let md = github::export_session_markdown(&redacted_session);
+        let filename = format!("codex-session-{}.md", redacted_session.id);
+        let desc = format!("Codex Native session: {}", redacted_session.title);
         let ws = self.active_workspace_dir();
         let proxy = self.preferences.proxy.clone();
         self.aux_ui.export_notice = self
-            .tr("正在上传至 GitHub Gist...", "Creating GitHub Gist...")
+            .tr(
+                "正在脱敏并上传至 GitHub Gist...",
+                "Redacting secrets & creating GitHub Gist...",
+            )
             .into();
         let worker = self.runtime.spawn_blocking(move || {
             github::create_github_gist(&ws, &filename, &md, false, &desc, &proxy)
@@ -1707,7 +1735,19 @@ impl PiDesktopApp {
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(Ok(url)) => this.aux_ui.export_notice = format!("Gist created: {url}"),
+                    Ok(Ok(url)) => {
+                        let suffix = if redacted_count > 0 {
+                            if this.language == Language::Chinese {
+                                format!("（已自动脱敏 {redacted_count} 处敏感密钥）")
+                            } else {
+                                format!(" (auto-redacted {redacted_count} secret(s))")
+                            }
+                        } else {
+                            String::new()
+                        };
+                        this.aux_ui.export_notice = format!("Gist created: {url}{suffix}");
+                        this.status_message = this.aux_ui.export_notice.clone();
+                    }
                     Ok(Err(err)) => this.aux_ui.export_notice = format!("Gist error: {err}"),
                     Err(err) => this.aux_ui.export_notice = format!("Gist error: {err}"),
                 }

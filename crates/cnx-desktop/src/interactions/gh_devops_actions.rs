@@ -146,7 +146,11 @@ impl PiDesktopApp {
     // ── Wave 15: Transcript Tools Bulk Controls & Error Filter ───────────
 
     pub fn expand_all_thread_tools_action(&mut self, cx: &mut Context<Self>) {
+        let sid = self.session.id.clone();
         for msg in &self.session.messages {
+            self.transcript_ui
+                .expanded_tools
+                .insert(crate::workbench::work_group::work_group_key(&sid, &msg.id));
             if let Some(tr) = &msg.tool_result {
                 self.transcript_ui
                     .expanded_tools
@@ -165,6 +169,10 @@ impl PiDesktopApp {
     }
 
     pub fn collapse_all_thread_tools_action(&mut self, cx: &mut Context<Self>) {
+        let wg_prefix = format!("work-group:{}:{}:", self.session.id.len(), self.session.id);
+        self.transcript_ui
+            .expanded_tools
+            .retain(|k| !k.starts_with(&wg_prefix));
         for msg in &self.session.messages {
             if let Some(tr) = &msg.tool_result {
                 self.transcript_ui.expanded_tools.remove(&tr.tool_call_id);
