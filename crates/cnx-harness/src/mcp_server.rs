@@ -757,6 +757,7 @@ mod tests {
             sse_body
         );
         socket.write_all(resp.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
     }
 
     #[tokio::test]

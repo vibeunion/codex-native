@@ -1407,7 +1407,17 @@ mod tests {
             // Connection 1: GET /json/list
             let (mut http_stream, _) = listener.accept().await.unwrap();
             let mut buf = [0u8; 2048];
-            let _ = http_stream.read(&mut buf).await.unwrap();
+            let mut http_req = Vec::new();
+            loop {
+                let n = http_stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                http_req.extend_from_slice(&buf[..n]);
+                if http_req.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
             let targets_json = serde_json::to_string(&json!([{
                 "id": "tab-1",
                 "type": "page",
@@ -1420,6 +1430,7 @@ mod tests {
                 targets_json
             );
             http_stream.write_all(http_resp.as_bytes()).await.unwrap();
+            let _ = http_stream.shutdown().await;
             drop(http_stream);
 
             // Connection 2: WS /devtools/page/tab-1

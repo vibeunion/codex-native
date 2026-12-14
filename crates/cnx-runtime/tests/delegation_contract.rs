@@ -147,6 +147,7 @@ async fn handle(
                     .write_all(b"HTTP/1.1 500 Internal Server Error\r\nRetry-After-Ms: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                     .await
                     .unwrap();
+                let _ = socket.shutdown().await;
                 return;
             }
             if scenario == Scenario::DeniedTools {
@@ -184,6 +185,7 @@ async fn handle(
     );
     let response = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
     socket.write_all(response.as_bytes()).await.unwrap();
+    let _ = socket.shutdown().await;
 }
 
 fn agent(server: &Server, root: &std::path::Path) -> PiAgent {

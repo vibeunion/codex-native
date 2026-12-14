@@ -555,16 +555,56 @@ async fn sse_client_and_streamable_http_fallback_work_end_to_end() {
                 };
                 let sse_tx_slot = sse_tx_slot.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 4096];
-                    let Ok(n) = stream.read(&mut buf).await else {
+                    let mut raw = Vec::new();
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let end = pos + 4;
+                                header_end = Some(end);
+                                let hdr_str = String::from_utf8_lossy(&raw[..pos]);
+                                content_len = hdr_str
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (k, v) = line.split_once(':')?;
+                                        k.trim()
+                                            .eq_ignore_ascii_case("content-length")
+                                            .then(|| v.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if let Some(end) = header_end {
+                            if raw.len() >= end + content_len {
+                                break;
+                            }
+                        }
+                        if raw.len() > 1024 * 1024 {
+                            return;
+                        }
+                    }
+                    let Some(end) = header_end else {
                         return;
                     };
-                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                    let first_line = req.lines().next().unwrap_or("");
+                    let headers = String::from_utf8_lossy(&raw[..end - 4]);
+                    let first_line = headers.lines().next().unwrap_or("");
+                    let body_bytes = &raw[end..(end + content_len).min(raw.len())];
+
                     if first_line.starts_with("POST /sse ") && reject_direct_post_405 {
                         let _ = stream
                             .write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
+                        let _ = stream.shutdown().await;
                         return;
                     }
                     if first_line.starts_with("GET /sse ") {
@@ -575,19 +615,21 @@ async fn sse_client_and_streamable_http_fallback_work_end_to_end() {
                                 b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\nevent: endpoint\ndata: /messages?session=1\n\n",
                             )
                             .await;
+                        let _ = stream.flush().await;
                         while let Some(frame) = rx.recv().await {
                             if stream.write_all(frame.as_bytes()).await.is_err() {
                                 break;
                             }
+                            let _ = stream.flush().await;
                         }
                         return;
                     }
                     if first_line.starts_with("POST /messages") {
-                        let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                         let _ = stream
                             .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
-                        if let Ok(v) = serde_json::from_str::<Value>(body) {
+                        let _ = stream.shutdown().await;
+                        if let Ok(v) = serde_json::from_slice::<Value>(body_bytes) {
                             if let Some(id) = v.get("id").and_then(Value::as_u64) {
                                 let method = v.get("method").and_then(Value::as_str).unwrap_or("");
                                 let result = match method {
