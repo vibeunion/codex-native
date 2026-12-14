@@ -51,7 +51,7 @@ libc = "0.2.191"
 tempfile = "3.27.0"
 pbkdf2 = "0.13.0"
 flate2 = "1.1.11"
-xcap = "0.9.11"
+xcap = "0.10.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 nsh-core = "0.8.1"
 nsh-base = { version = "0.8.1", default-features = false, features = ["plot"] }
