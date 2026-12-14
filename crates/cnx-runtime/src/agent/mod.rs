@@ -49,6 +49,7 @@ pub struct PiAgent {
     pub tools: ToolRegistry,
     pub skills: SkillRegistry,
     pub client: LlmClient,
+    /// Optional per-turn tool-loop cap (`0` = unlimited, matching Codex Desktop; `> 0` enforces an explicit step cap).
     pub max_iterations: usize,
     /// Upper bound for one delegated specialist, including provider and tools.
     pub delegation_timeout: Duration,
@@ -158,7 +159,7 @@ impl PiAgent {
             tools,
             skills,
             client: LlmClient::new(),
-            max_iterations: 100,
+            max_iterations: 0,
             delegation_timeout: Duration::from_secs(90),
             workflow_controls: Default::default(),
             tool_checkpoints: None,
@@ -437,11 +438,20 @@ impl PiAgent {
             }
 
             let mut expanded_attachment_cache: HashMap<AttachmentCacheKey, String> = HashMap::new();
-            for iter in 0..self.max_iterations {
-                info!("Agent iteration {}/{}", iter + 1, self.max_iterations);
+            let mut iter = 0usize;
+            loop {
+                if self.max_iterations > 0 && iter >= self.max_iterations {
+                    anyhow::bail!("Reached maximum iteration limit of {}", self.max_iterations);
+                }
+                if self.max_iterations > 0 {
+                    info!("Agent iteration {}/{}", iter + 1, self.max_iterations);
+                } else {
+                    info!("Agent iteration {} (unlimited)", iter + 1);
+                }
                 if iter > 0 {
                     self.drain_steers(messages, &event_tx);
                 }
+                iter += 1;
                 turn_cfg.effective_hooks = self.effective_hooks();
                 let tools_schema =
                     self.resolve_tools_schema(allow_delegation, &mut state.cached_tools_schema);
@@ -549,6 +559,9 @@ impl PiAgent {
                     {
                         continue;
                     }
+                    if self.steer_queue.lock().is_ok_and(|q| !q.is_empty()) {
+                        continue;
+                    }
                     info!("Agent completed turn without pending tool calls");
                     return Ok(());
                 };
@@ -576,7 +589,6 @@ impl PiAgent {
                 }
                 self.drain_steers(messages, &event_tx);
             }
-            anyhow::bail!("Reached maximum iteration limit of {}", self.max_iterations);
         })
     }
 }

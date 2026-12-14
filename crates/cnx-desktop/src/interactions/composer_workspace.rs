@@ -1304,7 +1304,11 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn set_max_agent_iterations(&mut self, max_iters: usize, cx: &mut Context<Self>) {
-        self.preferences.max_agent_iterations = max_iters.clamp(5, 300);
+        self.preferences.max_agent_iterations = if max_iters == 0 {
+            0
+        } else {
+            max_iters.clamp(5, 500)
+        };
         self.persist_active_session();
         cx.notify();
     }

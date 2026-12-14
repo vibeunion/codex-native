@@ -297,14 +297,19 @@ async fn run_worker_wave(
         let child_model_name = child.model_config.model.clone();
         snapshot.stages[0].nodes[index].model_id = Some(child_model_name.clone());
         snapshot.stages[0].nodes[index].worker_id = Some(worker_id.clone());
+        let parent_cap = if parent.max_iterations == 0 {
+            usize::MAX
+        } else {
+            parent.max_iterations
+        };
         let max_iters = profile
             .and_then(|p| p.max_turns)
-            .map(|turns| parent.max_iterations.min(turns.max(1)))
+            .map(|turns| parent_cap.min(turns.max(1)))
             .unwrap_or_else(|| {
                 if mode == DelegationMode::WorktreeWrite {
-                    parent.max_iterations.min(12)
+                    parent_cap.min(24)
                 } else {
-                    parent.max_iterations.min(6)
+                    parent_cap.min(12)
                 }
             });
         child.max_iterations = max_iters;
@@ -741,7 +746,12 @@ async fn run_review(
     reviewer.tool_checkpoints = None;
     reviewer.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
     reviewer.model_config = reviewer_model;
-    reviewer.max_iterations = parent.max_iterations.min(4);
+    let parent_cap = if parent.max_iterations == 0 {
+        usize::MAX
+    } else {
+        parent.max_iterations
+    };
+    reviewer.max_iterations = parent_cap.min(6);
     reviewer.tools = read_only_tools_for_profile(parent, None);
 
     let extra = spec

@@ -93,7 +93,7 @@ pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<He
     let mut json = false;
     let mut output_schema = None;
     let mut sandbox = "workspace_write".to_string();
-    let mut max_turns = 15usize;
+    let mut max_turns = 0usize;
     let mut base = None;
     let mut staged = false;
     let mut post_pr_comment = None;
@@ -171,8 +171,7 @@ pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<He
                     .get(i)
                     .context("--max-turns requires a number")?
                     .parse::<usize>()
-                    .context("--max-turns must be an integer")?
-                    .max(1);
+                    .context("--max-turns must be a non-negative integer")?;
             }
             "--post-pr-comment" => {
                 i += 1;
@@ -266,6 +265,7 @@ mod tests {
                 post_pr_comment: Some(42),
             }
         );
+        assert_eq!(rev.max_turns, 0);
     }
 
     #[test]
