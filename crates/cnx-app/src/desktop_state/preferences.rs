@@ -135,7 +135,10 @@ pub struct Preferences {
     pub mcp_deferred_loading: bool,
     #[serde(default)]
     pub session_budget_usd: Option<f64>,
-    #[serde(default = "default_max_iterations")]
+    #[serde(
+        default = "default_max_iterations",
+        deserialize_with = "deserialize_max_iterations"
+    )]
     pub max_agent_iterations: usize,
     #[serde(default)]
     pub marketplace_repo: String,
@@ -312,7 +315,20 @@ fn default_policy_profile() -> PolicyProfile {
 }
 
 fn default_max_iterations() -> usize {
-    15
+    100
+}
+
+fn deserialize_max_iterations<'de, D>(deserializer: D) -> Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize as _;
+    let raw = usize::deserialize(deserializer)?;
+    if raw == 0 || raw == 15 {
+        Ok(default_max_iterations())
+    } else {
+        Ok(raw.clamp(5, 300))
+    }
 }
 fn default_ui_font_size() -> u8 {
     14
@@ -391,7 +407,7 @@ impl Default for Preferences {
             dlp_guard_enabled: true,
             mcp_deferred_loading: true,
             session_budget_usd: None,
-            max_agent_iterations: 15,
+            max_agent_iterations: 100,
             marketplace_repo: String::new(),
             sound_chime_enabled: true,
             prompt_cache_retention: String::new(),

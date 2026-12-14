@@ -553,7 +553,12 @@ impl PiDesktopApp {
             if trimmed.is_empty() && !images.is_empty() {
                 self.tr("图片分析", "Image analysis").to_string()
             } else {
-                trimmed.chars().take(48).collect()
+                let cleaned = cnx_protocol::clean_session_title_text(trimmed, 48);
+                if cleaned.is_empty() {
+                    trimmed.chars().take(48).collect()
+                } else {
+                    cleaned
+                }
             }
         });
         if let Some(title) = &new_title {
@@ -1167,6 +1172,21 @@ impl PiDesktopApp {
     }
     pub fn retry_run(&mut self, cx: &mut Context<Self>) {
         if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        if self
+            .run_error
+            .as_deref()
+            .and_then(crate::workbench::run_notice::parse_iteration_limit_error)
+            .is_some()
+        {
+            let cont = self
+                .tr(
+                    "请接着刚才已完成的操作进度继续执行并完成剩余任务，无需重复已经完成的步骤。",
+                    "Continue from the current progress and finish the remaining work without repeating completed steps.",
+                )
+                .to_string();
+            self.submit_prompt_with_attachments(cont, Vec::new(), Vec::new(), Vec::new(), cx);
             return;
         }
         if let Some(last) = self

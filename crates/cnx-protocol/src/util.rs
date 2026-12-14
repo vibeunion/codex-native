@@ -38,6 +38,169 @@ pub fn slugify(input: &str) -> String {
     }
 }
 
+fn is_boilerplate_path_segment(seg: &str) -> bool {
+    let lower = seg.to_ascii_lowercase();
+    if lower.len() == 2 && lower.as_bytes()[1] == b':' && lower.as_bytes()[0].is_ascii_alphabetic()
+    {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "users"
+            | "user"
+            | "home"
+            | "desktop"
+            | "documents"
+            | "downloads"
+            | "appdata"
+            | "local"
+            | "roaming"
+            | "temp"
+            | "tmp"
+            | "var"
+            | "opt"
+            | "workspace"
+            | "workspaces"
+            | "projects"
+            | "repos"
+            | "_scripts"
+            | "scripts"
+    )
+}
+
+fn looks_like_filesystem_path(token: &str) -> bool {
+    let t = token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']'));
+    let bytes = t.as_bytes();
+    let is_win_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = t.starts_with("\\\\");
+    let is_unix = t.starts_with("/Users/")
+        || t.starts_with("/home/")
+        || t.starts_with("/tmp/")
+        || t.starts_with("/var/")
+        || t.starts_with("/opt/")
+        || t.starts_with("~/");
+    is_win_drive || is_unc || is_unix
+}
+
+fn compact_path_token(token: &str) -> String {
+    let trimmed =
+        token.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | ',' | ';' | '(' | ')'));
+    let raw_segs: Vec<&str> = trimmed
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty() && *s != "~" && *s != ".")
+        .collect();
+    if raw_segs.is_empty() {
+        return trimmed.to_string();
+    }
+    let mut start = 0usize;
+    if raw_segs.first().is_some_and(|s| {
+        s.len() == 2 && s.as_bytes()[1] == b':' && s.as_bytes()[0].is_ascii_alphabetic()
+    }) {
+        start = 1;
+    }
+    if raw_segs
+        .get(start)
+        .is_some_and(|s| s.eq_ignore_ascii_case("users") || s.eq_ignore_ascii_case("home"))
+        && raw_segs.len() > start + 2
+    {
+        start += 2;
+    }
+    while start + 1 < raw_segs.len() && is_boilerplate_path_segment(raw_segs[start]) {
+        start += 1;
+    }
+    let meaningful: Vec<&str> = raw_segs[start..]
+        .iter()
+        .copied()
+        .filter(|s| !is_boilerplate_path_segment(s))
+        .collect();
+    let chosen: &[&str] = if meaningful.is_empty() {
+        &raw_segs[raw_segs.len().saturating_sub(2)..]
+    } else if meaningful.len() >= 2 {
+        &meaningful[meaningful.len() - 2..]
+    } else {
+        &meaningful[..]
+    };
+    chosen.join("/")
+}
+
+/// Normalizes a raw user prompt or historical session title into a clean,
+/// human-readable title by compacting absolute Windows/Unix filesystem paths
+/// to their meaningful tail.
+pub fn clean_session_title_text(raw: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(8);
+    let mut picked_line = "";
+    for candidate in raw.lines() {
+        let t = candidate.trim();
+        if t.is_empty()
+            || t.starts_with("```")
+            || (t.starts_with('/') && !t.contains(' ') && !looks_like_filesystem_path(t))
+        {
+            continue;
+        }
+        picked_line = t;
+        break;
+    }
+    if picked_line.is_empty() {
+        picked_line = raw.trim();
+    }
+    let stripped = picked_line
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches('`')
+        .trim();
+    if stripped.is_empty() {
+        return String::new();
+    }
+
+    let mut tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    for ch in stripped.chars() {
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            cur.push(ch);
+        } else if ch.is_whitespace() && !in_quotes {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+
+    let mut rebuilt: Vec<String> = Vec::with_capacity(tokens.len());
+    for tok in tokens {
+        if looks_like_filesystem_path(&tok) {
+            let compact = compact_path_token(&tok);
+            if !compact.is_empty() {
+                rebuilt.push(compact);
+            }
+        } else {
+            rebuilt.push(tok);
+        }
+    }
+    let joined = rebuilt.join(" ");
+    let final_str = if joined.trim().is_empty() {
+        stripped
+    } else {
+        joined.trim()
+    };
+
+    let mut chars = final_str.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 pub fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
     if needle_lower.is_empty() {
         return true;
@@ -151,6 +314,25 @@ mod tests {
             &schema
         )
         .is_err());
+    }
+
+    #[test]
+    fn clean_session_title_compacts_windows_and_unix_paths_while_keeping_normal_titles() {
+        assert_eq!(
+            super::clean_session_title_text(
+                r#"C:\Users\27852\Desktop\xigu-fa-交接\_scripts\pull_issues2.py 帮我查重"#,
+                48
+            ),
+            "xigu-fa-交接/pull_issues2.py 帮我查重"
+        );
+        assert_eq!(
+            super::clean_session_title_text(r#"C:\Users\27852\Desktop\xi..."#, 48),
+            "xi..."
+        );
+        assert_eq!(
+            super::clean_session_title_text("Implement SQLite readonly preview panel", 48),
+            "Implement SQLite readonly preview panel"
+        );
     }
 
     #[test]

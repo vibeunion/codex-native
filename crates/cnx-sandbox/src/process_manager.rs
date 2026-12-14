@@ -506,7 +506,10 @@ fn build_process_command(
             let mut c = crate::sandbox::build_windows_cmd_command(command_str);
             c.current_dir(cwd)
                 .env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8");
+                .env("PYTHONIOENCODING", "utf-8")
+                .env("PYTHONUNBUFFERED", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never");
             c
         }
         #[cfg(not(any(unix, target_os = "windows")))]

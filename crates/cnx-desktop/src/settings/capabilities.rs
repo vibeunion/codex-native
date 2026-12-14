@@ -704,7 +704,7 @@ impl PiDesktopApp {
                             .h_flex()
                             .items_center()
                             .gap(px(6.))
-                            .children([10usize, 15, 25, 40].into_iter().map(|n| {
+                            .children([30usize, 60, 100, 200].into_iter().map(|n| {
                                 Button::new(format!("max-iter-{n}"))
                                     .ghost()
                                     .xsmall()

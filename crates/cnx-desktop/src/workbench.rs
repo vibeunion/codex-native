@@ -27,7 +27,7 @@ mod message_content;
 mod message_parts;
 mod presentation;
 mod recovery;
-mod run_notice;
+pub(crate) mod run_notice;
 mod sidebar;
 mod sidebar_projects;
 mod sidebar_search;
@@ -1975,26 +1975,8 @@ pub(crate) fn generate_local_session_title(session: &Session) -> Option<String> 
         .messages
         .iter()
         .find(|m| m.role == cnx_runtime::Role::User && !m.content.trim().is_empty())?;
-    for raw_line in first_user.content.lines() {
-        let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with("```")
-            || (line.starts_with('/') && !line.contains(' '))
-        {
-            continue;
-        }
-        let cleaned = line.trim_start_matches('#').trim().trim_matches('`').trim();
-        if cleaned.is_empty() {
-            continue;
-        }
-        let clipped = if cleaned.chars().count() > 48 {
-            format!("{}…", cleaned.chars().take(48).collect::<String>())
-        } else {
-            cleaned.to_string()
-        };
-        return Some(clipped);
-    }
-    None
+    let cleaned = cnx_protocol::clean_session_title_text(&first_user.content, 48);
+    (!cleaned.is_empty()).then_some(cleaned)
 }
 
 #[cfg(test)]

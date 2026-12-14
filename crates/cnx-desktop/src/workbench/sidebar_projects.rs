@@ -1115,8 +1115,10 @@ impl PiDesktopApp {
         let row_has_error = self
             .task_states
             .get(&entry.id)
-            .and_then(|s| s.error.as_ref())
-            .is_some();
+            .and_then(|s| s.error.as_deref())
+            .is_some_and(|e| {
+                crate::workbench::run_notice::parse_iteration_limit_error(e).is_none()
+            });
         let row_has_draft = !entry.is_active
             && self
                 .draft_state
@@ -1255,14 +1257,22 @@ impl PiDesktopApp {
                                                 .text_color(rgb(c.link)),
                                         )
                                     })
-                                    .child(
+                                    .child({
+                                        let display_title = cnx_protocol::clean_session_title_text(
+                                            &entry.title,
+                                            48,
+                                        );
                                         div()
                                             .min_w_0()
                                             .flex_1()
                                             .truncate()
                                             .text_size(px(14.))
-                                            .child(entry.title.clone()),
-                                    )
+                                            .child(if display_title.is_empty() {
+                                                entry.title.clone()
+                                            } else {
+                                                display_title
+                                            })
+                                    })
                                     .when(row_has_draft, |row| {
                                         row.child(
                                             div()

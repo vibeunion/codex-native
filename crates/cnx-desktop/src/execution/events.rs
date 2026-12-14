@@ -717,7 +717,13 @@ impl PiDesktopApp {
             }
         }
 
-        if !was_stopped && existing_error.is_none() && self.preferences.auto_title_sessions {
+        let allow_auto_title = !was_stopped
+            && (existing_error.is_none()
+                || existing_error
+                    .as_deref()
+                    .and_then(crate::workbench::run_notice::parse_iteration_limit_error)
+                    .is_some());
+        if allow_auto_title && self.preferences.auto_title_sessions {
             self.maybe_spawn_auto_title_task(session_id, cx);
         }
 
@@ -861,12 +867,22 @@ impl PiDesktopApp {
         let Some(target) = self.session_ref(session_id) else {
             return;
         };
-        if !(2..=4).contains(&target.messages.len()) {
+        let user_turns = target
+            .messages
+            .iter()
+            .filter(|m| m.role == cnx_runtime::Role::User)
+            .count();
+        if !(1..=2).contains(&user_turns) || target.messages.len() < 2 {
             return;
         }
         let cur_title = target.title.as_str();
-        let looks_raw =
-            cur_title.chars().count() > 28 || cur_title.contains('\n') || cur_title.contains('`');
+        let looks_raw = cur_title.chars().count() > 22
+            || cur_title.contains('\n')
+            || cur_title.contains('`')
+            || cur_title.contains(":\\")
+            || cur_title.contains(":/")
+            || cur_title.starts_with('/')
+            || cur_title.starts_with("~/");
         if !looks_raw || cur_title.starts_with("[Auto]") || cur_title.starts_with("[Dry-Run]") {
             return;
         }
@@ -937,7 +953,12 @@ impl PiDesktopApp {
             if clean.is_empty() {
                 None
             } else {
-                Some(clean.chars().take(48).collect::<String>())
+                let normalized = cnx_protocol::clean_session_title_text(clean, 48);
+                Some(if normalized.is_empty() {
+                    clean.chars().take(48).collect::<String>()
+                } else {
+                    normalized
+                })
             }
         });
 
