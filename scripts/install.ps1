@@ -331,10 +331,11 @@ if (-not $NoCoreutils) {
         [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
         $TempCoreutilsExe = Join-Path $env:TEMP "codex-native-coreutils-$([guid]::NewGuid().ToString('N')).exe"
         $fetchedCoreutils = $false
-        if ($ReleaseBaseUrl) {
+        $DepsReleaseBaseUrl = "https://github.com/vibeunion/codex-native/releases/download/deps-v1"
+        if ($DepsReleaseBaseUrl) {
             try {
-                $CoreutilsUrl = "$ReleaseBaseUrl/coreutils-windows-x64.exe"
-                $CoreutilsChecksumUrl = "$ReleaseBaseUrl/coreutils-windows-x64.exe.sha256"
+                $CoreutilsUrl = "$DepsReleaseBaseUrl/coreutils-windows-x64.exe"
+                $CoreutilsChecksumUrl = "$DepsReleaseBaseUrl/coreutils-windows-x64.exe.sha256"
                 $TempCoreutilsChecksum = "$TempCoreutilsExe.sha256"
                 Invoke-DownloadWithFallback -RawUrl $CoreutilsChecksumUrl -OutFile $TempCoreutilsChecksum -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -RejectHtml | Out-Null
                 $ExpectedCoreHash = (Get-Content -Path $TempCoreutilsChecksum -Raw).Trim().Split(' ')[0].ToLowerInvariant()
