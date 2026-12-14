@@ -142,55 +142,87 @@ pub async fn snapshot_with_options_and_context(
         None
     };
     let branch_range = branch_base.as_deref().map(|b| format!("{b}..HEAD"));
-    let args: Vec<&str> = match mode {
-        ReviewMode::Unstaged => vec![
-            "diff",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--name-only",
-            "-z",
-        ],
-        ReviewMode::Staged => vec![
-            "diff",
-            "--cached",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--name-only",
-            "-z",
-        ],
-        ReviewMode::Untracked => vec!["ls-files", "--others", "--exclude-standard", "-z"],
-        ReviewMode::Branch => {
-            if let Some(ref range) = branch_range {
-                vec![
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-only",
-                    "-z",
-                    range.as_str(),
-                ]
-            } else {
-                vec![
-                    "diff",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--name-only",
-                    "-z",
-                    "HEAD~1..HEAD",
-                ]
+    let files: Vec<String> = if mode == ReviewMode::LastTurn {
+        let tracked = git(
+            workspace,
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+                "HEAD",
+            ],
+        )
+        .await
+        .unwrap_or_default();
+        let untracked = git(
+            workspace,
+            &["ls-files", "--others", "--exclude-standard", "-z"],
+        )
+        .await
+        .unwrap_or_default();
+        let mut merged = Vec::new();
+        for src in [&tracked, &untracked] {
+            for raw in src.split(|byte| *byte == 0).filter(|n| !n.is_empty()) {
+                let p = String::from_utf8_lossy(raw).into_owned();
+                if !merged.contains(&p) {
+                    merged.push(p);
+                }
             }
         }
+        merged
+    } else {
+        let args: Vec<&str> = match mode {
+            ReviewMode::Unstaged | ReviewMode::LastTurn => vec![
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+            ],
+            ReviewMode::Staged => vec![
+                "diff",
+                "--cached",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--name-only",
+                "-z",
+            ],
+            ReviewMode::Untracked => vec!["ls-files", "--others", "--exclude-standard", "-z"],
+            ReviewMode::Branch => {
+                if let Some(ref range) = branch_range {
+                    vec![
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--name-only",
+                        "-z",
+                        range.as_str(),
+                    ]
+                } else {
+                    vec![
+                        "diff",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--name-only",
+                        "-z",
+                        "HEAD~1..HEAD",
+                    ]
+                }
+            }
+        };
+        let bytes = match git(workspace, &args).await {
+            Ok(b) => b,
+            Err(_) if mode == ReviewMode::Branch => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        bytes
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .collect()
     };
-    let bytes = match git(workspace, &args).await {
-        Ok(b) => b,
-        Err(_) if mode == ReviewMode::Branch => Vec::new(),
-        Err(e) => return Err(e),
-    };
-    let files: Vec<_> = bytes
-        .split(|byte| *byte == 0)
-        .filter(|name| !name.is_empty())
-        .map(|name| String::from_utf8_lossy(name).into_owned())
-        .collect();
     let selected = match selected {
         Some(path) if files.contains(&path) => Some(path),
         Some(_) => None,
@@ -217,6 +249,8 @@ pub async fn snapshot_with_options_and_context(
             }
             if mode == ReviewMode::Staged {
                 args.push("--cached");
+            } else if mode == ReviewMode::LastTurn {
+                args.push("HEAD");
             } else if mode == ReviewMode::Branch {
                 args.push(branch_range.as_deref().unwrap_or("HEAD~1..HEAD"));
             }
@@ -224,6 +258,11 @@ pub async fn snapshot_with_options_and_context(
             let output = git_output(workspace, &args, PREVIEW_LIMIT + 1).await?;
             if output.contains_nul {
                 BINARY_PREVIEW.into()
+            } else if output.bytes.is_empty() && mode == ReviewMode::LastTurn {
+                let full = workspace.join(path);
+                untracked_preview(workspace, &full)
+                    .await
+                    .unwrap_or_default()
             } else {
                 preview(output.bytes)
             }
@@ -243,12 +282,22 @@ pub async fn snapshot_with_options_and_context(
             }
         }
     }
+    let (total_additions, total_deletions) = compute_diff_line_totals(
+        workspace,
+        mode,
+        branch_range.as_deref(),
+        ignore_whitespace,
+        &files,
+    )
+    .await;
     Ok(ReviewSnapshot {
         files,
         conflicts,
         conflict_hunks,
         selected,
         diff,
+        total_additions,
+        total_deletions,
     })
 }
 pub fn count_diff_search_matches(diff: &str, query: &str) -> usize {
@@ -821,4 +870,169 @@ pub async fn load_working_image_bytes(workspace: &Path, rel_path: &str) -> Optio
         return None;
     }
     tokio::fs::read(&target).await.ok()
+}
+
+pub fn parse_git_numstat_totals(raw: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let (Some(a), Some(d)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(an), Ok(dn)) = (a.trim().parse::<usize>(), d.trim().parse::<usize>()) {
+            added = added.saturating_add(an);
+            deleted = deleted.saturating_add(dn);
+        }
+    }
+    (added, deleted)
+}
+
+pub fn count_unified_diff_lines(diff: &str) -> (usize, usize) {
+    let mut added = 0usize;
+    let mut deleted = 0usize;
+    for line in diff.lines() {
+        if line.starts_with('+') && !line.starts_with("+++ ") && line != "+++" {
+            added = added.saturating_add(1);
+        } else if line.starts_with('-') && !line.starts_with("--- ") && line != "---" {
+            deleted = deleted.saturating_add(1);
+        }
+    }
+    (added, deleted)
+}
+
+async fn compute_diff_line_totals(
+    workspace: &Path,
+    mode: ReviewMode,
+    branch_range: Option<&str>,
+    ignore_whitespace: bool,
+    files: &[String],
+) -> (usize, usize) {
+    if files.is_empty() {
+        return (0, 0);
+    }
+    if mode == ReviewMode::Untracked {
+        let mut added = 0usize;
+        for rel in files.iter().take(24) {
+            let full = workspace.join(rel);
+            if let Ok(meta) = tokio::fs::metadata(&full).await {
+                if meta.is_file() && meta.len() <= 256 * 1024 {
+                    if let Ok(bytes) = tokio::fs::read(&full).await {
+                        if !bytes.contains(&0) {
+                            added = added
+                                .saturating_add(String::from_utf8_lossy(&bytes).lines().count());
+                        }
+                    }
+                }
+            }
+        }
+        return (added, 0);
+    }
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--numstat"];
+    if ignore_whitespace {
+        args.push("-w");
+    }
+    if mode == ReviewMode::Staged {
+        args.push("--cached");
+    } else if mode == ReviewMode::LastTurn {
+        args.push("HEAD");
+    } else if mode == ReviewMode::Branch {
+        args.push(branch_range.unwrap_or("HEAD~1..HEAD"));
+    }
+    let file_refs: Vec<&str> = if mode == ReviewMode::LastTurn && files.len() <= 64 {
+        files.iter().map(String::as_str).collect()
+    } else {
+        Vec::new()
+    };
+    if !file_refs.is_empty() {
+        args.push("--");
+        args.extend(file_refs.iter().copied());
+    }
+    let (mut add_n, del_n) = match git(workspace, &args).await {
+        Ok(bytes) => parse_git_numstat_totals(&String::from_utf8_lossy(&bytes)),
+        Err(_) => (0, 0),
+    };
+    if mode == ReviewMode::LastTurn {
+        for rel in files.iter().take(24) {
+            if git(workspace, &["ls-files", "--error-unmatch", "--", rel])
+                .await
+                .is_err()
+            {
+                let full = workspace.join(rel);
+                if let Ok(meta) = tokio::fs::metadata(&full).await {
+                    if meta.is_file() && meta.len() <= 256 * 1024 {
+                        if let Ok(bytes) = tokio::fs::read(&full).await {
+                            if !bytes.contains(&0) {
+                                add_n = add_n.saturating_add(
+                                    String::from_utf8_lossy(&bytes).lines().count(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (add_n, del_n)
+}
+
+/// Identifies test files for official Codex Desktop's "Collapse test files by default" diff option.
+pub fn is_test_file_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    if lower.starts_with("tests/")
+        || lower.starts_with("test/")
+        || lower.starts_with("__tests__/")
+        || lower.contains("/tests/")
+        || lower.contains("/test/")
+        || lower.contains("/__tests__/")
+    {
+        return true;
+    }
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    file_name == "tests.rs"
+        || file_name == "test.rs"
+        || file_name == "conftest.py"
+        || file_name.starts_with("test_")
+        || file_name.ends_with("_test.rs")
+        || file_name.ends_with("_tests.rs")
+        || file_name.ends_with("_test.go")
+        || file_name.ends_with("_test.py")
+        || file_name.ends_with("test.java")
+        || file_name.ends_with("tests.java")
+        || file_name.ends_with("test.kt")
+        || file_name.contains(".test.")
+        || file_name.contains(".spec.")
+}
+
+#[cfg(test)]
+mod diff_stats_tests {
+    use super::{count_unified_diff_lines, is_test_file_path, parse_git_numstat_totals};
+
+    #[test]
+    fn parses_git_numstat_and_ignores_binary_entries() {
+        let raw = "12\t4\tsrc/main.rs\n-\t-\tassets/logo.png\n8\t1\tcrates/app/lib.rs\n";
+        assert_eq!(parse_git_numstat_totals(raw), (20, 5));
+    }
+
+    #[test]
+    fn counts_unified_diff_additions_and_deletions_without_headers() {
+        let diff = "--- a/foo.rs\n+++ b/foo.rs\n@@ -1,2 +1,3 @@\n-old\n+new1\n+new2\n unchanged\n";
+        assert_eq!(count_unified_diff_lines(diff), (2, 1));
+    }
+
+    #[test]
+    fn classifies_common_test_file_conventions_accurately() {
+        assert!(is_test_file_path(
+            "crates/cnx-protocol/tests/architecture_guardrails.rs"
+        ));
+        assert!(is_test_file_path("src/components/Button.test.tsx"));
+        assert!(is_test_file_path("src/auth.spec.ts"));
+        assert!(is_test_file_path("pkg/server/handler_test.go"));
+        assert!(is_test_file_path("tests/e2e.py"));
+        assert!(!is_test_file_path(
+            "crates/cnx-desktop/src/panels/review_view.rs"
+        ));
+        assert!(!is_test_file_path("src/contest/latest.rs"));
+    }
 }

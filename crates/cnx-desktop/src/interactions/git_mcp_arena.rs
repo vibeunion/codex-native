@@ -1068,13 +1068,8 @@ impl PiDesktopApp {
         .detach();
     }
 
-    pub(crate) fn cycle_review_context_lines_action(&mut self, cx: &mut Context<Self>) {
-        let cur = self.review.effective_context_lines();
-        self.review.context_lines = match cur {
-            0..=5 => 10,
-            6..=15 => 25,
-            _ => 3,
-        };
+    pub(crate) fn set_review_context_lines_action(&mut self, lines: usize, cx: &mut Context<Self>) {
+        self.review.context_lines = lines.clamp(1, 50);
         self.refresh_review(cx);
     }
 
@@ -1393,6 +1388,7 @@ impl PiDesktopApp {
                         this.dev_preview.preview_console_errors = cap.console_errors;
                         this.dev_preview.preview_failed_requests = cap.failed_requests;
                         this.dev_preview.preview_pins.clear();
+                        this.dev_preview.preview_pending_pin = None;
                         this.dev_preview.preview_last_dom_hit = None;
                         this.dev_preview.dev_server_notice = format!(
                             "CDP captured {} ({}x{}). Click directly on the preview canvas to pin & inspect DOM.",
@@ -1423,6 +1419,7 @@ impl PiDesktopApp {
         self.ensure_dev_preview_inputs(window, cx);
         let xn = x_norm.clamp(0.0, 1.0);
         let yn = y_norm.clamp(0.0, 1.0);
+        self.dev_preview.preview_pending_pin = Some((xn, yn));
         let Some(dev_inputs) = self.dev_preview.inputs.as_ref() else {
             return;
         };

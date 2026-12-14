@@ -57,7 +57,7 @@ fn button_frame(button: Button, disabled: bool) -> Button {
         .when(disabled, |button| button.opacity(0.5))
 }
 
-fn label(text: &'static str, font_size: Pixels, foreground: Hsla) -> Div {
+fn label(text: impl Into<SharedString>, font_size: Pixels, foreground: Hsla) -> Div {
     div()
         .min_w_0()
         .max_w(px(256.))
@@ -66,10 +66,15 @@ fn label(text: &'static str, font_size: Pixels, foreground: Hsla) -> Div {
         .line_height(px(18.))
         .font_normal()
         .text_color(foreground)
-        .child(text)
+        .child(text.into())
 }
 
-fn content(text: &'static str, glyph: Glyph, font_size: Pixels, foreground: Hsla) -> Div {
+fn content(
+    text: impl Into<SharedString>,
+    glyph: Glyph,
+    font_size: Pixels,
+    foreground: Hsla,
+) -> Div {
     div()
         .h_flex()
         .items_center()
@@ -200,7 +205,7 @@ struct FocusReveal {
 pub(super) struct PromptAction {
     pub id: SharedString,
     pub button: Button,
-    pub label: &'static str,
+    pub label: SharedString,
     pub glyph: Glyph,
     pub font_size: Pixels,
     pub colors: ThemeColors,
@@ -269,7 +274,7 @@ impl RenderOnce for PromptAction {
             )
             .bg(background)
             .border_color(border)
-            .accessibility_label(self.label)
+            .accessibility_label(self.label.clone())
             .child(content(self.label, self.glyph, self.font_size, foreground));
         div()
             .on_children_prepainted(move |children, window, cx| {

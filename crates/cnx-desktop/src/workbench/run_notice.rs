@@ -265,8 +265,9 @@ fn codex_import_notice_visible(
 fn powershell_upgrade_notice_visible(
     show: bool,
     info: &crate::installer::windows_tools::PowerShellInfo,
+    downloading: bool,
 ) -> bool {
-    show && info.needs_upgrade_notice()
+    (show || downloading) && info.needs_upgrade_notice()
 }
 
 fn powershell_copy_button(label: &'static str, font_size: Pixels, colors: &ThemeColors) -> Button {
@@ -276,7 +277,19 @@ fn powershell_copy_button(label: &'static str, font_size: Pixels, colors: &Theme
         .child(icon_action_content(Glyph::Copy, label, font_size))
 }
 
-fn powershell_download_button(
+fn powershell_in_app_download_button(
+    label: &'static str,
+    font_size: Pixels,
+    disabled: bool,
+    colors: &ThemeColors,
+) -> Button {
+    outline_button("download-pwsh-pkg", disabled, colors)
+        .px(px(8.))
+        .accessibility_label(label)
+        .child(icon_action_content(Glyph::Download, label, font_size))
+}
+
+fn powershell_mirror_link_button(
     label: &'static str,
     font_size: Pixels,
     colors: &ThemeColors,
@@ -770,16 +783,51 @@ impl PiDesktopApp {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let downloading = self.native_ui.pwsh_downloading;
         if !powershell_upgrade_notice_visible(
             self.native_ui.show_powershell_upgrade_banner,
             &self.native_ui.powershell_info,
+            downloading,
         ) {
             return None;
         }
-        let text = self
+        let downloaded_ready = self
             .native_ui
-            .powershell_info
-            .banner_message(self.language)?;
+            .pwsh_downloaded_path
+            .as_ref()
+            .is_some_and(|p| p.is_file());
+        let text = if downloading {
+            self.tr(
+                "正在经由 gh-proxy 国内镜像加速下载最新版 PowerShell 7 安装包（自动校验 SHA-256）…",
+                "Downloading latest PowerShell 7 installer via gh-proxy mirrors (verifying SHA-256)…",
+            )
+            .to_string()
+        } else if downloaded_ready {
+            self.tr(
+                "PowerShell 7 安装包已下载并校验完成，请双击完成安装后重启应用（或点击“打开安装包”重新定位）。",
+                "PowerShell 7 installer downloaded & verified; complete setup and restart the app.",
+            )
+            .to_string()
+        } else if let Some(ref err) = self.native_ui.pwsh_download_error {
+            if self.language == Language::Chinese {
+                format!("应用内下载失败：{err}（可点击“镜像直链”通过浏览器 gh-proxy 加速下载）")
+            } else {
+                format!("In-app download failed: {err} (click Mirror Link to download in browser)")
+            }
+        } else {
+            self.native_ui
+                .powershell_info
+                .banner_message(self.language)?
+        };
+        let primary_label = if downloading {
+            self.tr("加速下载中…", "Downloading…")
+        } else if downloaded_ready {
+            self.tr("打开安装包", "Show Installer")
+        } else if self.native_ui.pwsh_download_error.is_some() {
+            self.tr("重试加速下载", "Retry Download")
+        } else {
+            self.tr("加速下载最新版", "Download (Mirror)")
+        };
         let wrapper = if empty {
             setup_wrapper()
         } else {
@@ -800,9 +848,38 @@ impl PiDesktopApp {
                             surface(self.ui_text(14.), colors)
                                 .child(message(ErrorBannerTone::Failure, text, colors))
                                 .child(NoticeAction {
+                                    id: "download-pwsh-pkg",
+                                    button: powershell_in_app_download_button(
+                                        primary_label,
+                                        self.ui_text(14.),
+                                        downloading,
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.download_pwsh_installer_action(cx);
+                                    })),
+                                    colors: *colors,
+                                    disabled: downloading,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                })
+                                .child(NoticeAction {
+                                    id: "open-pwsh-download",
+                                    button: powershell_mirror_link_button(
+                                        self.tr("镜像直链", "Mirror Link"),
+                                        self.ui_text(14.),
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_pwsh_mirror_download_url(cx);
+                                    })),
+                                    colors: *colors,
+                                    disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                })
+                                .child(NoticeAction {
                                     id: "copy-pwsh-upgrade",
                                     button: powershell_copy_button(
-                                        self.tr("复制升级命令", "Copy upgrade cmd"),
+                                        self.tr("复制命令", "Copy cmd"),
                                         self.ui_text(14.),
                                         colors,
                                     )
@@ -828,30 +905,11 @@ impl PiDesktopApp {
                                     reduced_motion: self.preferences.reduced_motion,
                                 })
                                 .child(NoticeAction {
-                                    id: "open-pwsh-download",
-                                    button: powershell_download_button(
-                                        self.tr("下载最新版", "Download"),
-                                        self.ui_text(14.),
-                                        colors,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Err(err) = crate::open_external::open_external_url(
-                                            crate::installer::windows_tools::PWSH_DOWNLOAD_URL,
-                                        ) {
-                                            this.status_message = err.to_string();
-                                            cx.notify();
-                                        }
-                                    })),
-                                    colors: *colors,
-                                    disabled: false,
-                                    reduced_motion: self.preferences.reduced_motion,
-                                })
-                                .child(NoticeAction {
                                     id: "dismiss-pwsh-notice",
                                     button: dismiss_button(
                                         "dismiss-pwsh-notice",
                                         self.tr("关闭提示", "Dismiss"),
-                                        false,
+                                        downloading,
                                         colors,
                                     )
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -860,7 +918,7 @@ impl PiDesktopApp {
                                         cx.notify();
                                     })),
                                     colors: *colors,
-                                    disabled: false,
+                                    disabled: downloading,
                                     reduced_motion: self.preferences.reduced_motion,
                                 }),
                         ),
@@ -1449,11 +1507,12 @@ mod tests {
         let current = PowerShellInfo::classify(Some(SemVer::new(7, 6, 0)), None);
         let none = PowerShellInfo::not_detected();
 
-        assert!(powershell_upgrade_notice_visible(true, &legacy));
-        assert!(!powershell_upgrade_notice_visible(false, &legacy));
-        assert!(powershell_upgrade_notice_visible(true, &outdated));
-        assert!(!powershell_upgrade_notice_visible(true, &current));
-        assert!(!powershell_upgrade_notice_visible(true, &none));
+        assert!(powershell_upgrade_notice_visible(true, &legacy, false));
+        assert!(!powershell_upgrade_notice_visible(false, &legacy, false));
+        assert!(powershell_upgrade_notice_visible(false, &legacy, true));
+        assert!(powershell_upgrade_notice_visible(true, &outdated, false));
+        assert!(!powershell_upgrade_notice_visible(true, &current, false));
+        assert!(!powershell_upgrade_notice_visible(true, &none, false));
 
         let phases = ["pointer", "pointer-observer", "background", "border"];
         let keys: std::collections::HashSet<_> = [
@@ -1462,6 +1521,7 @@ mod tests {
             "dismiss-run-notice",
             "onboard-settings",
             "onboard-dismiss",
+            "download-pwsh-pkg",
             "copy-pwsh-upgrade",
             "open-pwsh-download",
             "dismiss-pwsh-notice",
@@ -1469,6 +1529,6 @@ mod tests {
         .into_iter()
         .flat_map(|id| phases.into_iter().map(move |phase| action_key(id, phase)))
         .collect();
-        assert_eq!(keys.len(), 32);
+        assert_eq!(keys.len(), 36);
     }
 }

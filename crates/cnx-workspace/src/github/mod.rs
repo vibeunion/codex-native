@@ -22,7 +22,7 @@ pub use actions::{
 pub use export::{
     export_all_sessions_archive_json, export_session_html, export_session_json,
     export_session_markdown, import_session_from_json, import_sessions_archive_json,
-    SessionArchiveBundle,
+    redact_secrets_in_text, redact_session_for_sharing, SessionArchiveBundle,
 };
 pub use issues::{
     add_discussion_comment, build_issue_edit_args, close_repo_milestone, comment_on_issue,

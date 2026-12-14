@@ -1222,11 +1222,18 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub fn submit_quick_ask_prompt(&mut self, prompt: String, cx: &mut Context<Self>) {
-        if prompt.trim().is_empty() {
+    pub fn submit_quick_ask_with_attachments(
+        &mut self,
+        prompt: String,
+        skills: Vec<String>,
+        files: Vec<String>,
+        images: Vec<cnx_runtime::ImageAttachment>,
+        cx: &mut Context<Self>,
+    ) {
+        if prompt.trim().is_empty() && images.is_empty() {
             return;
         }
-        self.submit_prompt(prompt, cx);
+        self.submit_prompt_with_attachments(prompt, skills, files, images, cx);
         cx.notify();
     }
 

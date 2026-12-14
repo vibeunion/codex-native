@@ -684,6 +684,37 @@ impl PiDesktopApp {
                 div()
                     .h_flex()
                     .items_center()
+                    .gap(px(8.))
+                    .child(chip_button(
+                        "act-subtab-usage",
+                        true,
+                        self.tr("用量统计", "Usage"),
+                        small_text,
+                        primary,
+                        c,
+                    ))
+                    .child(
+                        chip_button(
+                            "act-subtab-advanced",
+                            false,
+                            self.tr("同步与高级", "Sync & Advanced"),
+                            small_text,
+                            primary,
+                            c,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_ui.settings_section = Section::AgentConfig;
+                            this.preferences.settings_section =
+                                Some(Section::AgentConfig.key().into());
+                            this.persist_active_session();
+                            cx.notify();
+                        })),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
                     .justify_between()
                     .child(
                         div()

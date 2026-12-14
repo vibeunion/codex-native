@@ -292,14 +292,11 @@ impl PiDesktopApp {
                                 .map(PathBuf::from)
                                 .unwrap_or_else(|| self.active_workspace_dir());
                             let header_ws_full = header_ws.display().to_string();
-                            let header_ws_short = compact_display_path(&header_ws);
-                            let header_branch = self
-                                .session
-                                .worktree_branch
-                                .is_none()
-                                .then(|| self.session.git_branch.clone())
-                                .flatten()
-                                .filter(|b| !b.trim().is_empty());
+                            let header_branch = (!projects::is_standalone_workspace(&header_ws)
+                                && self.session.worktree_branch.is_none())
+                            .then(|| self.session.git_branch.clone())
+                            .flatten()
+                            .filter(|b| !b.trim().is_empty());
 
                             title_row
                                 .child(
@@ -333,106 +330,7 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .child({
-                                    #[cfg(all(feature = "codex-harness", feature = "cnx-native"))]
-                                    {
-                                        if chrome.context_pills {
-                                            let is_zh = self.language == Language::Chinese;
-                                            let (pill_lbl, pill_tip, is_codex_primary) =
-                                                if self.session.engine
-                                                    == cnx_runtime::EngineKind::PiNative
-                                                {
-                                                    (
-                                                        self.tr("Pi 内核", "Pi Native").to_string(),
-                                                        self.tr(
-                                                            "当前会话执飞引擎：内置 Pi 原生内核 (cnx-runtime)",
-                                                            "Active engine: Built-in Pi Native runtime (cnx-runtime)",
-                                                        )
-                                                        .to_string(),
-                                                        false,
-                                                    )
-                                                } else if self.native_ui.codex_engine_status.installed
-                                                    && self
-                                                        .native_ui
-                                                        .codex_engine_status
-                                                        .app_server_supported
-                                                {
-                                                    let summary = self
-                                                        .native_ui
-                                                        .codex_engine_status
-                                                        .summary_label(is_zh);
-                                                    (
-                                                        self.tr("Codex 双擎", "Codex Primary")
-                                                            .to_string(),
-                                                        if is_zh {
-                                                            format!(
-                                                                "官方 Codex App-Server 主飞（{summary}）；切第三方模型或本地扩展工具时无感自动回退内置内核"
-                                                            )
-                                                        } else {
-                                                            format!(
-                                                                "Official Codex App-Server primary ({summary}); auto-falls back to built-in runtime for 3rd-party models"
-                                                            )
-                                                        },
-                                                        true,
-                                                    )
-                                                } else {
-                                                    (
-                                                        self.tr("内置回退", "Pi Fallback")
-                                                            .to_string(),
-                                                        self.tr(
-                                                            "未安装官方 Codex CLI，当前由内置 cnx-runtime 自动代飞（点击打开内核设置）",
-                                                            "Official Codex CLI not installed; auto-running on built-in cnx-runtime (click for engine settings)",
-                                                        )
-                                                        .to_string(),
-                                                        false,
-                                                    )
-                                                };
-                                            div()
-                                                .id("header-engine-pill")
-                                                .flex_shrink_0()
-                                                .px(px(7.))
-                                                .py(px(2.))
-                                                .rounded_full()
-                                                .border_1()
-                                                .border_color(rgba(c.card_border))
-                                                .bg(rgba(c.card_user_bg))
-                                                .cursor_pointer()
-                                                .text_size(px(11.))
-                                                .whitespace_nowrap()
-                                                .text_color(if is_codex_primary {
-                                                    rgb(c.accent_green)
-                                                } else {
-                                                    rgba(c.foreground_subtle)
-                                                })
-                                                .tooltip(move |window, cx| {
-                                                    gpui_kit::component::tooltip::Tooltip::new(
-                                                        pill_tip.clone(),
-                                                    )
-                                                    .build(window, cx)
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.settings_ui.show_settings = true;
-                                                    this.settings_ui.settings_section =
-                                                        SettingsSection::AgentConfig;
-                                                    this.settings_ui
-                                                        .settings_expanded_cards
-                                                        .insert("advanced-system");
-                                                    cx.notify();
-                                                }))
-                                                .child(pill_lbl)
-                                                .into_any_element()
-                                        } else {
-                                            div().into_any_element()
-                                        }
-                                    }
-                                    #[cfg(not(all(
-                                        feature = "codex-harness",
-                                        feature = "cnx-native"
-                                    )))]
-                                    {
-                                        div().into_any_element()
-                                    }
-                                })
+
                                 .when_some(
                                     header_branch.clone().filter(|_| has_messages && chrome.context_pills),
                                     |row, branch| {
@@ -475,39 +373,6 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .when(
-                                    has_messages
-                                        && chrome.context_pills
-                                        && header_branch.is_none()
-                                        && self.session.worktree_branch.is_none(),
-                                    |row| {
-                                        row.child(
-                                            header_context_pill_row().child(
-                                                div()
-                                                    .id("header-workspace-path-pill")
-                                                    .flex_shrink_0()
-                                                    .max_w(px(160.))
-                                                    .px(px(7.))
-                                                    .py(px(2.))
-                                                    .rounded_full()
-                                                    .border_1()
-                                                    .border_color(rgba(c.card_border))
-                                                    .bg(rgba(c.card_user_bg))
-                                                    .truncate()
-                                                    .text_size(px(11.))
-                                                    .whitespace_nowrap()
-                                                    .text_color(rgba(c.foreground_subtle))
-                                                    .tooltip(move |window, cx| {
-                                                        gpui_kit::component::tooltip::Tooltip::new(
-                                                            header_ws_full.clone(),
-                                                        )
-                                                        .build(window, cx)
-                                                    })
-                                                    .child(header_ws_short),
-                                            ),
-                                        )
-                                    },
-                                )
                                 .when_some(
                                     self.session
                                         .worktree_branch
@@ -515,6 +380,7 @@ impl PiDesktopApp {
                                         .filter(|_| chrome.context_pills),
                                     |row, wt_branch| {
                                         let busy = self.is_executing;
+                                        let clean_lbl = self.tr("清理此 Worktree", "Clean up worktree");
                                         row.child(
                                             div()
                                                 .id("header-worktree-pill")
@@ -528,8 +394,14 @@ impl PiDesktopApp {
                                                 .border_color(rgba(c.card_border))
                                                 .bg(rgba(c.card_user_bg))
                                                 .child(
+                                                    Icon::new(Glyph::GitBranch)
+                                                        .size(px(11.))
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .flex_shrink_0(),
+                                                )
+                                                .child(
                                                     div()
-                                                        .max_w(px(130.))
+                                                        .max_w(px(120.))
                                                         .truncate()
                                                         .text_size(px(11.))
                                                         .text_color(rgba(c.foreground_subtle))
@@ -543,14 +415,15 @@ impl PiDesktopApp {
                                                         .small()
                                                         .h(px(20.))
                                                         .px(px(6.))
+                                                        .disabled(busy)
                                                         .tooltip(self.tr(
-                                                            "合并 / 应用 Worktree 修改回原分支",
-                                                            "Apply or Merge worktree changes to base branch",
+                                                            "移交 Worktree 修改回本地分支或清理",
+                                                            "Hand off worktree changes to base branch or clean up",
                                                         ))
                                                         .child(
                                                             div()
                                                                 .text_size(px(11.))
-                                                                .child(self.tr("合并 ▾", "Merge ▾")),
+                                                                .child(self.tr("移交本地 ▾", "Hand off ▾")),
                                                         )
                                                         .dropdown_menu_with_anchor(
                                                             Anchor::BottomLeft,
@@ -559,9 +432,9 @@ impl PiDesktopApp {
                                                                     (
                                                                         cnx_runtime::worktree::WorktreeMergeStrategy::ApplyPatch,
                                                                         if is_zh {
-                                                                            "补丁应用 (保留工作区未提交)"
+                                                                            "补丁应用到本地工作区 (保留未提交)"
                                                                         } else {
-                                                                            "Apply Patch"
+                                                                            "Hand off as unstaged patch"
                                                                         },
                                                                     ),
                                                                     (
@@ -603,26 +476,23 @@ impl PiDesktopApp {
                                                                             ),
                                                                     );
                                                                 }
-                                                                m
+                                                                let app_clean = app.clone();
+                                                                m.separator().item(
+                                                                    PopupMenuItem::new(clean_lbl)
+                                                                        .on_click(move |_, _, cx| {
+                                                                            let _ = app_clean.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.cleanup_active_worktree(
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                        }),
+                                                                )
                                                             },
                                                         )
-                                                })
-                                                .child(
-                                                    Button::new("worktree-clean-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .h(px(20.))
-                                                        .px(px(6.))
-                                                        .disabled(busy)
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .child(self.tr("清理", "Clean")),
-                                                        )
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.cleanup_active_worktree(cx);
-                                                        })),
-                                                ),
+                                                }),
                                         )
                                     },
                                 )
@@ -684,15 +554,29 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .when_some(
-                                    self.sync_remote
-                                        .update_info
-                                        .as_ref()
-                                        .filter(|u| u.has_update && chrome.context_pills)
-                                        .cloned(),
-                                    |row, upd| {
+                                .when(
+                                    chrome.context_pills && {
+                                        let bg_runs = self
+                                            .active_runs
+                                            .keys()
+                                            .filter(|id| *id != &self.session.id)
+                                            .count();
+                                        let app_n = self
+                                            .active_runs
+                                            .values()
+                                            .filter(|r| r.pending_approval.is_some())
+                                            .count();
+                                        app_n > 0 || bg_runs > 0
+                                    },
+                                    |row| {
+                                        let run_n = self.active_runs.len();
+                                        let app_n = self
+                                            .active_runs
+                                            .values()
+                                            .filter(|r| r.pending_approval.is_some())
+                                            .count();
                                         row.child(
-                                            Button::new("header-update-pill")
+                                            Button::new("header-bg-activity-pill")
                                                 .ghost()
                                                 .xsmall()
                                                 .h(px(22.))
@@ -700,106 +584,201 @@ impl PiDesktopApp {
                                                 .child(
                                                     div()
                                                         .text_size(px(11.))
-                                                        .text_color(rgb(c.accent_green))
-                                                        .child(format!("↑ {}", upd.latest_version)),
+                                                        .text_color(if app_n > 0 {
+                                                            rgb(c.workflow_active)
+                                                        } else {
+                                                            rgb(c.accent_green)
+                                                        })
+                                                        .child(if app_n > 0 {
+                                                            format!("Run: {run_n} · Wait: {app_n}")
+                                                        } else {
+                                                            format!("Run: {run_n}")
+                                                        }),
                                                 )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.settings_ui.show_settings = true;
-                                                    this.settings_ui.settings_section =
-                                                        SettingsSection::General;
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.sidebar.sidebar_status_filter =
+                                                        if app_n > 0 {
+                                                            SidebarStatusFilter::NeedsApproval
+                                                        } else {
+                                                            SidebarStatusFilter::Running
+                                                        };
                                                     cx.notify();
                                                 })),
                                         )
                                     },
                                 )
-                                .when(chrome.context_pills && !self.active_runs.is_empty(), |row| {
-                                    let run_n = self.active_runs.len();
-                                    let app_n = self
-                                        .active_runs
-                                        .values()
-                                        .filter(|r| r.pending_approval.is_some())
-                                        .count();
-                                    row.child(
-                                        Button::new("header-bg-activity-pill")
-                                            .ghost()
-                                            .xsmall()
-                                            .h(px(22.))
-                                            .px(px(8.))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(if app_n > 0 {
-                                                        rgb(c.workflow_active)
-                                                    } else {
-                                                        rgb(c.accent_green)
-                                                    })
-                                                    .child(if app_n > 0 {
-                                                        format!("Run: {run_n} · Wait: {app_n}")
-                                                    } else {
-                                                        format!("Run: {run_n}")
-                                                    }),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.sidebar.sidebar_status_filter = if app_n > 0 {
-                                                    SidebarStatusFilter::NeedsApproval
-                                                } else {
-                                                    SidebarStatusFilter::Running
-                                                };
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
                         }),
                     )
-                    // ZCode-style clean right primary controls:
-                    // [打开 ▾] [🔍] [终端] [变更审查] [⋯]
-                    .child({
-                        let is_zh = self.language == Language::Chinese;
-                        let targets = crate::open_external::cached_available_targets();
-                        let app = cx.entity().downgrade();
-                        Button::new("open-external-menu")
-                            .ghost()
-                            .small()
-                            .h(px(28.))
-                            .px(px(8.))
-                            .rounded(px(8.))
-                            .tooltip(self.tr("在外部 IDE / 资源管理器中打开", "Open in IDE / Explorer"))
-                            .accessibility_label(self.tr("打开方式", "Open in"))
-                            .child(
+                    // Official Local Environment Actions (`.codex/environment.toml` / auto-detected Run & Test)
+                    .when(!compact && !self.is_standalone_active_workspace(), |bar| {
+                        thread_local! {
+                            static ENV_ACTIONS_CACHE: std::cell::RefCell<
+                                Option<(PathBuf, u64, Vec<cnx_runtime::worktree::LocalEnvironmentAction>)>,
+                            > = const { std::cell::RefCell::new(None) };
+                        }
+                        let active_dir = self.active_workspace_dir();
+                        let bucket = desktop_state::now() / 10;
+                        let actions = ENV_ACTIONS_CACHE.with(|slot| {
+                            let mut guard = slot.borrow_mut();
+                            if let Some((cached_dir, cached_bucket, cached_acts)) = guard.as_ref() {
+                                if cached_dir == &active_dir && *cached_bucket == bucket {
+                                    return cached_acts.clone();
+                                }
+                            }
+                            let loaded = cnx_runtime::worktree::load_or_detect_local_environment_actions(&active_dir);
+                            *guard = Some((active_dir.clone(), bucket, loaded.clone()));
+                            loaded
+                        });
+                        if actions.is_empty() {
+                            bar
+                        } else {
+                            bar.child(
                                 div()
                                     .h_flex()
                                     .items_center()
-                                    .gap(px(4.))
-                                    .text_size(self.ui_text(12.))
-                                    .text_color(rgba(c.foreground_subtle))
-                                    .child(Icon::new(Glyph::Folder).size(px(14.)))
-                                    .when(!compact, |row| row.child(self.tr("打开", "Open")))
-                                    .child(Icon::new(Glyph::ChevronDown).size(px(12.))),
+                                    .gap(px(3.))
+                                    .children(actions.into_iter().take(2).enumerate().map(
+                                        |(idx, act)| {
+                                            let cmd = act.command.clone();
+                                            let tip = format!("{} ({})", act.command, active_dir.display());
+                                            let glyph = if act.icon.eq_ignore_ascii_case("test")
+                                                || act.label.eq_ignore_ascii_case("test")
+                                            {
+                                                Glyph::Check
+                                            } else {
+                                                Glyph::Play
+                                            };
+                                            Button::new(format!("hdr-env-act-{idx}"))
+                                                .ghost()
+                                                .small()
+                                                .h(px(28.))
+                                                .px(px(7.))
+                                                .rounded(px(8.))
+                                                .tooltip(tip)
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap(px(4.))
+                                                        .text_size(self.ui_text(11.5))
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .child(Icon::new(glyph).size(px(12.)))
+                                                        .child(act.label),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.run_saved_terminal_action(cmd.clone(), cx);
+                                                }))
+                                        },
+                                    )),
                             )
-                            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-                                for target in &targets {
-                                    let target = *target;
-                                    let app = app.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(target.label(is_zh)).on_click(
-                                            move |_, _, cx| {
-                                                let _ = app.update(cx, |this, cx| {
-                                                    let path = this.active_workspace_dir();
-                                                    if let Err(err) =
-                                                        crate::open_external::open_workspace_in(
-                                                            target, &path,
-                                                        )
-                                                    {
-                                                        this.run_error = Some(err.to_string());
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            },
-                                        ),
-                                    );
-                                }
-                                menu
-                            })
+                        }
+                    })
+                    // Official Split `Open` Control: 1-click opens active Local/Worktree in preferred IDE, `▾` switches target
+                    .child({
+                        let is_zh = self.language == Language::Chinese;
+                        let targets = crate::open_external::cached_available_targets();
+                        let primary_target = self
+                            .preferences
+                            .preferred_open_target
+                            .as_deref()
+                            .and_then(crate::open_external::ExternalTarget::from_key)
+                            .filter(|t| targets.contains(t))
+                            .or_else(|| targets.first().copied())
+                            .unwrap_or(crate::open_external::ExternalTarget::Finder);
+                        let primary_short = primary_target.short_label(is_zh);
+                        let app = cx.entity().downgrade();
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.card_border))
+                            .child(
+                                Button::new("open-external-primary")
+                                    .ghost()
+                                    .small()
+                                    .h(px(26.))
+                                    .px(px(7.))
+                                    .rounded_l(px(7.))
+                                    .rounded_r(px(0.))
+                                    .tooltip(format!(
+                                        "{}: {}",
+                                        self.tr("打开当前目录", "Open checkout in"),
+                                        primary_target.label(is_zh)
+                                    ))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(self.ui_text(12.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(Icon::new(Glyph::Folder).size(px(13.5)))
+                                            .when(!compact, |row| row.child(primary_short)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, cx_win, cx| {
+                                        let _ = cx_win;
+                                        let path = this.active_workspace_dir();
+                                        if let Err(err) = crate::open_external::open_workspace_in(
+                                            primary_target,
+                                            &path,
+                                        ) {
+                                            this.run_error = Some(err.to_string());
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(div().w(px(1.)).h(px(16.)).bg(rgba(c.card_border)))
+                            .child(
+                                Button::new("open-external-menu")
+                                    .ghost()
+                                    .small()
+                                    .h(px(26.))
+                                    .w(px(22.))
+                                    .p_0()
+                                    .rounded_l(px(0.))
+                                    .rounded_r(px(7.))
+                                    .tooltip(self.tr("切换默认打开方式", "Choose default Open target"))
+                                    .accessibility_label(self.tr("打开方式", "Open in"))
+                                    .child(
+                                        Icon::new(Glyph::ChevronDown)
+                                            .size(px(11.5))
+                                            .text_color(rgba(c.foreground_subtle)),
+                                    )
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomRight,
+                                        move |mut menu, _, _| {
+                                            for target in &targets {
+                                                let target = *target;
+                                                let app = app.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(target.label(is_zh))
+                                                        .checked(target == primary_target)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = app.update(cx, |this, cx| {
+                                                                this.preferences
+                                                                    .preferred_open_target =
+                                                                    Some(target.key().to_string());
+                                                                this.schedule_save(cx);
+                                                                let path =
+                                                                    this.active_workspace_dir();
+                                                                if let Err(err) =
+                                                                    crate::open_external::open_workspace_in(
+                                                                        target, &path,
+                                                                    )
+                                                                {
+                                                                    this.run_error =
+                                                                        Some(err.to_string());
+                                                                }
+                                                                cx.notify();
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
                     })
                     .when(has_messages, |row| {
                         row.child(
@@ -823,29 +802,96 @@ impl PiDesktopApp {
                         .selected(self.terminal_ui.terminal_visible)
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
                     )
-                    .child(
-                        icon_button(
-                            "toggle-review",
-                            if self.workflow_pane_active() {
-                                self.tr("收起工作流侧栏", "Close workflow side pane")
-                            } else {
-                                self.tr("变更审查 / 文件侧栏", "Toggle side panel")
-                            },
-                            if self.review_ui.review_visible || self.workflow_pane_active() {
-                                Glyph::PanelRightClose
-                            } else {
-                                Glyph::PanelRightOpen
-                            },
-                        )
-                        .selected(self.review_ui.review_visible || self.workflow_pane_active())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            if this.workflow_pane_active() {
-                                this.close_workflow_pane(window, cx);
-                            } else {
-                                this.toggle_review(window, cx);
-                            }
-                        })),
-                    )
+                    .child({
+                        let pane_open =
+                            self.review_ui.review_visible || self.workflow_pane_active();
+                        let glyph = if pane_open {
+                            Glyph::PanelRightClose
+                        } else {
+                            Glyph::PanelRightOpen
+                        };
+                        let tip = if self.workflow_pane_active() {
+                            self.tr("收起工作流侧栏", "Close workflow side pane")
+                        } else {
+                            self.tr("变更审查 / 文件侧栏", "Toggle side panel")
+                        };
+                        let add_n = self.review.total_additions;
+                        let del_n = self.review.total_deletions;
+                        let files_n = self.review.files.len();
+                        let show_diff_badge = !compact
+                            && !self.workflow_pane_active()
+                            && (add_n > 0 || del_n > 0 || files_n > 0);
+                        if show_diff_badge {
+                            Button::new("toggle-review")
+                                .ghost()
+                                .small()
+                                .h(px(28.))
+                                .px(px(8.))
+                                .rounded(px(8.))
+                                .selected(pane_open)
+                                .tooltip(tip)
+                                .accessibility_label(tip)
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(5.))
+                                        .when(add_n > 0 || del_n > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(3.))
+                                                    .text_size(px(11.5))
+                                                    .font_medium()
+                                                    .child(
+                                                        div()
+                                                            .text_color(rgb(c.accent_green))
+                                                            .child(format!("+{add_n}")),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_color(rgb(c.workflow_error))
+                                                            .child(format!("-{del_n}")),
+                                                    ),
+                                            )
+                                        })
+                                        .when(add_n == 0 && del_n == 0 && files_n > 0, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_medium()
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(format!("{files_n}")),
+                                            )
+                                        })
+                                        .child(
+                                            Icon::new(glyph)
+                                                .size(px(15.))
+                                                .text_color(rgba(c.foreground_subtle)),
+                                        ),
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.workflow_pane_active() {
+                                        this.close_workflow_pane(window, cx);
+                                    } else {
+                                        this.toggle_review(window, cx);
+                                    }
+                                }))
+                                .into_any_element()
+                        } else {
+                            icon_button("toggle-review", tip, glyph)
+                                .selected(pane_open)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    if this.workflow_pane_active() {
+                                        this.close_workflow_pane(window, cx);
+                                    } else {
+                                        this.toggle_review(window, cx);
+                                    }
+                                }))
+                                .into_any_element()
+                        }
+                    })
                     .child({
                         let is_zh = self.language == Language::Chinese;
                         let lang = self.language;

@@ -306,6 +306,64 @@ impl PiDesktopApp {
                                     },
                                 )),
                             )
+                            .child({
+                                let activity_badge = self.pending_activity_badge_count();
+                                let activity_active = self.sidebar.selected_nav == "activity"
+                                    && !self.settings_ui.show_settings;
+                                div()
+                                    .relative()
+                                    .child(
+                                        icon_button(
+                                            "sidebar-activity-bell",
+                                            if activity_badge > 0 {
+                                                format!(
+                                                    "{} ({activity_badge})",
+                                                    self.tr("待办与动态", "Activity")
+                                                )
+                                            } else {
+                                                self.tr("待办与动态", "Activity").into()
+                                            },
+                                            Glyph::Bell,
+                                        )
+                                        .selected(activity_active)
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.sidebar.selected_nav =
+                                                    if this.sidebar.selected_nav == "activity" {
+                                                        "chat"
+                                                    } else {
+                                                        "activity"
+                                                    };
+                                                this.settings_ui.show_settings = false;
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    )
+                                    .when(activity_badge > 0, |wrap| {
+                                        wrap.child(
+                                            div()
+                                                .absolute()
+                                                .right(px(1.))
+                                                .top(px(1.))
+                                                .min_w(px(14.))
+                                                .h(px(14.))
+                                                .px(px(3.))
+                                                .rounded_full()
+                                                .bg(rgb(c.link))
+                                                .h_flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(9.5))
+                                                .font_semibold()
+                                                .text_color(rgb(0xffffff))
+                                                .child(if activity_badge > 99 {
+                                                    "99+".to_string()
+                                                } else {
+                                                    activity_badge.to_string()
+                                                }),
+                                        )
+                                    })
+                            })
                             .child(self.sidebar_filter_sort_button(archived_count, cx)),
                     ),
             )

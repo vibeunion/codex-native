@@ -19,6 +19,7 @@ impl PiDesktopApp {
             .child(
                 div().h_flex().w_full().flex_wrap().gap_1().children(
                     [
+                        (review::ReviewMode::LastTurn, self.tr("本轮改动", "Last turn")),
                         (review::ReviewMode::Unstaged, self.tr("未暂存", "Unstaged")),
                         (review::ReviewMode::Staged, self.tr("已暂存", "Staged")),
                         (
@@ -818,5 +819,252 @@ impl PiDesktopApp {
                 },
             );
         self.append_review_diff_workspace_pane(content, files, state, colors, cx)
+    }
+
+    pub(super) fn active_right_panel_title(&self) -> &'static str {
+        match self.overlay_ui.right_panel_tab {
+            RightPanelTab::Diff => self.tr("变更", "Changes"),
+            RightPanelTab::Files => self.tr("文件", "Files"),
+            RightPanelTab::Preview => self.tr("预览", "Preview"),
+            RightPanelTab::Search => self.tr("全文搜索", "Search"),
+            RightPanelTab::GitHub => "GitHub",
+            RightPanelTab::Worktrees => "Worktrees",
+            RightPanelTab::Checkpoints => self.tr("快照", "Checkpoints"),
+            RightPanelTab::Problems => self.tr("问题", "Problems"),
+        }
+    }
+
+    pub(super) fn review_diff_options_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let app = cx.entity().downgrade();
+        let all_files = self.review_ui.review_all_files_mode;
+        let is_split = self.review.layout == review::DiffViewLayout::Split;
+        let word_wrap = self.preferences.diff_word_wrap;
+        let collapse_tests = self.preferences.collapse_test_files_by_default;
+        let ctx_lines = self.review.effective_context_lines();
+        let has_files = !self.review.files.is_empty();
+
+        let unified_lbl = self.tr("单栏视图 (Unified)", "Unified diff");
+        let split_lbl = self.tr("并排对比 (Split)", "Split diff");
+        let wrap_lbl = self.tr("自动换行", "Word wrap");
+        let single_file_lbl = self.tr("单文件视图", "Single file view");
+        let all_files_lbl = self.tr("多文件总览", "All files overview");
+        let collapse_tests_lbl = self.tr("默认折叠测试文件", "Collapse test files by default");
+        let expand_all_lbl = self.tr("展开全部文件", "Expand all files");
+        let collapse_all_lbl = self.tr("折叠全部文件", "Collapse all files");
+        let u3_lbl = self.tr("上下文：3 行 (U3)", "Context: 3 lines (U3)");
+        let u10_lbl = self.tr("上下文：10 行 (U10)", "Context: 10 lines (U10)");
+        let u25_lbl = self.tr("上下文：25 行 (U25)", "Context: 25 lines (U25)");
+        let popout_lbl = self.tr("弹出独立 Diff 窗口", "Pop out Diff window");
+
+        let has_non_default = is_split || all_files || word_wrap || ctx_lines != 3;
+
+        icon_button(
+            "review-diff-options",
+            self.tr("Diff 显示选项", "Diff display options"),
+            Glyph::SlidersHorizontal,
+        )
+        .selected(has_non_default)
+        .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+            let app_u = app.clone();
+            let app_s = app.clone();
+            let app_w = app.clone();
+            let app_sf = app.clone();
+            let app_af = app.clone();
+            let app_ct = app.clone();
+            let app_pop = app.clone();
+
+            let mut menu = menu
+                .item(PopupMenuItem::new(unified_lbl).checked(!is_split).on_click(
+                    move |_, _, cx| {
+                        let _ = app_u.update(cx, |this, cx| {
+                            this.review.layout = review::DiffViewLayout::Unified;
+                            this.notify_review(cx);
+                        });
+                    },
+                ))
+                .item(
+                    PopupMenuItem::new(split_lbl)
+                        .checked(is_split)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_s.update(cx, |this, cx| {
+                                this.review.layout = review::DiffViewLayout::Split;
+                                this.notify_review(cx);
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(wrap_lbl)
+                        .checked(word_wrap)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_w.update(cx, |this, cx| {
+                                this.toggle_diff_word_wrap_action(cx);
+                            });
+                        }),
+                )
+                .separator()
+                .item(
+                    PopupMenuItem::new(single_file_lbl)
+                        .checked(!all_files)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_sf.update(cx, |this, cx| {
+                                if this.review_ui.review_all_files_mode {
+                                    this.toggle_review_all_files_mode(cx);
+                                }
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(all_files_lbl)
+                        .checked(all_files)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_af.update(cx, |this, cx| {
+                                if !this.review_ui.review_all_files_mode {
+                                    this.toggle_review_all_files_mode(cx);
+                                }
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new(collapse_tests_lbl)
+                        .checked(collapse_tests)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_ct.update(cx, |this, cx| {
+                                this.toggle_collapse_test_files_by_default_action(cx);
+                            });
+                        }),
+                );
+
+            if has_files {
+                let app_ex = app.clone();
+                let app_co = app.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(expand_all_lbl).on_click(move |_, _, cx| {
+                            let _ = app_ex.update(cx, |this, cx| {
+                                this.expand_all_review_files(cx);
+                            });
+                        }),
+                    )
+                    .item(
+                        PopupMenuItem::new(collapse_all_lbl).on_click(move |_, _, cx| {
+                            let _ = app_co.update(cx, |this, cx| {
+                                this.collapse_all_review_files(cx);
+                            });
+                        }),
+                    );
+            }
+
+            menu = menu.separator();
+            for (lines, lbl) in [(3usize, u3_lbl), (10usize, u10_lbl), (25usize, u25_lbl)] {
+                let app_ctx = app.clone();
+                menu = menu.item(
+                    PopupMenuItem::new(lbl)
+                        .checked(ctx_lines == lines)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_ctx.update(cx, |this, cx| {
+                                this.set_review_context_lines_action(lines, cx);
+                            });
+                        }),
+                );
+            }
+
+            menu.separator()
+                .item(PopupMenuItem::new(popout_lbl).on_click(move |_, _, cx| {
+                    let _ = app_pop.update(cx, |this, cx| {
+                        let ws = this.active_workspace_dir();
+                        let lang = this.language;
+                        crate::popout_window::open_popout_diff(ws, lang, cx);
+                    });
+                }))
+        })
+    }
+
+    pub(super) fn review_secondary_tabs_menu(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active_tab = self.overlay_ui.right_panel_tab;
+        let secondary_label = match active_tab {
+            RightPanelTab::Search => Some(self.tr("搜索", "Search")),
+            RightPanelTab::GitHub => Some("GitHub"),
+            RightPanelTab::Worktrees => Some("Worktrees"),
+            RightPanelTab::Checkpoints => Some(self.tr("快照", "Checkpoints")),
+            RightPanelTab::Problems => Some(self.tr("问题", "Problems")),
+            _ => None,
+        };
+        let is_secondary_active = secondary_label.is_some();
+        let trigger_text = secondary_label.unwrap_or_else(|| self.tr("更多", "More"));
+
+        let search_lbl = self.tr("全文搜索", "Search");
+        let checkpoints_lbl = self.tr("快照", "Checkpoints");
+        let problems_lbl = self.tr("问题", "Problems");
+        let app = cx.entity().downgrade();
+
+        Button::new("rp-more-tabs")
+            .ghost()
+            .xsmall()
+            .h(px(26.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .selected(is_secondary_active)
+            .tooltip(self.tr("更多工作区视图", "More workspace views"))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(3.))
+                    .text_size(px(12.))
+                    .text_color(if is_secondary_active {
+                        rgb(colors.text_primary)
+                    } else {
+                        rgba(colors.foreground_subtle)
+                    })
+                    .child(trigger_text)
+                    .child(Icon::new(Glyph::ChevronDown).size(px(11.))),
+            )
+            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                let entries = [
+                    (RightPanelTab::Search, search_lbl),
+                    (RightPanelTab::GitHub, "GitHub"),
+                    (RightPanelTab::Worktrees, "Worktrees"),
+                    (RightPanelTab::Checkpoints, checkpoints_lbl),
+                    (RightPanelTab::Problems, problems_lbl),
+                ];
+                for (tab, lbl) in entries {
+                    let app_t = app.clone();
+                    menu = menu.item(PopupMenuItem::new(lbl).checked(active_tab == tab).on_click(
+                        move |_, _, cx| {
+                            let _ = app_t.update(cx, |this, cx| {
+                                this.overlay_ui.right_panel_tab = tab;
+                                match tab {
+                                    RightPanelTab::GitHub
+                                        if this.gh.gh_prs.is_empty()
+                                            && this.gh.gh_issues.is_empty()
+                                            && !this.gh.gh_loading =>
+                                    {
+                                        this.refresh_github_panel(cx);
+                                    }
+                                    RightPanelTab::Worktrees
+                                        if this.ws_ops.worktree_entries.is_empty()
+                                            && !this.ws_ops.worktree_loading =>
+                                    {
+                                        this.refresh_worktrees_panel(cx);
+                                    }
+                                    RightPanelTab::Problems
+                                        if this.ws_ops.problems_diagnostics.is_empty()
+                                            && !this.ws_ops.problems_loading =>
+                                    {
+                                        this.refresh_problems_panel(cx);
+                                    }
+                                    _ => {}
+                                }
+                                this.notify_review(cx);
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
     }
 }

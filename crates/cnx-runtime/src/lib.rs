@@ -22,6 +22,7 @@ pub use cnx_integrations::codex_engine::{
 #[cfg(feature = "codex-harness")]
 pub use codex_app_server::{
     codex_approval_policy_wire_value, codex_sandbox_wire_value,
+    compact_codex_thread_via_app_server, fork_codex_thread_via_app_server,
     is_codex_app_server_compatible_model, run_turn_with_codex_primary_and_fallback,
     should_route_turn_to_codex_app_server, CodexAppServerTurnOutcome, CodexAppServerTurnSpec,
 };

@@ -251,6 +251,9 @@ pub(super) fn init_project_nav_state(
         project_selection: None,
         project_tree_groups: Vec::new(),
         collapsed_projects: HashSet::new(),
+        standalone_threads: Vec::new(),
+        recents_collapsed: false,
+        draft_execution_target: ui_state::DraftExecutionTarget::Local,
     }
 }
 
@@ -650,6 +653,7 @@ pub(super) fn init_review_ui_state(
         ai_commit_busy: false,
         review_all_files_mode: false,
         review_collapsed_files: HashSet::new(),
+        review_manually_expanded_files: HashSet::new(),
         review_all_diffs: HashMap::new(),
         review_patch_path_input: new_input(".codex-review.patch", window, cx),
         review_image_path: None,
@@ -728,6 +732,9 @@ pub(super) fn init_automation_state(
         automations,
         automation_form: false,
         automation_editing: None,
+        automation_form_workspace: None,
+        automation_form_model: None,
+        automation_form_effort: None,
         automation_error: String::new(),
         timer: None,
         inputs: None,
@@ -753,6 +760,8 @@ pub(super) fn init_skill_prompt_state(
     skill_eval_target_id: String,
 ) -> app_state::SkillPromptState {
     app_state::SkillPromptState {
+        skills_tab: 0,
+        skill_add_drawer_open: false,
         disabled_skills,
         skill_editor_open: false,
         skill_editing_path: None,
@@ -902,6 +911,7 @@ pub(super) fn init_dev_preview_state() -> app_state::DevPreviewState {
         preview_snapshot_bytes: None,
         preview_snapshot_image: None,
         preview_pins: Vec::new(),
+        preview_pending_pin: None,
         preview_viewport: cnx_runtime::PreviewViewport::default(),
         preview_console_errors: Vec::new(),
         preview_failed_requests: Vec::new(),

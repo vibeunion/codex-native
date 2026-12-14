@@ -135,16 +135,17 @@ impl PiDesktopApp {
                                 },
                             ),
                     )
-                    .child(div().h_flex().items_center().gap_2().child({
+                    .child({
+                        let first_review_path = changes.items.first().map(|item| item.path.clone());
                         let task_state = self.task_states.get(&self.session.id);
                         let can_rewind = task_state.is_some_and(|s| s.can_rewind_turn(message_id));
                         let rewound = task_state.is_some_and(|s| s.is_turn_rewound(message_id));
-                        if can_rewind {
+                        let undo_el = if can_rewind {
                             let turn_id_for_rewind = message_id.to_string();
                             crate::file_summary::buttons::rewind_button(
                                 ElementId::Name(format!("rewind-{}", mid_owned).into()),
-                                self.tr("撤销", "Rewind"),
-                                self.tr("撤销本轮文件修改", "Rewind file changes from this turn"),
+                                self.tr("撤销", "Undo"),
+                                self.tr("撤销本轮文件修改", "Undo file changes from this turn"),
                                 self.ui_text(14.),
                                 c,
                                 self.is_executing,
@@ -156,14 +157,14 @@ impl PiDesktopApp {
                             ))
                         } else {
                             let label = if rewound {
-                                self.tr("已撤销", "Rewound")
+                                self.tr("已撤销", "Undone")
                             } else {
-                                self.tr("撤销", "Rewind")
+                                self.tr("撤销", "Undo")
                             };
                             let accessible = if rewound {
-                                self.tr("已撤销本轮变更", "Changes already rewound")
+                                self.tr("已撤销本轮变更", "Changes already undone")
                             } else {
-                                self.tr("撤销（暂不可用）", "Rewind (unavailable)")
+                                self.tr("撤销（暂不可用）", "Undo (unavailable)")
                             };
                             crate::file_summary::buttons::unavailable_rewind_button(
                                 ElementId::Name(format!("rewind-{}", mid_owned).into()),
@@ -172,8 +173,31 @@ impl PiDesktopApp {
                                 self.ui_text(14.),
                                 c,
                             )
-                        }
-                    })),
+                        };
+                        let review_hdr_btn = crate::file_summary::buttons::review_button(
+                            ElementId::Name(format!("review-turn-{}", mid_owned).into()),
+                            self.tr("审查", "Review"),
+                            self.ui_text(14.),
+                            c,
+                        )
+                        .accessibility_label(self.tr(
+                            "在右侧审查面板查看本轮改动",
+                            "Review changes in right panel",
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(ref target_path) = first_review_path {
+                                this.open_review_file(target_path.clone(), window, cx);
+                            } else if !this.review_ui.review_visible {
+                                this.toggle_review(window, cx);
+                            }
+                        }));
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(undo_el)
+                            .child(review_hdr_btn)
+                    }),
             )
             .when(open, |panel| {
                 let items = changes.items.clone();
@@ -188,6 +212,7 @@ impl PiDesktopApp {
                         .v_flex()
                         .children(items.into_iter().enumerate().map(|(idx, item)| {
                             let open_path = item.path.clone();
+                            let row_click_path = item.path.clone();
                             let revert_path = item.path.clone();
                             let revert_turn_id = message_id.to_string();
                             let p = std::path::Path::new(&item.path);
@@ -206,11 +231,23 @@ impl PiDesktopApp {
                                 crate::file_summary::layout::file_row(self.ui_text(14.), c)
                                     .child(
                                         div()
+                                            .id(ElementId::Name(
+                                                format!("file-row-open-{}-{}", mid_owned, idx)
+                                                    .into(),
+                                            ))
                                             .h_flex()
                                             .items_center()
                                             .gap_2()
                                             .flex_1()
                                             .min_w_0()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_review_file(
+                                                    row_click_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
                                             .child(
                                                 crate::file_summary::layout::file_label()
                                                     .child(

@@ -475,6 +475,9 @@ impl PiDesktopApp {
                 show_powershell_upgrade_banner: true,
                 show_quick_actions: true,
                 powershell_info: installer::windows_tools::PowerShellInfo::not_detected(),
+                pwsh_downloading: false,
+                pwsh_downloaded_path: None,
+                pwsh_download_error: None,
                 coreutils_status: installer::InstallInfo::new()
                     .ok()
                     .map(|info| {

@@ -304,21 +304,144 @@ impl PiDesktopApp {
             .contains(&canonical)
         {
             self.project_overrides.additional_workspaces.push(canonical);
+            self.ws_index.workspace_files_loaded = false;
             self.schedule_save(cx);
         }
         if let Some(sr) = self.sync_remote.inputs.as_ref() {
             sr.extra_repo_input
                 .update(cx, |i, cx| i.set_value("", window, cx));
         }
+        self.ensure_workspace_files_loaded(cx);
         self.refresh_multi_root_statuses(cx);
+        self.refresh_review(cx);
+    }
+
+    pub fn pick_and_attach_additional_workspace(&mut self, cx: &mut Context<Self>) {
+        let prompt = self
+            .tr("选择要关联到当前项目的附加目录", "Attach Folder to Project")
+            .to_string();
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let primary_canon = std::fs::canonicalize(&this.workspace_dir)
+                    .unwrap_or_else(|_| this.workspace_dir.clone());
+                let mut added = 0usize;
+                for p in paths {
+                    if !p.is_dir() {
+                        continue;
+                    }
+                    let canon_pb = std::fs::canonicalize(&p).unwrap_or(p);
+                    if canon_pb == primary_canon {
+                        continue;
+                    }
+                    let canonical = canon_pb.to_string_lossy().into_owned();
+                    if !this
+                        .project_overrides
+                        .additional_workspaces
+                        .contains(&canonical)
+                    {
+                        this.project_overrides.additional_workspaces.push(canonical);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    this.ws_index.workspace_files_loaded = false;
+                    this.schedule_save(cx);
+                    this.ensure_workspace_files_loaded(cx);
+                    this.refresh_multi_root_statuses(cx);
+                    this.refresh_review(cx);
+                    this.status_message = if this.language == Language::Chinese {
+                        format!("已向当前项目关联 {added} 个附加目录")
+                    } else {
+                        format!("Attached {added} additional folder(s) to project")
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     pub fn remove_additional_workspace(&mut self, root_str: &str, cx: &mut Context<Self>) {
         self.project_overrides
             .additional_workspaces
             .retain(|p| p != root_str);
+        self.ws_index.workspace_files_loaded = false;
         self.schedule_save(cx);
+        self.ensure_workspace_files_loaded(cx);
         self.refresh_multi_root_statuses(cx);
+        self.refresh_review(cx);
+    }
+
+    /// Splits attached files into `(primary_workspace_files, optional_secondary_folders_block)`
+    /// so `@[folder]/path` mentions from `additional_workspaces` resolve safely inside their root.
+    pub(crate) fn expand_additional_workspace_attached_files(
+        &self,
+        files: Vec<String>,
+    ) -> (Vec<String>, Option<String>) {
+        if files.is_empty() || self.project_overrides.additional_workspaces.is_empty() {
+            return (files, None);
+        }
+        let extra_roots: Vec<PathBuf> = self
+            .project_overrides
+            .additional_workspaces
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let labeled = crate::review::labeled_extra_roots(&self.workspace_dir, &extra_roots);
+        if labeled.is_empty() {
+            return (files, None);
+        }
+
+        let mut primary_files = Vec::new();
+        let mut extra_blocks = Vec::new();
+        for f in files {
+            let parsed = f.strip_prefix('[').and_then(|rest| rest.split_once("]/"));
+            if let Some((lbl, inner_rel)) = parsed {
+                if let Some((_, root_path)) = labeled.iter().find(|(el, _)| el == lbl) {
+                    let rel = std::path::Path::new(inner_rel);
+                    if !rel.is_absolute()
+                        && !rel
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        let candidate = root_path.join(rel);
+                        if let Ok(canon_target) = std::fs::canonicalize(&candidate) {
+                            if canon_target.starts_with(root_path) {
+                                if let Ok(bytes) = crate::execution::read_file_bytes_bounded(
+                                    &canon_target,
+                                    32 * 1024,
+                                ) {
+                                    if let Ok(text) = std::str::from_utf8(&bytes) {
+                                        extra_blocks.push(format!(
+                                            "### Attached Folder File: [{lbl}]/{inner_rel}\n```\n{text}\n```"
+                                        ));
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            primary_files.push(f);
+        }
+
+        let block = (!extra_blocks.is_empty()).then(|| {
+            format!(
+                "[Referenced Attached-Folder Files:]\n{}",
+                extra_blocks.join("\n\n")
+            )
+        });
+        (primary_files, block)
     }
 
     pub fn refresh_multi_root_statuses(&mut self, cx: &mut Context<Self>) {
@@ -2284,20 +2407,76 @@ impl PiDesktopApp {
         .detach();
     }
 
+    pub(crate) fn sync_default_collapsed_test_files(&mut self) {
+        self.review_ui
+            .review_collapsed_files
+            .retain(|f| self.review.files.iter().any(|cur| cur == f));
+        self.review_ui
+            .review_manually_expanded_files
+            .retain(|f| self.review.files.iter().any(|cur| cur == f));
+        if self.preferences.collapse_test_files_by_default {
+            for f in &self.review.files {
+                if review::is_test_file_path(f)
+                    && !self.review_ui.review_manually_expanded_files.contains(f)
+                {
+                    self.review_ui.review_collapsed_files.insert(f.clone());
+                }
+            }
+        }
+    }
+
+    pub fn toggle_collapse_test_files_by_default_action(&mut self, cx: &mut Context<Self>) {
+        self.preferences.collapse_test_files_by_default =
+            !self.preferences.collapse_test_files_by_default;
+        self.review_ui.review_manually_expanded_files.clear();
+        if self.preferences.collapse_test_files_by_default {
+            for f in &self.review.files {
+                if review::is_test_file_path(f) {
+                    self.review_ui.review_collapsed_files.insert(f.clone());
+                }
+            }
+        } else {
+            self.review_ui
+                .review_collapsed_files
+                .retain(|f| !review::is_test_file_path(f));
+        }
+        self.persist_active_session();
+        self.notify_review(cx);
+    }
+
     pub fn expand_all_review_files(&mut self, cx: &mut Context<Self>) {
         self.review_ui.review_collapsed_files.clear();
+        for f in &self.review.files {
+            self.review_ui
+                .review_manually_expanded_files
+                .insert(f.clone());
+        }
+        if !self.review_ui.review_all_files_mode && self.review.files.len() > 1 {
+            self.review_ui.review_all_files_mode = true;
+            self.load_all_review_diffs(cx);
+        }
         cx.notify();
     }
 
     pub fn collapse_all_review_files(&mut self, cx: &mut Context<Self>) {
+        self.review_ui.review_manually_expanded_files.clear();
         for f in &self.review.files {
             self.review_ui.review_collapsed_files.insert(f.clone());
+        }
+        if !self.review_ui.review_all_files_mode && self.review.files.len() > 1 {
+            self.review_ui.review_all_files_mode = true;
+            self.load_all_review_diffs(cx);
         }
         cx.notify();
     }
 
     pub fn toggle_review_file_collapsed(&mut self, path: &str, cx: &mut Context<Self>) {
-        if !self.review_ui.review_collapsed_files.remove(path) {
+        if self.review_ui.review_collapsed_files.remove(path) {
+            self.review_ui
+                .review_manually_expanded_files
+                .insert(path.to_string());
+        } else {
+            self.review_ui.review_manually_expanded_files.remove(path);
             self.review_ui
                 .review_collapsed_files
                 .insert(path.to_string());

@@ -11,6 +11,7 @@ mod conflicts;
 mod diff;
 mod git_ops;
 mod history;
+mod multi_repo;
 
 pub use ai_review::*;
 pub use analysis::*;
@@ -20,6 +21,7 @@ use diff::read_file_preview;
 pub use diff::*;
 pub use git_ops::*;
 pub use history::*;
+pub use multi_repo::*;
 
 const PREVIEW_LIMIT: usize = 1_048_576;
 const GIT_LIST_LIMIT: usize = 16 * PREVIEW_LIMIT;
@@ -44,10 +46,11 @@ struct CapturedOutput {
     contains_nul: bool,
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ReviewMode {
     #[default]
     Unstaged,
+    LastTurn,
     Staged,
     Untracked,
     Branch,
@@ -157,6 +160,8 @@ pub struct ReviewState {
     pub submodules: Vec<GitSubmoduleEntry>,
     pub viewed_files: std::collections::HashSet<String>,
     pub active_hunk_index: usize,
+    pub total_additions: usize,
+    pub total_deletions: usize,
 }
 
 impl ReviewState {
@@ -200,6 +205,8 @@ pub struct ReviewSnapshot {
     pub conflict_hunks: std::collections::HashMap<String, Vec<ConflictHunk>>,
     pub selected: Option<String>,
     pub diff: String,
+    pub total_additions: usize,
+    pub total_deletions: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -245,6 +245,26 @@ impl PiDesktopApp {
                                     }
                                 }
                             }
+                            if let Some(ref snap) = self.codex_eco.codex_plugins {
+                                for plug in &snap.plugins {
+                                    let tok = format!("@plugin/{}", plug.name);
+                                    let desc = if !plug.manifest.description.trim().is_empty() {
+                                        plug.manifest.description.clone()
+                                    } else if is_zh {
+                                        format!("Codex 插件 · {} 项技能", plug.skills.len())
+                                    } else {
+                                        format!("Codex Plugin · {} skill(s)", plug.skills.len())
+                                    };
+                                    if q_low.is_empty()
+                                        || contains_ignore_case(&tok, &q_low)
+                                        || contains_ignore_case(&plug.id, &q_low)
+                                        || contains_ignore_case(&desc, &q_low)
+                                        || q_low.starts_with("plug")
+                                    {
+                                        dyn_hits.push((tok, desc));
+                                    }
+                                }
+                            }
                             dyn_hits.truncate(8);
                             data.file_mention_token = Some(token_start);
                             data.virtual_mention_suggestions =

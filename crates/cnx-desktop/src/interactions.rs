@@ -564,10 +564,11 @@ impl PiDesktopApp {
             input.clean(window, cx);
             input.focus(window, cx);
         });
-        self.aux_ui.thread_notes_input.update(cx, |inp, cx| {
-            inp.set_value("", window, cx);
-        });
+        self.aux_ui
+            .thread_notes_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.draft_state.expanded_pasted_snippet_id = None;
+        self.project_nav.draft_execution_target = crate::ui_state::DraftExecutionTarget::Local;
         self.transcript_ui.thread_view_filter = ThreadViewFilter::All;
         self.settings_ui.show_settings = false;
         self.sidebar.selected_nav = "chat";
@@ -769,11 +770,7 @@ impl PiDesktopApp {
             return;
         };
         let new_id = desktop_state::new_id();
-        let mut forked = source.fork(new_id.clone(), self.session.engine);
-        let suffix = self.tr(" (分支)", " (Fork)");
-        if !forked.title.ends_with(suffix) {
-            forked.title = format!("{}{suffix}", forked.title);
-        }
+        let forked = self.prepare_forked_session(&source, &new_id, cx);
         if let Some(source_state) = self.task_states.get(id).cloned() {
             let mut cloned_state = source_state;
             cloned_state.error = None;
@@ -1171,7 +1168,7 @@ pub(crate) fn push_nav_history(stack: &mut Vec<String>, id: &str) {
 }
 
 pub(crate) fn should_collapse_pasted_text(text: &str) -> bool {
-    text.len() > 2500 || text.lines().count() > 25
+    text.chars().count() > 10_000 || text.lines().count() > 120
 }
 
 pub(crate) fn swap_active_session(
@@ -1307,8 +1304,10 @@ mod tests {
     #[test]
     fn pasted_snippets_collapse_threshold_and_block_formatting_work() {
         assert!(!super::should_collapse_pasted_text("short text\nline 2"));
-        let long_lines = "x\n".repeat(30);
+        assert!(!super::should_collapse_pasted_text(&"a".repeat(9_999)));
+        let long_lines = "x\n".repeat(125);
         assert!(super::should_collapse_pasted_text(&long_lines));
+        assert!(super::should_collapse_pasted_text(&"a".repeat(10_001)));
         let formatted = super::format_pasted_snippets_block(&[crate::PastedSnippetChip {
             id: "p1".into(),
             title: "panic log".into(),

@@ -371,10 +371,14 @@ impl PiDesktopApp {
                                     .max_h(px(160.))
                                     .text_size(self.ui_text(14.))
                                     .line_height(px(20.))
-                                    .on_paste(move |item, _, cx| {
+                                    .on_paste(move |item, window, cx| {
                                         smart_paste_app
                                             .update(cx, |this, cx| {
-                                                this.handle_composer_clipboard_paste(item, cx)
+                                                this.handle_composer_clipboard_paste(
+                                                    item,
+                                                    Some(window),
+                                                    cx,
+                                                )
                                             })
                                             .unwrap_or(false)
                                     }),
@@ -538,6 +542,10 @@ impl PiDesktopApp {
                                                                             "框选屏幕截图",
                                                                             "Capture region screenshot",
                                                                         );
+                                                                        let appshot_label = self.tr(
+                                                                            "抓取应用窗口 (Appshot)",
+                                                                            "Capture window (Appshot)",
+                                                                        );
                                                                         let audio_label = if self.aux_ui.audio_transcribing {
                                                                             self.tr("音频转写中...", "Transcribing audio...")
                                                                         } else {
@@ -575,6 +583,7 @@ impl PiDesktopApp {
                                                                             let paste_app = app.clone();
                                                                             let paste_chip_app = app.clone();
                                                                             let capture_app = app.clone();
+                                                                            let appshot_app = app.clone();
                                                                             let audio_app = app.clone();
                                                                             let prompt_lib_app = app.clone();
                                                                             let skills_app = app.clone();
@@ -615,6 +624,18 @@ impl PiDesktopApp {
                                                                                             cx,
                                                                                             |this, cx| {
                                                                                                 this.paste_text_chip_from_clipboard(window, cx);
+                                                                                            },
+                                                                                        );
+                                                                                    }),
+                                                                            )
+                                                                            .item(
+                                                                                PopupMenuItem::new(appshot_label)
+                                                                                    .disabled(busy)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = appshot_app.update(
+                                                                                            cx,
+                                                                                            |this, cx| {
+                                                                                                this.capture_window_appshot_to_composer(cx);
                                                                                             },
                                                                                         );
                                                                                     }),
@@ -1041,6 +1062,21 @@ impl PiDesktopApp {
                                                                             }
                                                                         },
                                                                     ),
+                                                            )
+                                                            .when(
+                                                                self.session
+                                                                    .messages
+                                                                    .iter()
+                                                                    .any(|m| m.role != cnx_runtime::Role::System),
+                                                                |bar| {
+                                                                    bar.child(self.composer_execution_target_button(
+                                                                        "composer-footer-exec-target",
+                                                                        self.is_standalone_active_workspace(),
+                                                                        true,
+                                                                        c,
+                                                                        cx,
+                                                                    ))
+                                                                },
                                                             ),
                                                     ),
                                             )

@@ -485,6 +485,15 @@ impl PiDesktopApp {
     pub(super) fn finish_run_for_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.finalize_active_reasoning_durations(session_id);
         let finished_run = self.active_runs.remove(session_id);
+        let unconsumed_steers: Vec<String> = finished_run
+            .as_ref()
+            .and_then(|r| {
+                r.steer_queue
+                    .lock()
+                    .ok()
+                    .map(|mut q| q.drain(..).filter(|s| !s.trim().is_empty()).collect())
+            })
+            .unwrap_or_default();
         let was_stopped = finished_run.as_ref().is_some_and(|r| r.stopped);
         let automation_source = finished_run.and_then(|r| r.automation_source);
         if self.session.id == session_id {
@@ -504,6 +513,31 @@ impl PiDesktopApp {
             .task_states
             .get(session_id)
             .and_then(|s| s.error.clone());
+        if !unconsumed_steers.is_empty() {
+            let queue = self
+                .follow_up_queues
+                .entry(session_id.to_string())
+                .or_default();
+            for (idx, text) in unconsumed_steers.into_iter().enumerate() {
+                queue.insert(
+                    idx.min(queue.len()),
+                    desktop_state::QueuedPromptItem {
+                        id: desktop_state::new_id(),
+                        text,
+                        mode: desktop_state::QueuedPromptMode::AfterTurn,
+                        skills: Vec::new(),
+                        files: Vec::new(),
+                        images: Vec::new(),
+                    },
+                );
+            }
+            if was_stopped || existing_error.is_some() {
+                self.task_states
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .queue_paused = true;
+            }
+        }
         let has_pending_queue = self
             .follow_up_queues
             .get(session_id)

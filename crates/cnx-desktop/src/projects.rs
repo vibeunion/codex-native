@@ -45,7 +45,33 @@ pub(super) enum ProjectEvent {
         start_new: bool,
         start_worktree: bool,
     },
+    MoveSessionToProject {
+        session_id: String,
+        target_root: PathBuf,
+    },
     RefreshTree,
+}
+
+pub(crate) fn standalone_workspace_dir() -> PathBuf {
+    cnx_runtime::default_managed_data_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("codex-native"))
+        .join("standalone")
+}
+
+pub(crate) fn ensure_standalone_workspace_dir() -> PathBuf {
+    let raw = standalone_workspace_dir();
+    let _ = std::fs::create_dir_all(&raw);
+    raw.canonicalize().unwrap_or(raw)
+}
+
+pub(crate) fn is_standalone_workspace(path: &Path) -> bool {
+    if path.file_name().and_then(|s| s.to_str()) != Some("standalone") {
+        return false;
+    }
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .is_some_and(|parent| matches!(parent, "codex-native" | ".codex-native"))
 }
 
 pub(crate) fn can_switch_cached_project(storage_read_failed: bool, storage_error: &str) -> bool {
@@ -328,9 +354,11 @@ impl PiDesktopApp {
     pub(super) fn project_menu(&self, trigger: Button, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.entity().downgrade();
         let list = self.project_nav.project_menu.clone();
+        let standalone_owner = weak.clone();
         let footer_owner = weak.clone();
         let clone_owner = weak.clone();
         let import_owner = weak.clone();
+        let standalone_label = self.tr("无项目独立会话", "Standalone Chat (No Project)");
         let footer_label = self.tr("打开文件夹...", "Open Folder...");
         let clone_label = self.tr("从 GitHub 克隆...", "Clone from GitHub...");
         let import_label = self.tr("从 Codex 导入...", "Import from Codex...");
@@ -398,6 +426,35 @@ impl PiDesktopApp {
                             .border_t_1()
                             .border_color(cx.theme().border)
                             .p(px(4.))
+                            .child(
+                                Button::new("project-standalone-chat")
+                                    .ghost()
+                                    .h((font_size * 1.625 + px(8.)).max(px(28.)))
+                                    .px(px(8.))
+                                    .py(px(4.))
+                                    .rounded(px(6.))
+                                    .w_full()
+                                    .child(
+                                        h_flex()
+                                            .w_full()
+                                            .gap(px(8.))
+                                            .text_size(font_size)
+                                            .line_height(relative(1.625))
+                                            .child(Icon::new(Glyph::MessageSquare).size(px(16.)))
+                                            .child(standalone_label),
+                                    )
+                                    .accessibility_label(standalone_label)
+                                    .disabled(busy)
+                                    .on_click({
+                                        let owner = standalone_owner.clone();
+                                        move |_, _, cx| {
+                                            let _ = owner.update(cx, |this, cx| {
+                                                this.project_nav.project_menu_open = false;
+                                                this.start_standalone_conversation(cx);
+                                            });
+                                        }
+                                    }),
+                            )
                             .child(
                                 Button::new("project-open-folder")
                                     .ghost()
@@ -493,7 +550,7 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub(super) fn select_project(
+    pub(crate) fn select_project(
         &mut self,
         path: Option<PathBuf>,
         window: &mut Window,
@@ -658,9 +715,10 @@ fn filter_visible_roots(registry: &desktop_state::ProjectRegistry, current: &Pat
     let mut filtered: Vec<PathBuf> = registry
         .roots()
         .into_iter()
+        .filter(|path| !is_standalone_workspace(path))
         .filter(|path| path == current || path.is_dir() || registry.is_offline_allowed(path))
         .collect();
-    if !filtered.iter().any(|path| path == current) {
+    if !is_standalone_workspace(current) && !filtered.iter().any(|path| path == current) {
         filtered.insert(0, current.to_path_buf());
     }
     filtered
@@ -723,8 +781,13 @@ impl DesktopShell {
         let current_dir = current.read(cx).workspace_dir.clone();
         let registry_store = desktop_state::ProjectRegistryStore::default_store();
         let mut registry = registry_store.load().unwrap_or_default();
-        let stored_current = registry.upsert(current_dir.clone(), None, None, desktop_state::now());
-        let _ = registry_store.save(&registry);
+        let stored_current = if is_standalone_workspace(&current_dir) {
+            current_dir.clone()
+        } else {
+            let upserted = registry.upsert(current_dir.clone(), None, None, desktop_state::now());
+            let _ = registry_store.save(&registry);
+            upserted
+        };
         let roots = filter_visible_roots(&registry, &stored_current);
         let mut workspace_lru = std::collections::VecDeque::new();
         workspace_lru.push_back(current_dir.clone());
@@ -755,61 +818,81 @@ impl DesktopShell {
         self.current.clone()
     }
 
+    fn collect_workspace_threads(&self, root: &Path, cx: &App) -> (bool, Vec<ProjectThreadItem>) {
+        if let Some(entity) = self.workspaces.get(root) {
+            let app = entity.read(cx);
+            let mut items: Vec<ProjectThreadItem> = app
+                .session_summaries
+                .values()
+                .filter(|s| s.id != app.session.id)
+                .filter(|s| app.is_session_executing(&s.id) || s.message_count > 0)
+                .map(|s| ProjectThreadItem {
+                    id: s.id.clone(),
+                    title: s.title.clone(),
+                    created_at: s.created_at,
+                    updated_at: s.updated_at,
+                    pinned: s.pinned,
+                    archived: s.archived,
+                    running: app.is_session_executing(&s.id),
+                    needs_approval: app.session_needs_approval(&s.id),
+                    has_worktree: s.has_worktree,
+                })
+                .collect();
+            let active = &app.session;
+            let active_running = app.is_session_executing(&active.id);
+            if active_running || !active.messages.is_empty() {
+                items.push(ProjectThreadItem {
+                    id: active.id.clone(),
+                    title: active.title.clone(),
+                    created_at: active.created_at,
+                    updated_at: active.updated_at,
+                    pinned: active.pinned,
+                    archived: active.archived,
+                    running: active_running,
+                    needs_approval: app.session_needs_approval(&active.id),
+                    has_worktree: active.worktree_branch.is_some(),
+                });
+            }
+            items.sort_by(|a, b| {
+                b.pinned
+                    .cmp(&a.pinned)
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+            });
+            (true, items)
+        } else if let Some((exists, _, cached_threads)) = self.project_tree_cache.get(root) {
+            (*exists, cached_threads.clone())
+        } else {
+            (true, Vec::new())
+        }
+    }
+
+    fn collect_standalone_threads(&self, cx: &App) -> Vec<ProjectThreadItem> {
+        let raw = standalone_workspace_dir();
+        let canon = raw.canonicalize().unwrap_or_else(|_| raw.clone());
+        let (_, threads) = if self.workspaces.contains_key(&canon)
+            || self.project_tree_cache.contains_key(&canon)
+        {
+            self.collect_workspace_threads(&canon, cx)
+        } else {
+            self.collect_workspace_threads(&raw, cx)
+        };
+        threads
+    }
+
     fn build_project_tree_groups(&self, cx: &App) -> Vec<ProjectTreeGroup> {
         let active_dir = self.current.read(cx).workspace_dir.clone();
         let mut groups = Vec::with_capacity(self.roots.len());
         for root in &self.roots {
+            if is_standalone_workspace(root) {
+                continue;
+            }
             let name = self
                 .registry
                 .display_name(root)
                 .map(str::to_string)
                 .unwrap_or_else(|| project_name(root));
             let is_active = *root == active_dir;
-            let (exists_on_disk, threads) = if let Some(entity) = self.workspaces.get(root) {
-                let app = entity.read(cx);
-                let mut items: Vec<ProjectThreadItem> = app
-                    .session_summaries
-                    .values()
-                    .filter(|s| s.id != app.session.id)
-                    .filter(|s| app.is_session_executing(&s.id) || s.message_count > 0)
-                    .map(|s| ProjectThreadItem {
-                        id: s.id.clone(),
-                        title: s.title.clone(),
-                        created_at: s.created_at,
-                        updated_at: s.updated_at,
-                        pinned: s.pinned,
-                        archived: s.archived,
-                        running: app.is_session_executing(&s.id),
-                        needs_approval: app.session_needs_approval(&s.id),
-                        has_worktree: s.has_worktree,
-                    })
-                    .collect();
-                let active = &app.session;
-                let active_running = app.is_session_executing(&active.id);
-                if active_running || !active.messages.is_empty() {
-                    items.push(ProjectThreadItem {
-                        id: active.id.clone(),
-                        title: active.title.clone(),
-                        created_at: active.created_at,
-                        updated_at: active.updated_at,
-                        pinned: active.pinned,
-                        archived: active.archived,
-                        running: active_running,
-                        needs_approval: app.session_needs_approval(&active.id),
-                        has_worktree: active.worktree_branch.is_some(),
-                    });
-                }
-                items.sort_by(|a, b| {
-                    b.pinned
-                        .cmp(&a.pinned)
-                        .then_with(|| b.updated_at.cmp(&a.updated_at))
-                });
-                (true, items)
-            } else if let Some((exists, _, cached_threads)) = self.project_tree_cache.get(root) {
-                (*exists, cached_threads.clone())
-            } else {
-                (true, Vec::new())
-            };
+            let (exists_on_disk, threads) = self.collect_workspace_threads(root, cx);
             groups.push(ProjectTreeGroup {
                 root: root.clone(),
                 name,
@@ -821,11 +904,17 @@ impl DesktopShell {
         groups
     }
 
-    fn apply_project_tree_groups(&self, tree: Vec<ProjectTreeGroup>, cx: &mut Context<Self>) {
+    fn apply_project_tree_groups(
+        &self,
+        tree: Vec<ProjectTreeGroup>,
+        standalone_threads: Vec<ProjectThreadItem>,
+        cx: &mut Context<Self>,
+    ) {
         let roots = self.roots.clone();
         self.current.update(cx, |app, cx| {
             let current_dir = app.workspace_dir.clone();
             app.project_nav.project_tree_groups = tree;
+            app.project_nav.standalone_threads = standalone_threads;
             app.project_nav.project_menu.update(cx, |list, cx| {
                 *list.delegate_mut() = ProjectList::new(roots, current_dir);
                 cx.notify();
@@ -839,8 +928,15 @@ impl DesktopShell {
             return;
         }
         type CachedTreeMeta = (bool, Option<std::time::SystemTime>);
-        let pending: Vec<(PathBuf, Option<CachedTreeMeta>)> = self
-            .roots
+        let mut candidate_roots = self.roots.clone();
+        let standalone_raw = standalone_workspace_dir();
+        if standalone_raw.is_dir() {
+            let standalone_canon = standalone_raw.canonicalize().unwrap_or(standalone_raw);
+            if !candidate_roots.contains(&standalone_canon) {
+                candidate_roots.push(standalone_canon);
+            }
+        }
+        let pending: Vec<(PathBuf, Option<CachedTreeMeta>)> = candidate_roots
             .iter()
             .filter(|root| !self.workspaces.contains_key(*root))
             .map(|root| {
@@ -893,7 +989,8 @@ impl DesktopShell {
                         .insert(root, (exists, mtime, threads));
                 }
                 let tree = this.build_project_tree_groups(cx);
-                this.apply_project_tree_groups(tree, cx);
+                let standalone = this.collect_standalone_threads(cx);
+                this.apply_project_tree_groups(tree, standalone, cx);
                 cx.notify();
             });
         })
@@ -902,7 +999,8 @@ impl DesktopShell {
 
     fn sync_current_project_metadata(&mut self, cx: &mut Context<Self>) {
         let tree = self.build_project_tree_groups(cx);
-        self.apply_project_tree_groups(tree, cx);
+        let standalone = self.collect_standalone_threads(cx);
+        self.apply_project_tree_groups(tree, standalone, cx);
         self.schedule_background_tree_refresh(cx);
     }
 
@@ -929,6 +1027,12 @@ impl DesktopShell {
                 window,
                 cx,
             ),
+            ProjectEvent::MoveSessionToProject {
+                session_id,
+                target_root,
+            } => {
+                self.move_session_to_project(session_id.clone(), target_root.clone(), window, cx);
+            }
             ProjectEvent::RefreshTree => {
                 self.sync_current_project_metadata(cx);
                 cx.notify();
@@ -1014,9 +1118,11 @@ impl DesktopShell {
             created
         };
 
-        self.registry
-            .upsert(target_path.clone(), None, None, desktop_state::now());
-        let _ = self.registry_store.save(&self.registry);
+        if !is_standalone_workspace(&target_path) {
+            self.registry
+                .upsert(target_path.clone(), None, None, desktop_state::now());
+            let _ = self.registry_store.save(&self.registry);
+        }
         self.roots = filter_visible_roots(&self.registry, &target_path);
         self.workspace_lru.retain(|p| p != &target_path);
         self.workspace_lru.push_back(target_path.clone());
@@ -1097,6 +1203,32 @@ impl DesktopShell {
                 app.activate_conversation(&sid, window, cx);
             }
             app.focus_composer(window, cx);
+        });
+        self.sync_current_project_metadata(cx);
+        cx.notify();
+    }
+
+    fn move_session_to_project(
+        &mut self,
+        session_id: String,
+        target_root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.current.read(cx).workspace_dir == target_root {
+            return;
+        }
+        let taken = self.current.update(cx, |app, cx| {
+            app.take_session_for_project_move(&session_id, &target_root, window, cx)
+        });
+        let Some(moved_session) = taken else {
+            return;
+        };
+        let Some(target_entity) = self.activate_workspace_root(target_root, window, cx) else {
+            return;
+        };
+        target_entity.update(cx, |app, cx| {
+            app.adopt_moved_session(moved_session, window, cx);
         });
         self.sync_current_project_metadata(cx);
         cx.notify();
@@ -1418,5 +1550,25 @@ mod tests {
             list.selection_at(IndexPath::new(0)),
             Some(super::ProjectMenuSelection::LocalPath(alpha))
         );
+    }
+
+    #[test]
+    fn standalone_workspace_detection_excludes_managed_standalone_from_project_roots() {
+        let managed = PathBuf::from("/Users/dev/.codex-native/standalone");
+        let app_support =
+            PathBuf::from("/Users/dev/Library/Application Support/codex-native/standalone");
+        let normal_repo = PathBuf::from("/Users/dev/workspace/standalone");
+        let regular_proj = PathBuf::from("/Users/dev/workspace/codex-native");
+
+        assert!(super::is_standalone_workspace(&managed));
+        assert!(super::is_standalone_workspace(&app_support));
+        assert!(!super::is_standalone_workspace(&normal_repo));
+        assert!(!super::is_standalone_workspace(&regular_proj));
+
+        let mut reg = crate::desktop_state::ProjectRegistry::default();
+        reg.upsert_with_offline(managed.clone(), None, None, 10, true);
+        reg.upsert_with_offline(regular_proj.clone(), None, None, 20, true);
+        let roots = super::filter_visible_roots(&reg, &managed);
+        assert_eq!(roots, vec![regular_proj]);
     }
 }

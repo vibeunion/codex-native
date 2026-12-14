@@ -308,9 +308,9 @@ impl PiDesktopApp {
                 (rgb(c.workflow_error), rgba(c.destructive_surface))
             }
         };
-        let allow_once_label = self.tr("允许一次", "Allow once");
+        let allow_once_label = self.tr("允许一次 ↵", "Allow once ↵");
         let allow_session_label = self.tr("本会话总是允许", "Always allow in session");
-        let deny_label = self.tr("拒绝", "Deny");
+        let deny_label = self.tr("拒绝 Esc", "Deny Esc");
 
         let rule_pattern = match pending.call.name.as_str() {
             "bash" | "exec_command" | "execute" | "shell" => pending

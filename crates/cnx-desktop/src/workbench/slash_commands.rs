@@ -172,6 +172,62 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_en:
             "Create a scheduled background automation (with worktree isolation) or list/open automations",
     },
+    SlashCommandSpec {
+        name: "diff",
+        aliases: &[],
+        usage: "/diff [last]",
+        summary_zh: "打开右侧变更审查面板（传入 last 可直接聚焦本轮改动范围）",
+        summary_en: "Open the Review diff pane (pass `last` to filter strictly to Last turn changes)",
+    },
+    SlashCommandSpec {
+        name: "skills",
+        aliases: &[],
+        usage: "/skills",
+        summary_zh: "打开技能中心查看已安装与推荐技能",
+        summary_en: "Open the Skills view to browse installed and recommended skills",
+    },
+    SlashCommandSpec {
+        name: "plugins",
+        aliases: &[],
+        usage: "/plugins",
+        summary_zh: "打开插件与 MCP 生态视图（输入 @plugin/<id> 可在提示词中引用插件）",
+        summary_en: "Open the Plugins & MCP view (mention `@plugin/<id>` in prompts to invoke a plugin)",
+    },
+    SlashCommandSpec {
+        name: "side",
+        aliases: &["btw"],
+        usage: "/side",
+        summary_zh: "弹出独立侧聊浮窗（Quick Ask），不打断当前主线程上下文",
+        summary_en: "Open a floating side-chat window without polluting the active thread",
+    },
+    SlashCommandSpec {
+        name: "ps",
+        aliases: &[],
+        usage: "/ps",
+        summary_zh: "查看当前运行中的后台会话、托管终端与本地环境进程",
+        summary_en: "List active background runs, warm daemon status, and integrated terminal jobs",
+    },
+    SlashCommandSpec {
+        name: "stop",
+        aliases: &["interrupt"],
+        usage: "/stop",
+        summary_zh: "向当前运行发送优雅中断信号 (`turn/interrupt`) 并停止执行",
+        summary_en: "Gracefully interrupt (`turn/interrupt`) and stop the active session run",
+    },
+    SlashCommandSpec {
+        name: "personality",
+        aliases: &[],
+        usage: "/personality [pragmatic|friendly|concise|detailed|none]",
+        summary_zh: "查看或切换智能体回复风格（自动同步 `~/.codex/config.toml`）",
+        summary_en: "Show or switch agent personality (`pragmatic`, `friendly`, `concise`, `detailed`, `none`)",
+    },
+    SlashCommandSpec {
+        name: "vim",
+        aliases: &[],
+        usage: "/vim [on|off]",
+        summary_zh: "切换输入框 Vim 键位模式",
+        summary_en: "Toggle Vim keybindings in the prompt composer",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -204,6 +260,13 @@ pub enum SlashCommand {
     SwitchFast { mode: Option<String> },
     RunDoctor,
     Automate { spec: Option<String> },
+    OpenDiff { scope: Option<String> },
+    OpenSkills,
+    OpenPlugins,
+    OpenSideChat,
+    ShowBackgroundPs,
+    StopActiveRun,
+    ToggleVim { enabled: Option<bool> },
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -284,6 +347,20 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "fast" | "tier" => Some(SlashCommand::SwitchFast { mode: opt_rest }),
         "doctor" | "health" => Some(SlashCommand::RunDoctor),
         "automate" | "schedule" => Some(SlashCommand::Automate { spec: opt_rest }),
+        "diff" => Some(SlashCommand::OpenDiff { scope: opt_rest }),
+        "skills" => Some(SlashCommand::OpenSkills),
+        "plugins" => Some(SlashCommand::OpenPlugins),
+        "side" | "btw" => Some(SlashCommand::OpenSideChat),
+        "ps" => Some(SlashCommand::ShowBackgroundPs),
+        "stop" | "interrupt" => Some(SlashCommand::StopActiveRun),
+        "vim" => {
+            let enabled = match rest.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "enable" => Some(true),
+                "off" | "0" | "false" | "disable" => Some(false),
+                _ => None,
+            };
+            Some(SlashCommand::ToggleVim { enabled })
+        }
         _ => None,
     }
 }
@@ -506,6 +583,38 @@ mod tests {
             parse_slash_command("/schedule daily | Run cargo test"),
             Some(SlashCommand::Automate {
                 spec: Some("daily | Run cargo test".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/diff last"),
+            Some(SlashCommand::OpenDiff {
+                scope: Some("last".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/skills"),
+            Some(SlashCommand::OpenSkills)
+        );
+        assert_eq!(
+            parse_slash_command("/plugins"),
+            Some(SlashCommand::OpenPlugins)
+        );
+        assert_eq!(
+            parse_slash_command("/side"),
+            Some(SlashCommand::OpenSideChat)
+        );
+        assert_eq!(
+            parse_slash_command("/ps"),
+            Some(SlashCommand::ShowBackgroundPs)
+        );
+        assert_eq!(
+            parse_slash_command("/stop"),
+            Some(SlashCommand::StopActiveRun)
+        );
+        assert_eq!(
+            parse_slash_command("/vim on"),
+            Some(SlashCommand::ToggleVim {
+                enabled: Some(true)
             })
         );
     }

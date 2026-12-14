@@ -47,24 +47,28 @@ pub fn by_row(messages: &[&Message], state: Option<&TaskState>) -> HashMap<usize
                 if !matches!(call.name.as_str(), "write_file" | "edit_file") {
                     continue;
                 }
+                let Some(path) = call
+                    .arguments
+                    .get("path")
+                    .and_then(|p| p.as_str())
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                else {
+                    continue;
+                };
                 let Some((result_index, result)) = results.get(call.id.as_str()) else {
                     continue;
                 };
                 if *result_index <= index || result.is_error || result.name != call.name {
                     continue;
                 }
-                let Some(path) = call.arguments.get("path").and_then(|path| path.as_str()) else {
-                    continue;
-                };
-                if !path.trim().is_empty() {
-                    files
-                        .entry(path.to_owned())
-                        .or_insert_with(|| FileChangeItem {
-                            path: path.to_owned(),
-                            additions: None,
-                            deletions: None,
-                        });
-                }
+                files
+                    .entry(path.to_owned())
+                    .or_insert_with(|| FileChangeItem {
+                        path: path.to_owned(),
+                        additions: None,
+                        deletions: None,
+                    });
             }
         }
         // Enrich only receipt-confirmed paths with persisted observations.
@@ -112,6 +116,102 @@ pub fn collect_session_touched_files(
     let mut out: Vec<(String, usize)> = counts.into_iter().collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+/// Returns the receipt-confirmed file paths modified in the latest turn that produced file edits
+/// (covering `write_file`, `edit_file`, `apply_patch` patch headers, `file_change`, and `TaskState`).
+pub fn collect_latest_turn_touched_files(
+    messages: &[&Message],
+    state: Option<&TaskState>,
+) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let mut latest: Vec<String> = Vec::new();
+    let mut start = 0;
+    while start < messages.len() {
+        if messages[start].role != Role::User {
+            start += 1;
+            continue;
+        }
+        let end = messages[start + 1..]
+            .iter()
+            .position(|message| message.role == Role::User)
+            .map_or(messages.len(), |offset| start + 1 + offset);
+        let turn = &messages[start..end];
+        let results: HashMap<_, _> = turn
+            .iter()
+            .enumerate()
+            .filter_map(|(index, message)| {
+                message
+                    .tool_result
+                    .as_ref()
+                    .map(|result| (result.tool_call_id.as_str(), (index, result)))
+            })
+            .collect();
+        let mut turn_paths: BTreeSet<String> = BTreeSet::new();
+        for (index, message) in turn.iter().enumerate() {
+            for call in message.tool_calls.iter().flatten() {
+                let Some((result_index, result)) = results.get(call.id.as_str()) else {
+                    continue;
+                };
+                if *result_index <= index || result.is_error || result.name != call.name {
+                    continue;
+                }
+                match call.name.as_str() {
+                    "write_file" | "edit_file" | "file_change" => {
+                        if let Some(p) = call
+                            .arguments
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            turn_paths.insert(p.to_owned());
+                        }
+                    }
+                    "apply_patch" => {
+                        if let Some(patch_raw) = call
+                            .arguments
+                            .get("patch")
+                            .or_else(|| call.arguments.get("input"))
+                            .and_then(|v| v.as_str())
+                        {
+                            for line in patch_raw.lines() {
+                                for prefix in [
+                                    "*** Update File: ",
+                                    "*** Add File: ",
+                                    "*** Delete File: ",
+                                    "+++ b/",
+                                ] {
+                                    if let Some(p) = line.strip_prefix(prefix).map(str::trim) {
+                                        if !p.is_empty() && p != "/dev/null" {
+                                            turn_paths.insert(p.to_owned());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !turn_paths.is_empty() {
+            if let Some(st) = state {
+                for message in turn {
+                    if let Some(changes) = st.get_file_changes(&message.id) {
+                        for item in &changes.items {
+                            if !item.path.trim().is_empty() {
+                                turn_paths.insert(item.path.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            latest = turn_paths.into_iter().collect();
+        }
+        start = end;
+    }
+    latest
 }
 
 #[cfg(test)]
@@ -281,6 +381,33 @@ mod tests {
                 ("src/lib.rs".to_string(), 2),
                 ("src/main.rs".to_string(), 1),
             ]
+        );
+    }
+
+    #[test]
+    fn collect_latest_turn_touched_files_scopes_to_latest_turn_and_parses_apply_patch() {
+        let mut patch_msg = Message::assistant("");
+        patch_msg.tool_calls = Some(vec![ToolCall {
+            id: "p1".into(),
+            name: "apply_patch".into(),
+            arguments: json!({
+                "patch": "*** Begin Patch\n*** Update File: src/new_ui.rs\n@@\n-old\n+new\n*** End Patch"
+            }),
+        }]);
+        let messages = [
+            Message::user("turn 1"),
+            call("1", "write_file", "src/old.rs"),
+            Message::tool_result("1", "write_file", "ok", false),
+            Message::assistant("done 1"),
+            Message::user("turn 2"),
+            patch_msg,
+            Message::tool_result("p1", "apply_patch", "Applied patch", false),
+            Message::assistant("done 2"),
+        ];
+        let refs: Vec<&Message> = messages.iter().collect();
+        assert_eq!(
+            collect_latest_turn_touched_files(&refs, None),
+            vec!["src/new_ui.rs".to_string()]
         );
     }
 }

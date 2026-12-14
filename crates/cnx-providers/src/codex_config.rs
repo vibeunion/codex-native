@@ -1446,9 +1446,73 @@ pub fn is_project_trusted_in_codex_config(codex_home: &Path, workspace: &Path) -
     false
 }
 
+/// Upserts or clears top-level `personality = "..."` in `<codex_home>/config.toml` while preserving
+/// existing profiles, providers, MCP servers, and trust tables.
+pub fn write_codex_personality(codex_home: &Path, personality: &str) -> Result<PathBuf> {
+    std::fs::create_dir_all(codex_home)?;
+    let cfg_path = codex_home.join("config.toml");
+
+    let mut root: toml::map::Map<String, toml::Value> = if cfg_path.exists() {
+        let raw = std::fs::read_to_string(&cfg_path)?;
+        toml::from_str::<toml::Value>(&raw)
+            .context("Existing config.toml contains invalid TOML; refusing to overwrite")?
+            .as_table()
+            .cloned()
+            .context("Existing config.toml root must be a TOML table")?
+    } else {
+        toml::map::Map::new()
+    };
+
+    let trimmed = personality.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+        root.remove("personality");
+    } else {
+        root.insert(
+            "personality".to_string(),
+            toml::Value::String(trimmed.to_string()),
+        );
+    }
+
+    let serialized = toml::to_string_pretty(&toml::Value::Table(root))
+        .context("Failed to serialize updated config.toml")?;
+    {
+        use std::io::Write as _;
+        let mut tmp = tempfile::NamedTempFile::new_in(codex_home)?;
+        tmp.write_all(serialized.as_bytes())?;
+        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.persist(&cfg_path).map_err(|e| e.error)?;
+    }
+    Ok(cfg_path)
+}
+
 #[cfg(test)]
 mod project_config_tests {
     use super::*;
+
+    #[test]
+    fn writes_personality_into_codex_config_preserving_existing_tables() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model = \"gpt-5.4\"\n\n[profiles.fast]\nmodel = \"gpt-5.4-mini\"\n",
+        )
+        .unwrap();
+        let saved = write_codex_personality(home.path(), "pragmatic").unwrap();
+        let updated = std::fs::read_to_string(&saved).unwrap();
+        assert!(updated.contains("personality = \"pragmatic\""));
+        assert!(updated.contains("[profiles.fast]"));
+
+        write_codex_personality(home.path(), "none").unwrap();
+        let cleared = std::fs::read_to_string(&saved).unwrap();
+        assert!(!cleared.contains("personality ="));
+        assert!(cleared.contains("model = \"gpt-5.4\""));
+    }
 
     #[test]
     fn loads_project_codex_config_overrides_when_present() {

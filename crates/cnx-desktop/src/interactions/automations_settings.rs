@@ -1012,6 +1012,13 @@ impl PiDesktopApp {
             .as_ref()
             .map(|j| j.trigger_kind)
             .unwrap_or(desktop_state::AutomationTriggerKind::Schedule);
+        self.auto_state.automation_form_workspace = job
+            .as_ref()
+            .and_then(|j| j.workspace_dir.clone())
+            .or_else(|| Some(self.active_workspace_dir().to_string_lossy().into_owned()));
+        self.auto_state.automation_form_model = job.as_ref().and_then(|j| j.model.clone());
+        self.auto_state.automation_form_effort =
+            job.as_ref().and_then(|j| j.reasoning_effort.clone());
         self.auto_state.automation_editing = id;
         self.auto_state.automation_form = true;
         self.auto_state.automation_error.clear();
@@ -1055,6 +1062,12 @@ impl PiDesktopApp {
             .automation_editing
             .clone()
             .unwrap_or_else(desktop_state::new_id);
+        let selected_workspace = self
+            .auto_state
+            .automation_form_workspace
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| self.active_workspace_dir().to_string_lossy().into_owned());
         let mut job = Automation {
             id: id.clone(),
             name,
@@ -1076,7 +1089,9 @@ impl PiDesktopApp {
             trigger_kind: self.auto_state.automation_trigger_kind,
             trigger_filter,
             last_event_cursor: String::new(),
-            workspace_dir: Some(self.active_workspace_dir().to_string_lossy().into_owned()),
+            workspace_dir: Some(selected_workspace),
+            model: self.auto_state.automation_form_model.clone(),
+            reasoning_effort: self.auto_state.automation_form_effort.clone(),
             ..Default::default()
         };
         job.next_run = job.next_run_after(desktop_state::now());
@@ -1087,11 +1102,6 @@ impl PiDesktopApp {
             job.last_status = prev.last_status.clone();
             job.reuse_thread_id = prev.reuse_thread_id.clone();
             job.last_event_cursor = prev.last_event_cursor.clone();
-            if prev.workspace_dir.is_some() {
-                job.workspace_dir = prev.workspace_dir.clone();
-            }
-            job.model = prev.model.clone();
-            job.reasoning_effort = prev.reasoning_effort.clone();
             job.memory_note = prev.memory_note.clone();
             job.codex_memory_path = prev.codex_memory_path.clone();
             self.auto_state.automations[index] = job;
@@ -2518,5 +2528,130 @@ impl PiDesktopApp {
             });
         })
         .detach();
+    }
+
+    pub fn download_pwsh_installer_action(&mut self, cx: &mut Context<Self>) {
+        if self.native_ui.pwsh_downloading {
+            return;
+        }
+        if let Some(ref existing) = self.native_ui.pwsh_downloaded_path {
+            if existing.is_file() {
+                if let Err(err) = open_external::reveal_path_in_file_manager(existing) {
+                    self.status_message = err.to_string();
+                } else {
+                    self.status_message = if self.language == Language::Chinese {
+                        format!(
+                            "已在文件管理器中定位安装包：{}（双击即可完成升级）",
+                            existing.display()
+                        )
+                    } else {
+                        format!("Revealed installer in file manager: {}", existing.display())
+                    };
+                }
+                cx.notify();
+                return;
+            }
+        }
+
+        let is_zh = self.language == Language::Chinese;
+        let proxy = self.preferences.proxy.clone();
+        let prefer_domestic_mirror =
+            is_zh || !proxy.gh_clone_proxy.trim().is_empty() || proxy.enable_builtin_gh_mirrors;
+        let dest_dir = cnx_runtime::updater::default_updates_download_dir();
+        let arch = installer::windows_tools::current_pwsh_windows_arch_slug();
+
+        self.native_ui.pwsh_downloading = true;
+        self.native_ui.pwsh_download_error = None;
+        self.settings_ui.settings_error.clear();
+        self.status_message = if is_zh {
+            "正在经由 gh-proxy 国内多镜像加速下载 PowerShell 7 安装包（含 SHA-256 校验）…".into()
+        } else {
+            "Downloading PowerShell 7 package via gh-proxy mirrors (with SHA-256 verification)…"
+                .into()
+        };
+
+        let worker = self.runtime.spawn(async move {
+            installer::windows_tools::download_pwsh_msi_with_mirrors(
+                &dest_dir,
+                arch,
+                &proxy,
+                prefer_domestic_mirror,
+            )
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.native_ui.pwsh_downloading = false;
+                let is_zh = this.language == Language::Chinese;
+                match res {
+                    Ok(Ok(outcome)) => {
+                        let path = outcome.installer_path;
+                        let _ = open_external::reveal_path_in_file_manager(&path);
+                        let msg = if is_zh {
+                            format!(
+                                "PowerShell {} 安装包已加速下载并校验通过（{}），已在文件管理器中打开，双击完成安装",
+                                outcome.version,
+                                path.display()
+                            )
+                        } else {
+                            format!(
+                                "PowerShell {} verified & saved to {} (revealed in file manager)",
+                                outcome.version,
+                                path.display()
+                            )
+                        };
+                        this.native_ui.pwsh_downloaded_path = Some(path);
+                        this.native_ui.pwsh_download_error = None;
+                        this.status_message = msg;
+                    }
+                    Ok(Err(err)) => {
+                        let err_str = format!("{err:#}");
+                        this.native_ui.pwsh_download_error = Some(err_str.clone());
+                        let msg = if is_zh {
+                            format!(
+                                "{err_str}（也可点击“镜像直链”使用浏览器通过 gh-proxy 直接下载）"
+                            )
+                        } else {
+                            format!("{err_str} (or click Mirror Link to download in browser)")
+                        };
+                        if this.settings_ui.show_settings {
+                            this.settings_ui.settings_error = msg.clone();
+                        }
+                        this.status_message = msg;
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        this.native_ui.pwsh_download_error = Some(err_str.clone());
+                        this.status_message = err_str;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn open_pwsh_mirror_download_url(&mut self, cx: &mut Context<Self>) {
+        let url = installer::windows_tools::pwsh_browser_mirror_msi_url(
+            installer::windows_tools::PWSH_FALLBACK_MSI_VERSION,
+            installer::windows_tools::current_pwsh_windows_arch_slug(),
+            &self.preferences.proxy,
+        );
+        if let Err(err) = open_external::open_external_url(&url) {
+            if self.settings_ui.show_settings {
+                self.settings_ui.settings_error = err.to_string();
+            }
+            self.status_message = err.to_string();
+            cx.notify();
+        } else {
+            self.status_message = if self.language == Language::Chinese {
+                format!("已在浏览器打开 gh-proxy 国内镜像加速直链：{url}")
+            } else {
+                format!("Opened gh-proxy mirror direct download link: {url}")
+            };
+            cx.notify();
+        }
     }
 }

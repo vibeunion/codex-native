@@ -658,7 +658,7 @@ pub(super) fn resolve_greeting_font_size(available_width: f32, natural_width: f3
     }
 }
 
-/// Draft suggestion chip from Pi Desktop `ConversationDraftSuggestedPrompts`.
+/// Draft suggestion chip from Codex Desktop empty-state engineering starters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DraftSuggestedPrompt {
     pub id: &'static str,
@@ -671,38 +671,181 @@ pub struct DraftSuggestedPrompt {
 
 pub const DRAFT_SUGGESTED_PROMPTS: &[DraftSuggestedPrompt] = &[
     DraftSuggestedPrompt {
-        id: "weekly-report",
-        label_zh: "周报总结",
-        label_en: "Weekly report",
-        prompt_zh: "帮我总结本周的工作进展，生成结构清晰的周报内容。",
-        prompt_en: "Summarize this week's progress and generate a well-structured weekly report.",
-        glyph: Glyph::AlarmClock,
+        id: "review-changes",
+        label_zh: "代码审查",
+        label_en: "Review changes",
+        prompt_zh: "审查当前工作区的代码变更或最近一次提交，指出潜在 Bug、边界条件遗漏与可维护性风险。",
+        prompt_en: "Review current workspace changes or the latest commit for bugs, edge cases, and maintainability risks.",
+        glyph: Glyph::GitBranch,
     },
     DraftSuggestedPrompt {
         id: "bug-fix",
-        label_zh: "报错修复",
-        label_en: "Fix errors",
-        prompt_zh: "分析当前报错日志或代码异常，指出根因并提供修复方案。",
-        prompt_en: "Analyze current error logs or exceptions, identify root causes, and provide fixes.",
+        label_zh: "定位修错",
+        label_en: "Diagnose & fix",
+        prompt_zh: "分析当前报错日志、编译诊断或测试失败信息，定位根因并完成最小化修复与验证。",
+        prompt_en: "Analyze current error logs, diagnostics, or failing tests, identify the root cause, and apply a verified fix.",
         glyph: Glyph::Bug,
     },
     DraftSuggestedPrompt {
-        id: "make-ppt",
-        label_zh: "PPT 制作",
-        label_en: "Make slides",
-        prompt_zh: "根据项目主题与核心要点，生成一份结构完整的大纲与 PPT 内容。",
-        prompt_en: "Generate a complete presentation outline and slide contents based on the project topic.",
-        glyph: Glyph::Presentation,
+        id: "arch-map",
+        label_zh: "梳理架构",
+        label_en: "Map architecture",
+        prompt_zh: "快速梳理当前仓库的目录模块职责、核心数据流、构建测试入口与关键设计约束。",
+        prompt_en: "Map out this repository's module responsibilities, core data flow, build/test entrypoints, and key invariants.",
+        glyph: Glyph::Blocks,
     },
     DraftSuggestedPrompt {
-        id: "idle-tasks",
-        label_zh: "闲时任务",
-        label_en: "Idle tasks",
-        prompt_zh: "利用闲时自动扫描代码坏味道、未使用的依赖和安全漏洞并提出改进意见。",
-        prompt_en: "Scan for code smells, unused dependencies, and security vulnerabilities during idle time.",
-        glyph: Glyph::Moon,
+        id: "add-tests",
+        label_zh: "补齐单测",
+        label_en: "Expand tests",
+        prompt_zh: "扫描核心模块中测试覆盖薄弱的逻辑与边界分支，补充高价值单元测试并运行通过。",
+        prompt_en: "Identify under-tested core paths and edge cases, add targeted unit tests, and run the test suite to green.",
+        glyph: Glyph::Check,
     },
 ];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedDraftPrompt {
+    pub id: &'static str,
+    pub label: SharedString,
+    pub prompt: String,
+    pub glyph: Glyph,
+}
+
+pub(crate) fn resolve_repo_aware_draft_prompts(
+    is_standalone: bool,
+    changed_files: usize,
+    additions: usize,
+    deletions: usize,
+    is_zh: bool,
+) -> Vec<ResolvedDraftPrompt> {
+    if is_standalone {
+        return vec![
+            ResolvedDraftPrompt {
+                id: "quick-script",
+                label: (if is_zh { "编写脚本" } else { "Write a script" }).into(),
+                prompt: (if is_zh {
+                    "帮我编写一个可独立运行的命令行或自动化处理脚本，包含清晰的参数校验与错误处理。"
+                } else {
+                    "Write a self-contained CLI or automation script with clean argument parsing and error handling."
+                })
+                .into(),
+                glyph: Glyph::SquareTerminal,
+            },
+            ResolvedDraftPrompt {
+                id: "tech-design",
+                label: (if is_zh { "技术方案" } else { "Design architecture" }).into(),
+                prompt: (if is_zh {
+                    "针对我的需求梳理技术架构方案，对比关键取舍、接口契约与落地步骤。"
+                } else {
+                    "Draft a concise technical design covering architecture, trade-offs, API contracts, and rollout steps."
+                })
+                .into(),
+                glyph: Glyph::Blocks,
+            },
+            ResolvedDraftPrompt {
+                id: "diagnose-log",
+                label: (if is_zh { "分析报错" } else { "Diagnose logs" }).into(),
+                prompt: (if is_zh {
+                    "分析我将粘贴的报错堆栈或运行日志，定位触发路径并给出具体排查与修复建议。"
+                } else {
+                    "Analyze the stack trace or runtime logs I paste, pinpoint the failure path, and suggest concrete fixes."
+                })
+                .into(),
+                glyph: Glyph::Bug,
+            },
+            ResolvedDraftPrompt {
+                id: "transform-data",
+                label: (if is_zh { "数据转换" } else { "Transform data" }).into(),
+                prompt: (if is_zh {
+                    "帮我将输入的数据、配置或结构化文本转换为目标格式并校验字段完整性。"
+                } else {
+                    "Transform and validate the structured data, config, or schema I provide into the target format."
+                })
+                .into(),
+                glyph: Glyph::FilePen,
+            },
+        ];
+    }
+
+    if changed_files > 0 {
+        let review_label = if additions > 0 || deletions > 0 {
+            if is_zh {
+                format!("审查改动 (+{additions} -{deletions})")
+            } else {
+                format!("Review diff (+{additions} -{deletions})")
+            }
+        } else if is_zh {
+            format!("审查 {changed_files} 个变更文件")
+        } else {
+            format!("Review {changed_files} changed file(s)")
+        };
+        return vec![
+            ResolvedDraftPrompt {
+                id: "review-changes",
+                label: review_label.into(),
+                prompt: (if is_zh {
+                    format!(
+                        "审查当前工作区的 {changed_files} 个变更文件（+{additions} -{deletions}），重点检查逻辑缺陷、并发/边界风险与回归问题。"
+                    )
+                } else {
+                    format!(
+                        "Review the {changed_files} changed file(s) (+{additions} -{deletions}) in the working tree for logic bugs, edge cases, and regressions."
+                    )
+                }),
+                glyph: Glyph::GitBranch,
+            },
+            ResolvedDraftPrompt {
+                id: "add-tests",
+                label: (if is_zh { "为改动补测" } else { "Test current changes" }).into(),
+                prompt: (if is_zh {
+                    "针对当前未提交的代码改动补充覆盖关键路径与异常分支的单元测试，并执行测试确保全部通过。"
+                } else {
+                    "Add unit tests covering the key behaviors and edge cases in the current uncommitted diff, and run them to verify."
+                })
+                .into(),
+                glyph: Glyph::Check,
+            },
+            ResolvedDraftPrompt {
+                id: "bug-fix",
+                label: (if is_zh { "排查构建测试" } else { "Run & fix checks" }).into(),
+                prompt: (if is_zh {
+                    "运行当前仓库的编译检查与相关单元测试，若存在警告或失败请定位并修复。"
+                } else {
+                    "Run the repository's compile checks and relevant unit tests, and fix any warnings or failures."
+                })
+                .into(),
+                glyph: Glyph::Bug,
+            },
+            ResolvedDraftPrompt {
+                id: "draft-commit",
+                label: (if is_zh { "整理变更摘要" } else { "Summarize & PR note" }).into(),
+                prompt: (if is_zh {
+                    "总结当前工作区改动的动机、核心实现与验证点，生成规范的 Commit Message 与 PR 说明。"
+                } else {
+                    "Summarize the intent, implementation details, and verification steps of the current diff into a clean commit message and PR description."
+                })
+                .into(),
+                glyph: Glyph::FileText,
+            },
+        ];
+    }
+
+    DRAFT_SUGGESTED_PROMPTS
+        .iter()
+        .map(|item| ResolvedDraftPrompt {
+            id: item.id,
+            label: (if is_zh { item.label_zh } else { item.label_en }).into(),
+            prompt: (if is_zh {
+                item.prompt_zh
+            } else {
+                item.prompt_en
+            })
+            .into(),
+            glyph: item.glyph,
+        })
+        .collect()
+}
 
 /// Keep local stop semantics distinct inside the reference's neutral error surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1747,6 +1890,90 @@ pub(super) fn empty_logo_image(dark: bool, subtlest: u32) -> Arc<gpui::Image> {
             ))
         })
         .clone()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct ContextHeavyItem {
+    pub message_id: String,
+    pub label: String,
+    pub tokens: usize,
+    pub pct: f32,
+    pub preview: String,
+    pub can_fold_tool: bool,
+}
+
+pub(crate) fn compute_context_heavy_items(
+    messages: &[cnx_runtime::Message],
+    limit: usize,
+) -> Vec<ContextHeavyItem> {
+    let mut raw_items: Vec<(String, String, usize, String, bool)> = Vec::new();
+    let mut total_tokens = 0usize;
+    for msg in messages {
+        if let Some(tr) = msg.tool_result.as_ref() {
+            let chars = tr.output.chars().count();
+            let tok = (chars / 4).max(1);
+            total_tokens = total_tokens.saturating_add(tok);
+            let preview: String = tr
+                .output
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(48)
+                .collect();
+            let err_tag = if tr.is_error { " [err]" } else { "" };
+            raw_items.push((
+                msg.id.clone(),
+                format!("Tool:{}{}", tr.name, err_tag),
+                tok,
+                preview,
+                tr.output.len() > 240,
+            ));
+        } else {
+            let mut chars = msg.content.chars().count();
+            if let Some(r) = msg.reasoning.as_ref() {
+                chars = chars.saturating_add(r.chars().count());
+            }
+            if chars == 0 {
+                continue;
+            }
+            let tok = (chars / 4).max(1);
+            total_tokens = total_tokens.saturating_add(tok);
+            let role_lbl = match msg.role {
+                cnx_runtime::Role::User => "User",
+                cnx_runtime::Role::Assistant => "Assistant",
+                cnx_runtime::Role::System => "System",
+                cnx_runtime::Role::Tool => "Tool",
+            };
+            let preview: String = msg
+                .content
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(48)
+                .collect();
+            raw_items.push((msg.id.clone(), role_lbl.to_string(), tok, preview, false));
+        }
+    }
+    raw_items.sort_by_key(|a| std::cmp::Reverse(a.2));
+    raw_items.truncate(limit.max(1));
+    let denom = total_tokens.max(1) as f32;
+    raw_items
+        .into_iter()
+        .map(
+            |(message_id, label, tokens, preview, can_fold_tool)| ContextHeavyItem {
+                message_id,
+                label,
+                tokens,
+                pct: (tokens as f32 / denom) * 100.0,
+                preview,
+                can_fold_tool,
+            },
+        )
+        .collect()
 }
 
 #[cfg(test)]

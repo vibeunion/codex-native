@@ -103,6 +103,8 @@ pub struct CodexAppServerTurnSpec {
     pub existing_codex_thread_id: Option<String>,
     pub preapproved_keys: HashSet<String>,
     pub steer_queue: Arc<Mutex<VecDeque<String>>>,
+    pub interrupt_flag: Arc<std::sync::atomic::AtomicBool>,
+    pub personality: Option<cnx_protocol::types::AgentPersonality>,
     pub tool_approvals: Option<mpsc::Sender<ToolApprovalRequest>>,
     pub question_handler: Option<mpsc::UnboundedSender<UserQuestionRequest>>,
 }
@@ -689,34 +691,23 @@ async fn read_response_for_id<R: AsyncBufRead + Unpin, W: AsyncWrite + Unpin>(
     }
 }
 
-/// Core transport-agnostic `codex app-server` v2 protocol state machine.
-pub async fn drive_codex_app_server_turn_io<R, W>(
-    reader: R,
-    mut writer: W,
+/// Performs the one-time `initialize` -> `initialized` JSON-RPC handshake on a newly spawned
+/// `codex app-server` stream so warm pooled processes reuse MCP connections across turns.
+pub async fn initialize_codex_app_server_io<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    writer: &mut W,
+    next_req_id: &mut i64,
     spec: &CodexAppServerTurnSpec,
-    messages: &mut Vec<Message>,
-    event_tx: &mpsc::Sender<AgentEvent>,
-) -> Result<CodexAppServerTurnOutcome>
+) -> Result<()>
 where
     R: AsyncBufRead + Unpin,
     W: AsyncWrite + Unpin,
 {
-    let last_user_idx = messages
-        .iter()
-        .rposition(|m| m.role == Role::User)
-        .context("codex app-server turn requires at least one user message")?;
-    let user_prompt_raw = messages[last_user_idx].content.clone();
-    let user_images = messages[last_user_idx].images.clone().unwrap_or_default();
-
-    let mut lines = reader.lines();
     let mut approved_keys = spec.preapproved_keys.clone();
-    let mut next_req_id: i64 = 1;
-
-    // 1. Strict `initialize` -> `initialized` handshake
-    let init_id = next_req_id;
-    next_req_id += 1;
+    let init_id = *next_req_id;
+    *next_req_id += 1;
     write_json_line(
-        &mut writer,
+        writer,
         &json!({
             "id": init_id,
             "method": "initialize",
@@ -735,16 +726,63 @@ where
     .await?;
     tokio::time::timeout(
         Duration::from_secs(10),
-        read_response_for_id(&mut lines, &mut writer, init_id, spec, &mut approved_keys),
+        read_response_for_id(lines, writer, init_id, spec, &mut approved_keys),
     )
     .await
     .context("Timed out waiting for codex app-server initialize handshake")??;
 
-    write_json_line(
+    write_json_line(writer, &json!({ "method": "initialized", "params": {} })).await?;
+    Ok(())
+}
+
+/// Core transport-agnostic `codex app-server` v2 protocol state machine (cold handshake + turn).
+pub async fn drive_codex_app_server_turn_io<R, W>(
+    reader: R,
+    mut writer: W,
+    spec: &CodexAppServerTurnSpec,
+    messages: &mut Vec<Message>,
+    event_tx: &mpsc::Sender<AgentEvent>,
+) -> Result<CodexAppServerTurnOutcome>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut lines = reader.lines();
+    let mut next_req_id: i64 = 1;
+    initialize_codex_app_server_io(&mut lines, &mut writer, &mut next_req_id, spec).await?;
+    drive_warm_codex_app_server_turn_io(
+        &mut lines,
         &mut writer,
-        &json!({ "method": "initialized", "params": {} }),
+        &mut next_req_id,
+        spec,
+        messages,
+        event_tx,
     )
-    .await?;
+    .await
+}
+
+/// Drives a single turn over an already-initialized warm `codex app-server` stream.
+pub async fn drive_warm_codex_app_server_turn_io<R, W>(
+    lines: &mut tokio::io::Lines<R>,
+    mut writer: &mut W,
+    next_req_id: &mut i64,
+    spec: &CodexAppServerTurnSpec,
+    messages: &mut Vec<Message>,
+    event_tx: &mpsc::Sender<AgentEvent>,
+) -> Result<CodexAppServerTurnOutcome>
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let last_user_idx = messages
+        .iter()
+        .rposition(|m| m.role == Role::User)
+        .context("codex app-server turn requires at least one user message")?;
+    let user_prompt_raw = messages[last_user_idx].content.clone();
+    let user_images = messages[last_user_idx].images.clone().unwrap_or_default();
+    let mut approved_keys = spec.preapproved_keys.clone();
+    spec.interrupt_flag
+        .store(false, std::sync::atomic::Ordering::Release);
 
     // 2. `thread/resume` (when session already has a `codex_thread_id`) or `thread/start`
     let sandbox_str = codex_sandbox_wire_value(spec.sandbox_mode);
@@ -760,8 +798,8 @@ where
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     {
-        let resume_id = next_req_id;
-        next_req_id += 1;
+        let resume_id = *next_req_id;
+        *next_req_id += 1;
         write_json_line(
             &mut writer,
             &json!({
@@ -779,7 +817,7 @@ where
         .await?;
         if let Ok(Ok(res)) = tokio::time::timeout(
             Duration::from_secs(10),
-            read_response_for_id(&mut lines, &mut writer, resume_id, spec, &mut approved_keys),
+            read_response_for_id(lines, &mut writer, resume_id, spec, &mut approved_keys),
         )
         .await
         {
@@ -797,8 +835,8 @@ where
     let codex_thread_id = match resolved_thread_id {
         Some(tid) => tid,
         None => {
-            let start_id = next_req_id;
-            next_req_id += 1;
+            let start_id = *next_req_id;
+            *next_req_id += 1;
             write_json_line(
                 &mut writer,
                 &json!({
@@ -815,7 +853,7 @@ where
             .await?;
             let res = tokio::time::timeout(
                 Duration::from_secs(10),
-                read_response_for_id(&mut lines, &mut writer, start_id, spec, &mut approved_keys),
+                read_response_for_id(lines, &mut writer, start_id, spec, &mut approved_keys),
             )
             .await
             .context("Timed out waiting for codex app-server thread/start")??;
@@ -840,8 +878,8 @@ where
     let temp_img_dir = ScopedTempDir::create()?;
     let input_items = build_turn_input_items(&effective_prompt, &user_images, temp_img_dir.path());
 
-    let turn_req_id = next_req_id;
-    next_req_id += 1;
+    let turn_req_id = *next_req_id;
+    *next_req_id += 1;
     let mut turn_params = json!({
         "threadId": codex_thread_id,
         "input": input_items,
@@ -880,6 +918,26 @@ where
                 let Some(ref turn_id) = active_turn_id else {
                     continue;
                 };
+                if spec
+                    .interrupt_flag
+                    .swap(false, std::sync::atomic::Ordering::AcqRel)
+                {
+                    let int_id = *next_req_id;
+                    *next_req_id += 1;
+                    write_json_line(
+                        &mut writer,
+                        &json!({
+                            "id": int_id,
+                            "method": "turn/interrupt",
+                            "params": {
+                                "threadId": codex_thread_id,
+                                "turnId": turn_id,
+                            }
+                        }),
+                    )
+                    .await?;
+                    emitted_side_effects = true;
+                }
                 let queued_steers: Vec<String> = spec
                     .steer_queue
                     .lock()
@@ -889,8 +947,8 @@ where
                     if steer_msg.trim().is_empty() {
                         continue;
                     }
-                    let steer_id = next_req_id;
-                    next_req_id += 1;
+                    let steer_id = *next_req_id;
+                    *next_req_id += 1;
                     write_json_line(
                         &mut writer,
                         &json!({
@@ -1228,16 +1286,97 @@ where
     }
 }
 
-/// Spawns `codex app-server` (with Windows `CREATE_NO_WINDOW`) and drives a full turn.
-pub async fn run_codex_app_server_subprocess_turn(
-    spec: &CodexAppServerTurnSpec,
-    messages: &mut Vec<Message>,
-    event_tx: &mpsc::Sender<AgentEvent>,
-) -> Result<(CodexAppServerTurnOutcome, Option<String>)> {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct DaemonPoolKey {
+    binary_path: std::path::PathBuf,
+    workspace_dir: std::path::PathBuf,
+    api_base: Option<String>,
+    api_key_hash: u64,
+    personality: Option<String>,
+}
+
+struct WarmCodexDaemon {
+    key: DaemonPoolKey,
+    child: tokio::process::Child,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stdin: tokio::process::ChildStdin,
+    stderr_task: Option<tokio::task::JoinHandle<String>>,
+    next_req_id: i64,
+    last_used: std::time::Instant,
+}
+
+const MAX_WARM_CODEX_DAEMONS: usize = 4;
+const WARM_DAEMON_IDLE_TTL: Duration = Duration::from_secs(900);
+
+static CODEX_APP_SERVER_POOL: std::sync::OnceLock<tokio::sync::Mutex<Vec<WarmCodexDaemon>>> =
+    std::sync::OnceLock::new();
+
+fn codex_daemon_pool() -> &'static tokio::sync::Mutex<Vec<WarmCodexDaemon>> {
+    CODEX_APP_SERVER_POOL.get_or_init(|| tokio::sync::Mutex::new(Vec::new()))
+}
+
+fn codex_personality_wire_value(
+    personality: Option<cnx_protocol::types::AgentPersonality>,
+) -> Option<&'static str> {
+    match personality? {
+        cnx_protocol::types::AgentPersonality::Pragmatic => Some("pragmatic"),
+        cnx_protocol::types::AgentPersonality::Friendly => Some("friendly"),
+        cnx_protocol::types::AgentPersonality::Concise => Some("pragmatic"),
+        cnx_protocol::types::AgentPersonality::Detailed => Some("friendly"),
+        cnx_protocol::types::AgentPersonality::None => Some("none"),
+    }
+}
+
+fn build_daemon_pool_key(spec: &CodexAppServerTurnSpec) -> DaemonPoolKey {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    spec.model_config
+        .api_key
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .hash(&mut hasher);
+    DaemonPoolKey {
+        binary_path: spec.binary_path.clone(),
+        workspace_dir: spec.workspace_dir.clone(),
+        api_base: spec
+            .model_config
+            .api_base
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        api_key_hash: hasher.finish(),
+        personality: codex_personality_wire_value(spec.personality).map(str::to_string),
+    }
+}
+
+async fn checkout_or_spawn_warm_daemon(spec: &CodexAppServerTurnSpec) -> Result<WarmCodexDaemon> {
+    let target_key = build_daemon_pool_key(spec);
+    {
+        let mut pool = codex_daemon_pool().lock().await;
+        pool.retain_mut(|d| {
+            let alive = d.child.try_wait().ok().flatten().is_none();
+            let fresh = d.last_used.elapsed() < WARM_DAEMON_IDLE_TTL;
+            if !alive || !fresh {
+                let _ = d.child.start_kill();
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(pos) = pool.iter().position(|d| d.key == target_key) {
+            return Ok(pool.remove(pos));
+        }
+    }
+
     let mut cmd = Command::new(&spec.binary_path);
     cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
-    cmd.arg("app-server")
-        .current_dir(&spec.workspace_dir)
+    cmd.arg("app-server");
+    if let Some(p_wire) = codex_personality_wire_value(spec.personality) {
+        cmd.arg("-c").arg(format!("personality=\"{p_wire}\""));
+    }
+    cmd.current_dir(&spec.workspace_dir)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1275,7 +1414,7 @@ pub async fn run_codex_app_server_subprocess_turn(
             spec.binary_path.display()
         )
     })?;
-    let stdin = child
+    let mut stdin = child
         .stdin
         .take()
         .context("Failed capturing codex app-server stdin")?;
@@ -1293,15 +1432,223 @@ pub async fn run_codex_app_server_subprocess_turn(
         String::from_utf8_lossy(&buf).trim().to_string()
     });
 
-    let reader = BufReader::new(stdout);
-    let drive_res = drive_codex_app_server_turn_io(reader, stdin, spec, messages, event_tx).await;
-    let _ = child.kill().await;
-    let _ = child.wait().await;
-    let stderr_tail = stderr_task.await.unwrap_or_default();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut next_req_id: i64 = 1;
+    if let Err(err) =
+        initialize_codex_app_server_io(&mut lines, &mut stdin, &mut next_req_id, spec).await
+    {
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        let stderr_tail = stderr_task.await.unwrap_or_default();
+        return if stderr_tail.is_empty() {
+            Err(err)
+        } else {
+            Err(err.context(format!("codex app-server stderr: {stderr_tail}")))
+        };
+    }
+
+    Ok(WarmCodexDaemon {
+        key: target_key,
+        child,
+        lines,
+        stdin,
+        stderr_task: Some(stderr_task),
+        next_req_id,
+        last_used: std::time::Instant::now(),
+    })
+}
+
+async fn checkin_warm_daemon(mut daemon: WarmCodexDaemon) {
+    if daemon.child.try_wait().ok().flatten().is_some() {
+        return;
+    }
+    daemon.last_used = std::time::Instant::now();
+    let mut pool = codex_daemon_pool().lock().await;
+    if pool.len() >= MAX_WARM_CODEX_DAEMONS {
+        let mut evicted = pool.remove(0);
+        let _ = evicted.child.start_kill();
+    }
+    pool.push(daemon);
+}
+
+fn minimal_rpc_turn_spec(
+    binary_path: &std::path::Path,
+    workspace_dir: &std::path::Path,
+) -> CodexAppServerTurnSpec {
+    CodexAppServerTurnSpec {
+        binary_path: binary_path.to_path_buf(),
+        workspace_dir: workspace_dir.to_path_buf(),
+        model_config: ModelConfig {
+            provider: "openai-responses".into(),
+            model: "gpt-5.4".into(),
+            api_base: None,
+            api_key: None,
+            temperature: 0.2,
+            max_tokens: None,
+        },
+        reasoning_effort: ReasoningEffort::Medium,
+        sandbox_mode: SandboxMode::WorkspaceWrite,
+        policy_profile: PolicyProfile::PiBalanced,
+        plan_mode: false,
+        existing_codex_thread_id: None,
+        preapproved_keys: HashSet::new(),
+        steer_queue: Arc::default(),
+        interrupt_flag: Arc::default(),
+        personality: None,
+        tool_approvals: None,
+        question_handler: None,
+    }
+}
+
+/// Forks an existing official `codex app-server` thread natively (`thread/fork`) via the warm pool,
+/// returning the newly forked `codex_thread_id`.
+pub async fn fork_codex_thread_via_app_server(
+    binary_path: &std::path::Path,
+    workspace_dir: &std::path::Path,
+    thread_id: &str,
+) -> Result<String> {
+    let tid = thread_id.trim();
+    anyhow::ensure!(!tid.is_empty(), "thread_id cannot be empty for thread/fork");
+    let spec = minimal_rpc_turn_spec(binary_path, workspace_dir);
+    let mut daemon = checkout_or_spawn_warm_daemon(&spec).await?;
+    let req_id = daemon.next_req_id;
+    daemon.next_req_id += 1;
+    let mut approved = HashSet::new();
+    let write_res = write_json_line(
+        &mut daemon.stdin,
+        &json!({
+            "id": req_id,
+            "method": "thread/fork",
+            "params": {
+                "threadId": tid,
+                "cwd": workspace_dir.to_string_lossy(),
+            }
+        }),
+    )
+    .await;
+    if let Err(err) = write_res {
+        let _ = daemon.child.kill().await;
+        return Err(err);
+    }
+    let rpc_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_response_for_id(
+            &mut daemon.lines,
+            &mut daemon.stdin,
+            req_id,
+            &spec,
+            &mut approved,
+        ),
+    )
+    .await;
+    match rpc_res {
+        Ok(Ok(val)) => {
+            let new_tid = val
+                .pointer("/thread/id")
+                .or_else(|| val.get("threadId"))
+                .and_then(Value::as_str)
+                .context("codex app-server thread/fork response missing thread.id")?
+                .to_string();
+            checkin_warm_daemon(daemon).await;
+            Ok(new_tid)
+        }
+        Ok(Err(err)) => {
+            checkin_warm_daemon(daemon).await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ = daemon.child.kill().await;
+            bail!("Timed out waiting for codex app-server thread/fork")
+        }
+    }
+}
+
+/// Triggers native server-side compaction (`thread/compact/start`) on an active `codex app-server` thread.
+pub async fn compact_codex_thread_via_app_server(
+    binary_path: &std::path::Path,
+    workspace_dir: &std::path::Path,
+    thread_id: &str,
+) -> Result<()> {
+    let tid = thread_id.trim();
+    anyhow::ensure!(
+        !tid.is_empty(),
+        "thread_id cannot be empty for thread/compact/start"
+    );
+    let spec = minimal_rpc_turn_spec(binary_path, workspace_dir);
+    let mut daemon = checkout_or_spawn_warm_daemon(&spec).await?;
+    let req_id = daemon.next_req_id;
+    daemon.next_req_id += 1;
+    let mut approved = HashSet::new();
+    if let Err(err) = write_json_line(
+        &mut daemon.stdin,
+        &json!({
+            "id": req_id,
+            "method": "thread/compact/start",
+            "params": { "threadId": tid }
+        }),
+    )
+    .await
+    {
+        let _ = daemon.child.kill().await;
+        return Err(err);
+    }
+    let rpc_res = tokio::time::timeout(
+        Duration::from_secs(20),
+        read_response_for_id(
+            &mut daemon.lines,
+            &mut daemon.stdin,
+            req_id,
+            &spec,
+            &mut approved,
+        ),
+    )
+    .await;
+    match rpc_res {
+        Ok(Ok(_)) => {
+            checkin_warm_daemon(daemon).await;
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            checkin_warm_daemon(daemon).await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ = daemon.child.kill().await;
+            bail!("Timed out waiting for codex app-server thread/compact/start")
+        }
+    }
+}
+
+/// Checks out or spawns a warm `codex app-server` daemon (with Windows `CREATE_NO_WINDOW`),
+/// drives a full turn, and returns the healthy warm process to the workspace pool.
+pub async fn run_codex_app_server_subprocess_turn(
+    spec: &CodexAppServerTurnSpec,
+    messages: &mut Vec<Message>,
+    event_tx: &mpsc::Sender<AgentEvent>,
+) -> Result<(CodexAppServerTurnOutcome, Option<String>)> {
+    let mut daemon = checkout_or_spawn_warm_daemon(spec).await?;
+    let drive_res = drive_warm_codex_app_server_turn_io(
+        &mut daemon.lines,
+        &mut daemon.stdin,
+        &mut daemon.next_req_id,
+        spec,
+        messages,
+        event_tx,
+    )
+    .await;
 
     match drive_res {
-        Ok(outcome) => Ok((outcome, None)),
+        Ok(outcome) => {
+            checkin_warm_daemon(daemon).await;
+            Ok((outcome, None))
+        }
         Err(err) => {
+            let _ = daemon.child.kill().await;
+            let _ = daemon.child.wait().await;
+            let stderr_tail = match daemon.stderr_task.take() {
+                Some(handle) => handle.await.unwrap_or_default(),
+                None => String::new(),
+            };
             if stderr_tail.is_empty() {
                 Err(err)
             } else {
@@ -1715,6 +2062,8 @@ mod tests {
             existing_codex_thread_id: Some("thr_stale_old".into()),
             preapproved_keys: HashSet::new(),
             steer_queue,
+            interrupt_flag: Arc::default(),
+            personality: None,
             tool_approvals: Some(approval_tx),
             question_handler: None,
         };
@@ -1774,5 +2123,156 @@ mod tests {
             messages.last().map(|m| m.content.as_str()),
             Some("All tests and clippy passed.")
         );
+    }
+
+    #[tokio::test]
+    async fn warm_stream_reuses_connection_across_turns_and_emits_turn_interrupt() {
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (client_r, mut client_w) = tokio::io::split(client_stream);
+        let (server_r, mut server_w) = tokio::io::split(server_stream);
+
+        let interrupt_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let interrupt_for_server = Arc::clone(&interrupt_flag);
+
+        let mock_server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            let mut init_count = 0usize;
+
+            // Handshake once
+            let req1: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(req1["method"], "initialize");
+            init_count += 1;
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": req1["id"], "result": { "userAgent": "codex/0.118.0" } }),
+            )
+            .await
+            .unwrap();
+            let notif: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(notif["method"], "initialized");
+
+            // Turn 1: thread/start -> turn/start -> turn/completed
+            let t1_start: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(t1_start["method"], "thread/start");
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": t1_start["id"], "result": { "thread": { "id": "thr_warm_1" } } }),
+            )
+            .await
+            .unwrap();
+            let turn1_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(turn1_req["method"], "turn/start");
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": turn1_req["id"], "result": { "turn": { "id": "turn_1", "status": "inProgress" } } }),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut server_w,
+                &json!({ "method": "turn/started", "params": { "turn": { "id": "turn_1" } } }),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut server_w,
+                &json!({ "method": "item/agentMessage/delta", "params": { "itemId": "m1", "delta": "Warm turn 1 ok." } }),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut server_w,
+                &json!({ "method": "turn/completed", "params": { "turn": { "id": "turn_1", "status": "completed" } } }),
+            )
+            .await
+            .unwrap();
+
+            // Turn 2 on SAME stream (NO second initialize!): thread/resume -> turn/start -> turn/interrupt -> turn/completed
+            let t2_resume: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_ne!(t2_resume["method"], "initialize");
+            assert_eq!(t2_resume["method"], "thread/resume");
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": t2_resume["id"], "result": { "thread": { "id": "thr_warm_1" } } }),
+            )
+            .await
+            .unwrap();
+            let turn2_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(turn2_req["method"], "turn/start");
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": turn2_req["id"], "result": { "turn": { "id": "turn_2", "status": "inProgress" } } }),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut server_w,
+                &json!({ "method": "turn/started", "params": { "turn": { "id": "turn_2" } } }),
+            )
+            .await
+            .unwrap();
+            interrupt_for_server.store(true, std::sync::atomic::Ordering::Release);
+            let int_req: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(int_req["method"], "turn/interrupt");
+            assert_eq!(int_req["params"]["threadId"], "thr_warm_1");
+            assert_eq!(int_req["params"]["turnId"], "turn_2");
+            write_json_line(&mut server_w, &json!({ "id": int_req["id"], "result": {} }))
+                .await
+                .unwrap();
+            write_json_line(
+                &mut server_w,
+                &json!({ "method": "turn/completed", "params": { "turn": { "id": "turn_2", "status": "interrupted" } } }),
+            )
+            .await
+            .unwrap();
+            init_count
+        });
+
+        let mut lines = BufReader::new(client_r).lines();
+        let mut next_req_id: i64 = 1;
+        let mut spec = minimal_rpc_turn_spec(std::path::Path::new("codex"), &std::env::temp_dir());
+        spec.interrupt_flag = interrupt_flag;
+
+        initialize_codex_app_server_io(&mut lines, &mut client_w, &mut next_req_id, &spec)
+            .await
+            .unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(32);
+        let mut msgs1 = vec![Message::user("first warm turn")];
+        let out1 = drive_warm_codex_app_server_turn_io(
+            &mut lines,
+            &mut client_w,
+            &mut next_req_id,
+            &spec,
+            &mut msgs1,
+            &event_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.codex_thread_id, "thr_warm_1");
+
+        spec.existing_codex_thread_id = Some(out1.codex_thread_id);
+        let mut msgs2 = msgs1;
+        msgs2.push(Message::user("second warm turn to interrupt"));
+        let out2 = drive_warm_codex_app_server_turn_io(
+            &mut lines,
+            &mut client_w,
+            &mut next_req_id,
+            &spec,
+            &mut msgs2,
+            &event_tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.codex_thread_id, "thr_warm_1");
+        assert!(out2.emitted_side_effects);
+        assert_eq!(mock_server.await.unwrap(), 1);
     }
 }

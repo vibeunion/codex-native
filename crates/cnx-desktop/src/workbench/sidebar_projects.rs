@@ -327,7 +327,15 @@ impl PiDesktopApp {
         let has_tag_filter = self.sidebar.sidebar_tag_filter.is_some();
         let show_archived = self.sidebar.show_archived_sessions;
 
-        // Partition active workspace threads into top-level Pinned vs inline Project threads.
+        let active_is_standalone = self.is_standalone_active_workspace();
+        let standalone_root = if active_is_standalone {
+            self.workspace_dir.clone()
+        } else {
+            projects::standalone_workspace_dir()
+        };
+        let standalone_badge = self.tr("独立", "Standalone");
+
+        // Partition active workspace threads into top-level Pinned vs inline Project/Recents threads.
         let mut pinned_active: Vec<&ConversationItem> = Vec::new();
         let mut unpinned_active: Vec<&ConversationItem> = Vec::new();
         for &entry in visible_conversations {
@@ -338,10 +346,11 @@ impl PiDesktopApp {
             }
         }
 
-        // Collect pinned threads from non-active projects so Pinned acts as a true global section.
+        // Collect pinned threads from non-active projects (and standalone Recents when inactive)
+        // so Pinned acts as a true global section.
         let mut pinned_external: Vec<(&PathBuf, &str, &projects::ProjectThreadItem)> = Vec::new();
         for group in &self.project_nav.project_tree_groups {
-            if group.root == self.workspace_dir {
+            if !active_is_standalone && group.root == self.workspace_dir {
                 continue;
             }
             for thread in &group.threads {
@@ -356,6 +365,22 @@ impl PiDesktopApp {
                     )
                 {
                     pinned_external.push((&group.root, group.name.as_str(), thread));
+                }
+            }
+        }
+        if !active_is_standalone {
+            for thread in &self.project_nav.standalone_threads {
+                if thread.pinned
+                    && external_thread_matches_sidebar_filters(
+                        thread,
+                        query,
+                        show_archived,
+                        status_filter,
+                        task_filter,
+                        has_tag_filter,
+                    )
+                {
+                    pinned_external.push((&standalone_root, standalone_badge, thread));
                 }
             }
         }
@@ -374,7 +399,7 @@ impl PiDesktopApp {
         let has_pinned_section = !pinned_active.is_empty() || !pinned_external.is_empty();
 
         let fallback_groups: Vec<projects::ProjectTreeGroup> =
-            if self.project_nav.project_tree_groups.is_empty() {
+            if self.project_nav.project_tree_groups.is_empty() && !active_is_standalone {
                 vec![projects::ProjectTreeGroup {
                     root: self.workspace_dir.clone(),
                     name: self.workspace_name(),
@@ -587,6 +612,8 @@ impl PiDesktopApp {
                         let app_add = cx.entity().downgrade();
                         let open_folder_lbl =
                             self.tr("打开本地文件夹...", "Open Local Folder...");
+                        let attach_extra_top_lbl =
+                            self.tr("关联附加目录到当前项目…", "Attach Folder to Active Project…");
                         let clone_gh_lbl =
                             self.tr("从 GitHub 克隆...", "Clone from GitHub...");
                         let import_codex_lbl =
@@ -670,8 +697,24 @@ impl PiDesktopApp {
                                                         },
                                                     ),
                                                 );
+                                            let app_extra = app4.clone();
+                                            let mut menu = if !active_is_standalone {
+                                                menu.separator().item(
+                                                    PopupMenuItem::new(attach_extra_top_lbl)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = app_extra.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.pick_and_attach_additional_workspace(cx);
+                                                                },
+                                                            );
+                                                        }),
+                                                )
+                                            } else {
+                                                menu
+                                            };
                                             if has_groups {
-                                                menu.item(
+                                                menu = menu.item(
                                                     PopupMenuItem::new(collapse_all_lbl).on_click(
                                                         move |_, _, cx| {
                                                             let _ =
@@ -682,10 +725,9 @@ impl PiDesktopApp {
                                                                 });
                                                         },
                                                     ),
-                                                )
-                                            } else {
-                                                menu
+                                                );
                                             }
+                                            menu
                                         },
                                     ),
                             )
@@ -697,10 +739,20 @@ impl PiDesktopApp {
                     .v_flex()
                     .gap(px(2.))
                     .pt(px(2.))
+                    .when(project_groups.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .px_2()
+                                .py(px(4.))
+                                .text_size(px(12.))
+                                .text_color(rgba(c.foreground_subtlest))
+                                .child(self.tr("尚未添加本地项目", "No local projects yet")),
+                        )
+                    })
                     .children(project_groups.iter().map(|group| {
                         let is_collapsed =
                             self.project_nav.collapsed_projects.contains(&group.root);
-                        let active_group = group.root == self.workspace_dir;
+                        let active_group = !active_is_standalone && group.root == self.workspace_dir;
                         let duplicate_name =
                             name_counts.get(group.name.as_str()).copied().unwrap_or(0) > 1;
                         let display_proj_name = disambiguated_project_label(
@@ -908,7 +960,7 @@ impl PiDesktopApp {
                                                             },
                                                         ),
                                                     );
-                                                if remote_enabled {
+                                                let menu = if remote_enabled {
                                                     menu.item(
                                                         PopupMenuItem::new(new_remote_lbl)
                                                             .on_click(move |_, window, cx| {
@@ -961,6 +1013,28 @@ impl PiDesktopApp {
                                                     )
                                                 } else {
                                                     menu
+                                                };
+                                                if active_group {
+                                                    let app_attach = app.clone();
+                                                    let attach_lbl = if is_zh {
+                                                        "关联附加目录…"
+                                                    } else {
+                                                        "Attach Additional Folder…"
+                                                    };
+                                                    menu.separator().item(
+                                                        PopupMenuItem::new(attach_lbl).on_click(
+                                                            move |_, _, cx| {
+                                                                let _ = app_attach.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.pick_and_attach_additional_workspace(cx);
+                                                                    },
+                                                                );
+                                                            },
+                                                        ),
+                                                    )
+                                                } else {
+                                                    menu
                                                 }
                                             },
                                         ),
@@ -969,6 +1043,66 @@ impl PiDesktopApp {
 
                         if !is_collapsed {
                             if active_group {
+                                if !self.project_overrides.additional_workspaces.is_empty() {
+                                    group_col = group_col.child(
+                                        div()
+                                            .pl(px(22.))
+                                            .pr(px(4.))
+                                            .py(px(2.))
+                                            .h_flex()
+                                            .flex_wrap()
+                                            .gap(px(4.))
+                                            .children(
+                                                self.project_overrides
+                                                    .additional_workspaces
+                                                    .iter()
+                                                    .enumerate()
+                                                    .map(|(extra_idx, raw_path)| {
+                                                        let detach_path = raw_path.clone();
+                                                        let folder_name = std::path::Path::new(raw_path)
+                                                            .file_name()
+                                                            .and_then(|n| n.to_str())
+                                                            .unwrap_or(raw_path.as_str())
+                                                            .to_string();
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap(px(3.))
+                                                            .pl(px(6.))
+                                                            .pr(px(3.))
+                                                            .py(px(1.))
+                                                            .rounded(px(5.))
+                                                            .bg(rgba(c.card_user_bg))
+                                                            .child(
+                                                                Icon::new(Glyph::Folder)
+                                                                    .size(px(10.))
+                                                                    .text_color(rgba(c.foreground_subtle)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(110.))
+                                                                    .truncate()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(rgba(c.foreground_subtle))
+                                                                    .child(folder_name),
+                                                            )
+                                                            .child(
+                                                                Button::new(format!("sb-detach-extra-{extra_idx}"))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .w(px(14.))
+                                                                    .h(px(14.))
+                                                                    .p_0()
+                                                                    .icon(Glyph::X)
+                                                                    .tooltip(format!("{} ({raw_path})", self.tr("移除关联目录", "Detach folder")))
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        this.remove_additional_workspace(&detach_path, cx);
+                                                                    })),
+                                                            )
+                                                    }),
+                                            ),
+                                    );
+                                }
                                 if unpinned_active.is_empty() {
                                     if pinned_active.is_empty() {
                                         let empty_lbl = if !query.is_empty() || has_active_filter {
@@ -1092,6 +1226,173 @@ impl PiDesktopApp {
                         group_col
                     })),
             )
+            .child({
+                let recents_collapsed = self.project_nav.recents_collapsed;
+                let mut external_standalone: Vec<&projects::ProjectThreadItem> =
+                    if !active_is_standalone {
+                        self.project_nav
+                            .standalone_threads
+                            .iter()
+                            .filter(|t| {
+                                !t.pinned
+                                    && external_thread_matches_sidebar_filters(
+                                        t,
+                                        query,
+                                        show_archived,
+                                        status_filter,
+                                        task_filter,
+                                        has_tag_filter,
+                                    )
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                if !external_standalone.is_empty() {
+                    sort_external_project_threads(&mut external_standalone, sort_mode);
+                }
+                let recents_count = if active_is_standalone {
+                    unpinned_active.len()
+                } else {
+                    external_standalone.len()
+                };
+                div()
+                    .id("sidebar-recents-section")
+                    .v_flex()
+                    .gap(px(1.))
+                    .pt(px(10.))
+                    .child(
+                        div()
+                            .px_1()
+                            .h(px(28.))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("toggle-recents-collapse")
+                                    .ghost()
+                                    .small()
+                                    .h(px(24.))
+                                    .px(px(4.))
+                                    .rounded(px(6.))
+                                    .justify_start()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(
+                                                Icon::new(if recents_collapsed {
+                                                    Glyph::ChevronRight
+                                                } else {
+                                                    Glyph::ChevronDown
+                                                })
+                                                .size(px(12.))
+                                                .text_color(rgba(c.foreground_subtle)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_medium()
+                                                    .text_color(if active_is_standalone {
+                                                        gpui::Hsla::from(rgb(c.text_primary))
+                                                    } else {
+                                                        gpui::Hsla::from(rgba(c.foreground_subtle))
+                                                    })
+                                                    .child(self.tr("最近", "Recents")),
+                                            )
+                                            .when(recents_count > 0, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgba(c.foreground_subtlest))
+                                                        .child(format!("{recents_count}")),
+                                                )
+                                            }),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_recents_collapse(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("new-standalone-chat")
+                                    .ghost()
+                                    .small()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .p_0()
+                                    .flex_shrink_0()
+                                    .icon(Glyph::Plus)
+                                    .tooltip(self.tr(
+                                        "新建无项目独立会话",
+                                        "New standalone chat (no project)",
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_standalone_conversation(cx);
+                                    })),
+                            ),
+                    )
+                    .when(!recents_collapsed, |sec| {
+                        if active_is_standalone {
+                            if unpinned_active.is_empty() {
+                                sec.child(
+                                    div()
+                                        .pl(px(22.))
+                                        .py(px(4.))
+                                        .text_size(px(12.))
+                                        .text_color(rgba(c.foreground_subtlest))
+                                        .child(self.tr(
+                                            "无需绑定目录的独立对话",
+                                            "Quick chats without a project",
+                                        )),
+                                )
+                            } else {
+                                sec.child(
+                                    div()
+                                        .v_flex()
+                                        .pl(px(6.))
+                                        .gap(px(1.))
+                                        .children(unpinned_active.iter().map(|entry| {
+                                            self.render_sidebar_conversation_row(
+                                                &entry.id, false, c, cx,
+                                            )
+                                        })),
+                                )
+                            }
+                        } else if external_standalone.is_empty() {
+                            sec.child(
+                                div()
+                                    .pl(px(22.))
+                                    .py(px(4.))
+                                    .text_size(px(12.))
+                                    .text_color(rgba(c.foreground_subtlest))
+                                    .child(self.tr(
+                                        "点击 + 发起无项目独立会话",
+                                        "Click + for a projectless chat",
+                                    )),
+                            )
+                        } else {
+                            sec.child(
+                                div()
+                                    .v_flex()
+                                    .pl(px(6.))
+                                    .gap(px(1.))
+                                    .children(external_standalone.into_iter().take(24).map(
+                                        |thread| {
+                                            self.render_external_project_thread_row(
+                                                &standalone_root,
+                                                None,
+                                                thread,
+                                                false,
+                                                c,
+                                                cx,
+                                            )
+                                        },
+                                    )),
+                            )
+                        }
+                    })
+            })
             .when(
                 self.codex_eco.codex_workspace_unimported > 0
                     && !self.codex_eco.codex_auto_sync_dismissed,
@@ -1500,6 +1801,27 @@ impl PiDesktopApp {
         } else {
             self.tr("归档", "Archive")
         };
+        let move_sid = entry.id.clone();
+        let is_zh = self.language == Language::Chinese;
+        let mut move_name_counts: HashMap<&str, usize> =
+            HashMap::with_capacity(self.project_nav.project_tree_groups.len());
+        for g in &self.project_nav.project_tree_groups {
+            *move_name_counts.entry(g.name.as_str()).or_insert(0) += 1;
+        }
+        let move_targets: Vec<(PathBuf, String)> = self
+            .project_nav
+            .project_tree_groups
+            .iter()
+            .filter(|g| g.exists_on_disk && g.root != self.workspace_dir)
+            .take(6)
+            .map(|g| {
+                let dup = move_name_counts.get(g.name.as_str()).copied().unwrap_or(0) > 1;
+                (
+                    g.root.clone(),
+                    disambiguated_project_label(&g.name, &g.root, dup),
+                )
+            })
+            .collect();
         let delete_label = self.tr("删除会话", "Delete session");
         let row_executing = self.is_session_executing(&entry.id);
         let row_needs_approval = self.session_needs_approval(&entry.id);
@@ -1749,43 +2071,69 @@ impl PiDesktopApp {
                                 let fork_target = fork_id.clone();
                                 let archive_target = archive_id.clone();
                                 let del_target = delete_id.clone();
-                                menu.item(PopupMenuItem::new(pin_label).on_click(
-                                    move |_, _, cx| {
-                                        let _ = pin_app.update(cx, |this, cx| {
-                                            this.toggle_pin_conversation(&pin_target, cx);
-                                        });
-                                    },
-                                ))
-                                .item(PopupMenuItem::new(rename_label).on_click(
-                                    move |_, window, cx| {
-                                        let _ = rename_app.update(cx, |this, cx| {
-                                            this.start_rename_conversation(
-                                                &rename_target,
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                ))
-                                .item(PopupMenuItem::new(tag_label).on_click(
-                                    move |_, window, cx| {
-                                        let _ = tag_app.update(cx, |this, cx| {
-                                            this.open_tag_editor_for_session(
-                                                tag_target.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        });
-                                    },
-                                ))
-                                .item(PopupMenuItem::new(fork_label).on_click(
-                                    move |_, window, cx| {
-                                        let _ = fork_app.update(cx, |this, cx| {
-                                            this.fork_conversation(&fork_target, window, cx);
-                                        });
-                                    },
-                                ))
-                                .item(PopupMenuItem::new(archive_label).on_click(
+                                let mut menu = menu
+                                    .item(PopupMenuItem::new(pin_label).on_click(
+                                        move |_, _, cx| {
+                                            let _ = pin_app.update(cx, |this, cx| {
+                                                this.toggle_pin_conversation(&pin_target, cx);
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new(rename_label).on_click(
+                                        move |_, window, cx| {
+                                            let _ = rename_app.update(cx, |this, cx| {
+                                                this.start_rename_conversation(
+                                                    &rename_target,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new(tag_label).on_click(
+                                        move |_, window, cx| {
+                                            let _ = tag_app.update(cx, |this, cx| {
+                                                this.open_tag_editor_for_session(
+                                                    tag_target.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        },
+                                    ))
+                                    .item(PopupMenuItem::new(fork_label).on_click(
+                                        move |_, window, cx| {
+                                            let _ = fork_app.update(cx, |this, cx| {
+                                                this.fork_conversation(&fork_target, window, cx);
+                                            });
+                                        },
+                                    ));
+                                if !move_targets.is_empty() {
+                                    menu = menu.separator();
+                                    for (proj_root, proj_name) in &move_targets {
+                                        let move_app = app.clone();
+                                        let sid_move = move_sid.clone();
+                                        let dst_root = proj_root.clone();
+                                        let move_lbl = if is_zh {
+                                            format!("移入项目：{proj_name}")
+                                        } else {
+                                            format!("Move to {proj_name}")
+                                        };
+                                        menu = menu.item(PopupMenuItem::new(move_lbl).on_click(
+                                            move |_, _, cx| {
+                                                let _ = move_app.update(cx, |this, cx| {
+                                                    this.move_session_to_project_action(
+                                                        sid_move.clone(),
+                                                        dst_root.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ));
+                                    }
+                                    menu = menu.separator();
+                                }
+                                menu.item(PopupMenuItem::new(archive_label).on_click(
                                     move |_, _, cx| {
                                         let _ = archive_app.update(cx, |this, cx| {
                                             this.toggle_archive_conversation(&archive_target, cx);

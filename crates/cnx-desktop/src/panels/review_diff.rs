@@ -745,44 +745,51 @@ impl PiDesktopApp {
                                                         });
                                                     }),
                                             )
-                                            .when(mode == review::ReviewMode::Unstaged, |row| {
-                                                let app_s = app_stage.clone();
-                                                let app_d = app_discard.clone();
-                                                let s_lbl = stage_lbl.clone();
-                                                let d_lbl = discard_lbl.clone();
-                                                row.child(
-                                                    Button::new(format!("hunk-stage-{hidx}"))
-                                                        .ghost()
-                                                        .small()
-                                                        .h(px(20.))
-                                                        .px(px(6.))
-                                                        .disabled(busy)
-                                                        .child(s_lbl)
-                                                        .on_click(move |_, _, cx| {
-                                                            app_s.update(cx, |this, cx| {
-                                                                this.apply_review_hunk(
-                                                                    hidx, true, false, cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                )
-                                                .child(
-                                                    Button::new(format!("hunk-discard-{hidx}"))
-                                                        .ghost()
-                                                        .small()
-                                                        .h(px(20.))
-                                                        .px(px(6.))
-                                                        .disabled(busy)
-                                                        .child(d_lbl)
-                                                        .on_click(move |_, _, cx| {
-                                                            app_d.update(cx, |this, cx| {
-                                                                this.apply_review_hunk(
-                                                                    hidx, false, true, cx,
-                                                                );
-                                                            });
-                                                        }),
-                                                )
-                                            })
+                                            .when(
+                                                matches!(
+                                                    mode,
+                                                    review::ReviewMode::Unstaged
+                                                        | review::ReviewMode::LastTurn
+                                                ),
+                                                |row| {
+                                                    let app_s = app_stage.clone();
+                                                    let app_d = app_discard.clone();
+                                                    let s_lbl = stage_lbl.clone();
+                                                    let d_lbl = discard_lbl.clone();
+                                                    row.child(
+                                                        Button::new(format!("hunk-stage-{hidx}"))
+                                                            .ghost()
+                                                            .small()
+                                                            .h(px(20.))
+                                                            .px(px(6.))
+                                                            .disabled(busy)
+                                                            .child(s_lbl)
+                                                            .on_click(move |_, _, cx| {
+                                                                app_s.update(cx, |this, cx| {
+                                                                    this.apply_review_hunk(
+                                                                        hidx, true, false, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        Button::new(format!("hunk-discard-{hidx}"))
+                                                            .ghost()
+                                                            .small()
+                                                            .h(px(20.))
+                                                            .px(px(6.))
+                                                            .disabled(busy)
+                                                            .child(d_lbl)
+                                                            .on_click(move |_, _, cx| {
+                                                                app_d.update(cx, |this, cx| {
+                                                                    this.apply_review_hunk(
+                                                                        hidx, false, true, cx,
+                                                                    );
+                                                                });
+                                                            }),
+                                                    )
+                                                },
+                                            )
                                             .when(mode == review::ReviewMode::Staged, |row| {
                                                 let app_u = app_unstage.clone();
                                                 let u_lbl = unstage_lbl.clone();
@@ -876,7 +883,10 @@ impl PiDesktopApp {
                         let is_changed_line = line.prefix == "+" || line.prefix == "-";
                         let line_can_stage = is_changed_line
                             && !is_untracked
-                            && mode == review::ReviewMode::Unstaged;
+                            && matches!(
+                                mode,
+                                review::ReviewMode::Unstaged | review::ReviewMode::LastTurn
+                            );
                         let line_can_unstage =
                             is_changed_line && !is_untracked && mode == review::ReviewMode::Staged;
                         let app_comment = app_entity.clone();
@@ -1106,5 +1116,82 @@ impl PiDesktopApp {
         .p_2();
 
         container.child(virtual_list).into_any_element()
+    }
+
+    pub(crate) fn create_review_pr(&mut self, cx: &mut Context<Self>) {
+        if self.review_ui.review_action_busy {
+            return;
+        }
+        let title = self
+            .review_ui
+            .review_pr_title_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let body_note = self
+            .aux_ui
+            .session_linked_issues
+            .get(&self.session.id)
+            .map(|n| format!("Closes #{n}"))
+            .unwrap_or_default();
+        if self.remote_sandbox_plugin_enabled() {
+            if let Some(sid) = self.session.remote_sandbox_id.clone() {
+                if let Ok(client) = self.current_remote_sandbox_client(cx) {
+                    self.review_ui.review_action_busy = true;
+                    self.review_ui.review_action_notice.clear();
+                    let body_arg = body_note.clone();
+                    let worker = self
+                        .runtime
+                        .spawn(async move { client.git_create_pr(&sid, &title, &body_arg).await });
+                    cx.spawn(async move |this, cx| {
+                        let res = worker.await;
+                        let _ = this.update(cx, |this, cx| {
+                            this.review_ui.review_action_busy = false;
+                            match res {
+                                Ok(Ok(url)) => {
+                                    this.review_ui.review_action_notice =
+                                        format!("Remote PR: {url}");
+                                }
+                                Ok(Err(err)) => {
+                                    this.review_ui.review_action_notice = err.to_string()
+                                }
+                                Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                            }
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        self.review_ui.review_action_busy = true;
+        self.review_ui.review_action_notice.clear();
+        let workspace = self.active_workspace_dir();
+        let worker = self.runtime.spawn(async move {
+            review::create_pull_request(&workspace, &title, &body_note).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.review_ui.review_action_busy = false;
+                match res {
+                    Ok(Ok(url)) => {
+                        this.review_ui.review_action_notice = if url.is_empty() {
+                            this.tr("PR 创建成功", "Pull Request created").into()
+                        } else {
+                            format!("PR: {url}")
+                        };
+                    }
+                    Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
+                    Err(err) => this.review_ui.review_action_notice = err.to_string(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 }

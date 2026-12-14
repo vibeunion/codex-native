@@ -308,9 +308,29 @@ impl PiDesktopApp {
                     .child(div().h(px(1.)).bg(rgba(c.settings_border)))
                     .child(setting_row(
                         "PowerShell",
-                        self.native_ui.powershell_info.status_summary(self.language),
+                        if self.native_ui.pwsh_downloading {
+                            self.tr(
+                                "正在经由 gh-proxy 国内镜像加速下载最新版 PowerShell 7 安装包（含 SHA-256 校验）…",
+                                "Downloading PowerShell 7 installer via gh-proxy mirrors (with SHA-256 check)…",
+                            )
+                            .to_string()
+                        } else if let Some(p) = self
+                            .native_ui
+                            .pwsh_downloaded_path
+                            .as_ref()
+                            .filter(|p| p.is_file())
+                        {
+                            if self.language == Language::Chinese {
+                                format!("安装包已下载并校验就绪：{}（双击完成安装）", p.display())
+                            } else {
+                                format!("Installer downloaded & verified: {}", p.display())
+                            }
+                        } else {
+                            self.native_ui.powershell_info.status_summary(self.language)
+                        },
                         div()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
                             .justify_end()
                             .gap(px(8.))
@@ -320,7 +340,7 @@ impl PiDesktopApp {
                                     "settings-copy-pwsh-upgrade",
                                     settings_secondary_button(
                                         "settings-copy-pwsh-upgrade",
-                                        self.tr("复制升级命令", "Copy upgrade cmd"),
+                                        self.tr("复制命令", "Copy cmd"),
                                         Glyph::Copy,
                                         self.ui_text(14.),
                                     )
@@ -344,24 +364,42 @@ impl PiDesktopApp {
                                 ))
                             })
                             .child(SettingsCommand::new(
+                                "settings-download-pwsh-pkg",
+                                settings_secondary_button(
+                                    "settings-download-pwsh-pkg",
+                                    if self.native_ui.pwsh_downloading {
+                                        self.tr("加速下载中…", "Downloading…")
+                                    } else if self
+                                        .native_ui
+                                        .pwsh_downloaded_path
+                                        .as_ref()
+                                        .is_some_and(|p| p.is_file())
+                                    {
+                                        self.tr("打开安装包", "Show Installer")
+                                    } else {
+                                        self.tr("加速下载 PowerShell 7", "Download (Mirror)")
+                                    },
+                                    Glyph::Download,
+                                    self.ui_text(14.),
+                                )
+                                .disabled(self.native_ui.pwsh_downloading)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.download_pwsh_installer_action(cx);
+                                })),
+                                CommandKind::Neutral,
+                                c,
+                                self.preferences.reduced_motion,
+                            ))
+                            .child(SettingsCommand::new(
                                 "settings-open-pwsh-download",
                                 settings_secondary_button(
                                     "settings-open-pwsh-download",
-                                    if self.native_ui.powershell_info.needs_upgrade_notice() {
-                                        self.tr("升级 PowerShell 7", "Get PowerShell 7")
-                                    } else {
-                                        self.tr("下载页", "Releases")
-                                    },
+                                    self.tr("镜像直链", "Mirror Link"),
                                     Glyph::ExternalLink,
                                     self.ui_text(14.),
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Err(err) = crate::open_external::open_external_url(
-                                        installer::windows_tools::PWSH_DOWNLOAD_URL,
-                                    ) {
-                                        this.settings_ui.settings_error = err.to_string();
-                                        cx.notify();
-                                    }
+                                    this.open_pwsh_mirror_download_url(cx);
                                 })),
                                 CommandKind::Neutral,
                                 c,
@@ -705,10 +743,124 @@ impl PiDesktopApp {
                 false,
                 c,
             ));
+        let primary = cx.theme().primary;
+        let small_text = self.ui_text(12.);
+        let cur_personality = self.preferences.personality;
+        let personality_row = div()
+            .h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(
+                [
+                    (
+                        cnx_runtime::AgentPersonality::Pragmatic,
+                        "pers-pragmatic",
+                        self.tr("务实 (Pragmatic)", "Pragmatic"),
+                    ),
+                    (
+                        cnx_runtime::AgentPersonality::Friendly,
+                        "pers-friendly",
+                        self.tr("友好 (Friendly)", "Friendly"),
+                    ),
+                    (
+                        cnx_runtime::AgentPersonality::Concise,
+                        "pers-concise",
+                        self.tr("极简 (Concise)", "Concise"),
+                    ),
+                    (
+                        cnx_runtime::AgentPersonality::Detailed,
+                        "pers-detailed",
+                        self.tr("详尽 (Detailed)", "Detailed"),
+                    ),
+                ]
+                .into_iter()
+                .map(|(p, id, lbl)| {
+                    chip_button(id, cur_personality == p, lbl, small_text, primary, c).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.set_personality(p, cx);
+                        }),
+                    )
+                }),
+            )
+            .into_any_element();
+        let cur_quota = self.preferences.max_managed_worktrees.clamp(5, 30);
+        let quota_row = div()
+            .h_flex()
+            .items_center()
+            .gap(px(6.))
+            .children([10usize, 15, 25].into_iter().map(|q| {
+                chip_button(
+                    format!("wt-quota-{q}"),
+                    cur_quota == q,
+                    format!("{q}"),
+                    small_text,
+                    primary,
+                    c,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.preferences.max_managed_worktrees = q;
+                    this.persist_active_session();
+                    cx.notify();
+                }))
+            }))
+            .into_any_element();
+        let personality_and_worktree_card = card(c)
+            .child(setting_row(
+                self.tr("回复风格 (Personality)", "Agent personality"),
+                self.tr(
+                    "选择 Codex 的语气与沟通密度；开启自动同步时会写回 ~/.codex/config.toml。",
+                    "Choose Codex's communication style; synced to ~/.codex/config.toml when auto-sync is enabled.",
+                ),
+                personality_row,
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr("托管工作树上限", "Managed worktree quota"),
+                self.tr(
+                    "超出配额的最旧干净工作树将自动生成 .patch 快照归档后回收（官方默认 15 个）。",
+                    "Oldest idle worktrees beyond quota are archived as .patch snapshots before eviction (default 15).",
+                ),
+                quota_row,
+                false,
+                c,
+            ));
+        let sub_tabs = div()
+            .h_flex()
+            .items_center()
+            .gap(px(8.))
+            .child(chip_button(
+                "gen-subtab-general",
+                true,
+                self.tr("常规设置", "General"),
+                small_text,
+                primary,
+                c,
+            ))
+            .child(
+                chip_button(
+                    "gen-subtab-appearance",
+                    false,
+                    self.tr("外观与主题", "Appearance & Theme"),
+                    small_text,
+                    primary,
+                    c,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.settings_ui.settings_section = Section::Appearance;
+                    this.preferences.settings_section = Some(Section::Appearance.key().into());
+                    this.persist_active_session();
+                    cx.notify();
+                })),
+            );
         div()
             .v_flex()
             .gap(px(16.))
+            .child(sub_tabs)
             .child(general_card)
+            .child(personality_and_worktree_card)
             .child(security_card)
             .child(self.permissions_settings_card(c, cx))
             .child(overrides_card)
@@ -749,9 +901,41 @@ impl PiDesktopApp {
             .is_some_and(|i| i.has_update);
         let current_ver = env!("CARGO_PKG_VERSION");
 
+        let primary = cx.theme().primary;
         div()
             .v_flex()
             .gap(px(12.))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        chip_button(
+                            "sync-subtab-usage",
+                            false,
+                            self.tr("用量统计", "Usage"),
+                            small_size,
+                            primary,
+                            c,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_ui.settings_section = Section::Activity;
+                            this.preferences.settings_section =
+                                Some(Section::Activity.key().into());
+                            this.persist_active_session();
+                            cx.notify();
+                        })),
+                    )
+                    .child(chip_button(
+                        "sync-subtab-advanced",
+                        true,
+                        self.tr("同步与高级", "Sync & Advanced"),
+                        small_size,
+                        primary,
+                        c,
+                    )),
+            )
             .child(
                 div()
                     .text_size(small_size)
@@ -2492,9 +2676,42 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let primary = cx.theme().primary;
+        let small_text = self.ui_text(12.);
         div()
             .v_flex()
             .gap(px(12.))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        chip_button(
+                            "app-subtab-general",
+                            false,
+                            self.tr("常规设置", "General"),
+                            small_text,
+                            primary,
+                            c,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings_ui.settings_section = Section::General;
+                            this.preferences.settings_section =
+                                Some(Section::General.key().into());
+                            this.persist_active_session();
+                            cx.notify();
+                        })),
+                    )
+                    .child(chip_button(
+                        "app-subtab-appearance",
+                        true,
+                        self.tr("外观与主题", "Appearance & Theme"),
+                        small_text,
+                        primary,
+                        c,
+                    )),
+            )
             .child(
                 div()
                     .v_flex()

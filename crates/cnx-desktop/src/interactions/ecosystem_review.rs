@@ -1213,6 +1213,18 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.preferences.personality = personality;
+        if self.preferences.codex_auto_sync_enabled {
+            if let Some(codex_home) = cnx_runtime::codex_config::default_codex_dir() {
+                let wire = match personality {
+                    cnx_runtime::AgentPersonality::Pragmatic
+                    | cnx_runtime::AgentPersonality::Concise => "pragmatic",
+                    cnx_runtime::AgentPersonality::Friendly
+                    | cnx_runtime::AgentPersonality::Detailed => "friendly",
+                    cnx_runtime::AgentPersonality::None => "none",
+                };
+                let _ = cnx_runtime::codex_config::write_codex_personality(&codex_home, wire);
+            }
+        }
         self.persist_active_session();
         cx.notify();
     }
@@ -1666,6 +1678,90 @@ impl PiDesktopApp {
                     }
                     Err(err) => {
                         this.status_message = format!("Screenshot task error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn capture_window_appshot_to_composer(&mut self, cx: &mut Context<Self>) {
+        self.status_message = self
+            .tr(
+                "请点击要抓取的目标应用窗口 (Appshot)...",
+                "Click the application window to capture (Appshot)...",
+            )
+            .into();
+        cx.notify();
+        let worker = self
+            .runtime
+            .spawn_blocking(crate::screenshot_capture::capture_window_appshot);
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(Some(shot))) => {
+                        let badge = shot.context_badge();
+                        let list = this
+                            .draft_state
+                            .draft_images
+                            .entry(this.session.id.clone())
+                            .or_default();
+                        if list.len() >= 6 {
+                            this.run_error = Some(
+                                this.tr(
+                                    "单条消息最多附加 6 张图片。",
+                                    "A maximum of 6 images can be attached per message.",
+                                )
+                                .into(),
+                            );
+                        } else {
+                            list.push(shot.image);
+                            if let Some(ref ctx_tag) = badge {
+                                let cur = this
+                                    .draft_state
+                                    .drafts
+                                    .get(&this.session.id)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                if !cur.contains(ctx_tag) {
+                                    let next = if cur.trim().is_empty() {
+                                        format!("{ctx_tag} ")
+                                    } else {
+                                        format!("{ctx_tag}\n{cur}")
+                                    };
+                                    this.draft_state
+                                        .drafts
+                                        .insert(this.session.id.clone(), next);
+                                }
+                            }
+                            this.persist_active_session();
+                            this.status_message = match badge {
+                                Some(b) => {
+                                    if this.language == Language::Chinese {
+                                        format!("已附加窗口截图 {b}")
+                                    } else {
+                                        format!("Attached window Appshot {b}")
+                                    }
+                                }
+                                None => this
+                                    .tr(
+                                        "已附加应用窗口截图 (Appshot)",
+                                        "Attached window Appshot to composer",
+                                    )
+                                    .into(),
+                            };
+                        }
+                    }
+                    Ok(Ok(None)) => {
+                        this.status_message = this.tr("已取消窗口抓图", "Appshot cancelled").into();
+                    }
+                    Ok(Err(err)) => {
+                        this.status_message = format!("Appshot failed: {err:#}");
+                    }
+                    Err(err) => {
+                        this.status_message = format!("Appshot task error: {err}");
                     }
                 }
                 cx.notify();
@@ -2148,9 +2244,6 @@ impl PiDesktopApp {
             return;
         }
         self.ensure_dev_preview_inputs(window, cx);
-        let Some(raw) = self.dev_preview.preview_snapshot_bytes.as_ref() else {
-            return;
-        };
         let Some(dev) = self.dev_preview.inputs.as_ref() else {
             return;
         };
@@ -2163,22 +2256,28 @@ impl PiDesktopApp {
         if note.is_empty() {
             return;
         }
-        let x_pct = dev
-            .preview_pin_x_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<f32>()
-            .unwrap_or(50.0)
-            .clamp(0.0, 100.0);
-        let y_pct = dev
-            .preview_pin_y_input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<f32>()
-            .unwrap_or(50.0)
-            .clamp(0.0, 100.0);
+        let (x_norm, y_norm) =
+            if let Some((px_norm, py_norm)) = self.dev_preview.preview_pending_pin {
+                (px_norm.clamp(0.0, 1.0), py_norm.clamp(0.0, 1.0))
+            } else {
+                let x_pct = dev
+                    .preview_pin_x_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(50.0)
+                    .clamp(0.0, 100.0);
+                let y_pct = dev
+                    .preview_pin_y_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .parse::<f32>()
+                    .unwrap_or(50.0)
+                    .clamp(0.0, 100.0);
+                (x_pct / 100.0, y_pct / 100.0)
+            };
         let clear_pin = dev.preview_pin_note_input.clone();
         let selector = self
             .dev_preview
@@ -2193,27 +2292,27 @@ impl PiDesktopApp {
             .map(|h| h.text.clone())
             .filter(|s| !s.is_empty());
         self.dev_preview.preview_pins.push(cnx_runtime::VisualPin {
-            x_norm: x_pct / 100.0,
-            y_norm: y_pct / 100.0,
+            x_norm,
+            y_norm,
             note,
             selector,
             element_text,
         });
-        match cnx_runtime::render_visual_pins_overlay(raw, &self.dev_preview.preview_pins, "png") {
-            Ok(processed) => {
-                self.dev_preview.preview_snapshot_image =
-                    Self::decode_preview_image("preview.png", processed.bytes);
-            }
-            Err(err) => {
-                self.dev_preview.dev_server_notice = format!("Pin render failed: {err:#}");
-            }
-        }
+        self.dev_preview.preview_pending_pin = None;
         clear_pin.update(cx, |i, cx| i.clean(window, cx));
         cx.notify();
     }
 
+    pub fn remove_preview_visual_pin(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.dev_preview.preview_pins.len() {
+            self.dev_preview.preview_pins.remove(index);
+            cx.notify();
+        }
+    }
+
     pub fn clear_preview_visual_pins(&mut self, cx: &mut Context<Self>) {
         self.dev_preview.preview_pins.clear();
+        self.dev_preview.preview_pending_pin = None;
         if let Some(raw) = self.dev_preview.preview_snapshot_bytes.clone() {
             self.dev_preview.preview_snapshot_image =
                 Self::decode_preview_image("preview.png", raw);
@@ -2735,5 +2834,184 @@ impl PiDesktopApp {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(crate) fn prepare_forked_session(
+        &mut self,
+        source: &Session,
+        new_id: &str,
+        cx: &mut Context<Self>,
+    ) -> Session {
+        let _ = cx;
+        let mut forked = source.fork(new_id.to_string(), self.session.engine);
+        let suffix = self.tr(" (分支)", " (Fork)");
+        if !forked.title.ends_with(suffix) {
+            forked.title = format!("{}{suffix}", forked.title);
+        }
+        #[cfg(feature = "codex-harness")]
+        if let (Some(src_tid), Some(bin)) = (
+            source
+                .codex_thread_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            self.native_ui.codex_engine_status.binary_path.clone(),
+        ) {
+            let ws = source
+                .worktree_path
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| source.cwd.as_ref().map(PathBuf::from))
+                .unwrap_or_else(|| self.active_workspace_dir());
+            let target_sid = new_id.to_string();
+            let task = self.runtime.spawn(async move {
+                cnx_runtime::fork_codex_thread_via_app_server(&bin, &ws, &src_tid).await
+            });
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(forked_tid)) = task.await {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.session.id == target_sid {
+                            this.session.codex_thread_id = Some(forked_tid.clone());
+                            this.persist_active_session();
+                        }
+                        if let Some(hist) = this.session_history.get_mut(&target_sid) {
+                            hist.codex_thread_id = Some(forked_tid);
+                        }
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        forked
+    }
+
+    pub(crate) fn toggle_activity_view_action(&mut self, cx: &mut Context<Self>) {
+        self.sidebar.selected_nav = if self.sidebar.selected_nav == "activity" {
+            "chat"
+        } else {
+            "activity"
+        };
+        self.settings_ui.show_settings = false;
+        cx.notify();
+    }
+
+    pub(crate) fn open_project_picker_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.select_project(None, window, cx);
+    }
+
+    pub(crate) fn cycle_model_quick_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let enabled: Vec<_> = self
+            .provider_ui
+            .provider_registry
+            .enabled_models()
+            .into_iter()
+            .map(|m| m.key.clone())
+            .collect();
+        if enabled.len() >= 2 {
+            let cur_pos = enabled
+                .iter()
+                .position(|k| {
+                    k == &self.model_identifier
+                        || k.ends_with(&format!(":{}", self.model_identifier))
+                })
+                .unwrap_or(0);
+            let next_key = enabled[(cur_pos + 1) % enabled.len()].clone();
+            self.select_managed_model(&next_key, window, cx);
+        } else {
+            let cur_pos = crate::MODELS
+                .iter()
+                .position(|(_, id)| *id == self.model_identifier)
+                .unwrap_or(0);
+            let (_, next_id) = crate::MODELS[(cur_pos + 1) % crate::MODELS.len()];
+            self.model_identifier = next_id.to_string();
+            self.preferences.model = next_id.to_string();
+            self.apply_reasoning_effort_for_model(next_id);
+            self.persist_active_session();
+        }
+        self.status_message = if self.language == Language::Chinese {
+            format!("已切换模型：{}", self.model_identifier)
+        } else {
+            format!("Model: {}", self.model_identifier)
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn edit_prompt_external_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_draft = self.input_state.read(cx).value().to_string();
+        let sid = self.session.id.clone();
+        let sid_worker = sid.clone();
+        let preferred = self.preferences.preferred_open_target.clone();
+        self.status_message = self
+            .tr(
+                "已在外部编辑器打开提示词（保存关闭后自动回填）...",
+                "Editing prompt in external editor (save & close to apply)...",
+            )
+            .into();
+        cx.notify();
+
+        let worker = self
+            .runtime
+            .spawn_blocking(move || -> anyhow::Result<String> {
+                let tmp_path = std::env::temp_dir().join(format!("codex-prompt-{sid_worker}.md"));
+                std::fs::write(&tmp_path, &current_draft)?;
+                let editor_raw = std::env::var("VISUAL")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        std::env::var("EDITOR")
+                            .ok()
+                            .filter(|s| !s.trim().is_empty())
+                    })
+                    .unwrap_or_else(|| match preferred.as_deref() {
+                        Some("vscode") => "code --wait".into(),
+                        Some("cursor") => "cursor --wait".into(),
+                        Some("windsurf") => "windsurf --wait".into(),
+                        Some("zed") => "zed --wait".into(),
+                        _ if cfg!(target_os = "macos") => "open -W -t".into(),
+                        _ => "vi".into(),
+                    });
+                let parts: Vec<&str> = editor_raw.split_whitespace().collect();
+                if let Some((program, args)) = parts.split_first() {
+                    let mut cmd = std::process::Command::new(program);
+                    cnx_protocol::process::hide_std_console_window(&mut cmd);
+                    cmd.args(args).arg(&tmp_path);
+                    let _ = cmd.status();
+                }
+                let updated = std::fs::read_to_string(&tmp_path).unwrap_or(current_draft);
+                let _ = std::fs::remove_file(&tmp_path);
+                Ok(updated)
+            });
+        let win = window.window_handle();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(updated)) = worker.await {
+                let _ = cx.update_window(win, |_, window, cx| {
+                    let _ = this.update(cx, |this, cx| {
+                        this.input_state.update(cx, |input, cx| {
+                            input.set_value(updated.clone(), window, cx);
+                        });
+                        this.draft_state.drafts.insert(sid, updated);
+                        this.focus_composer(window, cx);
+                        this.status_message = this
+                            .tr(
+                                "已从外部编辑器同步提示词",
+                                "Updated prompt from external editor",
+                            )
+                            .into();
+                        cx.notify();
+                    });
+                });
+            }
+        })
+        .detach();
     }
 }

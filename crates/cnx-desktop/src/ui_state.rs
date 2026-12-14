@@ -288,6 +288,14 @@ pub(crate) struct SidebarState {
     pub(crate) selected_nav: &'static str,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DraftExecutionTarget {
+    #[default]
+    Local,
+    Worktree,
+    Cloud,
+}
+
 pub(crate) struct ProjectNavState {
     pub(crate) project_menu: Entity<gpui_kit::component::list::ListState<projects::ProjectList>>,
     pub(crate) project_menu_open: bool,
@@ -298,6 +306,9 @@ pub(crate) struct ProjectNavState {
     pub(crate) project_selection: Option<Task<()>>,
     pub(crate) project_tree_groups: Vec<projects::ProjectTreeGroup>,
     pub(crate) collapsed_projects: HashSet<PathBuf>,
+    pub(crate) standalone_threads: Vec<projects::ProjectThreadItem>,
+    pub(crate) recents_collapsed: bool,
+    pub(crate) draft_execution_target: DraftExecutionTarget,
 }
 
 pub(crate) struct DraftState {
@@ -389,6 +400,9 @@ pub(crate) struct NativePlatformState {
     pub(crate) show_powershell_upgrade_banner: bool,
     pub(crate) show_quick_actions: bool,
     pub(crate) powershell_info: installer::windows_tools::PowerShellInfo,
+    pub(crate) pwsh_downloading: bool,
+    pub(crate) pwsh_downloaded_path: Option<PathBuf>,
+    pub(crate) pwsh_download_error: Option<String>,
     pub(crate) coreutils_status: installer::windows_tools::CoreutilsStatus,
     #[cfg(feature = "codex-harness")]
     pub(crate) codex_engine_status: cnx_runtime::CodexEngineStatus,
