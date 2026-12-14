@@ -254,8 +254,17 @@ mod tests {
         let content_type = content_type.to_string();
         tokio::spawn(async move {
             if let Ok((mut stream, _)) = listener.accept().await {
+                let mut raw = Vec::new();
                 let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf).await;
+                while let Ok(n) = stream.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if raw.windows(4).any(|w| w == b"\r\n\r\n") || raw.len() >= 16384 {
+                        break;
+                    }
+                }
                 let header = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()

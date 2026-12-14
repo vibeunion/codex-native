@@ -236,6 +236,7 @@ async fn http_response(status: &str, body: String) -> (String, JoinHandle<()>) {
         read_request(&mut socket).await;
         socket.write_all(headers.as_bytes()).await.unwrap();
         let _ = socket.write_all(body.as_bytes()).await;
+        let _ = socket.shutdown().await;
     });
     (base, task)
 }
@@ -375,9 +376,19 @@ async fn fetch_models_parses_and_sorts_openai_models_list() {
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
+        let mut raw = Vec::new();
         let mut buf = [0u8; 4096];
-        let n = socket.read(&mut buf).await.unwrap();
-        let req = String::from_utf8_lossy(&buf[..n]);
+        loop {
+            let n = socket.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let req = String::from_utf8_lossy(&raw);
         assert!(req.starts_with("GET /v1/models "));
         let body =
             r#"{"object":"list","data":[{"id":"gpt-5.4"},{"id":"gpt-4o"},{"id":"gpt-5.4"}]}"#;
@@ -387,6 +398,7 @@ async fn fetch_models_parses_and_sorts_openai_models_list() {
             body
         );
         socket.write_all(resp.as_bytes()).await.unwrap();
+        let _ = socket.shutdown().await;
     });
     let models = LlmClient::new()
         .fetch_models(&base, Some("sk-models"))

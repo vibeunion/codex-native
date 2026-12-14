@@ -643,6 +643,7 @@ source = "https://github.com/example/curated.git"
             assert!(out.status.success());
         };
         git(&["init"]);
+        git(&["config", "core.autocrlf", "false"]);
         git(&["config", "user.email", "test@example.com"]);
         git(&["config", "user.name", "Test"]);
         git(&["add", "."]);
