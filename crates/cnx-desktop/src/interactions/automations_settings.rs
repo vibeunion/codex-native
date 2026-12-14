@@ -2205,19 +2205,18 @@ impl PiDesktopApp {
                                 this.codex_eco.codex_plugins = Some(snap);
                                 this.rebuild_skill_registry();
                                 this.persist_active_session();
-                                this.sync_remote.marketplace_notice = if this.language
-                                    == Language::Chinese
-                                {
-                                    format!(
-                                        "已安装可选插件「{display_name}」（{} 个插件已启用）",
-                                        outcome.installed_plugins.len()
-                                    )
-                                } else {
-                                    format!(
+                                this.sync_remote.marketplace_notice =
+                                    if this.language == Language::Chinese {
+                                        format!(
+                                            "已安装可选插件「{display_name}」（{} 个插件已启用）",
+                                            outcome.installed_plugins.len()
+                                        )
+                                    } else {
+                                        format!(
                                         "Installed plugin '{display_name}' ({} plugin(s) ready)",
                                         outcome.installed_plugins.len()
                                     )
-                                };
+                                    };
                             }
                             Ok(Err(err)) => this.sync_remote.marketplace_notice = err.to_string(),
                             Err(err) => this.sync_remote.marketplace_notice = err.to_string(),
