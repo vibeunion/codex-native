@@ -421,13 +421,16 @@ pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
 /// quotes, so a non-zero exit (Python uses status 2 when the script is missing
 /// or calls `sys.exit(2)`) is the child process status, not a quoting failure.
 pub fn windows_cmd_invocation_tail(command_str: &str) -> String {
-    format!("/S /C {}", windows_cmd_raw_command_arg(command_str))
+    format!("/D /S /C {}", windows_cmd_raw_command_arg(command_str))
 }
 
-/// Append `cmd /S /C` + the user command as a single unescaped tail.
+/// Append `cmd /D /S /C` + the user command as a single unescaped tail,
+/// suppressing console window popups and closing `stdin`.
 #[cfg(target_os = "windows")]
 pub fn apply_windows_cmd_invocation(cmd: &mut std::process::Command, command_str: &str) {
     use std::os::windows::process::CommandExt as _;
+    cnx_protocol::process::hide_std_console_window(cmd);
+    cmd.stdin(std::process::Stdio::null());
     cmd.raw_arg(windows_cmd_invocation_tail(command_str));
 }
 
@@ -456,7 +459,10 @@ pub fn build_sandboxed_shell_command_with_proxy(
             let mut cmd = build_windows_cmd_command(command_str);
             cmd.current_dir(workspace_dir)
                 .env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8");
+                .env("PYTHONIOENCODING", "utf-8")
+                .env("PYTHONUNBUFFERED", "1")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .env("GCM_INTERACTIVE", "never");
             return cmd;
         }
         #[cfg(not(any(unix, target_os = "windows")))]
@@ -581,6 +587,9 @@ pub fn build_sandboxed_shell_command_with_proxy(
         cmd.current_dir(workspace_dir)
             .env("PYTHONUTF8", "1")
             .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUNBUFFERED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never")
             .env("CODEX_SANDBOX_MODE", config.mode.as_str())
             .env("CODEX_SANDBOX_ROOT", workspace_dir)
             .env(
@@ -894,11 +903,14 @@ mod tests {
         // with empty output is Python's own status (missing script or
         // `sys.exit(2)`), not cmd quote stripping.
         let tail = windows_cmd_invocation_tail("python ls.py");
-        assert_eq!(tail, r#"/S /C "python ls.py""#);
+        assert_eq!(tail, r#"/D /S /C "python ls.py""#);
         assert!(!tail.contains('\\'));
 
         let quoted = windows_cmd_invocation_tail(r#"python "D:\AppData\Codex Native\ls.py""#);
-        assert_eq!(quoted, r#"/S /C "python "D:\AppData\Codex Native\ls.py"""#);
+        assert_eq!(
+            quoted,
+            r#"/D /S /C "python "D:\AppData\Codex Native\ls.py"""#
+        );
         assert!(!quoted.contains(r#"\""#));
     }
 

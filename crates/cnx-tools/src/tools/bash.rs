@@ -27,6 +27,21 @@ impl Drop for ProcessGroup {
     }
 }
 
+#[cfg(windows)]
+struct ProcessGroup {
+    id: u32,
+    armed: bool,
+}
+
+#[cfg(windows)]
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        if self.armed && self.id > 0 {
+            cnx_protocol::process::kill_windows_process_tree(self.id);
+        }
+    }
+}
+
 pub struct BashTool {
     workspace_dir: PathBuf,
     sandbox: cnx_sandbox::sandbox::SandboxConfig,
@@ -127,7 +142,9 @@ impl BashTool {
                 .env("NO_PROXY", "localhost,127.0.0.1")
                 .env("no_proxy", "localhost,127.0.0.1");
         }
+        cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
         cmd.kill_on_drop(true)
+            .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(unix)]
@@ -135,7 +152,7 @@ impl BashTool {
 
         let mut child = cmd.spawn()?;
         let _proxy_keepalive = proxy_guard;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let mut group = ProcessGroup {
             id: child.id().unwrap_or(0),
             armed: true,
@@ -214,13 +231,20 @@ impl BashTool {
         let (status, stdout_bytes, stderr_bytes) =
             match timeout(Duration::from_secs(timeout_secs), run_future).await {
                 Ok(res) => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     {
                         group.armed = false;
                     }
                     res?
                 }
-                Err(_) => bail!("Command timed out after {} seconds", timeout_secs),
+                Err(_) => {
+                    #[cfg(windows)]
+                    if group.armed && group.id > 0 {
+                        group.armed = false;
+                        cnx_protocol::process::kill_windows_process_tree(group.id);
+                    }
+                    bail!("Command timed out after {} seconds", timeout_secs)
+                }
             };
 
         let stdout = cnx_sandbox::encoding::decode_process_output(&stdout_bytes);

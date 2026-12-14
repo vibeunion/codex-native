@@ -325,7 +325,9 @@ async fn git_output(
     stdout_limit: usize,
 ) -> Result<CapturedOutput> {
     tokio::time::timeout(git_timeout(), async {
-        let mut child = Command::new("git")
+        let mut git_cmd = Command::new("git");
+        cnx_protocol::process::hide_std_console_window(git_cmd.as_std_mut());
+        let mut child = git_cmd
             .args(["--no-pager", "-c", "color.ui=false"])
             .args(args)
             .current_dir(workspace)
@@ -365,6 +367,7 @@ async fn run_command_bounded(
     stderr_limit: usize,
     timeout_msg: &str,
 ) -> Result<(std::process::ExitStatus, CapturedOutput, CapturedOutput)> {
+    cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {

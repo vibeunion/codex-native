@@ -448,7 +448,9 @@ pub async fn scan_git_largest_blobs(
     }
     let cap = limit.clamp(1, 100);
     tokio::time::timeout(git_timeout(), async move {
-        let mut child = Command::new("git")
+        let mut git_cmd = Command::new("git");
+        cnx_protocol::process::hide_std_console_window(git_cmd.as_std_mut());
+        let mut child = git_cmd
             .args([
                 "--no-pager",
                 "-c",

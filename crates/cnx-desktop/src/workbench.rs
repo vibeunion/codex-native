@@ -1642,7 +1642,7 @@ impl Render for PiDesktopApp {
                     .min_w_0()
                     .h_full()
                     .when(!self.settings_ui.show_settings, |view| {
-                        view.child(self.header(compact, viewport_width, &colors, cx))
+                        view.child(self.header(window, compact, viewport_width, &colors, cx))
                     })
                     .when(!self.persistence.storage_error.is_empty(), |root| {
                         root.child(

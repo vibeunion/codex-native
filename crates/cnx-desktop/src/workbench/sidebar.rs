@@ -214,6 +214,8 @@ impl PiDesktopApp {
             // On macOS: traffic lights take ~96px, followed by sidebar toggle, back, and forward.
             .child(
                 div()
+                    .id("sidebar-titlebar-drag")
+                    .window_control_area(gpui::WindowControlArea::Drag)
                     .pt(px(10.))
                     .h(px(56.))
                     .pl(px(if cfg!(target_os = "macos") { 96. } else { 16. }))

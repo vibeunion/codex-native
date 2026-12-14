@@ -1096,6 +1096,7 @@ fn clone_github_repo_to_temp_dir(
     for clone_url in &candidates {
         let _ = std::fs::remove_dir_all(tmp_dir);
         let mut cmd = std::process::Command::new("git");
+        cnx_protocol::process::hide_std_console_window(&mut cmd);
         cmd.args(["clone", "--depth", "1", "--", clone_url])
             .arg(tmp_dir)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -1616,7 +1617,9 @@ fn discover_github_repo_skills_via_git(
     let raw_clone_url = format!("https://github.com/{slug}.git");
     clone_github_repo_to_temp_dir(&raw_clone_url, &tmp_dir, proxy, 35)?;
 
-    let branch = std::process::Command::new("git")
+    let mut branch_cmd = std::process::Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut branch_cmd);
+    let branch = branch_cmd
         .current_dir(&tmp_dir)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()

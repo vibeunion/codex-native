@@ -1691,31 +1691,6 @@ impl PiDesktopApp {
         .detach();
     }
 
-    pub(crate) fn toggle_all_tools_expanded(&mut self, expand: bool, cx: &mut Context<Self>) {
-        let mut ids: Vec<String> = Vec::new();
-        for msg in &self.session.messages {
-            if let Some(tr) = &msg.tool_result {
-                ids.push(tr.tool_call_id.clone());
-                ids.push(format!("cmd-{}", tr.tool_call_id));
-            }
-            if let Some(calls) = &msg.tool_calls {
-                for tc in calls {
-                    ids.push(tc.id.clone());
-                }
-            }
-        }
-        for id in ids {
-            if expand {
-                self.transcript_ui.expanded_tools.insert(id);
-            } else {
-                self.transcript_ui.expanded_tools.remove(&id);
-            }
-        }
-        *self.caches.transcript_window_cache.borrow_mut() = None;
-        self.persist_active_session();
-        cx.notify();
-    }
-
     pub fn share_active_session_gist(&mut self, cx: &mut Context<Self>) {
         let md = github::export_session_markdown(&self.session);
         let filename = format!("codex-session-{}.md", self.session.id);

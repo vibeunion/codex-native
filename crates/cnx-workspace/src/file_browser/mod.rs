@@ -52,6 +52,7 @@ pub fn run_std_command_bounded(
     timeout: std::time::Duration,
     max_stream_bytes: usize,
 ) -> anyhow::Result<BoundedCommandOutput> {
+    cnx_protocol::process::hide_std_console_window(cmd);
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());

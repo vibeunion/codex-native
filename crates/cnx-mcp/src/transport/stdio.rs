@@ -39,6 +39,7 @@ fn spawn_stdio_process(
         guard.clear();
     }
     let mut cmd = Command::new(&config.command);
+    cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
     cmd.args(&config.args)
         .env_clear()
         .kill_on_drop(true)
@@ -70,6 +71,11 @@ fn spawn_stdio_process(
                 | "APPDATA"
                 | "LOCALAPPDATA"
                 | "USERPROFILE"
+                | "SYSTEMDRIVE"
+                | "WINDIR"
+                | "PROGRAMFILES"
+                | "PROGRAMFILES(X86)"
+                | "PROGRAMDATA"
                 | "HTTP_PROXY"
                 | "HTTPS_PROXY"
                 | "ALL_PROXY"

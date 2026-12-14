@@ -238,6 +238,7 @@ impl CdpBrowserBackend {
         let _ = std::fs::remove_file(&active_port_file);
 
         let mut cmd = Command::new(&executable);
+        cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
         cmd.arg("--remote-debugging-port=0")
             .arg(format!("--user-data-dir={}", canon_profile.display()))
             .arg("--no-first-run")

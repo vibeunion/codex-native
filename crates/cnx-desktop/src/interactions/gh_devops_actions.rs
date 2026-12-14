@@ -151,6 +151,9 @@ impl PiDesktopApp {
                 self.transcript_ui
                     .expanded_tools
                     .insert(tr.tool_call_id.clone());
+                self.transcript_ui
+                    .expanded_tools
+                    .insert(format!("cmd-{}", tr.tool_call_id));
             }
             if let Some(calls) = &msg.tool_calls {
                 for tc in calls {
@@ -165,6 +168,9 @@ impl PiDesktopApp {
         for msg in &self.session.messages {
             if let Some(tr) = &msg.tool_result {
                 self.transcript_ui.expanded_tools.remove(&tr.tool_call_id);
+                self.transcript_ui
+                    .expanded_tools
+                    .remove(&format!("cmd-{}", tr.tool_call_id));
             }
             if let Some(calls) = &msg.tool_calls {
                 for tc in calls {

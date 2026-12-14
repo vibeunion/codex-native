@@ -3,6 +3,7 @@ compile_error!("Enable at least one runtime feature: codex-harness or cnx-native
 
 pub mod identity;
 pub mod paths;
+pub mod process;
 pub mod relay_api;
 pub mod remote_pwa;
 pub mod sandbox_api;
