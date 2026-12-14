@@ -118,6 +118,7 @@ fn run_keychain_cmd_bounded(
     label: &str,
 ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
     use std::io::{Read, Write};
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {

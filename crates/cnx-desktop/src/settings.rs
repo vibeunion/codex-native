@@ -681,7 +681,13 @@ impl PiDesktopApp {
             .h_full()
             .flex_shrink_0()
             .bg(rgb(c.sidebar_bg))
-            .child(div().h(px(48.)))
+            .child(
+                div()
+                    .id("settings-nav-titlebar-drag")
+                    .h(px(48.))
+                    .w_full()
+                    .window_control_area(gpui::WindowControlArea::Drag),
+            )
             .child(
                 div()
                     .px(px(8.))
@@ -810,7 +816,22 @@ impl PiDesktopApp {
                             .border_1()
                             .border_color(rgba(c.settings_border))
                             .bg(rgb(c.root_bg))
-                            .child(div().h(px(48.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .h(px(48.))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .h_flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .id("settings-content-titlebar-drag")
+                                            .h_full()
+                                            .flex_1()
+                                            .window_control_area(gpui::WindowControlArea::Drag),
+                                    )
+                                    .child(self.window_caption_controls(window, c)),
+                            )
                             .child(
                                 div()
                                     .id("settings-scroll")

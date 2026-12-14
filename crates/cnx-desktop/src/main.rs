@@ -336,6 +336,7 @@ fn main() {
                 appears_transparent: true,
                 traffic_light_position: Some(point(px(22.), px(23.))),
             }),
+            app_owns_titlebar_drag: true,
             ..Default::default()
         };
         let (window_handle, view) = gpui_kit::open_window(options, cx, |window, cx| {

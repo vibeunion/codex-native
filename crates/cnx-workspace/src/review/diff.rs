@@ -773,7 +773,9 @@ pub async fn load_git_head_image_bytes(workspace: &Path, rel_path: &str) -> Opti
     use tokio::io::AsyncReadExt;
     const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
     let spec = format!("HEAD:{rel_path}");
-    let mut child = tokio::process::Command::new("git")
+    let mut git_cmd = tokio::process::Command::new("git");
+    cnx_protocol::process::hide_std_console_window(git_cmd.as_std_mut());
+    let mut child = git_cmd
         .args(["show", &spec])
         .current_dir(workspace)
         .kill_on_drop(true)

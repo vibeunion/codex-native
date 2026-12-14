@@ -214,7 +214,9 @@ fn clamp_chars(raw: String, max_chars: usize) -> (String, bool) {
 }
 
 fn run_pdftotext_with_timeout(path: &Path, timeout: Duration, max_bytes: usize) -> Option<String> {
-    let mut child = std::process::Command::new("pdftotext")
+    let mut pdf_cmd = std::process::Command::new("pdftotext");
+    cnx_protocol::process::hide_std_console_window(&mut pdf_cmd);
+    let mut child = pdf_cmd
         .args(["-enc", "UTF-8", "-layout", "--"])
         .arg(path)
         .arg("-")

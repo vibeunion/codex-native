@@ -1,8 +1,138 @@
 use super::*;
 
 impl PiDesktopApp {
+    pub(crate) fn window_caption_controls(
+        &self,
+        window: &gpui::Window,
+        c: &ThemeColors,
+    ) -> AnyElement {
+        let is_windows = cfg!(target_os = "windows");
+        let is_linux_csd = cfg!(target_os = "linux")
+            && matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            );
+        if !is_windows && !is_linux_csd {
+            return div().into_any_element();
+        }
+        let max_icon = if window.is_maximized() {
+            Glyph::WindowRestore
+        } else {
+            Glyph::WindowMaximize
+        };
+        let max_tip = if window.is_maximized() {
+            self.tr("向下还原", "Restore")
+        } else {
+            self.tr("最大化", "Maximize")
+        };
+        let min_tip = self.tr("最小化", "Minimize");
+        let close_tip = self.tr("关闭", "Close");
+
+        div()
+            .id("window-caption-controls")
+            .h_full()
+            .flex_shrink_0()
+            .h_flex()
+            .items_center()
+            .border_l_1()
+            .border_color(rgba(c.card_border))
+            .ml_1()
+            .child(
+                div()
+                    .id("win-ctrl-minimize")
+                    .w(px(44.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgba(c.foreground_subtle))
+                    .hover(|s| s.bg(rgba(c.card_user_bg)).text_color(rgb(c.text_primary)))
+                    .active(|s| s.bg(rgba(c.card_border)).text_color(rgb(c.text_primary)))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(min_tip).build(window, cx)
+                    })
+                    .when(is_windows, |el| {
+                        el.window_control_area(gpui::WindowControlArea::Min)
+                    })
+                    .when(is_linux_csd, |el| {
+                        el.on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.minimize_window();
+                        })
+                    })
+                    .child(Icon::new(Glyph::WindowMinimize).size(px(13.))),
+            )
+            .child(
+                div()
+                    .id("win-ctrl-maximize")
+                    .w(px(44.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgba(c.foreground_subtle))
+                    .hover(|s| s.bg(rgba(c.card_user_bg)).text_color(rgb(c.text_primary)))
+                    .active(|s| s.bg(rgba(c.card_border)).text_color(rgb(c.text_primary)))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(max_tip).build(window, cx)
+                    })
+                    .when(is_windows, |el| {
+                        el.window_control_area(gpui::WindowControlArea::Max)
+                    })
+                    .when(is_linux_csd, |el| {
+                        el.on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.zoom_window();
+                        })
+                    })
+                    .child(Icon::new(max_icon).size(px(13.))),
+            )
+            .child(
+                div()
+                    .id("win-ctrl-close")
+                    .w(px(46.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgba(c.foreground_subtle))
+                    .hover(|s| s.bg(rgb(0xe81123)).text_color(rgb(0xffffff)))
+                    .active(|s| s.bg(rgb(0xc50f1f)).text_color(rgb(0xffffff)))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(close_tip).build(window, cx)
+                    })
+                    .when(is_windows, |el| {
+                        el.window_control_area(gpui::WindowControlArea::Close)
+                    })
+                    .when(is_linux_csd, |el| {
+                        el.on_mouse_down(gpui::MouseButton::Left, |_, window, cx| {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        })
+                        .on_click(|_, window, cx| {
+                            cx.stop_propagation();
+                            window.remove_window();
+                        })
+                    })
+                    .child(Icon::new(Glyph::WindowClose).size(px(13.))),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn header(
         &self,
+        window: &gpui::Window,
         compact: bool,
         viewport_width: Pixels,
         c: &ThemeColors,
@@ -23,82 +153,129 @@ impl PiDesktopApp {
         let header_width =
             chat_content_width(viewport_width, sidebar_open, side_pane_shares_row, false);
         let chrome = header_chrome(header_width, compact);
+        let has_messages = !self.session.messages.is_empty();
+        let has_custom_caption_controls = cfg!(target_os = "windows")
+            || (cfg!(target_os = "linux")
+                && matches!(
+                    window.window_decorations(),
+                    gpui::Decorations::Client { .. }
+                ));
+
+        let has_note = self
+            .preferences
+            .thread_notes
+            .get(&self.session.id)
+            .is_some_and(|n| !n.trim().is_empty());
+        let any_expanded = self.session.messages.iter().any(|m| {
+            m.tool_result
+                .as_ref()
+                .is_some_and(|tr| self.transcript_ui.expanded_tools.contains(&tr.tool_call_id))
+                || m.tool_calls.as_ref().is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|tc| self.transcript_ui.expanded_tools.contains(&tc.id))
+                })
+        });
+        let more_has_active_badge = self.aux_ui.thread_outline_open
+            || self.aux_ui.thread_notes_open
+            || has_note
+            || self.aux_ui.side_chat_open
+            || self.aux_ui.split_session_id.is_some()
+            || self.aux_ui.tool_errors_only_filter
+            || self.transcript_ui.thread_view_filter != ThreadViewFilter::All
+            || self.activity.activity_unread > 0
+            || !self.aux_ui.export_notice.is_empty();
+
         div()
             .h(WORKBENCH_HEADER_HEIGHT)
+            .w_full()
             .flex_shrink_0()
             .h_flex()
             .items_center()
-            .gap_2()
-            .px_3()
-            .when(!self.session.messages.is_empty(), |row| {
+            .when(has_messages, |row| {
                 row.border_b_1().border_color(rgba(c.card_border))
             })
-            .when(compact || !self.sidebar.sidebar_visible, |row| {
-                row.pl(px(if cfg!(target_os = "macos") { 96. } else { 16. }))
-            })
-            .when(!compact && !self.sidebar.sidebar_visible, |row| {
-                row.child(
-                    icon_button(
-                        "show-sidebar",
-                        self.tr("展开侧栏", "Show sidebar"),
-                        Glyph::PanelLeftOpen,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar.sidebar_visible = true;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    icon_button(
-                        "header-new-task",
-                        self.t().new_conversation,
-                        Glyph::SquarePen,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.new_conversation(window, cx))),
-                )
-            })
-            .when(compact, |row| {
-                row.children([
-                    icon_button("compact-new", self.t().new_conversation, Glyph::SquarePen)
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
-                        ),
-                    icon_button(
-                        "compact-history",
-                        self.t().conversation_history,
-                        Glyph::MessagesSquare,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.sidebar.selected_nav = "history";
-                        this.settings_ui.show_settings = false;
-                        cx.notify();
-                    })),
-                    icon_button("compact-skills", self.t().skills_tools, Glyph::Sparkles).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.sidebar.selected_nav = "skills";
-                            this.settings_ui.show_settings = false;
-                            cx.notify();
-                        }),
-                    ),
-                    icon_button("compact-auto", self.t().automations, Glyph::CalendarClock)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar.selected_nav = "automations";
-                            this.settings_ui.show_settings = false;
-                            cx.notify();
-                        })),
-                    icon_button("compact-settings", self.t().settings, Glyph::Settings).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.settings_ui.show_settings = !this.settings_ui.show_settings;
-                            cx.notify();
-                        }),
-                    ),
-                ])
-            })
             .child(
-                header_title_cluster()
-                    .when(
-                        !self.settings_ui.show_settings && !self.session.messages.is_empty(),
-                        |title_row| {
+                div()
+                    .id("workbench-header-drag")
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .pl_3()
+                    .when(has_custom_caption_controls, |row| row.pr_1())
+                    .when(!has_custom_caption_controls, |row| row.pr_3())
+                    .when(compact || !self.sidebar.sidebar_visible, |row| {
+                        row.pl(px(if cfg!(target_os = "macos") { 96. } else { 14. }))
+                    })
+                    .when(!compact && !self.sidebar.sidebar_visible, |row| {
+                        row.child(
+                            icon_button(
+                                "show-sidebar",
+                                self.tr("展开侧栏", "Show sidebar"),
+                                Glyph::PanelLeftOpen,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar.sidebar_visible = true;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            icon_button(
+                                "header-new-task",
+                                self.t().new_conversation,
+                                Glyph::SquarePen,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.new_conversation(window, cx)),
+                            ),
+                        )
+                    })
+                    .when(compact, |row| {
+                        row.children([
+                            icon_button("compact-new", self.t().new_conversation, Glyph::SquarePen)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_conversation(window, cx)
+                                })),
+                            icon_button(
+                                "compact-history",
+                                self.t().conversation_history,
+                                Glyph::MessagesSquare,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar.selected_nav = "history";
+                                this.settings_ui.show_settings = false;
+                                cx.notify();
+                            })),
+                            icon_button("compact-skills", self.t().skills_tools, Glyph::Sparkles)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar.selected_nav = "skills";
+                                    this.settings_ui.show_settings = false;
+                                    cx.notify();
+                                })),
+                            icon_button(
+                                "compact-auto",
+                                self.t().automations,
+                                Glyph::CalendarClock,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sidebar.selected_nav = "automations";
+                                this.settings_ui.show_settings = false;
+                                cx.notify();
+                            })),
+                            icon_button("compact-settings", self.t().settings, Glyph::Settings)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.settings_ui.show_settings =
+                                        !this.settings_ui.show_settings;
+                                    cx.notify();
+                                })),
+                        ])
+                    })
+                    .child(
+                        header_title_cluster().when(!self.settings_ui.show_settings, |title_row| {
                             let header_ws = self
                                 .session
                                 .cwd
@@ -116,23 +293,8 @@ impl PiDesktopApp {
                                 .then(|| self.session.git_branch.clone())
                                 .flatten()
                                 .filter(|b| !b.trim().is_empty());
-                            let header_model = self
-                                .session
-                                .model
-                                .clone()
-                                .filter(|m| !m.trim().is_empty());
+
                             title_row
-                                .child(
-                                    Button::new("header-workspace-folder")
-                                        .ghost()
-                                        .small()
-                                        .h(px(28.))
-                                        .w(px(28.))
-                                        .rounded(px(8.))
-                                        .icon(Glyph::Folder)
-                                        .tooltip(header_ws_full.clone())
-                                        .accessibility_label(self.workspace_name()),
-                                )
                                 .child(
                                     div()
                                         .min_w_0()
@@ -164,14 +326,60 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .when(chrome.context_pills, |row| {
-                                    row.child(
-                                        header_context_pill_row()
-                                            .child(
+                                .when_some(
+                                    header_branch.clone().filter(|_| has_messages && chrome.context_pills),
+                                    |row, branch| {
+                                        let ws_tip = header_ws_full.clone();
+                                        row.child(
+                                            header_context_pill_row().child(
+                                                div()
+                                                    .id("header-git-branch-pill")
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .max_w(px(150.))
+                                                    .px(px(7.))
+                                                    .py(px(2.))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgba(c.card_border))
+                                                    .bg(rgba(c.card_user_bg))
+                                                    .tooltip(move |window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            ws_tip.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        Icon::new(Glyph::GitBranch)
+                                                            .size(px(11.))
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .flex_shrink_0(),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(px(11.))
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .child(branch),
+                                                    ),
+                                            ),
+                                        )
+                                    },
+                                )
+                                .when(
+                                    has_messages
+                                        && chrome.context_pills
+                                        && header_branch.is_none()
+                                        && self.session.worktree_branch.is_none(),
+                                    |row| {
+                                        row.child(
+                                            header_context_pill_row().child(
                                                 div()
                                                     .id("header-workspace-path-pill")
                                                     .flex_shrink_0()
-                                                    .max_w(px(180.))
+                                                    .max_w(px(160.))
                                                     .px(px(7.))
                                                     .py(px(2.))
                                                     .rounded_full()
@@ -190,53 +398,9 @@ impl PiDesktopApp {
                                                     })
                                                     .child(header_ws_short),
                                             ),
-                                    )
-                                })
-                                .when_some(header_branch.filter(|_| chrome.context_pills), |row, branch| {
-                                    row.child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap(px(4.))
-                                            .max_w(px(140.))
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(rgba(c.card_border))
-                                            .bg(rgba(c.card_user_bg))
-                                            .child(
-                                                Icon::new(Glyph::GitBranch)
-                                                    .size(px(11.))
-                                                    .text_color(rgba(c.foreground_subtle))
-                                                    .flex_shrink_0(),
-                                            )
-                                            .child(
-                                                div()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgba(c.foreground_subtle))
-                                                    .child(branch),
-                                            ),
-                                    )
-                                })
-                                .when_some(header_model.filter(|_| chrome.context_pills), |row, model| {
-                                    row.child(
-                                        div()
-                                            .max_w(px(130.))
-                                            .px(px(7.))
-                                            .py(px(2.))
-                                            .rounded_full()
-                                            .border_1()
-                                            .border_color(rgba(c.card_border))
-                                            .bg(rgba(c.card_user_bg))
-                                            .truncate()
-                                            .text_size(px(11.))
-                                            .text_color(rgba(c.foreground_subtle))
-                                            .child(model),
-                                    )
-                                })
+                                        )
+                                    },
+                                )
                                 .when_some(
                                     self.session
                                         .worktree_branch
@@ -258,7 +422,7 @@ impl PiDesktopApp {
                                                 .bg(rgba(c.card_user_bg))
                                                 .child(
                                                     div()
-                                                        .max_w(px(140.))
+                                                        .max_w(px(130.))
                                                         .truncate()
                                                         .text_size(px(11.))
                                                         .text_color(rgba(c.foreground_subtle))
@@ -279,7 +443,7 @@ impl PiDesktopApp {
                                                         .child(
                                                             div()
                                                                 .text_size(px(11.))
-                                                                .child(self.tr("应用 / 合并", "Merge ▾")),
+                                                                .child(self.tr("合并 ▾", "Merge ▾")),
                                                         )
                                                         .dropdown_menu_with_anchor(
                                                             Anchor::BottomLeft,
@@ -287,53 +451,55 @@ impl PiDesktopApp {
                                                                 let strategies = [
                                                                     (
                                                                         cnx_runtime::worktree::WorktreeMergeStrategy::ApplyPatch,
-                                                                        if is_zh { "补丁应用 (保留工作区未提交)" } else { "Apply Patch" },
+                                                                        if is_zh {
+                                                                            "补丁应用 (保留工作区未提交)"
+                                                                        } else {
+                                                                            "Apply Patch"
+                                                                        },
                                                                     ),
                                                                     (
                                                                         cnx_runtime::worktree::WorktreeMergeStrategy::SquashCommit,
-                                                                        if is_zh { "Squash 合并为单次提交" } else { "Squash & Commit" },
+                                                                        if is_zh {
+                                                                            "Squash 合并为单次提交"
+                                                                        } else {
+                                                                            "Squash & Commit"
+                                                                        },
                                                                     ),
                                                                     (
                                                                         cnx_runtime::worktree::WorktreeMergeStrategy::MergeCommit,
-                                                                        if is_zh { "Merge Commit 保留分支历史" } else { "Merge Commit (--no-ff)" },
+                                                                        if is_zh {
+                                                                            "Merge Commit 保留分支历史"
+                                                                        } else {
+                                                                            "Merge Commit (--no-ff)"
+                                                                        },
                                                                     ),
                                                                 ];
                                                                 let mut m = menu;
                                                                 for (strategy, label) in strategies {
                                                                     let app = app.clone();
-                                                                    m = m.item(PopupMenuItem::new(label).on_click(
-                                                                        move |_, _, cx| {
-                                                                            let _ = app.update(cx, |this, cx| {
-                                                                                this.merge_active_worktree(strategy, cx);
-                                                                            });
-                                                                        },
-                                                                    ));
+                                                                    m = m.item(
+                                                                        PopupMenuItem::new(label)
+                                                                            .on_click(
+                                                                                move |_, _, cx| {
+                                                                                    let _ = app
+                                                                                        .update(
+                                                                                            cx,
+                                                                                            |this,
+                                                                                             cx| {
+                                                                                                this.merge_active_worktree(
+                                                                                                    strategy,
+                                                                                                    cx,
+                                                                                                );
+                                                                                            },
+                                                                                        );
+                                                                                },
+                                                                            ),
+                                                                    );
                                                                 }
                                                                 m
                                                             },
                                                         )
                                                 })
-                                                .child(
-                                                    Button::new("worktree-diff-btn")
-                                                        .ghost()
-                                                        .small()
-                                                        .h(px(20.))
-                                                        .px(px(6.))
-                                                        .child(
-                                                            div()
-                                                                .text_size(px(11.))
-                                                                .child(self.tr("差异", "Diff")),
-                                                        )
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                if !this.review_ui.review_visible {
-                                                                    this.toggle_review(window, cx);
-                                                                } else {
-                                                                    this.refresh_review(cx);
-                                                                }
-                                                            },
-                                                        )),
-                                                )
                                                 .child(
                                                     Button::new("worktree-clean-btn")
                                                         .ghost()
@@ -353,35 +519,6 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .when(
-                                    chrome.context_pills
-                                        && self.session.worktree_branch.is_none()
-                                        && !self.review.files.is_empty(),
-                                    |row| {
-                                        let busy = self.is_executing || self.ws_ops.worktree_loading;
-                                        row.child(
-                                            Button::new("header-handoff-worktree-btn")
-                                                .ghost()
-                                                .xsmall()
-                                                .h(px(22.))
-                                                .px(px(8.))
-                                                .disabled(busy)
-                                                .tooltip(self.tr(
-                                                    "将当前未提交改动（含未跟踪文件）安全移交给隔离 Worktree（主目录保留 stash 备份）",
-                                                    "Move local uncommitted changes into an isolated Worktree (stash backup kept)",
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(11.))
-                                                        .text_color(rgb(c.link))
-                                                        .child(self.tr("→ Worktree 移交", "→ Worktree")),
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.handoff_active_session_to_worktree(true, cx);
-                                                })),
-                                        )
-                                    },
-                                )
                                 .when_some(
                                     self.session
                                         .remote_sandbox_id
@@ -389,19 +526,11 @@ impl PiDesktopApp {
                                         .filter(|_| chrome.context_pills),
                                     |row, remote_id| {
                                         let short_id: String = remote_id.chars().take(10).collect();
-                                        let tooltip = self
-                                            .session
-                                            .remote_sandbox_endpoint
-                                            .clone()
-                                            .unwrap_or_else(|| {
-                                                self.preferences.remote_sandbox.endpoint_url.clone()
-                                            });
                                         row.child(
                                             div()
                                                 .id("header-remote-pill")
                                                 .h_flex()
                                                 .items_center()
-                                                .gap(px(4.))
                                                 .px(px(8.))
                                                 .py(px(2.))
                                                 .rounded_full()
@@ -412,7 +541,7 @@ impl PiDesktopApp {
                                                     div()
                                                         .text_size(px(11.))
                                                         .text_color(rgb(c.accent_green))
-                                                        .child(format!("Remote: {short_id} ({tooltip})")),
+                                                        .child(format!("Remote · {short_id}")),
                                                 ),
                                         )
                                     },
@@ -476,51 +605,6 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .when(chrome.context_pills, |row| {
-                                    row.child(
-                                    Button::new("header-quick-ask-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .h(px(22.))
-                                        .px(px(8.))
-                                        .tooltip("Quick Ask Launcher (⌘⇧Space)")
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .child("Quick Ask"),
-                                        )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let app_weak = cx.entity().downgrade();
-                                            let lang = this.language;
-                                            crate::popout_window::open_quick_ask_window(app_weak, lang, cx);
-                                        })),
-                                    )
-                                })
-                                .when(chrome.context_pills && !self.project_overrides.pinned_files.is_empty(), |row| {
-                                    let pin_n = self.project_overrides.pinned_files.len();
-                                    row.child(
-                                        Button::new("header-pinned-pill")
-                                            .ghost()
-                                            .xsmall()
-                                            .h(px(22.))
-                                            .px(px(8.))
-                                            .tooltip(self.project_overrides.pinned_files.join(", "))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(c.link))
-                                                    .child(format!("Pin: {pin_n}")),
-                                            )
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.overlay_ui.right_panel_tab = RightPanelTab::Files;
-                                                if !this.review_ui.review_visible {
-                                                    this.toggle_review(window, cx);
-                                                } else {
-                                                    cx.notify();
-                                                }
-                                            })),
-                                    )
-                                })
                                 .when(chrome.context_pills && !self.active_runs.is_empty(), |row| {
                                     let run_n = self.active_runs.len();
                                     let app_n = self
@@ -558,374 +642,460 @@ impl PiDesktopApp {
                                             })),
                                     )
                                 })
+                        }),
+                    )
+                    // [打开 ▾] [🔍] [终端] [变更审查] [⋯]
+                    .child({
+                        let is_zh = self.language == Language::Chinese;
+                        let targets = crate::open_external::cached_available_targets();
+                        let app = cx.entity().downgrade();
+                        Button::new("open-external-menu")
+                            .ghost()
+                            .small()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(8.))
+                            .tooltip(self.tr("在外部 IDE / 资源管理器中打开", "Open in IDE / Explorer"))
+                            .accessibility_label(self.tr("打开方式", "Open in"))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(Icon::new(Glyph::Folder).size(px(14.)))
+                                    .when(!compact, |row| row.child(self.tr("打开", "Open")))
+                                    .child(Icon::new(Glyph::ChevronDown).size(px(12.))),
+                            )
+                            .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
+                                for target in &targets {
+                                    let target = *target;
+                                    let app = app.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(target.label(is_zh)).on_click(
+                                            move |_, _, cx| {
+                                                let _ = app.update(cx, |this, cx| {
+                                                    let path = this.active_workspace_dir();
+                                                    if let Err(err) =
+                                                        crate::open_external::open_workspace_in(
+                                                            target, &path,
+                                                        )
+                                                    {
+                                                        this.run_error = Some(err.to_string());
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            })
+                    })
+                    .when(has_messages, |row| {
+                        row.child(
+                            icon_button(
+                                "find-in-thread-btn",
+                                self.tr("在当前会话中查找 (Ctrl+F / ⌘F)", "Find in thread"),
+                                Glyph::Search,
+                            )
+                            .selected(self.aux_ui.thread_find_open)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_thread_find(window, cx);
+                            })),
+                        )
+                    })
+                    .child(
+                        icon_button(
+                            "toggle-terminal",
+                            self.tr("终端", "Toggle terminal"),
+                            Glyph::Terminal,
+                        )
+                        .selected(self.terminal_ui.terminal_visible)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
+                    )
+                    .child(
+                        icon_button(
+                            "toggle-review",
+                            if self.workflow_pane_active() {
+                                self.tr("收起工作流侧栏", "Close workflow side pane")
+                            } else {
+                                self.tr("变更审查 / 文件侧栏", "Toggle side panel")
+                            },
+                            if self.review_ui.review_visible || self.workflow_pane_active() {
+                                Glyph::PanelRightClose
+                            } else {
+                                Glyph::PanelRightOpen
+                            },
+                        )
+                        .selected(self.review_ui.review_visible || self.workflow_pane_active())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.workflow_pane_active() {
+                                this.close_workflow_pane(window, cx);
+                            } else {
+                                this.toggle_review(window, cx);
+                            }
+                        })),
+                    )
+                    .child({
+                        let is_zh = self.language == Language::Chinese;
+                        let lang = self.language;
+                        let app = cx.entity().downgrade();
+                        let outline_open = self.aux_ui.thread_outline_open;
+                        let notes_open = self.aux_ui.thread_notes_open;
+                        let side_chat_open = self.aux_ui.side_chat_open;
+                        let is_split = self.aux_ui.split_session_id.is_some();
+                        let errors_only = self.aux_ui.tool_errors_only_filter;
+                        let view_filter = self.transcript_ui.thread_view_filter;
+                        let unread = self.activity.activity_unread;
+                        let can_handoff_wt = self.session.worktree_branch.is_none()
+                            && !self.review.files.is_empty()
+                            && !self.is_executing
+                            && !self.ws_ops.worktree_loading;
+
+                        Button::new("header-more-menu")
+                            .ghost()
+                            .small()
+                            .h(px(28.))
+                            .w(px(28.))
+                            .p_0()
+                            .rounded(px(8.))
+                            .tooltip(self.tr("会话工具与更多操作", "Session Tools & More"))
+                            .accessibility_label(self.tr("更多操作", "More actions"))
+                            .child(
+                                div()
+                                    .relative()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        Icon::new(Glyph::Ellipsis)
+                                            .size(px(15.))
+                                            .text_color(rgba(c.foreground_subtle)),
+                                    )
+                                    .when(more_has_active_badge, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(-2.))
+                                                .right(px(-3.))
+                                                .w(px(6.))
+                                                .h(px(6.))
+                                                .rounded_full()
+                                                .bg(rgb(c.link)),
+                                        )
+                                    }),
+                            )
+                            .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
+                                let mut m = menu;
+                                if has_messages {
+                                    let app_outline = app.clone();
+                                    let outline_lbl = match (is_zh, outline_open) {
+                                        (true, true) => "✓ 会话回合目录",
+                                        (true, false) => "会话回合目录",
+                                        (false, true) => "✓ Turn Outline",
+                                        (false, false) => "Turn Outline",
+                                    };
+                                    m = m.item(PopupMenuItem::new(outline_lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = app_outline.update(cx, |this, cx| {
+                                                this.aux_ui.thread_outline_open =
+                                                    !this.aux_ui.thread_outline_open;
+                                                cx.notify();
+                                            });
+                                        },
+                                    ));
+
+                                    let app_notes = app.clone();
+                                    let notes_lbl = match (is_zh, notes_open || has_note) {
+                                        (true, true) => "✓ 会话 Markdown 便签",
+                                        (true, false) => "会话 Markdown 便签",
+                                        (false, true) => "✓ Thread Notes",
+                                        (false, false) => "Thread Notes",
+                                    };
+                                    m = m.item(PopupMenuItem::new(notes_lbl).on_click(
+                                        move |_, window, cx| {
+                                            let _ = app_notes.update(cx, |this, cx| {
+                                                this.toggle_thread_notes_action(window, cx);
+                                            });
+                                        },
+                                    ));
+
+                                    let app_expand = app.clone();
+                                    let expand_lbl = match (is_zh, any_expanded) {
+                                        (true, true) => "收起全部工具卡片",
+                                        (true, false) => "展开全部工具卡片",
+                                        (false, true) => "Collapse All Tool Cards",
+                                        (false, false) => "Expand All Tool Cards",
+                                    };
+                                    m = m.item(PopupMenuItem::new(expand_lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = app_expand.update(cx, |this, cx| {
+                                                if any_expanded {
+                                                    this.collapse_all_thread_tools_action(cx);
+                                                } else {
+                                                    this.expand_all_thread_tools_action(cx);
+                                                }
+                                            });
+                                        },
+                                    ));
+
+                                    let app_err = app.clone();
+                                    let err_lbl = match (is_zh, errors_only) {
+                                        (true, true) => "✓ 仅显示报错工具",
+                                        (true, false) => "仅显示报错工具",
+                                        (false, true) => "✓ Failed Tools Only",
+                                        (false, false) => "Failed Tools Only",
+                                    };
+                                    m = m.item(PopupMenuItem::new(err_lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = app_err.update(cx, |this, cx| {
+                                                this.toggle_tool_errors_only_action(cx);
+                                            });
+                                        },
+                                    ));
+
+                                    let app_filter = app.clone();
+                                    let filter_lbl = match (is_zh, view_filter) {
+                                        (true, ThreadViewFilter::All) => "消息视图过滤：全部",
+                                        (true, ThreadViewFilter::PinnedOnly) => "✓ 消息视图过滤：仅已固定",
+                                        (true, ThreadViewFilter::CodeOnly) => "✓ 消息视图过滤：仅含代码",
+                                        (false, ThreadViewFilter::All) => "View Filter: All",
+                                        (false, ThreadViewFilter::PinnedOnly) => "✓ View Filter: Pinned Only",
+                                        (false, ThreadViewFilter::CodeOnly) => "✓ View Filter: Code Only",
+                                    };
+                                    m = m.item(PopupMenuItem::new(filter_lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = app_filter.update(cx, |this, cx| {
+                                                this.cycle_thread_view_filter_action(cx);
+                                            });
+                                        },
+                                    ));
+
+                                    let app_title = app.clone();
+                                    m = m.item(
+                                        PopupMenuItem::new(if is_zh {
+                                            "本地智能生成标题"
+                                        } else {
+                                            "Auto-Generate Title"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = app_title.update(cx, |this, cx| {
+                                                this.auto_title_active_session_action(cx);
+                                            });
+                                        }),
+                                    );
+                                    m = m.separator();
+                                }
+
+                                let app_side = app.clone();
+                                let side_lbl = match (is_zh, side_chat_open) {
+                                    (true, true) => "✓ 临时侧边问答 (/side)",
+                                    (true, false) => "临时侧边问答 (/side)",
+                                    (false, true) => "✓ Side-Chat (/side)",
+                                    (false, false) => "Side-Chat (/side)",
+                                };
+                                m = m.item(PopupMenuItem::new(side_lbl).on_click(
+                                    move |_, window, cx| {
+                                        let _ = app_side.update(cx, |this, cx| {
+                                            this.toggle_side_chat(window, cx);
+                                        });
+                                    },
+                                ));
+
+                                if has_messages {
+                                    let app_split = app.clone();
+                                    let split_lbl = match (is_zh, is_split) {
+                                        (true, true) => "✓ 双线程分屏视图",
+                                        (true, false) => "双线程分屏视图",
+                                        (false, true) => "✓ Split-Pane Thread",
+                                        (false, false) => "Split-Pane Thread",
+                                    };
+                                    m = m.item(PopupMenuItem::new(split_lbl).on_click(
+                                        move |_, _, cx| {
+                                            let _ = app_split.update(cx, |this, cx| {
+                                                let target = this
+                                                    .aux_ui
+                                                    .split_session_id
+                                                    .clone()
+                                                    .unwrap_or_else(|| this.session.id.clone());
+                                                this.toggle_split_pane_session(target, cx);
+                                            });
+                                        },
+                                    ));
+
+                                    let app_pop = app.clone();
+                                    m = m.item(
+                                        PopupMenuItem::new(if is_zh {
+                                            "弹出实时独立窗口"
+                                        } else {
+                                            "Pop Out Live Window"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = app_pop.update(cx, |this, cx| {
+                                                this.popout_session_live(
+                                                    this.session.id.clone(),
+                                                    cx,
+                                                );
+                                            });
+                                        }),
+                                    );
+                                }
+
+                                let app_qa = app.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(if is_zh {
+                                        "Quick Ask 悬浮提问窗"
+                                    } else {
+                                        "Quick Ask Floating Window"
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        crate::popout_window::open_quick_ask_window(
+                                            app_qa.clone(),
+                                            lang,
+                                            cx,
+                                        );
+                                    }),
+                                );
+
+                                if can_handoff_wt {
+                                    let app_wt = app.clone();
+                                    m = m.item(
+                                        PopupMenuItem::new(if is_zh {
+                                            "移交未提交改动到隔离 Worktree"
+                                        } else {
+                                            "Move Changes to Isolated Worktree"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = app_wt.update(cx, |this, cx| {
+                                                this.handoff_active_session_to_worktree(true, cx);
+                                            });
+                                        }),
+                                    );
+                                }
+
+                                if has_messages {
+                                    m = m.separator();
+                                    let app_cli = app.clone();
+                                    m = m.item(
+                                        PopupMenuItem::new(if is_zh {
+                                            "复制 CLI 终端续接命令"
+                                        } else {
+                                            "Copy cnx-cli Resume Command"
+                                        })
+                                        .on_click(move |_, _, cx| {
+                                            let _ = app_cli.update(cx, |this, cx| {
+                                                this.handoff_session_to_cli_action(cx);
+                                            });
+                                        }),
+                                    );
+
+                                    let app_md = app.clone();
+                                    let app_js = app.clone();
+                                    let app_html = app.clone();
+                                    let app_gist = app.clone();
+                                    m = m
+                                        .item(
+                                            PopupMenuItem::new(if is_zh {
+                                                "导出 Markdown (.md)"
+                                            } else {
+                                                "Export Markdown (.md)"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = app_md.update(cx, |this, cx| {
+                                                    this.export_active_session_markdown(cx);
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(if is_zh {
+                                                "导出独立 HTML (.html)"
+                                            } else {
+                                                "Export HTML Report (.html)"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = app_html.update(cx, |this, cx| {
+                                                    this.export_active_session_html(cx);
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(if is_zh {
+                                                "导出 JSON (.json)"
+                                            } else {
+                                                "Export JSON (.json)"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = app_js.update(cx, |this, cx| {
+                                                    this.export_active_session_json(cx);
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(if is_zh {
+                                                "分享为 GitHub Gist"
+                                            } else {
+                                                "Share as GitHub Gist"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = app_gist.update(cx, |this, cx| {
+                                                    this.share_active_session_gist(cx);
+                                                });
+                                            }),
+                                        );
+                                }
+
+                                m = m.separator();
+                                let app_act = app.clone();
+                                let act_lbl = if unread > 0 {
+                                    if is_zh {
+                                        format!("全局动态中心 ({unread})")
+                                    } else {
+                                        format!("Activity Center ({unread})")
+                                    }
+                                } else if is_zh {
+                                    "全局动态中心".to_string()
+                                } else {
+                                    "Activity Center".to_string()
+                                };
+                                m = m.item(PopupMenuItem::new(act_lbl).on_click(move |_, _, cx| {
+                                    let _ = app_act.update(cx, |this, cx| {
+                                        this.toggle_activity_drawer_action(cx);
+                                    });
+                                }));
+
+                                let app_keys = app.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(if is_zh {
+                                        "快捷键速查"
+                                    } else {
+                                        "Keyboard Shortcuts"
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let _ = app_keys.update(cx, |this, cx| {
+                                            this.aux_ui.shortcuts_modal_open = true;
+                                            cx.notify();
+                                        });
+                                    }),
+                                );
+                                m
+                            })
+                    })
+                    .when(
+                        self.is_executing && compact_header_controls_fit(viewport_width),
+                        |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr("运行中", "Running")),
+                            )
                         },
                     ),
             )
-            .child(icon_button(
-                "header-help",
-                self.tr("帮助", "Help"),
-                Glyph::CircleQuestionMark,
-            ))
-            .when(!self.session.messages.is_empty(), |row| {
-                row.child(
-                    icon_button(
-                        "find-in-thread-btn",
-                        self.tr("在当前会话中查找 (⌘F)", "Find in thread"),
-                        Glyph::Search,
-                    )
-                    .selected(self.aux_ui.thread_find_open)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_thread_find(window, cx);
-                    })),
-                )
-                .child(
-                    Button::new("thread-outline-btn")
-                        .ghost()
-                        .xsmall()
-                        .selected(self.aux_ui.thread_outline_open)
-                        .tooltip(self.tr("打开长会话回合目录", "Toggle conversation turn outline"))
-                        .child(self.tr("目录", "Outline"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.aux_ui.thread_outline_open = !this.aux_ui.thread_outline_open;
-                            cx.notify();
-                        })),
-                )
-                .child({
-                    let has_note = self
-                        .preferences
-                        .thread_notes
-                        .get(&self.session.id)
-                        .is_some_and(|n| !n.trim().is_empty());
-                    Button::new("thread-notes-btn")
-                        .ghost()
-                        .xsmall()
-                        .selected(self.aux_ui.thread_notes_open || has_note)
-                        .tooltip(self.tr("线程持久化 Markdown 便签", "Toggle thread Markdown scratchpad"))
-                        .child(if has_note {
-                            self.tr("便签●", "Notes●")
-                        } else {
-                            self.tr("便签", "Notes")
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_thread_notes_action(window, cx);
-                        }))
-                })
-                .when(chrome.secondary_actions, |row| {
-                    row.child(
-                    Button::new("thread-tools-expand-all")
-                        .ghost()
-                        .xsmall()
-                        .tooltip(self.tr("展开当前会话全部工具输出与推理", "Expand all tools in thread"))
-                        .child(self.tr("全展", "Expand"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.expand_all_thread_tools_action(cx);
-                        })),
-                    )
-                })
-                .when(chrome.secondary_actions, |row| {
-                    row.child(
-                    Button::new("thread-tools-collapse-all")
-                        .ghost()
-                        .xsmall()
-                        .tooltip(self.tr("收起当前会话全部工具输出与推理", "Collapse all tools in thread"))
-                        .child(self.tr("全收", "Collapse"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.collapse_all_thread_tools_action(cx);
-                        })),
-                    )
-                })
-                .child(
-                    Button::new("thread-tools-err-filter")
-                        .ghost()
-                        .xsmall()
-                        .selected(self.aux_ui.tool_errors_only_filter)
-                        .tooltip(self.tr("仅显示失败的工具调用", "Show only failed tool calls"))
-                        .child(self.tr("仅报错", "Errors Only"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_tool_errors_only_action(cx);
-                        })),
-                )
-                .child(
-                    Button::new("thread-view-filter-btn")
-                        .ghost()
-                        .xsmall()
-                        .selected(self.transcript_ui.thread_view_filter != ThreadViewFilter::All)
-                        .tooltip(self.tr("切换会话消息过滤 (全部/已固定/含代码块)", "Cycle thread view filter (All / Pinned / Code)"))
-                        .child(match self.transcript_ui.thread_view_filter {
-                            ThreadViewFilter::All => self.tr("视图:全部", "View:All"),
-                            ThreadViewFilter::PinnedOnly => self.tr("仅已固定", "Pinned"),
-                            ThreadViewFilter::CodeOnly => self.tr("仅代码", "Code Only"),
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.cycle_thread_view_filter_action(cx);
-                        })),
-                )
-                .when(chrome.secondary_actions, |row| {
-                    row.child(
-                    Button::new("thread-auto-title-btn")
-                        .ghost()
-                        .xsmall()
-                        .tooltip(self.tr("根据首条消息本地智能生成标题 (0 Token)", "Auto-generate concise title locally (0 tokens)"))
-                        .child(self.tr("智能标题", "Auto-Title"))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.auto_title_active_session_action(cx);
-                        })),
-                    )
-                })
-                .child(
-                    Button::new("header-activity-center-btn")
-                        .ghost()
-                        .xsmall()
-                        .selected(self.activity.activity_drawer_open)
-                        .tooltip(self.tr("全局事件与任务动态中心", "Activity & Notification Center"))
-                        .child(if self.activity.activity_unread > 0 {
-                            format!(
-                                "{} ({})",
-                                self.tr("动态", "Activity"),
-                                self.activity.activity_unread
-                            )
-                        } else {
-                            self.tr("动态", "Activity").to_string()
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_activity_drawer_action(cx);
-                        })),
-                )
-                .child({
-                    let is_split = self.aux_ui.split_session_id.is_some();
-                    icon_button(
-                        "split-pane-toggle",
-                        self.tr("双线程分屏", "Toggle Split-Pane Thread"),
-                        Glyph::PanelRightOpen,
-                    )
-                    .selected(is_split)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let target = this
-                            .aux_ui.split_session_id
-                            .clone()
-                            .unwrap_or_else(|| this.session.id.clone());
-                        this.toggle_split_pane_session(target, cx);
-                    }))
-                })
-                .child(
-                    Button::new("handoff-cli-thread")
-                        .ghost()
-                        .xsmall()
-                        .tooltip(if self.codex_eco.cli_handoff_notice.is_empty() {
-                            self.tr("复制 cnx-cli resume 命令在终端继续", "Handoff & resume this session in cnx-cli").to_string()
-                        } else {
-                            self.codex_eco.cli_handoff_notice.clone()
-                        })
-                        .child("CLI")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.handoff_session_to_cli_action(cx);
-                        })),
-                )
-                .when(chrome.secondary_actions, |row| {
-                    let any_expanded = self.session.messages.iter().any(|m| {
-                        m.tool_result
-                            .as_ref()
-                            .is_some_and(|tr| self.transcript_ui.expanded_tools.contains(&tr.tool_call_id))
-                            || m.tool_calls.as_ref().is_some_and(|calls| {
-                                calls.iter().any(|tc| self.transcript_ui.expanded_tools.contains(&tc.id))
-                            })
-                    });
-                    row.child(
-                        Button::new("toggle-all-tools-btn")
-                            .ghost()
-                            .xsmall()
-                            .tooltip(self.tr(
-                                "一键展开或折叠所有工具卡片",
-                                "Expand or collapse all tool cards in this thread",
-                            ))
-                            .child(if any_expanded {
-                                self.tr("折叠工具", "Collapse Tools")
-                            } else {
-                                self.tr("展开工具", "Expand Tools")
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle_all_tools_expanded(!any_expanded, cx);
-                            })),
-                    )
-                })
-                .child(
-                    Button::new("export-html-btn")
-                        .ghost()
-                        .xsmall()
-                        .tooltip(self.tr("导出独立 HTML 会话报告", "Export self-contained HTML transcript"))
-                        .child("HTML")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.export_active_session_html(cx);
-                        })),
-                )
-                .child(
-                    icon_button(
-                        "popout-thread",
-                        self.tr("弹出实时独立窗口", "Pop out live conversation"),
-                        Glyph::ExternalLink,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.popout_session_live(this.session.id.clone(), cx);
-                    })),
-                )
-            })
-            .child({
-                let is_zh = self.language == Language::Chinese;
-                let app = cx.entity().downgrade();
-                Button::new("export-session-menu")
-                    .ghost()
-                    .small()
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(8.))
-                    .tooltip(if self.aux_ui.export_notice.is_empty() {
-                        self.tr("导出会话 / 分享 Gist", "Export Session / Share GitHub Gist")
-                            .to_string()
-                    } else {
-                        self.aux_ui.export_notice.clone()
-                    })
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(self.ui_text(12.))
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(Icon::new(Glyph::Share2).size(px(14.)))
-                            .when(!self.aux_ui.export_notice.is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .w(px(6.))
-                                        .h(px(6.))
-                                        .rounded_full()
-                                        .bg(rgb(c.accent_green)),
-                                )
-                            }),
-                    )
-                    .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
-                        let app_md = app.clone();
-                        let app_js = app.clone();
-                        let app_html = app.clone();
-                        let app_gist = app.clone();
-                        let md_lbl = if is_zh { "导出 Markdown (.md)" } else { "Export Markdown (.md)" };
-                        let js_lbl = if is_zh { "导出 JSON (.json)" } else { "Export JSON (.json)" };
-                        let html_lbl = if is_zh { "导出独立 HTML (.html)" } else { "Export HTML (.html)" };
-                        let gist_lbl = if is_zh { "创建 GitHub Gist" } else { "Share as GitHub Gist" };
-                        menu.item(PopupMenuItem::new(md_lbl).on_click(move |_, _, cx| {
-                            let _ = app_md.update(cx, |this, cx| this.export_active_session_markdown(cx));
-                        }))
-                        .item(PopupMenuItem::new(js_lbl).on_click(move |_, _, cx| {
-                            let _ = app_js.update(cx, |this, cx| this.export_active_session_json(cx));
-                        }))
-                        .item(PopupMenuItem::new(html_lbl).on_click(move |_, _, cx| {
-                            let _ = app_html.update(cx, |this, cx| this.export_active_session_html(cx));
-                        }))
-                        .item(PopupMenuItem::new(gist_lbl).on_click(move |_, _, cx| {
-                            let _ = app_gist.update(cx, |this, cx| this.share_active_session_gist(cx));
-                        }))
-                    })
-            })
-            .child({
-                let is_zh = self.language == Language::Chinese;
-                let targets = crate::open_external::cached_available_targets();
-                let app = cx.entity().downgrade();
-                Button::new("open-external-menu")
-                    .ghost()
-                    .small()
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(8.))
-                    .tooltip(self.tr("在外部 IDE / 访达中打开", "Open in IDE / Finder"))
-                    .accessibility_label(self.tr("打开方式", "Open in"))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .text_size(self.ui_text(12.))
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(Icon::new(Glyph::Folder).size(px(14.)))
-                            .child(self.tr("打开", "Open"))
-                            .child(Icon::new(Glyph::ChevronDown).size(px(12.))),
-                    )
-                    .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-                        for target in &targets {
-                            let target = *target;
-                            let app = app.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(target.label(is_zh)).on_click(
-                                    move |_, _, cx| {
-                                        let _ = app.update(cx, |this, cx| {
-                                            let path = this.active_workspace_dir();
-                                            if let Err(err) =
-                                                crate::open_external::open_workspace_in(
-                                                    target, &path,
-                                                )
-                                            {
-                                                this.run_error = Some(err.to_string());
-                                                cx.notify();
-                                            }
-                                        });
-                                    },
-                                ),
-                            );
-                        }
-                        menu
-                    })
-            })
-            .child(
-                icon_button(
-                    "toggle-side-chat",
-                    self.tr("临时侧边问答 (/side)", "Toggle Side-Chat (/side)"),
-                    Glyph::MessageSquare,
-                )
-                .selected(self.aux_ui.side_chat_open)
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_side_chat(window, cx))),
-            )
-            .child(
-                icon_button(
-                    "toggle-terminal",
-                    self.tr("终端", "Toggle terminal"),
-                    Glyph::Terminal,
-                )
-                .selected(self.terminal_ui.terminal_visible)
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
-            )
-            .child(
-                icon_button(
-                    "toggle-review",
-                    if self.workflow_pane_active() {
-                        self.tr("收起工作流侧栏", "Close workflow side pane")
-                    } else {
-                        self.tr("变更审查", "Toggle side panel")
-                    },
-                    if self.review_ui.review_visible || self.workflow_pane_active() {
-                        Glyph::PanelRightClose
-                    } else {
-                        Glyph::PanelRightOpen
-                    },
-                )
-                .selected(self.review_ui.review_visible || self.workflow_pane_active())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this.workflow_pane_active() {
-                        this.close_workflow_pane(window, cx);
-                    } else {
-                        this.toggle_review(window, cx);
-                    }
-                })),
-            )
-            .when(
-                self.is_executing && compact_header_controls_fit(viewport_width),
-                |row| {
-                    row.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(12.))
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(self.tr("运行中", "Running")),
-                    )
-                },
-            )
+            .child(self.window_caption_controls(window, c))
             .into_any_element()
     }
     pub(super) fn side_chat_drawer(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {

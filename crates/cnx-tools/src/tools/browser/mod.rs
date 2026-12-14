@@ -516,7 +516,9 @@ pub fn launch_chrome_with_debugging(port: u16) -> Result<String> {
         )
     })?;
 
-    std::process::Command::new(&binary.executable_path)
+    let mut browser_cmd = std::process::Command::new(&binary.executable_path);
+    cnx_protocol::process::hide_std_console_window(&mut browser_cmd);
+    browser_cmd
         .arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
         .arg("--no-first-run")

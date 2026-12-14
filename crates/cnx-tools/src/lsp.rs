@@ -306,6 +306,7 @@ impl LspClient {
         diagnostics_store: Arc<StdMutex<HashMap<PathBuf, Vec<LspDiagnostic>>>>,
     ) -> Result<Self> {
         let mut cmd = Command::new(bin);
+        cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
         cmd.args(args)
             .current_dir(&workspace_dir)
             .stdin(Stdio::piped())

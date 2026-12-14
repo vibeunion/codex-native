@@ -290,6 +290,7 @@ pub(crate) fn run_cmd_bounded(
     max_stdout: usize,
     max_stderr: usize,
 ) -> Result<BoundedCmdOutput> {
+    cnx_protocol::process::hide_std_console_window(cmd);
     cmd.stdin(if stdin_bytes.is_some() {
         Stdio::piped()
     } else {

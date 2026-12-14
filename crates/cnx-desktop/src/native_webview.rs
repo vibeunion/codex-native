@@ -159,8 +159,9 @@ impl NativeWebViewController {
             #[cfg(target_os = "windows")]
             {
                 let script = ensure_windows_webview_helper()?;
-                Command::new("powershell")
-                    .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+                let mut cmd = Command::new("powershell");
+                cnx_protocol::process::hide_std_console_window(&mut cmd);
+                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
                     .arg(&script)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())

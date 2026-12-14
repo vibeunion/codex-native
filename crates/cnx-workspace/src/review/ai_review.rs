@@ -189,6 +189,7 @@ fn run_git_diff_sync_bounded(
 ) -> Result<(bool, String, String)> {
     use std::io::Read;
     let mut cmd = std::process::Command::new("git");
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
     cmd.args(args)
         .current_dir(workspace)
         .stdin(std::process::Stdio::null())
