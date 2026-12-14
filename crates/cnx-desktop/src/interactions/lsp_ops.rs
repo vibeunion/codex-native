@@ -2016,8 +2016,12 @@ impl PiDesktopApp {
 
     // ── Wave 14: Sidebar Sort Mode ───────────────────────────────────────
 
-    pub fn cycle_sidebar_sort_mode_action(&mut self, cx: &mut Context<Self>) {
-        self.preferences.sidebar_sort_mode = self.preferences.sidebar_sort_mode.next();
+    pub fn set_sidebar_sort_mode_action(
+        &mut self,
+        mode: desktop_state::SidebarSortMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences.sidebar_sort_mode = mode;
         self.persist_active_session();
         self.notify_sidebar(cx);
     }

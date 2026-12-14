@@ -381,6 +381,20 @@ fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
         })
 }
 
+/// Returns `true` if `hook` is an enabled `PreToolUse` or `PostToolUse` hook whose
+/// `tool_matcher` applies to `tool_name`.
+pub fn hook_matches_tool(hook: &HookConfig, tool_name: &str) -> bool {
+    hook.enabled
+        && matches!(hook.event, HookEvent::PreToolUse | HookEvent::PostToolUse)
+        && matcher_matches(hook.tool_matcher.as_deref(), Some(tool_name))
+}
+
+/// Returns `true` if any enabled `PreToolUse` or `PostToolUse` hook in `hooks`
+/// targets `tool_name`.
+pub fn any_tool_hook_matches(hooks: &[HookConfig], tool_name: &str) -> bool {
+    hooks.iter().any(|h| hook_matches_tool(h, tool_name))
+}
+
 async fn drain_async_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
     pipe_opt: Option<R>,
     max_bytes: usize,

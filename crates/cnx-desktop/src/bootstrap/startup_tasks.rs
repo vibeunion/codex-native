@@ -30,6 +30,8 @@ pub(super) struct StartupProbeResult {
     pub(super) dev_server_presets: Vec<cnx_runtime::DevServerPreset>,
     pub(super) wt_template: String,
     pub(super) ssh_hosts: Vec<cnx_runtime::SshHostEntry>,
+    #[cfg(feature = "codex-harness")]
+    pub(super) codex_engine_status: cnx_runtime::CodexEngineStatus,
 }
 
 impl PiDesktopApp {
@@ -316,6 +318,8 @@ impl PiDesktopApp {
             let dev_server_presets = cnx_runtime::dev_server::detect_dev_server_presets(&probe_ws);
             let (_, wt_template) = cnx_runtime::worktree::read_worktree_setup_script(&probe_ws);
             let ssh_hosts = cnx_runtime::discover_default_ssh_config_hosts();
+            #[cfg(feature = "codex-harness")]
+            let codex_engine_status = cnx_runtime::detect_codex_engine();
             StartupProbeResult {
                 codex_import_candidate,
                 custom_prompts,
@@ -346,6 +350,8 @@ impl PiDesktopApp {
                 dev_server_presets,
                 wt_template,
                 ssh_hosts,
+                #[cfg(feature = "codex-harness")]
+                codex_engine_status,
             }
         });
         cx.spawn(async move |this, cx| {
@@ -380,6 +386,8 @@ impl PiDesktopApp {
                 dev_server_presets,
                 wt_template,
                 ssh_hosts,
+                #[cfg(feature = "codex-harness")]
+                codex_engine_status,
             } = probe;
             let probe_apply = this.update(cx, |this, cx| {
                 if !this.preferences.codex_import_prompt_dismissed
@@ -535,6 +543,11 @@ impl PiDesktopApp {
                 };
                 if this.sync_remote.ssh_discovered_hosts.is_empty() {
                     this.sync_remote.ssh_discovered_hosts = ssh_hosts;
+                }
+                #[cfg(feature = "codex-harness")]
+                if !this.native_ui.codex_engine_installing {
+                    this.native_ui.codex_engine_status = codex_engine_status;
+                    this.native_ui.codex_engine_probed = true;
                 }
                 cx.notify();
                 (first_preset_cmd, wt_template)

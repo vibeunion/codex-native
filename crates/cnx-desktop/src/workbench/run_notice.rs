@@ -188,10 +188,10 @@ fn setup_wrapper() -> Div {
 fn setup_message(language: Language, engine: cnx_runtime::EngineKind) -> &'static str {
     match (engine, language) {
         (cnx_runtime::EngineKind::CodexCompatible, Language::Chinese) => {
-            "内置 Codex 兼容引擎已就绪（无需安装 Codex Desktop / CLI）。请配置模型或登录账号。"
+            "双擎主备运行时已就绪（优先官方 Codex App-Server，未安装或切第三方模型自动回退内置内核）。请配置模型或登录账号。"
         }
         (cnx_runtime::EngineKind::CodexCompatible, Language::English) => {
-            "Built-in Codex engine is ready (no Codex Desktop or CLI needed). Configure a model or sign in."
+            "Dual-engine runtime is ready (prefers official Codex App-Server, auto-falls back to built-in Pi runtime). Configure a model or sign in."
         }
         (cnx_runtime::EngineKind::PiNative, Language::Chinese) => {
             "内置 Pi 原生引擎已就绪。请配置模型或登录账号。"
@@ -200,6 +200,50 @@ fn setup_message(language: Language, engine: cnx_runtime::EngineKind) -> &'stati
             "Built-in Pi native engine is ready. Configure a model or sign in."
         }
     }
+}
+
+#[cfg(feature = "codex-harness")]
+fn codex_engine_missing_notice_visible(
+    engine: cnx_runtime::EngineKind,
+    probed: bool,
+    status: &cnx_runtime::CodexEngineStatus,
+    dismissed: bool,
+    installing: bool,
+    has_error: bool,
+) -> bool {
+    if engine != cnx_runtime::EngineKind::CodexCompatible || !probed {
+        return false;
+    }
+    if status.installed && status.app_server_supported {
+        return false;
+    }
+    installing || has_error || !dismissed
+}
+
+#[cfg(feature = "codex-harness")]
+fn codex_engine_install_button(
+    label: &'static str,
+    font_size: Pixels,
+    disabled: bool,
+    colors: &ThemeColors,
+) -> Button {
+    outline_button("install-codex-engine-btn", disabled, colors)
+        .px(px(8.))
+        .accessibility_label(label)
+        .child(icon_action_content(Glyph::Download, label, font_size))
+}
+
+#[cfg(feature = "codex-harness")]
+fn codex_engine_switch_pi_button(
+    label: &'static str,
+    font_size: Pixels,
+    disabled: bool,
+    colors: &ThemeColors,
+) -> Button {
+    outline_button("switch-pi-engine-btn", disabled, colors)
+        .px(px(8.))
+        .accessibility_label(label)
+        .child(icon_action_content(Glyph::Sparkles, label, font_size))
 }
 
 fn configure_button(label: &'static str, font_size: Pixels, colors: &ThemeColors) -> Button {
@@ -579,6 +623,138 @@ impl PiDesktopApp {
                                     })),
                                     colors: *colors,
                                     disabled: false,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                }),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    #[cfg(not(feature = "codex-harness"))]
+    pub(super) fn codex_engine_missing_notice(
+        &self,
+        _width: Pixels,
+        _empty: bool,
+        _colors: &ThemeColors,
+        _cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        None
+    }
+
+    #[cfg(feature = "codex-harness")]
+    pub(super) fn codex_engine_missing_notice(
+        &self,
+        width: Pixels,
+        empty: bool,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !codex_engine_missing_notice_visible(
+            self.session.engine,
+            self.native_ui.codex_engine_probed,
+            &self.native_ui.codex_engine_status,
+            self.preferences.codex_engine_prompt_dismissed,
+            self.native_ui.codex_engine_installing,
+            self.native_ui.codex_engine_notice_error.is_some(),
+        ) {
+            return None;
+        }
+        let installing = self.native_ui.codex_engine_installing;
+        let text = if installing {
+            self.tr(
+                "正在通过插件商店 + gh-proxy 多镜像加速安装官方 Codex 内核（当前会话可继续由内置内核无感运行）…",
+                "Installing official Codex engine via Marketplace + gh-proxy mirrors (built-in runtime stays active meanwhile)…",
+            )
+            .to_string()
+        } else if let Some(ref err) = self.native_ui.codex_engine_notice_error {
+            if self.language == Language::Chinese {
+                format!("Codex 内核安装失败：{err}（当前已自动回退内置 cnx-runtime 运行）")
+            } else {
+                format!(
+                    "Codex engine install failed: {err} (auto-falling back to built-in runtime)"
+                )
+            }
+        } else {
+            self.tr(
+                "未检测到官方 Codex App-Server（当前已自动回退内置 cnx-runtime 运行）。可经插件商店 / gh-proxy 一键安装，或切换到内置 Pi 内核。",
+                "Official Codex App-Server not found (auto-falling back to built-in cnx-runtime). Install via Marketplace / gh-proxy or switch to Pi Native.",
+            )
+            .to_string()
+        };
+        let wrapper = if empty {
+            setup_wrapper()
+        } else {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex_shrink_0()
+                .h_flex()
+                .justify_center()
+        };
+        let install_lbl = if installing {
+            self.tr("安装中…", "Installing…")
+        } else if self.native_ui.codex_engine_notice_error.is_some() {
+            self.tr("重试安装 Codex", "Retry Install")
+        } else {
+            self.tr("一键安装 Codex 内核", "Install Codex Engine")
+        };
+        Some(
+            wrapper
+                .child(
+                    column(width.min(px(672.)), empty)
+                        .id("codex-engine-missing-notice")
+                        .role(Role::Status)
+                        .child(
+                            surface(self.ui_text(14.), colors)
+                                .child(message(ErrorBannerTone::Failure, text, colors))
+                                .child(NoticeAction {
+                                    id: "install-codex-engine-btn",
+                                    button: codex_engine_install_button(
+                                        install_lbl,
+                                        self.ui_text(14.),
+                                        installing,
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.install_codex_engine_action(cx);
+                                    })),
+                                    colors: *colors,
+                                    disabled: installing,
+                                    reduced_motion: self.preferences.reduced_motion,
+                                })
+                                .when(cfg!(feature = "cnx-native"), |bar| {
+                                    bar.child(NoticeAction {
+                                        id: "switch-pi-engine-btn",
+                                        button: codex_engine_switch_pi_button(
+                                            self.tr("切换到 Pi 内核", "Switch to Pi Native"),
+                                            self.ui_text(14.),
+                                            self.is_executing,
+                                            colors,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.switch_to_pi_native_engine_action(window, cx);
+                                            }),
+                                        ),
+                                        colors: *colors,
+                                        disabled: self.is_executing,
+                                        reduced_motion: self.preferences.reduced_motion,
+                                    })
+                                })
+                                .child(NoticeAction {
+                                    id: "dismiss-codex-engine-notice",
+                                    button: dismiss_button(
+                                        "dismiss-codex-engine-notice",
+                                        self.tr("不再提示（保持自动回退）", "Don't ask again"),
+                                        installing,
+                                        colors,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.dismiss_codex_engine_prompt(window, cx);
+                                    })),
+                                    colors: *colors,
+                                    disabled: installing,
                                     reduced_motion: self.preferences.reduced_motion,
                                 }),
                         ),
@@ -1035,11 +1211,11 @@ mod tests {
         }
         assert_eq!(
             setup_message(Language::Chinese, cnx_runtime::EngineKind::CodexCompatible),
-            "内置 Codex 兼容引擎已就绪（无需安装 Codex Desktop / CLI）。请配置模型或登录账号。"
+            "双擎主备运行时已就绪（优先官方 Codex App-Server，未安装或切第三方模型自动回退内置内核）。请配置模型或登录账号。"
         );
         assert_eq!(
             setup_message(Language::English, cnx_runtime::EngineKind::CodexCompatible),
-            "Built-in Codex engine is ready (no Codex Desktop or CLI needed). Configure a model or sign in."
+            "Dual-engine runtime is ready (prefers official Codex App-Server, auto-falls back to built-in Pi runtime). Configure a model or sign in."
         );
         assert_eq!(
             setup_message(Language::Chinese, cnx_runtime::EngineKind::PiNative),
@@ -1049,6 +1225,67 @@ mod tests {
             setup_message(Language::English, cnx_runtime::EngineKind::PiNative),
             "Built-in Pi native engine is ready. Configure a model or sign in."
         );
+    }
+
+    #[cfg(feature = "codex-harness")]
+    #[test]
+    fn codex_engine_missing_notice_visibility_respects_probe_install_and_dismissal() {
+        let missing = cnx_runtime::CodexEngineStatus::default();
+        let ready = cnx_runtime::CodexEngineStatus {
+            installed: true,
+            binary_path: Some(std::path::PathBuf::from("/usr/local/bin/codex")),
+            source: Some(cnx_runtime::CodexBinarySource::SystemPath),
+            version: Some("codex-cli 0.118.0".into()),
+            app_server_supported: true,
+        };
+        assert!(!codex_engine_missing_notice_visible(
+            cnx_runtime::EngineKind::CodexCompatible,
+            false,
+            &missing,
+            false,
+            false,
+            false,
+        ));
+        assert!(codex_engine_missing_notice_visible(
+            cnx_runtime::EngineKind::CodexCompatible,
+            true,
+            &missing,
+            false,
+            false,
+            false,
+        ));
+        assert!(!codex_engine_missing_notice_visible(
+            cnx_runtime::EngineKind::CodexCompatible,
+            true,
+            &missing,
+            true,
+            false,
+            false,
+        ));
+        assert!(codex_engine_missing_notice_visible(
+            cnx_runtime::EngineKind::CodexCompatible,
+            true,
+            &missing,
+            true,
+            true,
+            false,
+        ));
+        assert!(!codex_engine_missing_notice_visible(
+            cnx_runtime::EngineKind::CodexCompatible,
+            true,
+            &ready,
+            false,
+            false,
+            false,
+        ));
+        assert!(!codex_engine_missing_notice_visible(
+            cnx_runtime::EngineKind::PiNative,
+            true,
+            &missing,
+            false,
+            false,
+            false,
+        ));
     }
 
     #[test]

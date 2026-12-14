@@ -282,6 +282,7 @@ pub(crate) struct SidebarState {
     pub(crate) sidebar_batch_mode: bool,
     pub(crate) sidebar_selected_ids: HashSet<String>,
     pub(crate) show_archived_sessions: bool,
+    pub(crate) show_all_project_threads: bool,
     pub(crate) renaming_session_id: Option<String>,
     pub(crate) rename_session_input: Entity<InputState>,
     pub(crate) selected_nav: &'static str,
@@ -340,8 +341,6 @@ pub(crate) struct ScrollUiState {
     pub(crate) review_diff_list_sig: std::cell::Cell<u64>,
     pub(crate) review_all_files_list: gpui::ListState,
     pub(crate) review_all_files_sig: std::cell::Cell<u64>,
-    pub(crate) sidebar_sessions_list: gpui::ListState,
-    pub(crate) sidebar_sessions_count: std::cell::Cell<usize>,
     pub(crate) transcript_visible_limit: usize,
     pub(crate) transcript_window_anchor: Option<usize>,
     pub(crate) tool_output_scroll: std::cell::RefCell<HashMap<String, ScrollHandle>>,
@@ -391,6 +390,14 @@ pub(crate) struct NativePlatformState {
     pub(crate) show_quick_actions: bool,
     pub(crate) powershell_info: installer::windows_tools::PowerShellInfo,
     pub(crate) coreutils_status: installer::windows_tools::CoreutilsStatus,
+    #[cfg(feature = "codex-harness")]
+    pub(crate) codex_engine_status: cnx_runtime::CodexEngineStatus,
+    #[cfg(feature = "codex-harness")]
+    pub(crate) codex_engine_probed: bool,
+    #[cfg(feature = "codex-harness")]
+    pub(crate) codex_engine_installing: bool,
+    #[cfg(feature = "codex-harness")]
+    pub(crate) codex_engine_notice_error: Option<String>,
     pub(crate) floating_hud_window: Option<WindowHandle<floating_hud::FloatingHudView>>,
     pub(crate) floating_hud_opening: bool,
     pub(crate) floating_hud_state: Option<Arc<std::sync::Mutex<floating_hud::HudSnapshot>>>,

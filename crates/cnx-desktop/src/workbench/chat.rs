@@ -157,6 +157,12 @@ impl PiDesktopApp {
                                     c,
                                     cx,
                                 ))
+                                .children(self.codex_engine_missing_notice(
+                                    content_width,
+                                    true,
+                                    c,
+                                    cx,
+                                ))
                                 .children(self.draft_onboard_banner(content_width, c, cx))
                                 .child(self.queue_view(content_width, c, cx))
                                 .child(
@@ -1335,6 +1341,7 @@ impl PiDesktopApp {
             })
             .children(self.pending_recovery_banner(content_width, c, cx))
             .children(self.powershell_upgrade_notice(content_width, false, c, cx))
+            .children(self.codex_engine_missing_notice(content_width, false, c, cx))
             .children(self.codex_import_notice(content_width, false, c, cx))
             .child(self.queue_view(content_width, c, cx))
             .child(

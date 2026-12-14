@@ -930,8 +930,8 @@ impl PiDesktopApp {
                             col.child(card(c).child(setting_row(
                                 self.tr("运行引擎", "Agent engine"),
                                 self.tr(
-                                    "内置纯 Rust Codex 兼容引擎（无需安装 Codex Desktop 或 Codex CLI）；Pi 自由模式提供更开放的工具和策略。",
-                                    "Built-in pure Rust Codex-compatible engine (no Codex Desktop or CLI required); Pi mode exposes a more open runtime.",
+                                    "双擎主备模式优先连接官方 codex app-server 子进程，未安装或切至第三方模型时自动回退内置 cnx-runtime；Pi 自由模式全程使用纯内置单进程内核。",
+                                    "Dual-engine mode prefers official codex app-server and auto-falls back to built-in cnx-runtime when uninstalled or using 3rd-party models; Pi Native runs 100% in-process.",
                                 ),
                                 SettingsSelect::new(
                                     "settings-engine",
@@ -951,6 +951,126 @@ impl PiDesktopApp {
                                 false,
                                 c,
                             )))
+                        })
+                        .children({
+                            #[cfg(feature = "codex-harness")]
+                            {
+                                let status = &self.native_ui.codex_engine_status;
+                                let installing = self.native_ui.codex_engine_installing;
+                                let status_summary = status.summary_label(is_zh);
+                                let path_hint = status
+                                    .binary_path
+                                    .as_ref()
+                                    .map(|p| format!(" · {}", p.display()))
+                                    .unwrap_or_default();
+                                let is_managed = status.source
+                                    == Some(cnx_runtime::CodexBinarySource::ManagedStore);
+                                Some(
+                                    card(c)
+                                        .child(
+                                            div()
+                                                .px(px(16.))
+                                                .py(px(12.))
+                                                .h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(12.))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w(px(220.))
+                                                        .v_flex()
+                                                        .gap(px(4.))
+                                                        .child(
+                                                            div()
+                                                                .font_medium()
+                                                                .child(self.tr(
+                                                                    "官方 Codex App-Server 内核组件",
+                                                                    "Official Codex App-Server Kernel",
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_size(small_size)
+                                                                .text_color(rgba(
+                                                                    c.muted_foreground,
+                                                                ))
+                                                                .child(format!(
+                                                                    "{status_summary}{path_hint}"
+                                                                )),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .h_flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap(px(8.))
+                                                        .child(
+                                                            Button::new("settings-codex-redetect")
+                                                                .ghost()
+                                                                .small()
+                                                                .disabled(installing)
+                                                                .child(self.tr("重新探测", "Re-detect"))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.redetect_codex_engine_action(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            Button::new("settings-codex-install")
+                                                                .primary()
+                                                                .small()
+                                                                .disabled(installing)
+                                                                .child(if installing {
+                                                                    self.tr("下载安装中…", "Installing…")
+                                                                } else if status.installed {
+                                                                    self.tr(
+                                                                        "更新托管内核 (gh-proxy)",
+                                                                        "Update Managed (gh-proxy)",
+                                                                    )
+                                                                } else {
+                                                                    self.tr(
+                                                                        "一键安装内核 (gh-proxy)",
+                                                                        "Install Kernel (gh-proxy)",
+                                                                    )
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.install_codex_engine_action(cx);
+                                                                    },
+                                                                )),
+                                                        )
+                                                        .when(is_managed, |row| {
+                                                            row.child(
+                                                                Button::new(
+                                                                    "settings-codex-uninstall",
+                                                                )
+                                                                .secondary()
+                                                                .small()
+                                                                .disabled(installing)
+                                                                .child(self.tr(
+                                                                    "移除托管版",
+                                                                    "Uninstall Managed",
+                                                                ))
+                                                                .on_click(cx.listener(
+                                                                    |this, _, _, cx| {
+                                                                        this.uninstall_codex_engine_action(cx);
+                                                                    },
+                                                                )),
+                                                            )
+                                                        }),
+                                                ),
+                                        )
+                                        .into_any_element(),
+                                )
+                            }
+                            #[cfg(not(feature = "codex-harness"))]
+                            {
+                                Option::<AnyElement>::None
+                            }
                         })
                         .child(self.app_updates_card(c, cx))
                         .child(self.multi_root_workspaces_card(c, cx))

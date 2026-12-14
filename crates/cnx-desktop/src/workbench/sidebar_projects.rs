@@ -1,6 +1,317 @@
 use super::*;
 
+const DEFAULT_PROJECT_THREAD_VISIBLE_CAP: usize = 60;
+
+pub(super) fn external_thread_matches_sidebar_filters(
+    thread: &projects::ProjectThreadItem,
+    query: &str,
+    show_archived: bool,
+    status_filter: SidebarStatusFilter,
+    task_filter: TaskFilter,
+    has_tag_filter: bool,
+) -> bool {
+    if has_tag_filter || task_filter != TaskFilter::All {
+        return false;
+    }
+    if thread.archived && !show_archived {
+        return false;
+    }
+    if !query.is_empty() && !contains_ignore_case(&thread.title, query) {
+        return false;
+    }
+    match status_filter {
+        SidebarStatusFilter::All => true,
+        SidebarStatusFilter::Running => thread.running,
+        SidebarStatusFilter::NeedsApproval => thread.needs_approval,
+        SidebarStatusFilter::Pinned => thread.pinned,
+        SidebarStatusFilter::Unread => false,
+    }
+}
+
+pub(super) fn sort_external_project_threads(
+    threads: &mut [&projects::ProjectThreadItem],
+    sort_mode: desktop_state::SidebarSortMode,
+) {
+    threads.sort_by(|a, b| match sort_mode {
+        desktop_state::SidebarSortMode::Recent => b
+            .updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id)),
+        desktop_state::SidebarSortMode::Created => b
+            .created_at
+            .cmp(&a.created_at)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.id.cmp(&b.id)),
+        desktop_state::SidebarSortMode::Title => a
+            .title
+            .to_lowercase()
+            .cmp(&b.title.to_lowercase())
+            .then_with(|| b.updated_at.cmp(&a.updated_at)),
+    });
+}
+
+pub(super) fn summarize_active_sidebar_filters(
+    status_filter: SidebarStatusFilter,
+    task_filter: TaskFilter,
+    tag_filter: Option<&str>,
+    show_archived: bool,
+    archived_count: usize,
+    is_zh: bool,
+) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match status_filter {
+        SidebarStatusFilter::All => {}
+        SidebarStatusFilter::Running => parts.push(if is_zh { "运行中" } else { "Running" }.into()),
+        SidebarStatusFilter::NeedsApproval => parts.push(
+            if is_zh {
+                "待审批"
+            } else {
+                "Awaiting approval"
+            }
+            .into(),
+        ),
+        SidebarStatusFilter::Unread => parts.push(if is_zh { "未读" } else { "Unread" }.into()),
+        SidebarStatusFilter::Pinned => parts.push(if is_zh { "仅看置顶" } else { "Pinned" }.into()),
+    }
+    match task_filter {
+        TaskFilter::All => {}
+        TaskFilter::WithChanges => parts.push(if is_zh { "有变更" } else { "With changes" }.into()),
+        TaskFilter::WithGoal => parts.push(if is_zh { "含目标" } else { "With goal" }.into()),
+        TaskFilter::WithErrors => parts.push(if is_zh { "出错" } else { "Errors" }.into()),
+    }
+    if let Some(tag) = tag_filter.filter(|t| !t.trim().is_empty()) {
+        parts.push(format!("#{tag}"));
+    }
+    if show_archived {
+        parts.push(if is_zh {
+            format!("含已归档({archived_count})")
+        } else {
+            format!("Archived({archived_count})")
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+pub(super) fn disambiguated_project_label(
+    group_name: &str,
+    root: &std::path::Path,
+    duplicate_name: bool,
+) -> String {
+    if !duplicate_name {
+        return group_name.to_string();
+    }
+    if let Some(parent_name) = root
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|s| s.to_string_lossy())
+        .filter(|s| !s.is_empty())
+    {
+        format!("{group_name} ({parent_name})")
+    } else {
+        group_name.to_string()
+    }
+}
+
 impl PiDesktopApp {
+    pub(super) fn sidebar_filter_sort_button(
+        &self,
+        archived_count: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let has_non_default_filter = self.sidebar.task_filter != TaskFilter::All
+            || self.sidebar.sidebar_status_filter != SidebarStatusFilter::All
+            || self.sidebar.sidebar_tag_filter.is_some();
+        let filter_btn_active = has_non_default_filter
+            || self.sidebar.sidebar_batch_mode
+            || self.sidebar.show_archived_sessions;
+        let mut all_tags: Vec<String> = self
+            .preferences
+            .session_tags
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        all_tags.sort();
+        all_tags.dedup();
+        all_tags.truncate(8);
+
+        icon_button(
+            "filter-tasks",
+            self.tr("筛选与排序", "Filter & Sort"),
+            Glyph::SlidersHorizontal,
+        )
+        .selected(filter_btn_active)
+        .dropdown_menu_with_anchor(Anchor::BottomLeft, {
+            let app = cx.entity().downgrade();
+            let active_task_filter = self.sidebar.task_filter;
+            let active_status_filter = self.sidebar.sidebar_status_filter;
+            let active_tag = self.sidebar.sidebar_tag_filter.clone();
+            let active_sort = self.preferences.sidebar_sort_mode;
+            let show_archived = self.sidebar.show_archived_sessions;
+            let batch_mode = self.sidebar.sidebar_batch_mode;
+            let is_zh = self.language == Language::Chinese;
+
+            let all_label = self.tr("全部线程", "All threads");
+            let running_label = self.tr("运行中", "Running");
+            let approval_label = self.tr("待审批", "Awaiting approval");
+            let unread_label = self.tr("未读", "Unread");
+            let pinned_label = self.tr("仅看置顶", "Pinned only");
+
+            let changes_label = self.tr("有文件变更", "With file changes");
+            let goal_label = self.tr("含持续目标", "With active goal");
+            let errors_label = self.tr("出错线程", "With errors");
+
+            let sort_recent_lbl = self.tr("排序：最近活跃", "Sort: Updated");
+            let sort_created_lbl = self.tr("排序：创建时间", "Sort: Created");
+            let sort_title_lbl = self.tr("排序：按标题", "Sort: Title");
+            let batch_lbl = self.tr("批量选择…", "Batch select…");
+
+            move |menu, _, _| {
+                let app_reset = app.clone();
+                let mut menu = menu.item(
+                    PopupMenuItem::new(all_label)
+                        .checked(!has_non_default_filter)
+                        .on_click(move |_, _, cx| {
+                            let _ = app_reset.update(cx, |this, cx| {
+                                this.sidebar.task_filter = TaskFilter::All;
+                                this.sidebar.sidebar_status_filter = SidebarStatusFilter::All;
+                                this.sidebar.sidebar_tag_filter = None;
+                                this.notify_sidebar(cx);
+                            });
+                        }),
+                );
+
+                let status_entries = [
+                    (SidebarStatusFilter::Running, running_label),
+                    (SidebarStatusFilter::NeedsApproval, approval_label),
+                    (SidebarStatusFilter::Unread, unread_label),
+                    (SidebarStatusFilter::Pinned, pinned_label),
+                ];
+                for (sf, label) in status_entries {
+                    let app_sf = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(active_status_filter == sf)
+                            .on_click(move |_, _, cx| {
+                                let _ = app_sf.update(cx, |this, cx| {
+                                    this.sidebar.sidebar_status_filter =
+                                        if this.sidebar.sidebar_status_filter == sf {
+                                            SidebarStatusFilter::All
+                                        } else {
+                                            sf
+                                        };
+                                    this.notify_sidebar(cx);
+                                });
+                            }),
+                    );
+                }
+
+                menu = menu.separator();
+                let task_entries = [
+                    (TaskFilter::WithChanges, changes_label),
+                    (TaskFilter::WithGoal, goal_label),
+                    (TaskFilter::WithErrors, errors_label),
+                ];
+                for (tf, label) in task_entries {
+                    let app_tf = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(active_task_filter == tf)
+                            .on_click(move |_, _, cx| {
+                                let _ = app_tf.update(cx, |this, cx| {
+                                    this.sidebar.task_filter = if this.sidebar.task_filter == tf {
+                                        TaskFilter::All
+                                    } else {
+                                        tf
+                                    };
+                                    this.notify_sidebar(cx);
+                                });
+                            }),
+                    );
+                }
+
+                if !all_tags.is_empty() {
+                    menu = menu.separator();
+                    for tag in &all_tags {
+                        let app_tag = app.clone();
+                        let tag_val = tag.clone();
+                        let checked = active_tag.as_deref() == Some(tag.as_str());
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("#{tag}"))
+                                .checked(checked)
+                                .on_click(move |_, _, cx| {
+                                    let _ = app_tag.update(cx, |this, cx| {
+                                        this.set_sidebar_tag_filter(Some(tag_val.clone()), cx);
+                                    });
+                                }),
+                        );
+                    }
+                }
+
+                menu = menu.separator();
+                let sort_entries = [
+                    (desktop_state::SidebarSortMode::Recent, sort_recent_lbl),
+                    (desktop_state::SidebarSortMode::Created, sort_created_lbl),
+                    (desktop_state::SidebarSortMode::Title, sort_title_lbl),
+                ];
+                for (sm, label) in sort_entries {
+                    let app_sm = app.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(active_sort == sm)
+                            .on_click(move |_, _, cx| {
+                                let _ = app_sm.update(cx, |this, cx| {
+                                    this.set_sidebar_sort_mode_action(sm, cx);
+                                });
+                            }),
+                    );
+                }
+
+                menu = menu.separator();
+                if archived_count > 0 || show_archived {
+                    let app_arch = app.clone();
+                    let arch_lbl = if is_zh {
+                        format!("显示已归档 ({archived_count})")
+                    } else {
+                        format!("Show archived ({archived_count})")
+                    };
+                    menu = menu.item(
+                        PopupMenuItem::new(arch_lbl)
+                            .checked(show_archived)
+                            .on_click(move |_, _, cx| {
+                                let _ = app_arch.update(cx, |this, cx| {
+                                    this.sidebar.show_archived_sessions =
+                                        !this.sidebar.show_archived_sessions;
+                                    this.notify_sidebar(cx);
+                                });
+                            }),
+                    );
+                }
+
+                let app_batch = app.clone();
+                menu.item(PopupMenuItem::new(batch_lbl).checked(batch_mode).on_click(
+                    move |_, _, cx| {
+                        let _ = app_batch.update(cx, |this, cx| {
+                            this.toggle_sidebar_batch_mode(cx);
+                        });
+                    },
+                ))
+            }
+        })
+    }
+
+    fn is_conversation_pinned(&self, id: &str) -> bool {
+        if id == self.session.id {
+            self.session.pinned
+        } else if let Some(s) = self.session_history.get(id) {
+            s.pinned
+        } else if let Some(sum) = self.session_summaries.get(id) {
+            sum.pinned
+        } else {
+            false
+        }
+    }
+
     pub(super) fn sidebar_projects_and_tasks_list(
         &self,
         visible_conversations: &[&ConversationItem],
@@ -9,411 +320,601 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
+        let is_zh = self.language == Language::Chinese;
+        let sort_mode = self.preferences.sidebar_sort_mode;
+        let status_filter = self.sidebar.sidebar_status_filter;
+        let task_filter = self.sidebar.task_filter;
+        let has_tag_filter = self.sidebar.sidebar_tag_filter.is_some();
+        let show_archived = self.sidebar.show_archived_sessions;
+
+        // Partition active workspace threads into top-level Pinned vs inline Project threads.
+        let mut pinned_active: Vec<&ConversationItem> = Vec::new();
+        let mut unpinned_active: Vec<&ConversationItem> = Vec::new();
+        for &entry in visible_conversations {
+            if self.is_conversation_pinned(&entry.id) {
+                pinned_active.push(entry);
+            } else {
+                unpinned_active.push(entry);
+            }
+        }
+
+        // Collect pinned threads from non-active projects so Pinned acts as a true global section.
+        let mut pinned_external: Vec<(&PathBuf, &str, &projects::ProjectThreadItem)> = Vec::new();
+        for group in &self.project_nav.project_tree_groups {
+            if group.root == self.workspace_dir {
+                continue;
+            }
+            for thread in &group.threads {
+                if thread.pinned
+                    && external_thread_matches_sidebar_filters(
+                        thread,
+                        query,
+                        show_archived,
+                        status_filter,
+                        task_filter,
+                        has_tag_filter,
+                    )
+                {
+                    pinned_external.push((&group.root, group.name.as_str(), thread));
+                }
+            }
+        }
+        pinned_external.sort_by(|a, b| match sort_mode {
+            desktop_state::SidebarSortMode::Recent => b.2.updated_at.cmp(&a.2.updated_at),
+            desktop_state::SidebarSortMode::Created => {
+                b.2.created_at
+                    .cmp(&a.2.created_at)
+                    .then_with(|| b.2.updated_at.cmp(&a.2.updated_at))
+            }
+            desktop_state::SidebarSortMode::Title => {
+                a.2.title.to_lowercase().cmp(&b.2.title.to_lowercase())
+            }
+        });
+
+        let has_pinned_section = !pinned_active.is_empty() || !pinned_external.is_empty();
+
+        let fallback_groups: Vec<projects::ProjectTreeGroup> =
+            if self.project_nav.project_tree_groups.is_empty() {
+                vec![projects::ProjectTreeGroup {
+                    root: self.workspace_dir.clone(),
+                    name: self.workspace_name(),
+                    is_active: true,
+                    exists_on_disk: true,
+                    threads: Vec::new(),
+                }]
+            } else {
+                Vec::new()
+            };
+        let project_groups: &[projects::ProjectTreeGroup] =
+            if self.project_nav.project_tree_groups.is_empty() {
+                &fallback_groups
+            } else {
+                &self.project_nav.project_tree_groups
+            };
+
+        let mut name_counts: HashMap<&str, usize> = HashMap::with_capacity(project_groups.len());
+        for g in project_groups {
+            *name_counts.entry(g.name.as_str()).or_insert(0) += 1;
+        }
+
+        let filter_summary = summarize_active_sidebar_filters(
+            status_filter,
+            task_filter,
+            self.sidebar.sidebar_tag_filter.as_deref(),
+            show_archived,
+            archived_count,
+            is_zh,
+        );
+        let has_active_filter = filter_summary.is_some();
+
         let mut root = div().v_flex().flex_1().min_h_0();
-        root = root
-            .child(
-                div()
-                    .id("sidebar-projects-scroll")
-                    .flex_shrink_0()
-                    .max_h(px(280.))
-                    .overflow_y_scroll()
-                    .v_flex()
-                    .gap_1()
-                    .px_2()
-                    .child(
+
+        // Contextual single-line status bar ONLY when a filter or batch selection is active.
+        if let Some(summary_text) = filter_summary {
+            root = root.child(
+                div().flex_shrink_0().px_3().pt(px(8.)).pb(px(2.)).child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .px(px(8.))
+                        .py(px(3.))
+                        .rounded(px(6.))
+                        .bg(rgba(c.card_user_bg))
+                        .child(
                             div()
-                                .pt(px(16.))
-                                .px_2()
-                                .h(px(28.))
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(summary_text),
+                        )
+                        .child(
+                            Button::new("sb-reset-filters")
+                                .ghost()
+                                .xsmall()
+                                .h(px(18.))
+                                .px(px(5.))
+                                .child(self.tr("清除", "Reset"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sidebar.sidebar_status_filter = SidebarStatusFilter::All;
+                                    this.sidebar.task_filter = TaskFilter::All;
+                                    this.sidebar.sidebar_tag_filter = None;
+                                    this.sidebar.show_archived_sessions = false;
+                                    this.notify_sidebar(cx);
+                                })),
+                        ),
+                ),
+            );
+        }
+
+        if self.sidebar.sidebar_batch_mode {
+            let count = self.sidebar.sidebar_selected_ids.len();
+            let count_lbl = if is_zh {
+                format!("已选 {count} 项")
+            } else {
+                format!("{count} selected")
+            };
+            root = root.child(
+                div().flex_shrink_0().px_3().pt(px(6.)).pb(px(2.)).child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(rgba(c.card_user_bg))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .font_medium()
+                                .text_color(rgb(c.text_primary))
+                                .child(count_lbl),
+                        )
+                        .child(
+                            div()
                                 .h_flex()
                                 .items_center()
-                                .justify_between()
+                                .gap(px(4.))
+                                .when(count > 0, |row| {
+                                    row.child(
+                                        Button::new("sb-batch-archive-btn")
+                                            .outline()
+                                            .xsmall()
+                                            .h(px(20.))
+                                            .px(px(6.))
+                                            .child(self.tr("归档", "Archive"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.archive_selected_sessions(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("sb-batch-done-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .h(px(20.))
+                                        .px(px(6.))
+                                        .child(self.tr("完成", "Done"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_sidebar_batch_mode(cx);
+                                        })),
+                                ),
+                        ),
+                ),
+            );
+        }
+
+        // Single unified scrollable tree: [Pinned (when non-empty)] -> [Projects + inline threads] -> [Codex import hints]
+        let mut scroll = div()
+            .id("sidebar-projects-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .v_flex()
+            .px_2()
+            .pb_2();
+
+        if has_pinned_section {
+            scroll =
+                scroll.child(
+                    div()
+                        .id("sidebar-pinned-section")
+                        .v_flex()
+                        .gap(px(1.))
+                        .pb(px(4.))
+                        .child(
+                            div()
+                                .pt(px(12.))
+                                .px_2()
+                                .h(px(26.))
+                                .h_flex()
+                                .items_center()
                                 .child(
                                     div()
                                         .text_size(px(12.))
                                         .font_medium()
                                         .text_color(rgba(c.foreground_subtle))
-                                        .child(self.tr("项目", "Projects")),
-                                )
-                                .child({
-                                    let all_collapsed = self.are_all_projects_collapsed();
-                                    let has_groups =
-                                        !self.project_nav.project_tree_groups.is_empty();
-                                    let collapse_all_lbl = if all_collapsed {
-                                        self.tr("展开全部项目", "Expand all projects")
-                                    } else {
-                                        self.tr("折叠全部项目", "Collapse all projects")
-                                    };
-                                    let app_add = cx.entity().downgrade();
-                                    let open_folder_lbl =
-                                        self.tr("打开本地文件夹...", "Open Local Folder...");
-                                    let clone_gh_lbl =
-                                        self.tr("从 GitHub 克隆...", "Clone from GitHub...");
-                                    let import_codex_lbl =
-                                        self.tr("从 Codex 导入...", "Import from Codex...");
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap(px(2.))
-                                        .when(has_groups, |row| {
-                                            row.child(
-                                                Button::new("toggle-collapse-all-projects")
-                                                    .ghost()
-                                                    .small()
-                                                    .w(px(22.))
-                                                    .h(px(22.))
-                                                    .p_0()
-                                                    .flex_shrink_0()
-                                                    .icon(if all_collapsed {
-                                                        Glyph::ChevronRight
-                                                    } else {
-                                                        Glyph::ChevronDown
-                                                    })
-                                                    .tooltip(collapse_all_lbl)
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.toggle_collapse_all_projects(cx);
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            Button::new("new-project")
-                                                .ghost()
-                                                .small()
-                                                .w(px(24.))
-                                                .h(px(24.))
-                                                .p_0()
-                                                .flex_shrink_0()
-                                                .icon(Glyph::Plus)
-                                                .tooltip(self.tr("添加项目", "Add Project"))
-                                                .disabled(self.project_nav.project_selecting)
-                                                .dropdown_menu_with_anchor(
-                                                    Anchor::BottomRight,
-                                                    move |menu, _, _| {
-                                                        let app1 = app_add.clone();
-                                                        let app2 = app_add.clone();
-                                                        let app3 = app_add.clone();
-                                                        let app4 = app_add.clone();
-                                                        let menu = menu
-                                                            .item(
-                                                                PopupMenuItem::new(open_folder_lbl)
-                                                                    .on_click(
-                                                                        move |_, window, cx| {
-                                                                            let _ = app1.update(
-                                                                                cx,
-                                                                                |this, cx| {
-                                                                                    this.select_project(
-                                                                                        None, window, cx,
-                                                                                    );
-                                                                                },
-                                                                            );
-                                                                        },
-                                                                    ),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(clone_gh_lbl)
-                                                                    .on_click(
-                                                                        move |_, window, cx| {
-                                                                            let _ = app2.update(
-                                                                                cx,
-                                                                                |this, cx| {
-                                                                                    this.open_clone_repo_modal(
-                                                                                        None, window, cx,
-                                                                                    );
-                                                                                },
-                                                                            );
-                                                                        },
-                                                                    ),
-                                                            )
-                                                            .item(
-                                                                PopupMenuItem::new(
-                                                                    import_codex_lbl,
-                                                                )
-                                                                .on_click(
-                                                                    move |_, window, cx| {
-                                                                        let _ = app3.update(
-                                                                            cx,
-                                                                            |this, cx| {
-                                                                                this.open_codex_import_wizard(
-                                                                                    window, cx,
-                                                                                );
-                                                                            },
-                                                                        );
-                                                                    },
-                                                                ),
-                                                            );
-                                                        if has_groups {
-                                                            menu.item(
-                                                                PopupMenuItem::new(
-                                                                    collapse_all_lbl,
-                                                                )
-                                                                .on_click(move |_, _, cx| {
-                                                                    let _ = app4.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            this.toggle_collapse_all_projects(
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                }),
-                                                            )
-                                                        } else {
-                                                            menu
-                                                        }
-                                                    },
-                                                ),
-                                        )
-                                }),
+                                        .child(self.tr("置顶", "Pinned")),
+                                ),
                         )
-                        .when(
-                            self.project_nav.project_tree_groups.is_empty() && !visible_conversations.is_empty(),
-                            |list| {
-                                list.child(
-                                    Button::new("sidebar-workspace")
+                        .children(pinned_active.iter().map(|entry| {
+                            self.render_sidebar_conversation_row(&entry.id, true, c, cx)
+                        }))
+                        .children(pinned_external.into_iter().map(
+                            |(proj_root, proj_name, thread)| {
+                                self.render_external_project_thread_row(
+                                    proj_root,
+                                    Some(proj_name),
+                                    thread,
+                                    true,
+                                    c,
+                                    cx,
+                                )
+                            },
+                        )),
+                );
+        }
+
+        scroll = scroll
+            .child(
+                div()
+                    .pt(if has_pinned_section { px(10.) } else { px(12.) })
+                    .px_2()
+                    .h(px(28.))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_medium()
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(self.tr("项目", "Projects")),
+                    )
+                    .child({
+                        let all_collapsed = self.are_all_projects_collapsed();
+                        let has_groups = !self.project_nav.project_tree_groups.is_empty();
+                        let collapse_all_lbl = if all_collapsed {
+                            self.tr("展开全部项目", "Expand all projects")
+                        } else {
+                            self.tr("折叠全部项目", "Collapse all projects")
+                        };
+                        let app_add = cx.entity().downgrade();
+                        let open_folder_lbl =
+                            self.tr("打开本地文件夹...", "Open Local Folder...");
+                        let clone_gh_lbl =
+                            self.tr("从 GitHub 克隆...", "Clone from GitHub...");
+                        let import_codex_lbl =
+                            self.tr("从 Codex 导入...", "Import from Codex...");
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .when(has_groups, |row| {
+                                row.child(
+                                    Button::new("toggle-collapse-all-projects")
                                         .ghost()
                                         .small()
-                                        .h(SIDEBAR_NAV_ROW_HEIGHT)
+                                        .w(px(22.))
+                                        .h(px(22.))
+                                        .p_0()
+                                        .flex_shrink_0()
+                                        .icon(if all_collapsed {
+                                            Glyph::ChevronRight
+                                        } else {
+                                            Glyph::ChevronDown
+                                        })
+                                        .tooltip(collapse_all_lbl)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_collapse_all_projects(cx);
+                                        })),
+                                )
+                            })
+                            .child(
+                                Button::new("new-project")
+                                    .ghost()
+                                    .small()
+                                    .w(px(24.))
+                                    .h(px(24.))
+                                    .p_0()
+                                    .flex_shrink_0()
+                                    .icon(Glyph::Plus)
+                                    .tooltip(self.tr("添加项目", "Add Project"))
+                                    .disabled(self.project_nav.project_selecting)
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomRight,
+                                        move |menu, _, _| {
+                                            let app1 = app_add.clone();
+                                            let app2 = app_add.clone();
+                                            let app3 = app_add.clone();
+                                            let app4 = app_add.clone();
+                                            let menu = menu
+                                                .item(
+                                                    PopupMenuItem::new(open_folder_lbl).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ =
+                                                                app1.update(cx, |this, cx| {
+                                                                    this.select_project(
+                                                                        None, window, cx,
+                                                                    );
+                                                                });
+                                                        },
+                                                    ),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(clone_gh_lbl).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ =
+                                                                app2.update(cx, |this, cx| {
+                                                                    this.open_clone_repo_modal(
+                                                                        None, window, cx,
+                                                                    );
+                                                                });
+                                                        },
+                                                    ),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(import_codex_lbl).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ =
+                                                                app3.update(cx, |this, cx| {
+                                                                    this.open_codex_import_wizard(
+                                                                        window, cx,
+                                                                    );
+                                                                });
+                                                        },
+                                                    ),
+                                                );
+                                            if has_groups {
+                                                menu.item(
+                                                    PopupMenuItem::new(collapse_all_lbl).on_click(
+                                                        move |_, _, cx| {
+                                                            let _ =
+                                                                app4.update(cx, |this, cx| {
+                                                                    this.toggle_collapse_all_projects(
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                        },
+                                                    ),
+                                                )
+                                            } else {
+                                                menu
+                                            }
+                                        },
+                                    ),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .id("history-list")
+                    .v_flex()
+                    .gap(px(2.))
+                    .pt(px(2.))
+                    .children(project_groups.iter().map(|group| {
+                        let is_collapsed =
+                            self.project_nav.collapsed_projects.contains(&group.root);
+                        let active_group = group.root == self.workspace_dir;
+                        let duplicate_name =
+                            name_counts.get(group.name.as_str()).copied().unwrap_or(0) > 1;
+                        let display_proj_name = disambiguated_project_label(
+                            &group.name,
+                            &group.root,
+                            duplicate_name,
+                        );
+                        let root_for_toggle = group.root.clone();
+                        let root_for_new = group.root.clone();
+                        let root_for_wt = group.root.clone();
+                        let running_count = if active_group {
+                            self.active_runs.len()
+                        } else {
+                            group.threads.iter().filter(|t| t.running).count()
+                        };
+
+                        let mut external_unpinned: Vec<&projects::ProjectThreadItem> =
+                            if !active_group && !is_collapsed {
+                                group
+                                    .threads
+                                    .iter()
+                                    .filter(|t| {
+                                        !t.pinned
+                                            && external_thread_matches_sidebar_filters(
+                                                t,
+                                                query,
+                                                show_archived,
+                                                status_filter,
+                                                task_filter,
+                                                has_tag_filter,
+                                            )
+                                    })
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                        if !external_unpinned.is_empty() {
+                            sort_external_project_threads(&mut external_unpinned, sort_mode);
+                        }
+
+                        let app = cx.entity().downgrade();
+                        let new_thread_lbl = self.tr("新建线程", "New Thread");
+                        let new_wt_lbl =
+                            self.tr("新建 Worktree 隔离线程", "New Worktree Thread");
+                        let remote_enabled = self.remote_sandbox_plugin_enabled();
+                        let new_remote_lbl =
+                            self.tr("新建远程容器线程", "New Remote Sandbox Thread");
+
+                        let mut group_col = div()
+                            .id(format!("proj-group-{}", group.root.to_string_lossy()))
+                            .v_flex()
+                            .w_full()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .w_full()
+                                    .child(
+                                        Button::new(format!(
+                                            "proj-hdr-{}",
+                                            group.root.to_string_lossy()
+                                        ))
+                                        .ghost()
+                                        .small()
+                                        .h(px(30.))
                                         .rounded(SIDEBAR_NAV_RADIUS)
                                         .justify_start()
-                                        .px(px(8.))
-                                        .w_full()
-                                        .disabled(self.project_nav.project_selecting)
-                                        .tooltip(self.workspace_dir.display().to_string())
-                                        .accessibility_label(self.workspace_name())
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.select_project(None, window, cx);
-                                        }))
+                                        .px(px(6.))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .tooltip(group.root.display().to_string())
                                         .child(
                                             div()
                                                 .w_full()
                                                 .h_flex()
                                                 .items_center()
-                                                .gap_2()
+                                                .gap(px(6.))
+                                                .child(
+                                                    Icon::new(if is_collapsed {
+                                                        Glyph::ChevronRight
+                                                    } else {
+                                                        Glyph::ChevronDown
+                                                    })
+                                                    .size(px(12.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .flex_shrink_0(),
+                                                )
                                                 .child(
                                                     Icon::new(Glyph::Folder)
-                                                        .size(px(16.))
-                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .size(px(15.))
+                                                        .text_color(if active_group {
+                                                            gpui::Hsla::from(rgb(c.text_primary))
+                                                        } else {
+                                                            gpui::Hsla::from(rgba(
+                                                                c.foreground_subtle,
+                                                            ))
+                                                        })
                                                         .flex_shrink_0(),
                                                 )
                                                 .child(
                                                     div()
                                                         .min_w_0()
+                                                        .flex_1()
                                                         .truncate()
-                                                        .text_size(px(14.))
-                                                        .child(self.workspace_name()),
-                                                ),
-                                        ),
-                                )
-                            },
-                        )
-                        .children(self.project_nav.project_tree_groups.iter().map(|group| {
-                            let is_collapsed = self.project_nav.collapsed_projects.contains(&group.root);
-                            let active_group = group.root == self.workspace_dir;
-                            let root_for_toggle = group.root.clone();
-                            let root_for_new = group.root.clone();
-                            let root_for_wt = group.root.clone();
-                            let running_count = group.threads.iter().filter(|t| t.running).count();
-                            let other_threads: Vec<_> = if !active_group && !is_collapsed {
-                                group
-                                    .threads
-                                    .iter()
-                                    .filter(|t| {
-                                        !t.archived
-                                            && (query.is_empty()
-                                                || contains_ignore_case(&t.title, query))
-                                    })
-                                    .take(12)
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
-                            let app = cx.entity().downgrade();
-                            let new_thread_lbl = self.tr("新建线程", "New Thread");
-                            let new_wt_lbl =
-                                self.tr("新建 Worktree 隔离线程", "New Worktree Thread");
-                            let remote_enabled = self.remote_sandbox_plugin_enabled();
-                            let new_remote_lbl =
-                                self.tr("新建远程容器线程", "New Remote Sandbox Thread");
-                            div()
-                                .id(format!("proj-group-{}", group.root.to_string_lossy()))
-                                .v_flex()
-                                .w_full()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap(px(2.))
-                                        .w_full()
-                                        .child(
-                                            Button::new(format!(
-                                                "proj-hdr-{}",
-                                                group.root.to_string_lossy()
-                                            ))
-                                            .ghost()
-                                            .small()
-                                            .h_auto()
-                                            .py(px(4.))
-                                            .rounded(SIDEBAR_NAV_RADIUS)
-                                            .justify_start()
-                                            .px(px(6.))
-                                            .selected(active_group)
-                                            .flex_1()
-                                            .min_w_0()
-                                            .tooltip(group.root.display().to_string())
-                                            .child(
-                                                div()
-                                                    .w_full()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap(px(5.))
-                                                    .child(
-                                                        Icon::new(if is_collapsed {
-                                                            Glyph::ChevronRight
+                                                        .text_size(px(13.5))
+                                                        .text_color(if active_group {
+                                                            gpui::Hsla::from(rgb(c.text_primary))
                                                         } else {
-                                                            Glyph::ChevronDown
+                                                            gpui::Hsla::from(rgba(
+                                                                c.foreground_subtle,
+                                                            ))
                                                         })
-                                                        .size(px(12.))
-                                                        .text_color(rgba(c.foreground_subtle))
-                                                        .flex_shrink_0(),
-                                                    )
-                                                    .child(
-                                                        Icon::new(Glyph::Folder)
-                                                            .size(px(14.))
-                                                            .text_color(if active_group {
-                                                                gpui::Hsla::from(rgb(c.link))
-                                                            } else {
-                                                                gpui::Hsla::from(rgba(
-                                                                    c.foreground_subtle,
-                                                                ))
-                                                            })
-                                                            .flex_shrink_0(),
-                                                    )
-                                                    .child(
+                                                        .when(active_group, |d| d.font_medium())
+                                                        .child(display_proj_name),
+                                                )
+                                                .when(!group.exists_on_disk, |row| {
+                                                    row.child(
                                                         div()
-                                                            .min_w_0()
-                                                            .flex_1()
-                                                            .v_flex()
-                                                            .gap(px(1.))
-                                                            .child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .truncate()
-                                                                    .text_size(px(13.))
-                                                                    .when(active_group, |d| {
-                                                                        d.font_semibold()
-                                                                    })
-                                                                    .child(group.name.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .min_w_0()
-                                                                    .truncate()
-                                                                    .text_size(px(10.5))
-                                                                    .text_color(rgba(
-                                                                        c.foreground_subtlest,
-                                                                    ))
-                                                                    .child(compact_display_path(
-                                                                        &group.root,
-                                                                    )),
-                                                            ),
+                                                            .px(px(4.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .bg(rgba(c.card_user_bg))
+                                                            .text_size(px(9.5))
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .child(self.tr("离线", "Offline")),
                                                     )
-                                                    .when(!group.exists_on_disk, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .px(px(4.))
-                                                                .py(px(1.))
-                                                                .rounded(px(4.))
-                                                                .bg(rgba(c.card_user_bg))
-                                                                .text_size(px(9.5))
-                                                                .text_color(rgba(
-                                                                    c.foreground_subtle,
-                                                                ))
-                                                                .child(self.tr("离线", "Offline")),
-                                                        )
-                                                    })
-                                                    .when(running_count > 0, |row| {
-                                                        row.child(
-                                                            div()
-                                                                .px(px(5.))
-                                                                .py(px(1.))
-                                                                .rounded_full()
-                                                                .bg(rgba(c.card_user_bg))
-                                                                .text_size(px(10.))
-                                                                .text_color(rgb(c.accent_green))
-                                                                .child(format!("{running_count}")),
-                                                        )
-                                                    }),
-                                            )
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_project_collapse(
-                                                    root_for_toggle.clone(),
-                                                    cx,
-                                                );
-                                            })),
+                                                })
+                                                .when(running_count > 0, |row| {
+                                                    row.child(
+                                                        div()
+                                                            .px(px(5.))
+                                                            .py(px(1.))
+                                                            .rounded_full()
+                                                            .bg(rgba(c.card_user_bg))
+                                                            .text_size(px(10.))
+                                                            .text_color(rgb(c.accent_green))
+                                                            .child(format!("{running_count}")),
+                                                    )
+                                                }),
                                         )
-                                        .child(
-                                            Button::new(format!(
-                                                "proj-add-{}",
-                                                group.root.to_string_lossy()
-                                            ))
-                                            .ghost()
-                                            .small()
-                                            .w(px(24.))
-                                            .h(px(24.))
-                                            .p_0()
-                                            .flex_shrink_0()
-                                            .icon(Glyph::Plus)
-                                            .tooltip(new_thread_lbl)
-                                            .dropdown_menu_with_anchor(
-                                                Anchor::BottomRight,
-                                                move |menu, _, _| {
-                                                    let app1 = app.clone();
-                                                    let app2 = app.clone();
-                                                    let app3 = app.clone();
-                                                    let r1 = root_for_new.clone();
-                                                    let r2 = root_for_wt.clone();
-                                                    let r3 = root_for_wt.clone();
-                                                    let menu = menu
-                                                        .item(
-                                                            PopupMenuItem::new(new_thread_lbl)
-                                                                .on_click(move |_, _, cx| {
-                                                                    let _ = app1.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            this.open_project_thread(
-                                                                                r1.clone(),
-                                                                                None,
-                                                                                true,
-                                                                                false,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                }),
-                                                        )
-                                                        .item(
-                                                            PopupMenuItem::new(new_wt_lbl)
-                                                                .on_click(move |_, _, cx| {
-                                                                    let _ = app2.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            this.open_project_thread(
-                                                                                r2.clone(),
-                                                                                None,
-                                                                                false,
-                                                                                true,
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    );
-                                                                }),
-                                                        );
-                                                    if remote_enabled {
-                                                        menu.item(
-                                                            PopupMenuItem::new(new_remote_lbl)
-                                                                .on_click(move |_, window, cx| {
-                                                                    let _ = app3.update(cx, |_this, cx| {
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.toggle_project_collapse(
+                                                root_for_toggle.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                    )
+                                    .child(
+                                        Button::new(format!(
+                                            "proj-add-{}",
+                                            group.root.to_string_lossy()
+                                        ))
+                                        .ghost()
+                                        .small()
+                                        .w(px(24.))
+                                        .h(px(24.))
+                                        .p_0()
+                                        .flex_shrink_0()
+                                        .icon(Glyph::Plus)
+                                        .tooltip(new_thread_lbl)
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::BottomRight,
+                                            move |menu, _, _| {
+                                                let app1 = app.clone();
+                                                let app2 = app.clone();
+                                                let app3 = app.clone();
+                                                let r1 = root_for_new.clone();
+                                                let r2 = root_for_wt.clone();
+                                                let r3 = root_for_wt.clone();
+                                                let menu = menu
+                                                    .item(
+                                                        PopupMenuItem::new(new_thread_lbl)
+                                                            .on_click(move |_, _, cx| {
+                                                                let _ = app1.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.open_project_thread(
+                                                                            r1.clone(),
+                                                                            None,
+                                                                            true,
+                                                                            false,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            }),
+                                                    )
+                                                    .item(
+                                                        PopupMenuItem::new(new_wt_lbl).on_click(
+                                                            move |_, _, cx| {
+                                                                let _ = app2.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.open_project_thread(
+                                                                            r2.clone(),
+                                                                            None,
+                                                                            false,
+                                                                            true,
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
+                                                        ),
+                                                    );
+                                                if remote_enabled {
+                                                    menu.item(
+                                                        PopupMenuItem::new(new_remote_lbl)
+                                                            .on_click(move |_, window, cx| {
+                                                                let _ = app3.update(
+                                                                    cx,
+                                                                    |_this, cx| {
                                                                         let dir = r3.clone();
                                                                         let worker = cx
                                                                             .background_executor()
@@ -441,611 +942,513 @@ impl PiDesktopApp {
                                                                             async move |this, cx| {
                                                                                 let repo_url =
                                                                                     worker.await;
-                                                                                let _ = this
-                                                                                    .update_in(
-                                                                                        cx,
-                                                                                        |this,
-                                                                                         window,
-                                                                                         cx| {
-                                                                                            this.new_remote_sandbox_conversation(
-                                                                                                repo_url,
-                                                                                                window,
-                                                                                                cx,
-                                                                                            );
-                                                                                        },
-                                                                                    );
+                                                                                let _ = this.update_in(
+                                                                                    cx,
+                                                                                    |this, window, cx| {
+                                                                                        this.new_remote_sandbox_conversation(
+                                                                                            repo_url,
+                                                                                            window,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
                                                                             },
                                                                         )
                                                                         .detach();
-                                                                    });
-                                                                }),
-                                                        )
-                                                    } else {
-                                                        menu
-                                                    }
-                                                },
-                                            ),
+                                                                    },
+                                                                );
+                                                            }),
+                                                    )
+                                                } else {
+                                                    menu
+                                                }
+                                            },
                                         ),
-                                )
-                                .when(!other_threads.is_empty(), |col| {
-                                    col.child(div().v_flex().pl(px(14.)).gap(px(1.)).children(
-                                        other_threads.into_iter().map(|thread| {
-                                            let r = group.root.clone();
-                                            let tid = thread.id.clone();
-                                            let pop_tid = thread.id.clone();
-                                            let pop_lbl = self.tr("独立窗口监控", "Pop out live window");
+                                    ),
+                            );
+
+                        if !is_collapsed {
+                            if active_group {
+                                if unpinned_active.is_empty() {
+                                    if pinned_active.is_empty() {
+                                        let empty_lbl = if !query.is_empty() || has_active_filter {
+                                            self.tr("无匹配线程", "No matching threads")
+                                        } else {
+                                            self.tr("暂无线程", "No threads")
+                                        };
+                                        group_col = group_col.child(
                                             div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap(px(2.))
+                                                .pl(px(26.))
+                                                .py(px(4.))
+                                                .text_size(px(12.))
+                                                .text_color(rgba(c.foreground_subtlest))
+                                                .child(empty_lbl),
+                                        );
+                                    }
+                                } else {
+                                    let cap = if self.sidebar.show_all_project_threads {
+                                        unpinned_active.len()
+                                    } else {
+                                        DEFAULT_PROJECT_THREAD_VISIBLE_CAP
+                                            .min(unpinned_active.len())
+                                    };
+                                    let remaining = unpinned_active.len().saturating_sub(cap);
+                                    group_col = group_col.child(
+                                        div()
+                                            .v_flex()
+                                            .pl(px(12.))
+                                            .gap(px(1.))
+                                            .children(unpinned_active[..cap].iter().map(|entry| {
+                                                self.render_sidebar_conversation_row(
+                                                    &entry.id, false, c, cx,
+                                                )
+                                            }))
+                                            .when(remaining > 0, |col| {
+                                                let more_lbl = if is_zh {
+                                                    format!("显示更多 ({remaining})")
+                                                } else {
+                                                    format!("Show {remaining} more")
+                                                };
+                                                col.child(
+                                                    Button::new("sb-show-all-project-threads")
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .h(px(24.))
+                                                        .justify_start()
+                                                        .px(px(8.))
+                                                        .w_full()
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(11.5))
+                                                                .text_color(rgba(
+                                                                    c.foreground_subtlest,
+                                                                ))
+                                                                .child(more_lbl),
+                                                        )
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.sidebar
+                                                                .show_all_project_threads = true;
+                                                            this.notify_sidebar(cx);
+                                                        })),
+                                                )
+                                            }),
+                                    );
+                                }
+                            } else if !external_unpinned.is_empty() {
+                                let cap = if self.sidebar.show_all_project_threads {
+                                    external_unpinned.len()
+                                } else {
+                                    24.min(external_unpinned.len())
+                                };
+                                let remaining = external_unpinned.len().saturating_sub(cap);
+                                group_col = group_col.child(
+                                    div()
+                                        .v_flex()
+                                        .pl(px(12.))
+                                        .gap(px(1.))
+                                        .children(external_unpinned[..cap].iter().map(|thread| {
+                                            self.render_external_project_thread_row(
+                                                &group.root,
+                                                None,
+                                                thread,
+                                                false,
+                                                c,
+                                                cx,
+                                            )
+                                        }))
+                                        .when(remaining > 0, |col| {
+                                            let more_lbl = if is_zh {
+                                                format!("显示更多 ({remaining})")
+                                            } else {
+                                                format!("Show {remaining} more")
+                                            };
+                                            col.child(
+                                                Button::new(format!(
+                                                    "sb-show-more-ext-{}",
+                                                    group.root.to_string_lossy()
+                                                ))
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(24.))
+                                                .justify_start()
+                                                .px(px(8.))
                                                 .w_full()
                                                 .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .child(
-                                                            Button::new(format!(
-                                                                "proj-thread-{}-{}",
-                                                                group.root.to_string_lossy(),
-                                                                thread.id
-                                                            ))
-                                                            .ghost()
-                                                            .small()
-                                                            .h(px(26.))
-                                                            .rounded(SIDEBAR_NAV_RADIUS)
-                                                            .justify_start()
-                                                            .px(px(8.))
-                                                            .w_full()
-                                                            .child(
-                                                                div()
-                                                                    .w_full()
-                                                                    .h_flex()
-                                                                    .items_center()
-                                                                    .gap(px(6.))
-                                                                    .when(thread.needs_approval, |row| {
-                                                                        row.child(
-                                                                            Icon::new(Glyph::Hand)
-                                                                                .size(px(12.))
-                                                                                .text_color(rgb(c.workflow_active))
-                                                                                .flex_shrink_0(),
-                                                                        )
-                                                                    })
-                                                                    .when(
-                                                                        !thread.needs_approval && thread.running,
-                                                                        |row| {
-                                                                            row.child(
-                                                                                Icon::new(Glyph::Loader)
-                                                                                    .size(px(12.))
-                                                                                    .text_color(rgb(c.accent_green))
-                                                                                    .flex_shrink_0(),
-                                                                            )
-                                                                        },
-                                                                    )
-                                                                    .when(thread.pinned, |row| {
-                                                                        row.child(
-                                                                            Icon::new(Glyph::Sparkles)
-                                                                                .size(px(11.))
-                                                                                .text_color(rgb(c.link))
-                                                                                .flex_shrink_0(),
-                                                                        )
-                                                                    })
-                                                                    .child(
-                                                                        div()
-                                                                            .min_w_0()
-                                                                            .flex_1()
-                                                                            .truncate()
-                                                                            .text_size(px(12.))
-                                                                            .text_color(rgba(c.foreground_subtle))
-                                                                            .child(thread.title.clone()),
-                                                                    ),
-                                                            )
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.open_project_thread(
-                                                                    r.clone(),
-                                                                    Some(tid.clone()),
-                                                                    false,
-                                                                    false,
-                                                                    cx,
-                                                                );
-                                                            })),
-                                                        ),
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgba(c.foreground_subtlest))
+                                                        .child(more_lbl),
                                                 )
-                                                .child({
-                                                    let split_tid = pop_tid.clone();
-                                                    let is_split = self.aux_ui.split_session_id.as_deref()
-                                                        == Some(split_tid.as_str());
-                                                    icon_button(
-                                                        format!(
-                                                            "proj-split-{}-{}",
-                                                            group.root.to_string_lossy(),
-                                                            split_tid
-                                                        ),
-                                                        self.tr("分屏并排打开", "Open in Split Pane"),
-                                                        Glyph::PanelRightOpen,
-                                                    )
-                                                    .w(px(22.))
-                                                    .h(px(22.))
-                                                    .flex_shrink_0()
-                                                    .selected(is_split)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.toggle_split_pane_session(
-                                                            split_tid.clone(),
-                                                            cx,
-                                                        );
-                                                    }))
-                                                })
-                                                .child(
-                                                    icon_button(
-                                                        format!(
-                                                            "proj-popout-{}-{}",
-                                                            group.root.to_string_lossy(),
-                                                            pop_tid
-                                                        ),
-                                                        pop_lbl,
-                                                        Glyph::ExternalLink,
-                                                    )
-                                                    .w(px(22.))
-                                                    .h(px(22.))
-                                                    .flex_shrink_0()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.popout_session_live(pop_tid.clone(), cx);
-                                                    })),
-                                                )
-                                        }),
-                                    ))
-                                })
-                        }))
-                        .when(
-                            self.codex_eco.codex_workspace_unimported > 0 && !self.codex_eco.codex_auto_sync_dismissed,
-                            |list| {
-                                let count = self.codex_eco.codex_workspace_unimported;
-                                let sync_title = match self.language {
-                                    Language::Chinese => format!("发现 {count} 条 Codex 会话"),
-                                    Language::English => format!("{count} Codex sessions found"),
-                                };
-                                list.child(
-                                    div()
-                                        .mx_2()
-                                        .mt_2()
-                                        .p(px(10.))
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(rgba(c.settings_border))
-                                        .bg(rgb(c.card_bg))
-                                        .v_flex()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(4.))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .font_medium()
-                                                        .text_color(rgb(c.text_primary))
-                                                        .truncate()
-                                                        .child(sync_title),
-                                                )
-                                                .child(
-                                                    Button::new("sidebar-codex-dismiss")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(20.))
-                                                        .h(px(20.))
-                                                        .p_0()
-                                                        .icon(Glyph::X)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.codex_eco.codex_auto_sync_dismissed = true;
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    Button::new("sidebar-codex-sync-now")
-                                                        .primary()
-                                                        .xsmall()
-                                                        .h(px(24.))
-                                                        .px(px(8.))
-                                                        .rounded(px(6.))
-                                                        .disabled(self.codex_import.codex_import_running || self.is_executing)
-                                                        .child(self.tr("导入", "Import"))
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.sync_current_workspace_codex_sessions(window, cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("sidebar-codex-manage")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .h(px(24.))
-                                                        .px(px(8.))
-                                                        .rounded(px(6.))
-                                                        .child(self.tr("管理", "Manage"))
-                                                        .on_click(cx.listener(|this, _, window, cx| {
-                                                            this.open_codex_import_wizard(window, cx);
-                                                        })),
-                                                ),
-                                        ),
-                                )
-                            },
-                        )
-                        .when(
-                            self.codex_eco.codex_workspace_unimported == 0 && !self.codex_eco.codex_auto_sync_dismissed,
-                            |list| {
-                                let suggested_aliases = self.suggested_codex_workspace_aliases();
-                                if suggested_aliases.is_empty() {
-                                    return list;
-                                }
-                                let alias_count: usize =
-                                    suggested_aliases.iter().map(|(_, count)| *count).sum();
-                                let alias_paths: Vec<PathBuf> = suggested_aliases
-                                    .iter()
-                                    .map(|(path, _)| path.clone())
-                                    .collect();
-                                let first_path = suggested_aliases
-                                    .first()
-                                    .map(|(path, _)| path.display().to_string())
-                                    .unwrap_or_default();
-                                let path_caption = if suggested_aliases.len() > 1 {
-                                    format!("{first_path} (+{})", suggested_aliases.len() - 1)
-                                } else {
-                                    first_path
-                                };
-                                let title = match self.language {
-                                    Language::Chinese => {
-                                        format!("发现 {alias_count} 条历史 Codex 会话")
-                                    }
-                                    Language::English => {
-                                        format!("{alias_count} historical Codex sessions")
-                                    }
-                                };
-                                list.child(
-                                    div()
-                                        .mx_2()
-                                        .mt_2()
-                                        .p(px(10.))
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(rgba(c.settings_border))
-                                        .bg(rgb(c.card_bg))
-                                        .v_flex()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .gap(px(4.))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .font_medium()
-                                                        .text_color(rgb(c.text_primary))
-                                                        .truncate()
-                                                        .child(title),
-                                                )
-                                                .child(
-                                                    Button::new("sidebar-codex-alias-dismiss")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .w(px(20.))
-                                                        .h(px(20.))
-                                                        .p_0()
-                                                        .icon(Glyph::X)
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.codex_eco.codex_auto_sync_dismissed = true;
-                                                            cx.notify();
-                                                        })),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .truncate()
-                                                .child(path_caption),
-                                        )
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap(px(6.))
-                                                .child(
-                                                    Button::new("sidebar-codex-alias-import")
-                                                        .primary()
-                                                        .xsmall()
-                                                        .h(px(24.))
-                                                        .px(px(8.))
-                                                        .rounded(px(6.))
-                                                        .disabled(
-                                                            self.codex_import.codex_import_running
-                                                                || self.is_executing,
-                                                        )
-                                                        .child(self.tr("关联并导入", "Link & Import"))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.bind_codex_aliases_and_sync(
-                                                                    alias_paths.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new("sidebar-codex-alias-manage")
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .h(px(24.))
-                                                        .px(px(8.))
-                                                        .rounded(px(6.))
-                                                        .child(self.tr("管理", "Manage"))
-                                                        .on_click(cx.listener(
-                                                            |this, _, window, cx| {
-                                                                this.open_codex_import_wizard(
-                                                                    window, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                            },
-                        ),
-            )
-            .child(
-                div()
-                    .v_flex()
-                    .flex_shrink_0()
-                    .px_2()
-                    .pb_1()
-                    .child(
-                            div()
-                                .px_2()
-                                .pt(px(16.))
-                                .pb_1()
-                                .v_flex()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .font_medium()
-                                        .text_color(rgba(c.foreground_subtlest))
-                                        .child(self.tr("任务", "Tasks")),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .flex_wrap()
-                                        .gap(px(2.))
-                                        .children(
-                                            [
-                                                (SidebarStatusFilter::All, self.tr("全部", "All")),
-                                                (
-                                                    SidebarStatusFilter::Running,
-                                                    self.tr("运行中", "Run"),
-                                                ),
-                                                (
-                                                    SidebarStatusFilter::NeedsApproval,
-                                                    self.tr("待审批", "Appr"),
-                                                ),
-                                                (
-                                                    SidebarStatusFilter::Unread,
-                                                    self.tr("未读", "Unread"),
-                                                ),
-                                                (
-                                                    SidebarStatusFilter::Pinned,
-                                                    self.tr("置顶", "Pinned"),
-                                                ),
-                                            ]
-                                            .into_iter()
-                                            .map(|(f, lbl)| {
-                                                Button::new(format!("sb-filter-{f:?}"))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .h(px(20.))
-                                                    .px(px(5.))
-                                                    .selected(self.sidebar.sidebar_status_filter == f)
-                                                    .child(lbl)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.sidebar.sidebar_status_filter = f;
-                                                        this.notify_sidebar(cx);
-                                                    }))
-                                            }),
-                                        )
-                                        .child(
-                                            Button::new("sb-batch-toggle")
-                                                .ghost()
-                                                .xsmall()
-                                                .h(px(20.))
-                                                .px(px(5.))
-                                                .selected(self.sidebar.sidebar_batch_mode)
-                                                .child(self.tr("批量", "Batch"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.toggle_sidebar_batch_mode(cx);
+                                                    this.sidebar.show_all_project_threads = true;
+                                                    this.notify_sidebar(cx);
                                                 })),
-                                        )
-                                        .child({
-                                            let (sort_zh, sort_en) =
-                                                self.preferences.sidebar_sort_mode.label_zh_en();
-                                            Button::new("sb-sort-mode-btn")
-                                                .ghost()
-                                                .xsmall()
-                                                .h(px(20.))
-                                                .px(px(5.))
-                                                .tooltip(self.tr(
-                                                    "切换会话排序：最近活跃 / 创建时间 / 标题",
-                                                    "Cycle session sort: Recent / Created / Title",
-                                                ))
-                                                .child(self.tr(sort_zh, sort_en))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.cycle_sidebar_sort_mode_action(cx);
-                                                }))
+                                            )
                                         }),
-                                )
-                                .when(!self.preferences.session_tags.is_empty(), |col| {
-                                    let mut all_tags: Vec<String> = self
-                                        .preferences
-                                        .session_tags
-                                        .values()
-                                        .flatten()
-                                        .cloned()
-                                        .collect();
-                                    all_tags.sort();
-                                    all_tags.dedup();
-                                    col.child(
+                                );
+                            }
+                        }
+
+                        group_col
+                    })),
+            )
+            .when(
+                self.codex_eco.codex_workspace_unimported > 0
+                    && !self.codex_eco.codex_auto_sync_dismissed,
+                |list| {
+                    let count = self.codex_eco.codex_workspace_unimported;
+                    let sync_title = match self.language {
+                        Language::Chinese => format!("发现 {count} 条 Codex 会话"),
+                        Language::English => format!("{count} Codex sessions found"),
+                    };
+                    list.child(
+                        div()
+                            .mx_2()
+                            .mt_2()
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.settings_border))
+                            .bg(rgb(c.card_bg))
+                            .v_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .child(
                                         div()
-                                            .h_flex()
-                                            .flex_wrap()
-                                            .gap(px(2.))
-                                            .children(all_tags.into_iter().map(|tag| {
-                                                let active = self.sidebar.sidebar_tag_filter.as_deref()
-                                                    == Some(tag.as_str());
-                                                let t_click = tag.clone();
-                                                Button::new(format!("sb-tag-filter-{tag}"))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .h(px(18.))
-                                                    .px(px(5.))
-                                                    .selected(active)
-                                                    .child(format!("#{tag}"))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.set_sidebar_tag_filter(
-                                                            Some(t_click.clone()),
-                                                            cx,
-                                                        );
-                                                    }))
+                                            .text_size(px(12.))
+                                            .font_medium()
+                                            .text_color(rgb(c.text_primary))
+                                            .truncate()
+                                            .child(sync_title),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-codex-dismiss")
+                                            .ghost()
+                                            .xsmall()
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .p_0()
+                                            .icon(Glyph::X)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.codex_eco.codex_auto_sync_dismissed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Button::new("sidebar-codex-sync-now")
+                                            .primary()
+                                            .xsmall()
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .disabled(
+                                                self.codex_import.codex_import_running
+                                                    || self.is_executing,
+                                            )
+                                            .child(self.tr("导入", "Import"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.sync_current_workspace_codex_sessions(
+                                                    window, cx,
+                                                );
                                             })),
                                     )
-                                })
-                                .when(
-                                    self.sidebar.sidebar_batch_mode && !self.sidebar.sidebar_selected_ids.is_empty(),
-                                    |col| {
-                                        let count = self.sidebar.sidebar_selected_ids.len();
-                                        col.child(
-                                            Button::new("sb-batch-archive-btn")
-                                                .outline()
-                                                .xsmall()
-                                                .h(px(22.))
-                                                .child(if self.language == Language::Chinese {
-                                                    format!("归档已选 ({count})")
-                                                } else {
-                                                    format!("Archive Selected ({count})")
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.archive_selected_sessions(cx);
-                                                })),
-                                        )
-                                    },
-                                ),
-                    ),
+                                    .child(
+                                        Button::new("sidebar-codex-manage")
+                                            .ghost()
+                                            .xsmall()
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .child(self.tr("管理", "Manage"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_codex_import_wizard(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when(
+                self.codex_eco.codex_workspace_unimported == 0
+                    && !self.codex_eco.codex_auto_sync_dismissed,
+                |list| {
+                    let suggested_aliases = self.suggested_codex_workspace_aliases();
+                    if suggested_aliases.is_empty() {
+                        return list;
+                    }
+                    let alias_count: usize =
+                        suggested_aliases.iter().map(|(_, count)| *count).sum();
+                    let alias_paths: Vec<PathBuf> = suggested_aliases
+                        .iter()
+                        .map(|(path, _)| path.clone())
+                        .collect();
+                    let first_path = suggested_aliases
+                        .first()
+                        .map(|(path, _)| path.display().to_string())
+                        .unwrap_or_default();
+                    let path_caption = if suggested_aliases.len() > 1 {
+                        format!("{first_path} (+{})", suggested_aliases.len() - 1)
+                    } else {
+                        first_path
+                    };
+                    let title = match self.language {
+                        Language::Chinese => {
+                            format!("发现 {alias_count} 条历史 Codex 会话")
+                        }
+                        Language::English => {
+                            format!("{alias_count} historical Codex sessions")
+                        }
+                    };
+                    list.child(
+                        div()
+                            .mx_2()
+                            .mt_2()
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.settings_border))
+                            .bg(rgb(c.card_bg))
+                            .v_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_medium()
+                                            .text_color(rgb(c.text_primary))
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-codex-alias-dismiss")
+                                            .ghost()
+                                            .xsmall()
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .p_0()
+                                            .icon(Glyph::X)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.codex_eco.codex_auto_sync_dismissed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .truncate()
+                                    .child(path_caption),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Button::new("sidebar-codex-alias-import")
+                                            .primary()
+                                            .xsmall()
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .disabled(
+                                                self.codex_import.codex_import_running
+                                                    || self.is_executing,
+                                            )
+                                            .child(self.tr("关联并导入", "Link & Import"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.bind_codex_aliases_and_sync(
+                                                    alias_paths.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("sidebar-codex-alias-manage")
+                                            .ghost()
+                                            .xsmall()
+                                            .h(px(24.))
+                                            .px(px(8.))
+                                            .rounded(px(6.))
+                                            .child(self.tr("管理", "Manage"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_codex_import_wizard(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
             );
 
-        if visible_conversations.is_empty() {
-            let empty_text = if query.is_empty() {
-                self.tr("暂无任务", "No tasks")
-            } else {
-                self.tr("无匹配会话", "No matching threads")
-            };
-            root = root.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .px_5()
-                    .py(if query.is_empty() { px(8.) } else { px(12.) })
-                    .text_size(px(13.))
-                    .text_color(rgba(c.foreground_subtlest))
-                    .child(empty_text),
-            );
+        root.child(scroll)
+    }
+
+    fn render_external_project_thread_row(
+        &self,
+        project_root: &std::path::Path,
+        project_badge: Option<&str>,
+        thread: &projects::ProjectThreadItem,
+        in_pinned_section: bool,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let r = project_root.to_path_buf();
+        let tid = thread.id.clone();
+        let pop_tid = thread.id.clone();
+        let pop_lbl = self.tr("独立窗口监控", "Pop out live window");
+        let id_prefix = if in_pinned_section {
+            "pin-ext-thread"
         } else {
-            let total = visible_conversations.len();
-            if self.scroll_ui.sidebar_sessions_count.get() != total {
-                self.scroll_ui.sidebar_sessions_list.reset(total);
-                self.scroll_ui.sidebar_sessions_count.set(total);
-            }
-            let visible_ids: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
-                visible_conversations
-                    .iter()
-                    .map(|entry| entry.id.clone())
-                    .collect(),
-            );
-            let app_entity = cx.entity();
-            let colors_copy = *c;
-            root = root.child(
-                div()
-                    .id("history-list")
-                    .flex_1()
-                    .min_h_0()
-                    .px_2()
-                    .pb_2()
-                    .v_flex()
+            "proj-thread"
+        };
+        let display_title = cnx_protocol::clean_session_title_text(&thread.title, 48);
+        let clean_title = if display_title.is_empty() {
+            thread.title.clone()
+        } else {
+            display_title
+        };
+        let is_split = self.aux_ui.split_session_id.as_deref() == Some(pop_tid.as_str());
+        let split_tid = pop_tid.clone();
+
+        div()
+            .h_flex()
+            .items_center()
+            .gap(px(2.))
+            .w_full()
+            .child(
+                div().flex_1().min_w_0().child(
+                    Button::new(format!(
+                        "{id_prefix}-{}-{}",
+                        project_root.to_string_lossy(),
+                        thread.id
+                    ))
+                    .ghost()
+                    .small()
+                    .h(px(28.))
+                    .rounded(SIDEBAR_NAV_RADIUS)
+                    .justify_start()
+                    .px(px(8.))
+                    .w_full()
                     .child(
-                        gpui::list(
-                            self.scroll_ui.sidebar_sessions_list.clone(),
-                            move |ix, _window, cx| {
-                                let Some(entry_id) = visible_ids.get(ix) else {
-                                    return div().into_any_element();
-                                };
-                                app_entity.update(cx, |this, cx| {
-                                    this.render_sidebar_conversation_row(entry_id, &colors_copy, cx)
-                                })
-                            },
-                        )
-                        .flex_1()
-                        .size_full(),
-                    ),
-            );
-        }
-
-        if archived_count > 0 {
-            let toggle_text = if self.sidebar.show_archived_sessions {
-                if self.language == Language::Chinese {
-                    format!("隐藏已归档 ({archived_count})")
-                } else {
-                    format!("Hide archived ({archived_count})")
-                }
-            } else if self.language == Language::Chinese {
-                format!("显示已归档 ({archived_count})")
-            } else {
-                format!("Show archived ({archived_count})")
-            };
-            root = root.child(
-                div().flex_shrink_0().px_2().pb_2().child(
-                    Button::new("toggle-archived-sessions")
-                        .ghost()
-                        .small()
-                        .h(px(26.))
-                        .justify_start()
-                        .px(px(8.))
-                        .w_full()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(rgba(c.foreground_subtlest))
-                                .child(toggle_text),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sidebar.show_archived_sessions =
-                                !this.sidebar.show_archived_sessions;
-                            this.notify_sidebar(cx);
-                        })),
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(thread.needs_approval, |row| {
+                                row.child(
+                                    Icon::new(Glyph::Hand)
+                                        .size(px(13.))
+                                        .text_color(rgb(c.workflow_active))
+                                        .flex_shrink_0(),
+                                )
+                            })
+                            .when(!thread.needs_approval && thread.running, |row| {
+                                row.child(
+                                    Icon::new(Glyph::Loader)
+                                        .size(px(13.))
+                                        .text_color(rgb(c.accent_green))
+                                        .flex_shrink_0(),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(clean_title),
+                            )
+                            .when(thread.has_worktree, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(10.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child("WT"),
+                                )
+                            })
+                            .when_some(project_badge, |row, badge| {
+                                row.child(
+                                    div()
+                                        .max_w(px(72.))
+                                        .truncate()
+                                        .px(px(4.))
+                                        .rounded(px(4.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(10.))
+                                        .text_color(rgba(c.foreground_subtlest))
+                                        .child(badge.to_string()),
+                                )
+                            }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_project_thread(r.clone(), Some(tid.clone()), false, false, cx);
+                    })),
                 ),
-            );
-        }
-
-        root
+            )
+            .child(
+                icon_button(
+                    format!(
+                        "{id_prefix}-split-{}-{}",
+                        project_root.to_string_lossy(),
+                        split_tid
+                    ),
+                    self.tr("分屏并排打开", "Open in Split Pane"),
+                    Glyph::PanelRightOpen,
+                )
+                .w(px(22.))
+                .h(px(22.))
+                .flex_shrink_0()
+                .selected(is_split)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_split_pane_session(split_tid.clone(), cx);
+                })),
+            )
+            .child(
+                icon_button(
+                    format!(
+                        "{id_prefix}-popout-{}-{}",
+                        project_root.to_string_lossy(),
+                        pop_tid
+                    ),
+                    pop_lbl,
+                    Glyph::ExternalLink,
+                )
+                .w(px(22.))
+                .h(px(22.))
+                .flex_shrink_0()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.popout_session_live(pop_tid.clone(), cx);
+                })),
+            )
     }
 
     fn render_sidebar_conversation_row(
         &self,
         entry_id: &str,
+        in_pinned_section: bool,
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1128,7 +1531,7 @@ impl PiDesktopApp {
         if is_renaming {
             return div()
                 .w_full()
-                .pb(px(2.))
+                .pb(px(1.))
                 .h_flex()
                 .items_center()
                 .gap(px(4.))
@@ -1164,9 +1567,8 @@ impl PiDesktopApp {
         }
         div()
             .w_full()
-            .pb(px(2.))
             .v_flex()
-            .gap(px(2.))
+            .gap(px(1.))
             .child(
                 div()
                     .w_full()
@@ -1205,11 +1607,11 @@ impl PiDesktopApp {
                                     .w_full()
                                     .h_flex()
                                     .items_center()
-                                    .gap_2()
+                                    .gap(px(6.))
                                     .when(row_needs_approval, |row| {
                                         row.child(
                                             Icon::new(Glyph::Hand)
-                                                .size(px(14.))
+                                                .size(px(13.))
                                                 .flex_shrink_0()
                                                 .text_color(rgb(c.workflow_active)),
                                         )
@@ -1217,7 +1619,7 @@ impl PiDesktopApp {
                                     .when(!row_needs_approval && row_executing, |row| {
                                         row.child(
                                             Icon::new(Glyph::Loader)
-                                                .size(px(14.))
+                                                .size(px(13.))
                                                 .flex_shrink_0()
                                                 .text_color(rgba(c.foreground_subtle)),
                                         )
@@ -1227,7 +1629,7 @@ impl PiDesktopApp {
                                         |row| {
                                             row.child(
                                                 div()
-                                                    .size(px(7.))
+                                                    .size(px(6.5))
                                                     .flex_shrink_0()
                                                     .rounded_full()
                                                     .bg(rgb(c.accent_green)),
@@ -1242,17 +1644,17 @@ impl PiDesktopApp {
                                         |row| {
                                             row.child(
                                                 div()
-                                                    .size(px(7.))
+                                                    .size(px(6.5))
                                                     .flex_shrink_0()
                                                     .rounded_full()
                                                     .bg(rgb(c.workflow_error)),
                                             )
                                         },
                                     )
-                                    .when(row_pinned, |row| {
+                                    .when(row_pinned && !in_pinned_section, |row| {
                                         row.child(
                                             Icon::new(Glyph::Sparkles)
-                                                .size(px(12.))
+                                                .size(px(11.5))
                                                 .flex_shrink_0()
                                                 .text_color(rgb(c.link)),
                                         )
@@ -1266,7 +1668,7 @@ impl PiDesktopApp {
                                             .min_w_0()
                                             .flex_1()
                                             .truncate()
-                                            .text_size(px(14.))
+                                            .text_size(px(13.5))
                                             .child(if display_title.is_empty() {
                                                 entry.title.clone()
                                             } else {
@@ -1462,5 +1864,168 @@ impl PiDesktopApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        desktop_state::SidebarSortMode, disambiguated_project_label,
+        external_thread_matches_sidebar_filters, projects::ProjectThreadItem,
+        sort_external_project_threads, summarize_active_sidebar_filters, SidebarStatusFilter,
+        TaskFilter,
+    };
+    use std::path::Path;
+
+    fn sample_thread(
+        id: &str,
+        title: &str,
+        created_at: i64,
+        updated_at: i64,
+        pinned: bool,
+        archived: bool,
+        running: bool,
+    ) -> ProjectThreadItem {
+        ProjectThreadItem {
+            id: id.into(),
+            title: title.into(),
+            created_at,
+            updated_at,
+            pinned,
+            archived,
+            running,
+            needs_approval: false,
+            has_worktree: false,
+        }
+    }
+
+    #[test]
+    fn external_thread_filters_respect_archive_query_status_and_task_scope() {
+        let active_run = sample_thread("t1", "Fix sidebar layout", 10, 50, false, false, true);
+        let archived_pin = sample_thread("t2", "Legacy pinned", 5, 20, true, true, false);
+
+        assert!(external_thread_matches_sidebar_filters(
+            &active_run,
+            "",
+            false,
+            SidebarStatusFilter::All,
+            TaskFilter::All,
+            false
+        ));
+        assert!(external_thread_matches_sidebar_filters(
+            &active_run,
+            "sidebar",
+            false,
+            SidebarStatusFilter::Running,
+            TaskFilter::All,
+            false
+        ));
+        assert!(!external_thread_matches_sidebar_filters(
+            &active_run,
+            "",
+            false,
+            SidebarStatusFilter::Pinned,
+            TaskFilter::All,
+            false
+        ));
+        // Tag and task-state filters scope to the active workspace.
+        assert!(!external_thread_matches_sidebar_filters(
+            &active_run,
+            "",
+            false,
+            SidebarStatusFilter::All,
+            TaskFilter::WithChanges,
+            false
+        ));
+        assert!(!external_thread_matches_sidebar_filters(
+            &active_run,
+            "",
+            false,
+            SidebarStatusFilter::All,
+            TaskFilter::All,
+            true
+        ));
+
+        assert!(!external_thread_matches_sidebar_filters(
+            &archived_pin,
+            "",
+            false,
+            SidebarStatusFilter::All,
+            TaskFilter::All,
+            false
+        ));
+        assert!(external_thread_matches_sidebar_filters(
+            &archived_pin,
+            "",
+            true,
+            SidebarStatusFilter::Pinned,
+            TaskFilter::All,
+            false
+        ));
+    }
+
+    #[test]
+    fn sort_external_project_threads_orders_by_recent_created_and_title() {
+        let a = sample_thread("a", "Zebra refactor", 300, 100, false, false, false);
+        let b = sample_thread("b", "Alpha audit", 100, 500, false, false, false);
+        let c = sample_thread("c", "Mid task", 200, 300, false, false, false);
+
+        let mut list = vec![&a, &b, &c];
+        sort_external_project_threads(&mut list, SidebarSortMode::Recent);
+        assert_eq!(
+            list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+
+        sort_external_project_threads(&mut list, SidebarSortMode::Created);
+        assert_eq!(
+            list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["a", "c", "b"]
+        );
+
+        sort_external_project_threads(&mut list, SidebarSortMode::Title);
+        assert_eq!(
+            list.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            ["b", "c", "a"]
+        );
+    }
+
+    #[test]
+    fn filter_summary_is_none_by_default_and_concise_when_active() {
+        assert_eq!(
+            summarize_active_sidebar_filters(
+                SidebarStatusFilter::All,
+                TaskFilter::All,
+                None,
+                false,
+                4,
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            summarize_active_sidebar_filters(
+                SidebarStatusFilter::NeedsApproval,
+                TaskFilter::WithChanges,
+                Some("ui"),
+                true,
+                3,
+                true
+            )
+            .as_deref(),
+            Some("待审批 · 有变更 · #ui · 含已归档(3)")
+        );
+    }
+
+    #[test]
+    fn disambiguates_duplicate_project_folder_names_cleanly() {
+        assert_eq!(
+            disambiguated_project_label("app", Path::new("/Users/dev/work/app"), false),
+            "app"
+        );
+        assert_eq!(
+            disambiguated_project_label("app", Path::new("/Users/dev/work/app"), true),
+            "app (work)"
+        );
     }
 }

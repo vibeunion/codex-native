@@ -11,6 +11,7 @@ use std::path::Path;
 pub(crate) struct ProjectThreadItem {
     pub id: String,
     pub title: String,
+    pub created_at: i64,
     pub updated_at: i64,
     pub pinned: bool,
     pub archived: bool,
@@ -673,6 +674,7 @@ fn build_threads_from_sessions(sessions: Vec<(&Session, bool, bool)>) -> Vec<Pro
         .map(|(s, running, needs_approval)| ProjectThreadItem {
             id: s.id.clone(),
             title: s.title.clone(),
+            created_at: s.created_at,
             updated_at: s.updated_at,
             pinned: s.pinned,
             archived: s.archived,
@@ -698,6 +700,7 @@ fn build_threads_from_summaries(
         .map(|s| ProjectThreadItem {
             id: s.id,
             title: s.title,
+            created_at: s.created_at,
             updated_at: s.updated_at,
             pinned: s.pinned,
             archived: s.archived,
@@ -772,6 +775,7 @@ impl DesktopShell {
                     .map(|s| ProjectThreadItem {
                         id: s.id.clone(),
                         title: s.title.clone(),
+                        created_at: s.created_at,
                         updated_at: s.updated_at,
                         pinned: s.pinned,
                         archived: s.archived,
@@ -786,6 +790,7 @@ impl DesktopShell {
                     items.push(ProjectThreadItem {
                         id: active.id.clone(),
                         title: active.title.clone(),
+                        created_at: active.created_at,
                         updated_at: active.updated_at,
                         pinned: active.pinned,
                         archived: active.archived,

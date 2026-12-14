@@ -46,6 +46,8 @@ pub struct Preferences {
     #[serde(default)]
     pub codex_import_prompt_dismissed: bool,
     #[serde(default)]
+    pub codex_engine_prompt_dismissed: bool,
+    #[serde(default)]
     pub desktop_control_enabled: bool,
     #[serde(default)]
     pub mcp_servers: Vec<cnx_runtime::mcp::McpServerConfig>,
@@ -363,6 +365,7 @@ impl Default for Preferences {
             policy_profile: default_policy_profile(),
             auth_provider: None,
             codex_import_prompt_dismissed: false,
+            codex_engine_prompt_dismissed: false,
             desktop_control_enabled: false,
             mcp_servers: Vec::new(),
             reasoning_effort: cnx_runtime::ReasoningEffort::Default,

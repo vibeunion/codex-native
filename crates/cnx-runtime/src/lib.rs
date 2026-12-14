@@ -2,6 +2,8 @@
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
 pub mod agent;
+#[cfg(feature = "codex-harness")]
+pub mod codex_app_server;
 pub mod compact;
 pub mod identity;
 pub mod session_runtime;
@@ -10,6 +12,19 @@ pub mod types;
 pub mod usage_analytics;
 pub mod workflow;
 pub mod workflow_control;
+
+#[cfg(feature = "codex-harness")]
+pub use cnx_integrations::codex_engine::{
+    self, detect_codex_engine, install_managed_codex_engine, managed_codex_binary_path,
+    uninstall_managed_codex_engine, CodexBinarySource, CodexEngineStatus,
+    CODEX_ENGINE_MARKETPLACE_ID, CODEX_ENGINE_RELEASE_TAG,
+};
+#[cfg(feature = "codex-harness")]
+pub use codex_app_server::{
+    codex_approval_policy_wire_value, codex_sandbox_wire_value,
+    is_codex_app_server_compatible_model, run_turn_with_codex_primary_and_fallback,
+    should_route_turn_to_codex_app_server, CodexAppServerTurnOutcome, CodexAppServerTurnSpec,
+};
 
 pub use cnx_integrations::{
     agent_config, cli_handoff, codex_automations, codex_import, codex_plugins, cross_import,
