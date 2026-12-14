@@ -271,7 +271,8 @@ pub async fn fetch_marketplace_index(
                     continue;
                 }
                 match serde_json::from_str::<MarketplaceIndex>(&body) {
-                    Ok(idx) => {
+                    Ok(mut idx) => {
+                        sanitize_marketplace_index_for_build(&mut idx);
                         record_candidate_outcome(&raw_url, url, true);
                         return Ok(idx);
                     }
@@ -294,10 +295,49 @@ pub async fn fetch_marketplace_index(
     )
 }
 
+#[cfg(feature = "codex-harness")]
+fn builtin_codex_engine_marketplace_item() -> MarketplaceItem {
+    MarketplaceItem {
+        id: "codex-engine".into(),
+        kind: MarketplaceItemKind::Plugin,
+        name: "Official Codex App-Server Engine".into(),
+        name_zh: "官方 Codex App-Server 原生内核".into(),
+        name_en: "Official Codex App-Server Engine".into(),
+        description: "Official OpenAI Codex Rust app-server binary installed via Marketplace / gh-proxy multi-mirror acceleration with SHA-256 verification.".into(),
+        description_zh: "官方 Codex Rust app-server 子进程内核组件：支持经由插件商店与 gh-proxy 多镜像加速一键下载、SHA-256 校验安装与版本升级。".into(),
+        description_en: "Official OpenAI Codex Rust app-server binary installed via Marketplace / gh-proxy multi-mirror acceleration with SHA-256 verification.".into(),
+        category: "Core Engine".into(),
+        category_zh: "核心引擎".into(),
+        category_en: "Core Engine".into(),
+        version: "1.0.0".into(),
+        author: "openai / codex-native".into(),
+        path: "releases/codex-engine-v1".into(),
+        repository: None,
+        tags: vec!["codex".into(), "engine".into(), "app-server".into(), "kernel".into()],
+        mcp: None,
+        inline_content: None,
+    }
+}
+
+fn sanitize_marketplace_index_for_build(index: &mut MarketplaceIndex) {
+    #[cfg(feature = "codex-harness")]
+    {
+        if !index.items.iter().any(|i| i.id == "codex-engine") {
+            index
+                .items
+                .insert(0, builtin_codex_engine_marketplace_item());
+        }
+    }
+    #[cfg(not(feature = "codex-harness"))]
+    {
+        index.items.retain(|i| i.id != "codex-engine");
+    }
+}
+
 /// Curated bilingual starter catalog embedded in the binary so first-launch users without
 /// `~/.codex` or GitHub connectivity still have ready-to-use skills, prompts, agents and MCPs.
 pub fn builtin_offline_marketplace_index() -> MarketplaceIndex {
-    MarketplaceIndex {
+    let mut index = MarketplaceIndex {
         schema_version: 1,
         name: "Codex Native Starter Catalog (Offline)".into(),
         name_zh: "Codex Native 内置精选目录（离线可用）".into(),
@@ -470,7 +510,9 @@ pub fn builtin_offline_marketplace_index() -> MarketplaceIndex {
                 inline_content: None,
             },
         ],
-    }
+    };
+    sanitize_marketplace_index_for_build(&mut index);
+    index
 }
 
 /// Extract the plugin directory relative path when a marketplace `Plugin` item points
@@ -501,7 +543,8 @@ pub fn load_cached_index(path: &Path) -> Option<MarketplaceIndex> {
 /// Load the cached marketplace index if present and non-empty, otherwise fall back
 /// to the built-in offline starter index (`is_builtin = true`).
 pub fn load_cached_or_builtin_index(path: &Path) -> (MarketplaceIndex, bool) {
-    if let Some(idx) = load_cached_index(path).filter(|i| !i.items.is_empty()) {
+    if let Some(mut idx) = load_cached_index(path).filter(|i| !i.items.is_empty()) {
+        sanitize_marketplace_index_for_build(&mut idx);
         (idx, false)
     } else {
         (builtin_offline_marketplace_index(), true)

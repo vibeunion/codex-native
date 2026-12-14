@@ -218,6 +218,7 @@ pub(super) fn init_sidebar_state(
         sidebar_batch_mode: false,
         sidebar_selected_ids: HashSet::new(),
         show_archived_sessions: false,
+        show_all_project_threads: false,
         renaming_session_id: None,
         rename_session_input: cx.new(|cx| InputState::new(window, cx)),
         selected_nav: "chat",

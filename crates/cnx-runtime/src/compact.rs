@@ -975,8 +975,11 @@ pub async fn compact_conversation_with_llm(
         return compact_conversation(messages, options);
     }
 
+    let directives_block = collect_preserved_user_directives(&turns[..fold_count], messages, 1_600)
+        .map(|d| format!("\n\n{d}"))
+        .unwrap_or_default();
     let formatted_summary = format!(
-        "[Compacted history ({fold_count} earlier turns · LLM semantic summary)]\n{}",
+        "[Compacted history ({fold_count} earlier turns · LLM semantic summary)]\n{}{directives_block}",
         truncate_chars(raw_summary, options.max_summary_chars.max(2000))
     );
     let summary_msg = Message::assistant(formatted_summary.clone());
@@ -1018,6 +1021,60 @@ pub async fn compact_conversation_with_llm(
     }
 }
 
+/// Non-destructively compacts a clone of `messages` for LLM context submission while
+/// leaving the canonical UI session history untouched.
+pub fn compact_conversation_non_destructive(
+    messages: &[Message],
+    options: &ManualCompactOptions,
+) -> (Vec<Message>, ManualCompactReport) {
+    let mut cloned = messages.to_vec();
+    let report = compact_conversation(&mut cloned, options);
+    (cloned, report)
+}
+
+fn collect_preserved_user_directives(
+    folded_turns: &[(usize, usize)],
+    messages: &[Message],
+    max_chars: usize,
+) -> Option<String> {
+    let mut items = Vec::new();
+    let mut used = 0usize;
+    for (turn_idx, &(start, end)) in folded_turns.iter().enumerate() {
+        for msg in &messages[start..end] {
+            if msg.role != Role::User {
+                continue;
+            }
+            let trimmed = msg.content.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("<environment_context>")
+                || trimmed.starts_with("<ide_context")
+            {
+                continue;
+            }
+            let excerpt = single_line_excerpt(trimmed, 220);
+            if excerpt.is_empty() || items.iter().any(|(_, prev)| prev == &excerpt) {
+                continue;
+            }
+            if used + excerpt.len() > max_chars {
+                break;
+            }
+            used += excerpt.len();
+            items.push((turn_idx + 1, excerpt));
+        }
+        if used >= max_chars {
+            break;
+        }
+    }
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = String::from("[Preserved earlier user directives]");
+    for (turn_no, text) in items {
+        out.push_str(&format!("\n- [T{turn_no}] {text}"));
+    }
+    Some(out)
+}
+
 fn build_compacted_summary(
     folded_turns: &[(usize, usize)],
     messages: &[Message],
@@ -1030,6 +1087,11 @@ fn build_compacted_summary(
     )];
     if let Some(focus) = instructions.map(str::trim).filter(|text| !text.is_empty()) {
         lines.push(format!("Focus: {}", truncate_chars(focus, 200)));
+    }
+    if let Some(directives) =
+        collect_preserved_user_directives(folded_turns, messages, max_chars / 3)
+    {
+        lines.push(directives);
     }
 
     for (turn_idx, &(start, end)) in folded_turns.iter().enumerate() {
@@ -1470,5 +1532,39 @@ mod tests {
         ];
         let aligned = align_fold_end_for_tool_pairs(&msgs3, 0, 2);
         assert_eq!(aligned, 1);
+    }
+
+    #[test]
+    fn non_destructive_compaction_preserves_early_user_directives_without_mutating_ui_history() {
+        let mut original = vec![Message::system("AGENTS.md workspace instructions")];
+        original.push(Message::user(
+            "全局硬约束：必须保持 0 SCCs 架构图无环，且禁止破坏 Pi-Only 信创编译模式",
+        ));
+        original.push(Message::assistant("收到，已记录硬约束。".repeat(40)));
+        for i in 2..=5 {
+            original.push(Message::user(format!("步骤 {i}：继续推进模块改造")));
+            original.push(Message::assistant("已完成子任务校验 ".repeat(50)));
+        }
+        let orig_len = original.len();
+
+        let (compacted, report) = compact_conversation_non_destructive(
+            &original,
+            &ManualCompactOptions {
+                keep_recent_turns: 1,
+                instructions: None,
+                max_summary_chars: 4_000,
+            },
+        );
+        assert_eq!(
+            original.len(),
+            orig_len,
+            "canonical UI transcript must stay intact"
+        );
+        assert!(report.compacted_turns >= 3);
+        assert_eq!(compacted[0].role, Role::System);
+        assert!(compacted[1]
+            .content
+            .contains("[Preserved earlier user directives]"));
+        assert!(compacted[1].content.contains("必须保持 0 SCCs 架构图无环"));
     }
 }

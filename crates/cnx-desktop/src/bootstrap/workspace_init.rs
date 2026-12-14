@@ -432,8 +432,6 @@ impl PiDesktopApp {
                 review_diff_list_sig: std::cell::Cell::new(0),
                 review_all_files_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
                 review_all_files_sig: std::cell::Cell::new(0),
-                sidebar_sessions_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
-                sidebar_sessions_count: std::cell::Cell::new(0),
                 transcript_visible_limit: workbench::DEFAULT_TRANSCRIPT_VISIBLE_LIMIT,
                 transcript_window_anchor: None,
                 tool_output_scroll: std::cell::RefCell::new(HashMap::new()),
@@ -483,6 +481,14 @@ impl PiDesktopApp {
                         installer::windows_tools::detect_coreutils_status(&info.install_dir)
                     })
                     .unwrap_or(installer::windows_tools::CoreutilsStatus::NotInstalled),
+                #[cfg(feature = "codex-harness")]
+                codex_engine_status: cnx_runtime::CodexEngineStatus::default(),
+                #[cfg(feature = "codex-harness")]
+                codex_engine_probed: false,
+                #[cfg(feature = "codex-harness")]
+                codex_engine_installing: false,
+                #[cfg(feature = "codex-harness")]
+                codex_engine_notice_error: None,
                 floating_hud_window: None,
                 floating_hud_opening: false,
                 floating_hud_state: None,

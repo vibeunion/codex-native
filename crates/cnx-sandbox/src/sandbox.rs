@@ -144,7 +144,12 @@ pub fn detect_sandbox_enforcement(config: SandboxConfig) -> SandboxEnforcement {
             return SandboxEnforcement::LinuxBubblewrap;
         }
         if linux_kernel_supports_landlock()
-            && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"))
+            && cfg!(any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "loongarch64",
+                target_arch = "riscv64"
+            ))
             && config.allow_network
         {
             return SandboxEnforcement::LinuxLandlock;
@@ -553,7 +558,12 @@ pub fn build_sandboxed_shell_command_with_proxy(
         let writable = config.mode == SandboxMode::WorkspaceWrite;
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command_str).current_dir(workspace_dir);
-        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "riscv64"
+        ))]
         unsafe {
             use std::os::unix::ffi::OsStrExt as _;
             let ws_cstr = std::ffi::CString::new(ws.as_os_str().as_bytes()).ok();
@@ -641,7 +651,12 @@ pub fn apply_env_policy_preserving_sandbox(
 
 #[cfg(all(
     target_os = "linux",
-    any(target_arch = "x86_64", target_arch = "aarch64")
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64"
+    )
 ))]
 unsafe fn apply_linux_landlock(
     root: Option<&std::ffi::CStr>,

@@ -597,12 +597,26 @@ impl PiDesktopApp {
             cx.notify();
             return;
         }
-        let engine = if value.as_ref() == "Pi 自由模式" || value.as_ref() == "Pi native" {
+        let engine = if value.as_ref().starts_with("Pi") {
             cnx_runtime::EngineKind::PiNative
         } else {
             cnx_runtime::EngineKind::CodexCompatible
         };
         if self.session.engine == engine {
+            return;
+        }
+        if self.session.messages.is_empty() {
+            self.session.set_engine(engine);
+            if let Some(hist) = self.session_history.get_mut(&self.session.id) {
+                hist.set_engine(engine);
+            }
+            self.preferences.engine = engine;
+            self.preferences.policy_profile =
+                cnx_runtime::PolicyProfile::default_for_engine(engine);
+            self.settings_ui.settings_saved = false;
+            self.settings_ui.settings_error.clear();
+            self.persist_active_session();
+            cx.notify();
             return;
         }
         self.persist_active_session();
@@ -1917,11 +1931,184 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    #[cfg(feature = "codex-harness")]
+    pub fn redetect_codex_engine_action(&mut self, cx: &mut Context<Self>) {
+        let probe = cx
+            .background_executor()
+            .spawn(async move { cnx_runtime::detect_codex_engine() });
+        cx.spawn(async move |this, cx| {
+            let status = probe.await;
+            let _ = this.update(cx, |this, cx| {
+                let is_zh = this.language == Language::Chinese;
+                let summary = status.summary_label(is_zh);
+                this.native_ui.codex_engine_status = status;
+                this.native_ui.codex_engine_probed = true;
+                this.native_ui.codex_engine_notice_error = None;
+                *this.caches.marketplace_view_cache.borrow_mut() = None;
+                this.status_message = if is_zh {
+                    format!("Codex 内核状态已刷新：{summary}")
+                } else {
+                    format!("Codex engine status refreshed: {summary}")
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    #[cfg(feature = "codex-harness")]
+    pub fn install_codex_engine_action(&mut self, cx: &mut Context<Self>) {
+        if self.native_ui.codex_engine_installing {
+            return;
+        }
+        let is_zh = self.language == Language::Chinese;
+        let repo_raw = self
+            .sync_remote
+            .inputs
+            .as_ref()
+            .map(|i| i.marketplace_repo_input.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.preferences.marketplace_repo.trim().to_string());
+        let repo = if repo_raw.is_empty() {
+            cnx_runtime::DEFAULT_MARKETPLACE_REPO.to_string()
+        } else {
+            repo_raw
+        };
+        let proxy = self.preferences.proxy.clone();
+        self.native_ui.codex_engine_installing = true;
+        self.native_ui.codex_engine_notice_error = None;
+        self.sync_remote.marketplace_installing_id =
+            Some(cnx_runtime::CODEX_ENGINE_MARKETPLACE_ID.to_string());
+        let progress_msg = if is_zh {
+            "正在经由插件商店 + gh-proxy 镜像加速下载安装官方 Codex 内核…".to_string()
+        } else {
+            "Downloading & verifying official Codex engine via Marketplace + gh-proxy…".to_string()
+        };
+        self.sync_remote.marketplace_notice = progress_msg.clone();
+        self.status_message = progress_msg;
+
+        let worker = self
+            .runtime
+            .spawn(async move { cnx_runtime::install_managed_codex_engine(&repo, &proxy).await });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.native_ui.codex_engine_installing = false;
+                if this.sync_remote.marketplace_installing_id.as_deref()
+                    == Some(cnx_runtime::CODEX_ENGINE_MARKETPLACE_ID)
+                {
+                    this.sync_remote.marketplace_installing_id = None;
+                }
+                *this.caches.marketplace_view_cache.borrow_mut() = None;
+                let is_zh = this.language == Language::Chinese;
+                match res {
+                    Ok(Ok(status)) => {
+                        let summary = status.summary_label(is_zh);
+                        this.native_ui.codex_engine_status = status;
+                        this.native_ui.codex_engine_probed = true;
+                        this.native_ui.codex_engine_notice_error = None;
+                        let done_msg = if is_zh {
+                            format!("官方 Codex 内核安装完成：{summary}")
+                        } else {
+                            format!("Official Codex engine installed: {summary}")
+                        };
+                        this.sync_remote.marketplace_notice = done_msg.clone();
+                        this.status_message = done_msg;
+                    }
+                    Ok(Err(err)) => {
+                        let err_str = format!("{err:#}");
+                        let hint = this.gh_proxy_recovery_hint();
+                        this.native_ui.codex_engine_notice_error = Some(err_str.clone());
+                        let fail_msg = if is_zh {
+                            format!("安装官方 Codex 内核失败：{err_str}{hint}")
+                        } else {
+                            format!("Failed installing official Codex engine: {err_str}{hint}")
+                        };
+                        this.sync_remote.marketplace_notice = fail_msg.clone();
+                        this.status_message = fail_msg;
+                    }
+                    Err(err) => {
+                        let err_str = err.to_string();
+                        this.native_ui.codex_engine_notice_error = Some(err_str.clone());
+                        this.sync_remote.marketplace_notice = err_str.clone();
+                        this.status_message = err_str;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    #[cfg(feature = "codex-harness")]
+    pub fn uninstall_codex_engine_action(&mut self, cx: &mut Context<Self>) {
+        match cnx_runtime::uninstall_managed_codex_engine() {
+            Ok(_) => {
+                let status = cnx_runtime::detect_codex_engine();
+                let is_zh = self.language == Language::Chinese;
+                let summary = status.summary_label(is_zh);
+                self.native_ui.codex_engine_status = status;
+                self.native_ui.codex_engine_probed = true;
+                self.native_ui.codex_engine_notice_error = None;
+                *self.caches.marketplace_view_cache.borrow_mut() = None;
+                self.status_message = if is_zh {
+                    format!("已移除托管 Codex 二进制（当前状态：{summary}）")
+                } else {
+                    format!("Removed managed Codex binary (current: {summary})")
+                };
+            }
+            Err(err) => {
+                self.status_message = err.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    #[cfg(feature = "codex-harness")]
+    pub fn switch_to_pi_native_engine_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !cfg!(feature = "cnx-native") {
+            return;
+        }
+        self.native_ui.codex_engine_notice_error = None;
+        self.change_engine(&SharedString::from("Pi native"), cx);
+        let idx = settings::engine_index(self.session.engine);
+        self.settings_ui.settings_engine.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath::new(idx)), window, cx);
+        });
+        self.status_message = self
+            .tr(
+                "已切换为内置 Pi 原生内核运行",
+                "Switched to built-in Pi Native runtime",
+            )
+            .into();
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    #[cfg(feature = "codex-harness")]
+    pub fn dismiss_codex_engine_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.codex_engine_prompt_dismissed = true;
+        self.native_ui.codex_engine_notice_error = None;
+        self.persist_active_session();
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     pub fn install_marketplace_item(
         &mut self,
         item: cnx_runtime::marketplace::MarketplaceItem,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(feature = "codex-harness")]
+        if item.id == cnx_runtime::CODEX_ENGINE_MARKETPLACE_ID {
+            self.install_codex_engine_action(cx);
+            return;
+        }
         if self.sync_remote.marketplace_installing_id.is_some() {
             return;
         }

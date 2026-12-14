@@ -470,6 +470,17 @@ impl PiDesktopApp {
                 ));
             }
         }
+        #[cfg(feature = "codex-harness")]
+        let codex_workspace_dir = spec.workspace_dir.clone();
+        #[cfg(feature = "codex-harness")]
+        let codex_plan_mode = spec.policy_options.plan_mode;
+        #[cfg(feature = "codex-harness")]
+        let codex_preapproved = spec.policy_options.preapproved_keys.clone();
+        #[cfg(feature = "codex-harness")]
+        let codex_approval_tx = approval_tx.clone();
+        #[cfg(feature = "codex-harness")]
+        let codex_question_tx = question_tx.clone();
+
         spec.tool_checkpoints = Some(checkpoint_tx);
         spec.tool_approvals = Some(approval_tx);
         spec.question_handler = Some(question_tx);
@@ -514,6 +525,7 @@ impl PiDesktopApp {
                 }
             }
         }
+        let mut used_direct_remote = false;
         if !used_daemon_remote
             && self.preferences.direct_remote.enabled
             && !self.preferences.direct_remote.target.trim().is_empty()
@@ -522,6 +534,7 @@ impl PiDesktopApp {
                 &mut agent.tools,
                 self.preferences.direct_remote.clone(),
             );
+            used_direct_remote = true;
         }
         let fallback_targets: Vec<(ModelConfig, Vec<(String, String)>)> = self
             .preferences
@@ -553,34 +566,114 @@ impl PiDesktopApp {
             })
             .collect();
 
+        let session_engine = self
+            .session_ref(&session_id)
+            .map(|s| s.engine)
+            .unwrap_or(self.preferences.engine);
+        #[cfg(feature = "codex-harness")]
+        let existing_codex_thread_id = self
+            .session_ref(&session_id)
+            .and_then(|s| s.codex_thread_id.clone());
+        #[cfg(feature = "codex-harness")]
+        let requires_pi_exclusive = has_computer_mention
+            || self.preferences.desktop_control_enabled
+            || used_daemon_remote
+            || used_direct_remote
+            || is_dry_run_session;
+        #[cfg(not(feature = "codex-harness"))]
+        let _ = (session_engine, used_direct_remote);
+
         if let Some(run) = self.active_runs.get_mut(&session_id) {
             if run.generation == generation {
                 run.workflow_controls = agent.workflow_controls.clone();
                 agent.steer_queue = run.steer_queue.clone();
             }
         }
+        #[cfg(feature = "codex-harness")]
+        let codex_primary_spec = if cnx_runtime::should_route_turn_to_codex_app_server(
+            session_engine,
+            &self.native_ui.codex_engine_status,
+            &model,
+            requires_pi_exclusive,
+        ) {
+            self.native_ui
+                .codex_engine_status
+                .binary_path
+                .clone()
+                .map(|binary_path| cnx_runtime::CodexAppServerTurnSpec {
+                    binary_path,
+                    workspace_dir: codex_workspace_dir,
+                    model_config: model.clone(),
+                    reasoning_effort,
+                    sandbox_mode,
+                    policy_profile: profile,
+                    plan_mode: codex_plan_mode,
+                    existing_codex_thread_id,
+                    preapproved_keys: codex_preapproved,
+                    steer_queue: agent.steer_queue.clone(),
+                    tool_approvals: Some(codex_approval_tx),
+                    question_handler: Some(codex_question_tx),
+                })
+        } else {
+            None
+        };
+        #[cfg(feature = "codex-harness")]
+        {
+            let engine_run_status = if codex_primary_spec.is_some() {
+                self.tr("正在执行 · Codex App-Server", "Running · Codex App-Server")
+                    .to_string()
+            } else if session_engine == cnx_runtime::EngineKind::CodexCompatible {
+                self.tr(
+                    "正在执行 · 内置运行时 (自动回退)",
+                    "Running · Built-in Pi Runtime",
+                )
+                .to_string()
+            } else {
+                self.tr("正在执行 · Pi 原生内核", "Running · Pi Native")
+                    .to_string()
+            };
+            if let Some(run) = self.active_runs.get_mut(&session_id) {
+                if run.generation == generation {
+                    run.status_message = engine_run_status;
+                }
+            }
+        }
         self.sync_active_run_view();
         let cache_session_id = session_id.clone();
         let worker = self.runtime.spawn(async move {
-            cnx_app::turn_runner::run_turn_with_failover(
+            let failover_opts = cnx_app::turn_runner::TurnFailoverOptions {
+                active_account_id,
+                fallback_accounts,
+                fallback_targets,
+                client_settings: cnx_app::turn_runner::TurnClientSettings {
+                    reasoning_effort,
+                    web_search_enabled,
+                    prompt_cache_retention: cache_retention,
+                    prompt_cache_key: Some(cache_session_id),
+                    service_tier,
+                },
+            };
+            #[cfg(feature = "codex-harness")]
+            if let Some(cspec) = codex_primary_spec {
+                return cnx_runtime::run_turn_with_codex_primary_and_fallback(
+                    cspec,
+                    agent,
+                    messages,
+                    tx,
+                    creds,
+                    failover_opts,
+                )
+                .await;
+            }
+            let (res, msgs) = cnx_app::turn_runner::run_turn_with_failover(
                 agent,
                 messages,
                 tx,
                 creds,
-                cnx_app::turn_runner::TurnFailoverOptions {
-                    active_account_id,
-                    fallback_accounts,
-                    fallback_targets,
-                    client_settings: cnx_app::turn_runner::TurnClientSettings {
-                        reasoning_effort,
-                        web_search_enabled,
-                        prompt_cache_retention: cache_retention,
-                        prompt_cache_key: Some(cache_session_id),
-                        service_tier,
-                    },
-                },
+                failover_opts,
             )
-            .await
+            .await;
+            (res.map(|()| None), msgs)
         });
         if let Some(run) = self.active_runs.get_mut(&session_id) {
             if run.generation == generation {
@@ -831,12 +924,15 @@ impl PiDesktopApp {
                     return;
                 };
                 match outcome {
-                    Ok((Ok(()), messages)) => {
+                    Ok((Ok(codex_tid_opt), messages)) => {
                         let filtered: Vec<Message> = messages
                             .into_iter()
                             .filter(|m| m.role != cnx_runtime::Role::System)
                             .collect();
                         if let Some(target) = this.session_mut(&session_id) {
+                            if let Some(tid) = codex_tid_opt {
+                                target.codex_thread_id = Some(tid);
+                            }
                             target.messages = filtered;
                         }
                     }

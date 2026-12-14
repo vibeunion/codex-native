@@ -333,6 +333,106 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
+                                .child({
+                                    #[cfg(all(feature = "codex-harness", feature = "cnx-native"))]
+                                    {
+                                        if chrome.context_pills {
+                                            let is_zh = self.language == Language::Chinese;
+                                            let (pill_lbl, pill_tip, is_codex_primary) =
+                                                if self.session.engine
+                                                    == cnx_runtime::EngineKind::PiNative
+                                                {
+                                                    (
+                                                        self.tr("Pi 内核", "Pi Native").to_string(),
+                                                        self.tr(
+                                                            "当前会话执飞引擎：内置 Pi 原生内核 (cnx-runtime)",
+                                                            "Active engine: Built-in Pi Native runtime (cnx-runtime)",
+                                                        )
+                                                        .to_string(),
+                                                        false,
+                                                    )
+                                                } else if self.native_ui.codex_engine_status.installed
+                                                    && self
+                                                        .native_ui
+                                                        .codex_engine_status
+                                                        .app_server_supported
+                                                {
+                                                    let summary = self
+                                                        .native_ui
+                                                        .codex_engine_status
+                                                        .summary_label(is_zh);
+                                                    (
+                                                        self.tr("Codex 双擎", "Codex Primary")
+                                                            .to_string(),
+                                                        if is_zh {
+                                                            format!(
+                                                                "官方 Codex App-Server 主飞（{summary}）；切第三方模型或本地扩展工具时无感自动回退内置内核"
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Official Codex App-Server primary ({summary}); auto-falls back to built-in runtime for 3rd-party models"
+                                                            )
+                                                        },
+                                                        true,
+                                                    )
+                                                } else {
+                                                    (
+                                                        self.tr("内置回退", "Pi Fallback")
+                                                            .to_string(),
+                                                        self.tr(
+                                                            "未安装官方 Codex CLI，当前由内置 cnx-runtime 自动代飞（点击打开内核设置）",
+                                                            "Official Codex CLI not installed; auto-running on built-in cnx-runtime (click for engine settings)",
+                                                        )
+                                                        .to_string(),
+                                                        false,
+                                                    )
+                                                };
+                                            div()
+                                                .id("header-engine-pill")
+                                                .flex_shrink_0()
+                                                .px(px(7.))
+                                                .py(px(2.))
+                                                .rounded_full()
+                                                .border_1()
+                                                .border_color(rgba(c.card_border))
+                                                .bg(rgba(c.card_user_bg))
+                                                .cursor_pointer()
+                                                .text_size(px(11.))
+                                                .whitespace_nowrap()
+                                                .text_color(if is_codex_primary {
+                                                    rgb(c.accent_green)
+                                                } else {
+                                                    rgba(c.foreground_subtle)
+                                                })
+                                                .tooltip(move |window, cx| {
+                                                    gpui_kit::component::tooltip::Tooltip::new(
+                                                        pill_tip.clone(),
+                                                    )
+                                                    .build(window, cx)
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.settings_ui.show_settings = true;
+                                                    this.settings_ui.settings_section =
+                                                        SettingsSection::AgentConfig;
+                                                    this.settings_ui
+                                                        .settings_expanded_cards
+                                                        .insert("advanced-system");
+                                                    cx.notify();
+                                                }))
+                                                .child(pill_lbl)
+                                                .into_any_element()
+                                        } else {
+                                            div().into_any_element()
+                                        }
+                                    }
+                                    #[cfg(not(all(
+                                        feature = "codex-harness",
+                                        feature = "cnx-native"
+                                    )))]
+                                    {
+                                        div().into_any_element()
+                                    }
+                                })
                                 .when_some(
                                     header_branch.clone().filter(|_| has_messages && chrome.context_pills),
                                     |row, branch| {

@@ -1694,7 +1694,7 @@ fn mcp_tool_tokens(tool_name: &str) -> Vec<String> {
     tokens
 }
 
-fn is_read_only_mcp_tool(tool_name: &str) -> bool {
+pub(crate) fn is_read_only_mcp_tool(tool_name: &str) -> bool {
     let lower = tool_name.to_ascii_lowercase();
     if lower == "mcp_read_resource" || lower == "mcp_get_prompt" {
         return true;

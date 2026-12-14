@@ -1,9 +1,13 @@
 use super::middleware::ToolGateVerdict;
 use super::{
-    middleware, MiddlewareFlow, MiddlewarePipeline, PiAgent, ToolCheckpoint, TurnConfig,
-    TurnContext, TurnState,
+    middleware, MiddlewareFlow, MiddlewarePipeline, PiAgent, ToolApprovalRequest, ToolCheckpoint,
+    TurnConfig, TurnContext, TurnState,
 };
-use crate::runtime::{evaluate_tool_policy_with_rules, ApprovalRule, ToolPolicyVerdict};
+use crate::hooks::{any_tool_hook_matches, HookConfig};
+use crate::runtime::{
+    evaluate_tool_policy_with_rules, ApprovalRule, ToolApprovalDecision, ToolPolicyVerdict,
+};
+use crate::sandbox::{SandboxConfig, SandboxMode};
 use crate::tools::ToolExecutionOutput;
 use crate::types::{AgentEvent, Message, ToolCall};
 use anyhow::{Context as _, Result};
@@ -21,7 +25,7 @@ impl PiAgent {
     }
 
     pub fn is_parallel_safe_tool(name: &str) -> bool {
-        matches!(
+        if matches!(
             name,
             "read_file"
                 | "grep"
@@ -40,17 +44,34 @@ impl PiAgent {
                 | "mcp_read_resource"
                 | "mcp_get_prompt"
                 | "mcp_search_tools"
-        )
+        ) {
+            return true;
+        }
+        name.starts_with("mcp__") && super::delegation::is_read_only_mcp_tool(name)
+    }
+
+    /// Detects OS-level sandbox filesystem/IPC/network denial messages in failed shell output.
+    pub fn output_indicates_sandbox_denial(output: &str) -> bool {
+        let lower = output.to_ascii_lowercase();
+        lower.contains("operation not permitted")
+            || lower.contains("read-only file system")
+            || lower.contains("sandbox-exec:")
+            || lower.contains("bwrap:")
+            || lower.contains("os error 1)")
+            || lower.contains("eperm:")
+            || lower.contains("erofs:")
     }
 
     fn can_run_tool_in_parallel(
         &self,
         tc: &ToolCall,
         allow_delegation: bool,
-        has_tool_hooks: bool,
+        effective_hooks: &[HookConfig],
         rules_snapshot: &[ApprovalRule],
     ) -> bool {
-        if has_tool_hooks || (allow_delegation && tc.name == super::delegation::TOOL_NAME) {
+        if (allow_delegation && tc.name == super::delegation::TOOL_NAME)
+            || any_tool_hook_matches(effective_hooks, &tc.name)
+        {
             return false;
         }
         if !Self::is_parallel_safe_tool(&tc.name) {
@@ -361,6 +382,125 @@ impl PiAgent {
             .await
     }
 
+    async fn maybe_retry_bash_outside_sandbox(
+        &self,
+        tc: &ToolCall,
+        initial_output: &str,
+        state: &mut TurnState,
+        event_tx: &mpsc::Sender<AgentEvent>,
+    ) -> Option<Result<ToolExecutionOutput>> {
+        if tc.name != "bash"
+            || self.plan_mode
+            || self.sandbox_config.mode != SandboxMode::WorkspaceWrite
+            || !Self::output_indicates_sandbox_denial(initial_output)
+        {
+            return None;
+        }
+        let approvals_tx = self.tool_approvals.as_ref()?;
+        let cmd_str = tc
+            .arguments
+            .get("command")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if cmd_str.is_empty() {
+            return None;
+        }
+        if self.enforce_dangerous_command_guard {
+            if let Some(finding) = crate::command_guard::analyze_command_safety(cmd_str) {
+                if finding.level == crate::command_guard::CommandRiskLevel::Critical {
+                    return None;
+                }
+            }
+        }
+        let cmd_head = cmd_str
+            .split_whitespace()
+            .next()
+            .unwrap_or("command")
+            .to_ascii_lowercase();
+        let approval_key = format!("sandbox_escalate:{cmd_head}");
+
+        let approved = if state.session_approved_keys.contains("*")
+            || state.session_approved_keys.contains(&approval_key)
+        {
+            true
+        } else {
+            let (decision_tx, decision_rx) = oneshot::channel();
+            let reason = "命令因 OS 沙箱边界限制执行失败，是否临时提权在沙箱外重试一次？ / Command hit OS sandbox restriction; retry once outside sandbox?".to_string();
+            if approvals_tx
+                .send(ToolApprovalRequest {
+                    call: tc.clone(),
+                    reason,
+                    approval_key: approval_key.clone(),
+                    decision: decision_tx,
+                })
+                .await
+                .is_err()
+            {
+                return None;
+            }
+            match decision_rx.await.ok()? {
+                ToolApprovalDecision::AllowOnce => true,
+                ToolApprovalDecision::AllowForSession => {
+                    state.session_approved_keys.insert(approval_key);
+                    true
+                }
+                ToolApprovalDecision::AllowAllForSession => {
+                    state.session_approved_keys.insert("*".to_string());
+                    state.session_approved_keys.insert(approval_key);
+                    true
+                }
+                ToolApprovalDecision::AllowWithRule { .. } => {
+                    state.session_approved_keys.insert(approval_key);
+                    true
+                }
+                ToolApprovalDecision::Deny { .. } => false,
+            }
+        };
+        if !approved {
+            return None;
+        }
+
+        let _ = event_tx
+            .send(AgentEvent::ToolOutputDelta {
+                id: tc.id.clone(),
+                name: tc.name.clone(),
+                chunk: "\n[sandbox escalated -> retrying outside OS sandbox]\n".into(),
+            })
+            .await;
+
+        let escalated_tool = crate::tools::bash::BashTool::with_sandbox_and_policy(
+            self.workspace_dir.clone(),
+            SandboxConfig {
+                mode: SandboxMode::FullAccess,
+                allow_network: true,
+                ..self.sandbox_config.clone()
+            },
+            self.shell_env_policy.clone(),
+        );
+        let (stream_tx, mut stream_rx) = mpsc::channel::<String>(128);
+        let forward_tx = event_tx.clone();
+        let forward_id = tc.id.clone();
+        let forward_name = tc.name.clone();
+        let forwarder = tokio::spawn(async move {
+            while let Some(chunk) = stream_rx.recv().await {
+                let _ = forward_tx
+                    .send(AgentEvent::ToolOutputDelta {
+                        id: forward_id.clone(),
+                        name: forward_name.clone(),
+                        chunk,
+                    })
+                    .await;
+            }
+        });
+        use crate::tools::Tool as _;
+        let exec_res = escalated_tool
+            .execute_streaming(tc.arguments.clone(), Some(stream_tx))
+            .await;
+        let _ = forwarder.await;
+        Some(exec_res)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_sequential_tool(
         &self,
@@ -420,14 +560,33 @@ impl PiAgent {
                 } else {
                     self.execute_streaming_tool(&tc, event_tx).await
                 };
-                let elapsed_ms = tool_start.elapsed().as_millis() as u64;
-                let (mut output, images, is_error) = match output_res {
+                let (mut output, mut images, mut is_error) = match output_res {
                     Ok(out) => (out.text, out.images, false),
                     Err(err) => {
                         error!("Tool {} execution failed: {:?}", tc.name, err);
                         (format!("Error: {:#}", err), Vec::new(), true)
                     }
                 };
+                if is_error {
+                    if let Some(retry_res) = self
+                        .maybe_retry_bash_outside_sandbox(&tc, &output, state, event_tx)
+                        .await
+                    {
+                        match retry_res {
+                            Ok(out) => {
+                                output = out.text;
+                                images = out.images;
+                                is_error = false;
+                            }
+                            Err(err) => {
+                                output = format!("Error: {:#}", err);
+                                images = Vec::new();
+                                is_error = true;
+                            }
+                        }
+                    }
+                }
+                let elapsed_ms = tool_start.elapsed().as_millis() as u64;
                 let mut ctx = TurnContext {
                     config: turn_cfg,
                     messages,
@@ -458,12 +617,6 @@ impl PiAgent {
         tool_calls: &[ToolCall],
         allow_delegation: bool,
     ) -> Result<MiddlewareFlow> {
-        let has_tool_hooks = turn_cfg.effective_hooks.iter().any(|h| {
-            matches!(
-                h.event,
-                crate::hooks::HookEvent::PreToolUse | crate::hooks::HookEvent::PostToolUse
-            )
-        });
         let rules_snapshot = self
             .approval_rules
             .lock()
@@ -474,7 +627,7 @@ impl PiAgent {
             if self.can_run_tool_in_parallel(
                 &tool_calls[tc_idx],
                 allow_delegation,
-                has_tool_hooks,
+                &turn_cfg.effective_hooks,
                 &rules_snapshot,
             ) {
                 let start = tc_idx;
@@ -482,7 +635,7 @@ impl PiAgent {
                     && self.can_run_tool_in_parallel(
                         &tool_calls[tc_idx],
                         allow_delegation,
-                        has_tool_hooks,
+                        &turn_cfg.effective_hooks,
                         &rules_snapshot,
                     )
                 {
@@ -553,5 +706,82 @@ impl PiAgent {
             .await;
         let _ = forwarder.await;
         exec_res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hooks::HookEvent;
+    use crate::runtime::PolicyProfile;
+    use crate::types::ModelConfig;
+    use serde_json::json;
+
+    #[test]
+    fn parallel_tool_eligibility_uses_per_tool_hook_matcher_and_readonly_mcp() {
+        let mut agent = PiAgent::new(".", ModelConfig::default());
+        agent.policy_profile = PolicyProfile::PiBalanced;
+
+        assert!(PiAgent::is_parallel_safe_tool("read_file"));
+        assert!(PiAgent::is_parallel_safe_tool("mcp__github__get_issue"));
+        assert!(PiAgent::is_parallel_safe_tool("mcp__docs__search_pages"));
+        assert!(!PiAgent::is_parallel_safe_tool("mcp__github__delete_issue"));
+        assert!(!PiAgent::is_parallel_safe_tool("write_file"));
+
+        let bash_only_hook = vec![HookConfig {
+            id: "h1".into(),
+            name: "Bash Guard".into(),
+            event: HookEvent::PreToolUse,
+            tool_matcher: Some("bash|write_file".into()),
+            command: "echo ok".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        let read_tc = ToolCall {
+            id: "1".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "Cargo.toml"}),
+        };
+        let mcp_read_tc = ToolCall {
+            id: "2".into(),
+            name: "mcp__github__get_issue".into(),
+            arguments: json!({"number": 1}),
+        };
+        let mcp_write_tc = ToolCall {
+            id: "3".into(),
+            name: "mcp__github__create_issue".into(),
+            arguments: json!({"title": "x"}),
+        };
+
+        // Unrelated `bash|write_file` hook must NOT degrade read-only tools to sequential!
+        assert!(agent.can_run_tool_in_parallel(&read_tc, true, &bash_only_hook, &[]));
+        assert!(agent.can_run_tool_in_parallel(&mcp_read_tc, true, &bash_only_hook, &[]));
+        assert!(!agent.can_run_tool_in_parallel(&mcp_write_tc, true, &bash_only_hook, &[]));
+
+        // A hook explicitly matching `read_*` forces `read_file` to run sequentially.
+        let read_hook = vec![HookConfig {
+            id: "h2".into(),
+            name: "Read Audit".into(),
+            event: HookEvent::PostToolUse,
+            tool_matcher: Some("read_*".into()),
+            command: "echo read".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        assert!(!agent.can_run_tool_in_parallel(&read_tc, true, &read_hook, &[]));
+        assert!(agent.can_run_tool_in_parallel(&mcp_read_tc, true, &read_hook, &[]));
+    }
+
+    #[test]
+    fn sandbox_denial_detector_matches_os_sandbox_errors() {
+        assert!(PiAgent::output_indicates_sandbox_denial(
+            "Error: touch: /outside/file: Operation not permitted\n[process exited with code 1]"
+        ));
+        assert!(PiAgent::output_indicates_sandbox_denial(
+            "[stderr]: Read-only file system"
+        ));
+        assert!(!PiAgent::output_indicates_sandbox_denial(
+            "error[E0425]: cannot find value `foo` in this scope"
+        ));
     }
 }

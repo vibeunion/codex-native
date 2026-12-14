@@ -440,6 +440,11 @@ impl PiDesktopApp {
                         for s in all_skills {
                             s.id.hash(&mut hasher);
                         }
+                        #[cfg(feature = "codex-harness")]
+                        self.native_ui
+                            .codex_engine_status
+                            .installed
+                            .hash(&mut hasher);
                         hasher.finish()
                     };
                     let cached = self
@@ -663,18 +668,28 @@ impl PiDesktopApp {
                                         t.market_kind_prompt
                                     }
                                 };
-                                            let installed = match item.kind {
-                                    cnx_runtime::marketplace::MarketplaceItemKind::Mcp => {
-                                        existing_mcp_ids.contains(item.id.as_str())
-                                    }
-                                    cnx_runtime::marketplace::MarketplaceItemKind::Prompt => {
-                                        existing_prompt_names.contains(item.id.as_str())
-                                    }
-                                    cnx_runtime::marketplace::MarketplaceItemKind::Skill => {
-                                        existing_ws_skill_slugs.contains(item.id.as_str())
-                                    }
-                                    _ => false,
-                                };
+                                            #[cfg(feature = "codex-harness")]
+                                            let is_codex_engine_installed =
+                                                item.id == cnx_runtime::CODEX_ENGINE_MARKETPLACE_ID
+                                                    && self.native_ui.codex_engine_status.installed;
+                                            #[cfg(not(feature = "codex-harness"))]
+                                            let is_codex_engine_installed = false;
+                                            let installed = if is_codex_engine_installed {
+                                                true
+                                            } else {
+                                                match item.kind {
+                                                    cnx_runtime::marketplace::MarketplaceItemKind::Mcp => {
+                                                        existing_mcp_ids.contains(item.id.as_str())
+                                                    }
+                                                    cnx_runtime::marketplace::MarketplaceItemKind::Prompt => {
+                                                        existing_prompt_names.contains(item.id.as_str())
+                                                    }
+                                                    cnx_runtime::marketplace::MarketplaceItemKind::Skill => {
+                                                        existing_ws_skill_slugs.contains(item.id.as_str())
+                                                    }
+                                                    _ => false,
+                                                }
+                                            };
                                             let installing = self
                                                 .sync_remote
                                                 .marketplace_installing_id

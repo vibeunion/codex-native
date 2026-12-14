@@ -63,9 +63,13 @@ impl PiDesktopApp {
                 } else {
                     false.hash(&mut hasher);
                 }
-                self.unread_completed_sessions
-                    .contains(&entry.id)
-                    .hash(&mut hasher);
+                let is_unread = self.unread_completed_sessions.contains(&entry.id)
+                    || self
+                        .auto_state
+                        .automation_inbox
+                        .iter()
+                        .any(|i| !i.archived && i.unread && i.session_id == entry.id);
+                is_unread.hash(&mut hasher);
                 if let Some(tag) = &self.sidebar.sidebar_tag_filter {
                     let has_tag = self
                         .preferences
@@ -140,6 +144,11 @@ impl PiDesktopApp {
                         }
                         SidebarStatusFilter::Unread => {
                             self.unread_completed_sessions.contains(&entry.id)
+                                || self
+                                    .auto_state
+                                    .automation_inbox
+                                    .iter()
+                                    .any(|i| !i.archived && i.unread && i.session_id == entry.id)
                         }
                         SidebarStatusFilter::Pinned => session
                             .map_or_else(|| summary.is_some_and(|sum| sum.pinned), |s| s.pinned),
@@ -297,49 +306,7 @@ impl PiDesktopApp {
                                     },
                                 )),
                             )
-                            .child(
-                                icon_button(
-                                    "filter-tasks",
-                                    self.tr("筛选", "Filter"),
-                                    Glyph::SlidersHorizontal,
-                                )
-                                .selected(self.sidebar.task_filter != TaskFilter::All)
-                                .dropdown_menu_with_anchor(
-                                    Anchor::BottomLeft,
-                                    {
-                                        let app = cx.entity().downgrade();
-                                        let active_filter = self.sidebar.task_filter;
-                                        let all_label = self.tr("全部任务", "All tasks");
-                                        let changes_label =
-                                            self.tr("有文件变更", "With file changes");
-                                        let goal_label = self.tr("含持续目标", "With active goal");
-                                        let errors_label = self.tr("出错任务", "With errors");
-                                        move |menu, _, _| {
-                                            let entries = [
-                                                (TaskFilter::All, all_label),
-                                                (TaskFilter::WithChanges, changes_label),
-                                                (TaskFilter::WithGoal, goal_label),
-                                                (TaskFilter::WithErrors, errors_label),
-                                            ];
-                                            let mut menu = menu;
-                                            for (filter, label) in entries {
-                                                let app = app.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(label)
-                                                        .checked(active_filter == filter)
-                                                        .on_click(move |_, _, cx| {
-                                                            let _ = app.update(cx, |this, cx| {
-                                                                this.sidebar.task_filter = filter;
-                                                                this.notify_sidebar(cx);
-                                                            });
-                                                        }),
-                                                );
-                                            }
-                                            menu
-                                        }
-                                    },
-                                ),
-                            ),
+                            .child(self.sidebar_filter_sort_button(archived_count, cx)),
                     ),
             )
             // Primary navigation: reference px-2, 4px rhythm, 32px rows.

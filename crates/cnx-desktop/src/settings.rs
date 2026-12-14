@@ -163,13 +163,17 @@ pub(super) fn engine_labels(language: Language) -> Vec<SharedString> {
     let mut labels = Vec::with_capacity(2);
     #[cfg(feature = "codex-harness")]
     labels.push(match language {
-        Language::Chinese => "内置 Codex 兼容引擎（默认 · 无需安装 Codex）".into(),
-        Language::English => "Built-in Codex Engine (default · no Codex install needed)".into(),
+        Language::Chinese => {
+            "Codex 双擎主备（默认 · 优先官方 App-Server，自动回退内置内核）".into()
+        }
+        Language::English => {
+            "Codex Dual-Engine (default · Official App-Server + Built-in fallback)".into()
+        }
     });
     #[cfg(feature = "cnx-native")]
     labels.push(match language {
-        Language::Chinese => "Pi 自由模式".into(),
-        Language::English => "Pi native".into(),
+        Language::Chinese => "Pi 自由模式（纯内置原生内核）".into(),
+        Language::English => "Pi native (built-in runtime)".into(),
     });
     labels
 }
