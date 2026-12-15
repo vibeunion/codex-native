@@ -339,40 +339,47 @@ fn main() {
             app_owns_titlebar_drag: true,
             ..Default::default()
         };
-        let (window_handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
-            cx.new(|cx| projects::DesktopShell::new(window, cx))
-        })
-        .expect("open workbench");
-        ui_test_driver::maybe_start(window_handle, view.clone(), cx);
-        let view_cli = view.clone();
         cx.spawn(async move |cx| {
-            while let Some(url) = url_receiver.recv().await {
-                if cx
-                    .update_window(window_handle, |_, window, cx| {
-                        view.update(cx, |this, cx| {
-                            this.receive_agentconfig_url(&url, window, cx);
-                        });
+            let (window_handle, view) = cx
+                .update(|cx| {
+                    gpui_kit::open_window(options, cx, |window, cx| {
+                        cx.new(|cx| projects::DesktopShell::new(window, cx))
                     })
-                    .is_err()
-                {
-                    break;
+                })
+                .await
+                .expect("open workbench");
+            cx.update(|cx| ui_test_driver::maybe_start(window_handle, view.clone(), cx));
+            let view_cli = view.clone();
+            cx.spawn(async move |cx| {
+                while let Some(url) = url_receiver.recv().await {
+                    if cx
+                        .update_window(window_handle, |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.receive_agentconfig_url(&url, window, cx);
+                            });
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        })
-        .detach();
-        cx.spawn(async move |cx| {
-            while let Some(payload) = cli_receiver.recv().await {
-                if cx
-                    .update_window(window_handle, |_, window, cx| {
-                        view_cli.update(cx, |this, cx| {
-                            this.handle_cli_launch(payload, window, cx);
-                        });
-                    })
-                    .is_err()
-                {
-                    break;
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                while let Some(payload) = cli_receiver.recv().await {
+                    if cx
+                        .update_window(window_handle, |_, window, cx| {
+                            view_cli.update(cx, |this, cx| {
+                                this.handle_cli_launch(payload, window, cx);
+                            });
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
+            })
+            .detach();
         })
         .detach();
     });

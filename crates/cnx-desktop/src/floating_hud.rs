@@ -183,7 +183,7 @@ pub fn open_floating_hud(
     state: Arc<Mutex<HudSnapshot>>,
     stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
     cx: &mut App,
-) -> anyhow::Result<WindowHandle<FloatingHudView>> {
+) -> Task<anyhow::Result<WindowHandle<FloatingHudView>>> {
     let hud_width = 450.0_f32;
     let hud_height = 54.0_f32;
     let (origin_x, origin_y) = if let Some(display) = cx.primary_display() {
@@ -216,7 +216,7 @@ pub fn open_floating_hud(
         ..Default::default()
     };
 
-    cx.open_window(options, |window, cx| {
+    cx.open_window(options, move |window, cx| {
         configure_overlay_window(window, false);
         cx.new(|cx| FloatingHudView::new(state, stop_tx, cx))
     })
@@ -244,20 +244,22 @@ pub fn show_click_highlight(x: f32, y: f32, label: String, cx: &mut App) {
         ..Default::default()
     };
 
-    if let Ok(handle) = cx.open_window(options, |window, cx| {
+    let opened = cx.open_window(options, move |window, cx| {
         configure_overlay_window(window, true);
         cx.new(|_| ClickHighlightView { label })
-    }) {
-        cx.spawn(async move |cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(650))
-                .await;
-            let _ = handle.update(cx, |_, window, _| {
-                window.remove_window();
-            });
-        })
-        .detach();
-    }
+    });
+    cx.spawn(async move |cx| {
+        let Ok(handle) = opened.await else {
+            return;
+        };
+        cx.background_executor()
+            .timer(Duration::from_millis(650))
+            .await;
+        let _ = handle.update(cx, |_, window, _| {
+            window.remove_window();
+        });
+    })
+    .detach();
 }
 
 pub fn configure_overlay_window(window: &Window, ignores_mouse_events: bool) {
