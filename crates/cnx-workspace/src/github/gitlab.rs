@@ -210,6 +210,21 @@ pub fn parse_glab_mr_list_json(raw: &str) -> Result<Vec<GhPrSummary>> {
             .get("approved")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let labels: Vec<String> = item
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| {
+                        l.as_str()
+                            .or_else(|| l.get("name").and_then(|n| n.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         out.push(GhPrSummary {
             number,
             title,
@@ -225,6 +240,7 @@ pub fn parse_glab_mr_list_json(raw: &str) -> Result<Vec<GhPrSummary>> {
                 String::new()
             },
             checks_summary,
+            labels,
         });
     }
     Ok(out)
@@ -251,7 +267,7 @@ pub fn list_github_prs_for_inbox(
     section: PrInboxSection,
     proxy: &cnx_providers::ProxyConfig,
 ) -> Result<Vec<GhPrSummary>> {
-    let fields = "number,title,author,headRefName,baseRefName,state,isDraft,url,reviewDecision,statusCheckRollup";
+    let fields = "number,title,author,headRefName,baseRefName,state,isDraft,url,reviewDecision,statusCheckRollup,labels";
     let mut args = vec![
         "pr", "list", "--state", "open", "--limit", "25", "--json", fields,
     ];
@@ -357,6 +373,20 @@ pub fn submit_gitlab_mr_note(
     anyhow::ensure!(!trimmed.is_empty(), "MR comment body cannot be empty");
     let iid = mr_iid.to_string();
     run_glab(workspace, &["mr", "note", &iid, "-m", trimmed], proxy)
+}
+
+pub fn toggle_gitlab_mr_label(
+    workspace: &Path,
+    mr_iid: u64,
+    label: &str,
+    add: bool,
+    proxy: &cnx_providers::ProxyConfig,
+) -> Result<String> {
+    let clean = label.trim();
+    anyhow::ensure!(!clean.is_empty(), "MR label cannot be empty");
+    let iid = mr_iid.to_string();
+    let flag = if add { "--label" } else { "--unlabel" };
+    run_glab(workspace, &["mr", "update", &iid, flag, clean], proxy)
 }
 
 pub fn split_unified_diff_by_file(raw_diff: &str) -> Vec<(String, String)> {

@@ -290,7 +290,14 @@ fn collect_worktree_dir_files(
         let name_str = name.to_string_lossy();
         if matches!(
             name_str.as_ref(),
-            ".git" | "node_modules" | "target" | ".next" | "dist" | "build"
+            ".git"
+                | ".worktrees"
+                | "worktrees"
+                | "node_modules"
+                | "target"
+                | ".next"
+                | "dist"
+                | "build"
         ) {
             continue;
         }
@@ -301,6 +308,10 @@ fn collect_worktree_dir_files(
             continue;
         }
         if meta.is_dir() {
+            // Never traverse or copy nested Git checkouts / linked worktrees (Codex 26.1201).
+            if path.join(".git").exists() {
+                continue;
+            }
             collect_worktree_dir_files(
                 repo_dir,
                 canon_repo,
@@ -821,6 +832,14 @@ pub fn create_worktree_with_local_changes(repo_dir: &Path, label: &str) -> Resul
         .split(|b| *b == 0)
         .filter(|s| !s.is_empty())
         .map(|s| String::from_utf8_lossy(s).into_owned())
+        .filter(|rel| {
+            !rel.split('/')
+                .any(|seg| matches!(seg, ".worktrees" | "worktrees" | ".git"))
+                && !root
+                    .join(rel)
+                    .parent()
+                    .is_some_and(|p| p != root && p.join(".git").exists())
+        })
         .collect();
 
     let info = create_thread_worktree(&root, label)?;
@@ -1430,6 +1449,45 @@ pub fn inspect_worktree_health(repo_dir: &Path, base_branch: &str) -> Result<Vec
         });
     }
     Ok(out)
+}
+
+/// Checks whether a newly created or restored Git worktree appears completely checked out.
+/// Returns a human-readable warning string when the checkout looks incomplete so callers can
+/// warn the user while keeping the previous good snapshot (Codex 26.1209).
+pub fn verify_worktree_checkout_complete(wt_path: &Path) -> Option<String> {
+    if !wt_path.exists() {
+        return Some(format!("Worktree directory missing: {}", wt_path.display()));
+    }
+    if !wt_path.join(".git").exists() {
+        return Some(format!(
+            "Worktree metadata (.git) missing in {}",
+            wt_path.display()
+        ));
+    }
+    if run_git(wt_path, &["rev-parse", "--verify", "HEAD"]).is_err() {
+        return Some("Worktree HEAD revision could not be verified".into());
+    }
+    let tracked_head = run_git(wt_path, &["ls-tree", "-r", "--name-only", "HEAD"])
+        .ok()
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+    if tracked_head > 0 {
+        let non_git_entries = std::fs::read_dir(wt_path)
+            .ok()
+            .map(|it| {
+                it.flatten()
+                    .filter(|e| e.file_name().to_string_lossy() != ".git")
+                    .count()
+            })
+            .unwrap_or(0);
+        if non_git_entries == 0 {
+            return Some(
+                "Worktree checkout appears incomplete (0 checked-out files despite tracked HEAD)"
+                    .into(),
+            );
+        }
+    }
+    None
 }
 
 pub fn sync_worktree_from_base(wt_path: &Path, base_branch: &str, rebase: bool) -> Result<String> {

@@ -48,11 +48,152 @@ impl PiDesktopApp {
                 (Some(a), Some(b)) => format!("L{}-L{}", a.min(b), a.max(b)),
                 _ => self.tr("点击行号选择范围", "Click lines to select").into(),
             };
+            let active_live_dirty = self.ws_ops.preview_edit_mode
+                && self.ws_ops.preview_edit_input.read(cx).value().as_ref()
+                    != self.ws_ops.preview_file_content.as_str();
             div()
                 .v_flex()
                 .flex_1()
                 .min_w_0()
                 .h_full()
+                .when(!self.ws_ops.open_file_tabs.is_empty(), |col| {
+                    let tabs_scroll = self.ws_ops.file_tabs_scroll.clone();
+                    col.child(
+                        div()
+                            .id("open-file-tabs-strip")
+                            .w_full()
+                            .overflow_x_scroll()
+                            .track_scroll(&self.ws_ops.file_tabs_scroll)
+                            .on_scroll(cx.listener(move |_, ev: &gpui::ScrollEvent, _, cx| {
+                                let delta = match ev.delta {
+                                    gpui::ScrollDelta::Pixels(pt) => {
+                                        if pt.x.abs() > pt.y.abs() {
+                                            f32::from(pt.x)
+                                        } else {
+                                            f32::from(pt.y)
+                                        }
+                                    }
+                                    gpui::ScrollDelta::Lines(pt) => {
+                                        if pt.x.abs() > pt.y.abs() {
+                                            pt.x * 36.0
+                                        } else {
+                                            pt.y * 36.0
+                                        }
+                                    }
+                                };
+                                if delta.abs() > 0.5 {
+                                    let cur = tabs_scroll.offset();
+                                    let next_x = (f32::from(cur.x) + delta).min(0.0);
+                                    tabs_scroll.set_offset(gpui::point(px(next_x), px(0.)));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }))
+                            .px_1p5()
+                            .py(px(3.))
+                            .border_b_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgb(colors.card_bg))
+                            .h_flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .children(self.ws_ops.open_file_tabs.iter().enumerate().map(
+                                |(t_idx, otab)| {
+                                    let is_active = otab.rel_path == rel_file;
+                                    let tab_dirty = if is_active {
+                                        active_live_dirty || otab.unsaved_buffer.is_some()
+                                    } else {
+                                        otab.unsaved_buffer.is_some()
+                                    };
+                                    let base_name = std::path::Path::new(&otab.rel_path)
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or(&otab.rel_path)
+                                        .to_string();
+                                    let rel_open = otab.rel_path.clone();
+                                    let rel_pin = otab.rel_path.clone();
+                                    let rel_close = otab.rel_path.clone();
+                                    let line_open = otab.cursor_line;
+                                    let pinned = otab.pinned;
+                                    div()
+                                        .id(("open-file-tab-pill", t_idx))
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(rgba(if is_active {
+                                            (colors.link << 8) | 0xcc
+                                        } else {
+                                            colors.card_border
+                                        }))
+                                        .bg(rgba(if is_active {
+                                            colors.card_user_bg
+                                        } else {
+                                            0x0000_0000
+                                        }))
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.open_file_preview_with_line(
+                                                rel_open.clone(),
+                                                line_open,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(
+                                            div()
+                                                .id(("open-file-tab-pin", t_idx))
+                                                .text_size(px(10.))
+                                                .text_color(if pinned {
+                                                    rgb(colors.link)
+                                                } else {
+                                                    rgba(colors.foreground_subtlest)
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_pin_open_file_tab_action(
+                                                        rel_pin.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(if pinned { "★" } else { "☆" }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_medium()
+                                                .text_color(if is_active {
+                                                    rgb(colors.text_primary)
+                                                } else {
+                                                    rgba(colors.foreground_subtle)
+                                                })
+                                                .child(format!(
+                                                    "{base_name}{}",
+                                                    if tab_dirty { " •" } else { "" }
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("open-file-tab-close", t_idx))
+                                                .px(px(2.))
+                                                .text_size(px(11.))
+                                                .text_color(rgba(colors.foreground_subtle))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.close_open_file_tab_action(
+                                                        rel_close.clone(),
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child("×"),
+                                        )
+                                },
+                            )),
+                    )
+                })
                 .child(
                     div()
                         .h_flex()
@@ -104,6 +245,24 @@ impl PiDesktopApp {
                                             );
                                         }))
                                 })
+                                .when(
+                                    is_remote || self.effective_direct_remote().enabled,
+                                    |r| {
+                                        let dl_target = rel_file.clone();
+                                        r.child(
+                                            Button::new("download-remote-preview-copy-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("下载副本", "Download a copy"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.download_remote_preview_file_copy_action(
+                                                        dl_target.clone(),
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    },
+                                )
                                 .when(!is_remote, |r| {
                                     let edit_active = self.ws_ops.preview_edit_mode;
                                     r.child(
@@ -157,6 +316,8 @@ impl PiDesktopApp {
                                                     .child(self.tr("表格视图", "Table"))
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.dev_tools.file_tabular_raw_mode = false;
+                                                        this.preferences.preferred_tabular_raw_mode = false;
+                                                        this.persist_active_session();
                                                         this.notify_review(cx);
                                                     })),
                                             )
@@ -176,6 +337,9 @@ impl PiDesktopApp {
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.dev_tools.file_markdown_raw_mode =
                                                         !this.dev_tools.file_markdown_raw_mode;
+                                                    this.preferences.preferred_markdown_raw_mode =
+                                                        this.dev_tools.file_markdown_raw_mode;
+                                                    this.persist_active_session();
                                                     this.notify_review(cx);
                                                 })),
                                         )
@@ -923,20 +1087,91 @@ impl PiDesktopApp {
                                         }),
                                 ),
                         )
-                        .child(
+                        .child({
+                            let pdf_query = self
+                                .ws_ops
+                                .pdf_find_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .to_string();
+                            let query_lc = pdf_query.to_lowercase();
+                            let hit_lines: Vec<(usize, String)> = if query_lc.is_empty() {
+                                Vec::new()
+                            } else {
+                                pdf.text
+                                    .lines()
+                                    .enumerate()
+                                    .filter(|(_, ln)| ln.to_lowercase().contains(&query_lc))
+                                    .take(120)
+                                    .map(|(i, ln)| (i + 1, ln.to_string()))
+                                    .collect()
+                            };
+                            let display_text: String = if pdf.text.is_empty() {
+                                self.tr(
+                                    "（未提取到可选中文本，可能是扫描版 PDF）",
+                                    "(No selectable text extracted — scanned PDF?)",
+                                )
+                                .into()
+                            } else if !query_lc.is_empty() {
+                                if hit_lines.is_empty() {
+                                    self.tr("未在 PDF 中找到匹配段落", "No matches found in PDF")
+                                        .into()
+                                } else {
+                                    hit_lines
+                                        .iter()
+                                        .map(|(ln_no, txt)| format!("[L{ln_no}] {txt}"))
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                }
+                            } else {
+                                pdf.text.clone()
+                            };
                             div()
-                                .text_size(px(12.))
-                                .line_height(px(18.))
-                                .text_color(rgb(colors.text_primary))
-                                .child(gpui_kit::base::SelectableText::new(
-                                    "pdf-extracted-text",
-                                    if pdf.text.is_empty() {
-                                        self.tr("（未提取到可选中文本，可能是扫描版 PDF）", "(No selectable text extracted — scanned PDF?)").into()
-                                    } else {
-                                        pdf.text.clone()
-                                    },
-                                )),
-                        )
+                                .v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.ws_ops.pdf_find_input).h(px(26.))),
+                                        )
+                                        .when(!query_lc.is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgba(colors.foreground_subtle))
+                                                    .child(format!("{} hits", hit_lines.len())),
+                                            )
+                                            .child(
+                                                Button::new("pdf-find-clear-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .child(self.tr("清除", "Clear"))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.ws_ops
+                                                            .pdf_find_input
+                                                            .update(cx, |i, cx| i.clean(window, cx));
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .line_height(px(18.))
+                                        .text_color(rgb(colors.text_primary))
+                                        .child(gpui_kit::base::SelectableText::new(
+                                            "pdf-extracted-text",
+                                            display_text,
+                                        )),
+                                )
+                        })
                         .into_any_element()
                 } else if let Some(sql_prev) = &self.dev_tools.file_preview_sqlite {
                     div()
@@ -1119,7 +1354,7 @@ impl PiDesktopApp {
                 } else if let Some(tab) = self
                     .dev_tools.file_preview_tabular
                     .as_ref()
-                    .filter(|_| !self.dev_tools.file_tabular_raw_mode)
+                    .filter(|_| !self.dev_tools.file_tabular_raw_mode && !self.ws_ops.preview_edit_mode)
                 {
                     let filter_q = self.dev_tools.file_tabular_filter_input.read(cx).value().to_string();
                     let tab_ptr = tab as *const file_browser::TabularFilePreview as usize;
@@ -1186,6 +1421,17 @@ impl PiDesktopApp {
                                     div()
                                         .h_flex()
                                         .gap(px(4.))
+                                        .when(file_browser::is_tabular_data_path(&rel_file), |row| {
+                                            row.child(
+                                                Button::new("tabular-edit-csv-btn")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .child(self.tr("编辑 CSV", "Edit CSV"))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.toggle_preview_edit_mode(window, cx);
+                                                    })),
+                                            )
+                                        })
                                         .child(
                                             Button::new("tabular-raw-toggle-btn")
                                                 .ghost()
@@ -1193,6 +1439,8 @@ impl PiDesktopApp {
                                                 .child(self.tr("原文视图", "Raw"))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.dev_tools.file_tabular_raw_mode = true;
+                                                    this.preferences.preferred_tabular_raw_mode = true;
+                                                    this.persist_active_session();
                                                     this.notify_review(cx);
                                                 })),
                                         )
@@ -1293,7 +1541,7 @@ impl PiDesktopApp {
                 } else if let Some(md_blocks) = self
                     .dev_tools.file_preview_markdown
                     .as_ref()
-                    .filter(|_| !self.dev_tools.file_markdown_raw_mode)
+                    .filter(|_| !self.dev_tools.file_markdown_raw_mode && !self.ws_ops.preview_edit_mode)
                 {
                     div()
                         .id("file-markdown-preview-scroll")

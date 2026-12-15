@@ -618,7 +618,7 @@ impl PiDesktopApp {
         };
         let cloud_lbl = if self.remote_sandbox_plugin_enabled() {
             self.tr("远程容器沙箱 (Cloud)", "Cloud Sandbox")
-        } else if self.preferences.direct_remote.enabled {
+        } else if self.effective_direct_remote().enabled {
             self.tr("远程主机 (Cloud / SSH)", "Remote Host (Cloud / SSH)")
         } else {
             self.tr("远程环境 (Cloud · 配置…)", "Cloud / Remote (Configure…)")

@@ -386,11 +386,20 @@ impl PiDesktopApp {
                             .text_size(self.ui_text(13.))
                             .font_medium()
                             .text_color(rgb(c.text_primary))
-                            .child(format!(
-                                "{tool_label} · {} ({}s)",
-                                active.action,
-                                active.started_at.elapsed().as_secs()
-                            )),
+                            .child(if active.target_detail.trim().is_empty() {
+                                format!(
+                                    "{tool_label} · {} ({}s)",
+                                    active.action,
+                                    active.started_at.elapsed().as_secs()
+                                )
+                            } else {
+                                format!(
+                                    "{tool_label} · {} · {} ({}s)",
+                                    active.action,
+                                    active.target_detail.trim(),
+                                    active.started_at.elapsed().as_secs()
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -426,4 +435,186 @@ impl PiDesktopApp {
             )
             .into_any_element()
     }
+
+    pub(crate) fn computer_use_permission_wizard_banner(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if self.native_ui.dismissed_cu_perm_wizard || !self.preferences.desktop_control_enabled {
+            return None;
+        }
+        let denied: Vec<&PermissionItem> = self
+            .aux_ui
+            .permissions_report
+            .items
+            .iter()
+            .filter(|item| item.state == PermissionState::Denied)
+            .collect();
+        if denied.is_empty() {
+            return None;
+        }
+        let is_zh = self.language == Language::Chinese;
+        Some(
+            div()
+                .id("cu-permission-wizard-banner")
+                .mb_2()
+                .p_3()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgba(c.destructive_border))
+                .bg(rgb(c.card_bg))
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(self.ui_text(12.5))
+                                .font_semibold()
+                                .text_color(rgb(c.text_primary))
+                                .child(if is_zh {
+                                    "Computer Use 权限引导：桌面操控需要以下系统权限"
+                                } else {
+                                    "Computer Use Setup: Desktop control needs OS permissions"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("cu-perm-recheck")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(if is_zh { "重新检测" } else { "Recheck" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.refresh_permissions_report(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cu-perm-dismiss")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(if is_zh { "暂不提示" } else { "Dismiss" })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.native_ui.dismissed_cu_perm_wizard = true;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .children(denied.into_iter().enumerate().map(|(idx, item)| {
+                    let id_req = item.id.clone();
+                    let id_open = item.id.clone();
+                    let label = if is_zh {
+                        item.name_zh.clone()
+                    } else {
+                        item.name_en.clone()
+                    };
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .bg(rgba(c.card_user_bg))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(self.ui_text(12.))
+                                .text_color(rgb(c.text_primary))
+                                .child(format!(
+                                    "{} · {}",
+                                    label,
+                                    permission_badge_label(item.state, self.language)
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .when(item.can_request, |row| {
+                                    row.child(
+                                        Button::new(("cu-wiz-req", idx))
+                                            .primary()
+                                            .xsmall()
+                                            .child(if is_zh { "一键授权" } else { "Grant" })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.trigger_request_permission(id_req.clone(), cx);
+                                            })),
+                                    )
+                                })
+                                .when(item.can_open_settings, |row| {
+                                    row.child(
+                                        Button::new(("cu-wiz-open", idx))
+                                            .secondary()
+                                            .xsmall()
+                                            .child(if is_zh {
+                                                "打开系统设置"
+                                            } else {
+                                                "System Settings"
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.trigger_open_permission_settings(
+                                                    id_open.clone(),
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
+                        )
+                }))
+                .into_any_element(),
+        )
+    }
+}
+
+pub fn extract_automation_target_detail(tool_name: &str, arguments: &serde_json::Value) -> String {
+    if !matches!(tool_name, "browser" | "desktop") {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for key in ["app", "app_name", "window_title", "bundle_id", "url"] {
+        if let Some(val) = arguments
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let short: String = val.chars().take(24).collect();
+            parts.push(short);
+            break;
+        }
+    }
+    if let (Some(x), Some(y)) = (
+        arguments.get("x").and_then(|v| v.as_f64()),
+        arguments.get("y").and_then(|v| v.as_f64()),
+    ) {
+        parts.push(format!("({:.0},{:.0})", x, y));
+    } else {
+        for key in ["selector", "node_id", "key", "keys"] {
+            if let Some(val) = arguments
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let short: String = val.chars().take(20).collect();
+                parts.push(short);
+                break;
+            }
+        }
+    }
+    parts.join(" · ")
 }

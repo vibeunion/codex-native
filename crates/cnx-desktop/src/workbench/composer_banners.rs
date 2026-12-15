@@ -133,6 +133,115 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Div {
         dock
+            .when_some(
+                self.aux_ui.worktree_checkout_warning.clone(),
+                |dock, warn_msg| {
+                    dock.child(
+                        div()
+                            .id("worktree-incomplete-warning-banner")
+                            .w(target_width)
+                            .max_w_full()
+                            .mb_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(c.workflow_active))
+                            .bg(rgb(c.card_bg))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgb(c.workflow_active))
+                                    .child(if self.language == Language::Chinese {
+                                        format!("Worktree 检出可能不完整（已自动保留上一版正常快照）：{warn_msg}")
+                                    } else {
+                                        format!("Worktree checkout may be incomplete (kept last good snapshot): {warn_msg}")
+                                    }),
+                            )
+                            .child(
+                                Button::new("dismiss-wt-warn")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(self.tr("知道了", "Dismiss"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.aux_ui.worktree_checkout_warning = None;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when(
+                self.is_active_session_interrupted_resumable_24h(),
+                |dock| {
+                    let sid_dismiss = self.session.id.clone();
+                    dock.child(
+                        div()
+                            .id("interrupted-chat-resume-banner")
+                            .w(target_width)
+                            .max_w_full()
+                            .mb_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(10.))
+                            .border_1()
+                            .border_color(rgb(c.link))
+                            .bg(rgb(c.card_bg))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(self.ui_text(12.5))
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "检测到此本地会话在过去 24 小时内因退出而中断，是否从断点继续执行？",
+                                        "This local chat was interrupted within the last 24 hours. Resume where it left off?",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("resume-interrupted-24h-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .child(self.tr("继续执行", "Resume"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.resume_interrupted_24h_session(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("dismiss-interrupted-24h-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("忽略", "Dismiss"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.aux_ui
+                                                    .dismissed_interrupted_sessions
+                                                    .insert(sid_dismiss.clone());
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when_some(
+                self.computer_use_permission_wizard_banner(c, cx),
+                |dock, card| dock.child(div().w(target_width).max_w_full().child(card)),
+            )
             .when_some(self.render_ephemeral_slash_popover(cx), |dock, card| {
                 dock.child(div().w(target_width).max_w_full().child(card))
             })
@@ -953,6 +1062,124 @@ impl PiDesktopApp {
                     )
                 },
             )
+            .when_some(
+                self.aux_ui.last_blocked_action.clone(),
+                |dock, blocked| {
+                    let tool_for_ro = blocked.tool_name.clone();
+                    dock.child(
+                        div()
+                            .id("blocked-turn-guidance-banner")
+                            .w(target_width)
+                            .max_w_full()
+                            .mb(px(8.))
+                            .px(px(14.))
+                            .py(px(10.))
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgba(c.dock_border))
+                            .bg(rgb(c.card_bg))
+                            .v_flex()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(12.5))
+                                            .font_semibold()
+                                            .text_color(rgb(c.text_primary))
+                                            .truncate()
+                                            .child(if self.language == Language::Chinese {
+                                                format!(
+                                                    "上一步操作已阻断：`{}` ({})",
+                                                    blocked.tool_name, blocked.action_preview
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Last action blocked: `{}` ({})",
+                                                    blocked.tool_name, blocked.action_preview
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("dismiss-blocked-guidance-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("关闭", "Dismiss"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.aux_ui.last_blocked_action = None;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(11.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(blocked.reason),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Button::new("blocked-allow-ws-write-continue")
+                                            .primary()
+                                            .xsmall()
+                                            .child(self.tr(
+                                                "切换工作区可写并继续",
+                                                "Allow Workspace Write & Continue",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.aux_ui.last_blocked_action = None;
+                                                this.set_sandbox_mode(
+                                                    cnx_runtime::SandboxMode::WorkspaceWrite,
+                                                    cx,
+                                                );
+                                                if !this.is_executing {
+                                                    let prompt = this
+                                                        .tr(
+                                                            "已开启工作区写入权限，请继续完成刚才被阻断的步骤。",
+                                                            "Workspace write access is now enabled. Continue the previously blocked step.",
+                                                        )
+                                                        .to_string();
+                                                    this.submit_prompt(prompt, cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("blocked-readonly-workaround-btn")
+                                            .secondary()
+                                            .xsmall()
+                                            .child(self.tr(
+                                                "改用只读分析绕过",
+                                                "Continue Read-Only",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.aux_ui.last_blocked_action = None;
+                                                if !this.is_executing {
+                                                    let prompt = if this.language == Language::Chinese
+                                                    {
+                                                        format!(
+                                                            "工具 `{tool_for_ro}` 当前受策略限制，请在不执行该受限操作的前提下改用只读检索或给出手动执行命令。"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Tool `{tool_for_ro}` is restricted; proceed using read-only inspection or provide manual commands instead."
+                                                        )
+                                                    };
+                                                    this.submit_prompt(prompt, cx);
+                                                }
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .when(show_plan_approve_bar, |dock| {
                 dock.child(
                     div()
@@ -1014,6 +1241,17 @@ impl PiDesktopApp {
                                         .child(self.tr("退出计划", "Exit Plan"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.set_plan_mode(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("plan-clear-ctx-implement-btn")
+                                        .secondary()
+                                        .small()
+                                        .child(self.tr("清空上下文并实施", "Clear Context & Implement"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.approve_plan_clear_context_and_implement(
+                                                window, cx,
+                                            );
                                         })),
                                 )
                                 .child(

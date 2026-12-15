@@ -39,9 +39,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "fork",
         aliases: &[],
-        usage: "/fork",
-        summary_zh: "基于当前会话历史分叉出一个新分支会话",
-        summary_en: "Fork a new conversation branch from the current session",
+        usage: "/fork [worktree]",
+        summary_zh: "基于当前会话历史分叉出一个新分支会话（传入 worktree 可直接分叉至独立 Git Worktree）",
+        summary_en: "Fork a new conversation branch (pass `worktree` to fork directly into an isolated Git worktree)",
     },
     SlashCommandSpec {
         name: "mode",
@@ -60,9 +60,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "review",
         aliases: &[],
-        usage: "/review [ai]",
-        summary_zh: "打开右侧 Git 变更审查面板，或执行 /review ai 生成结构化 P0/P1/P2 问题清单",
-        summary_en: "Toggle Git review pane, or run `/review ai` for structured P0/P1/P2 findings",
+        usage: "/review [ai|security]",
+        summary_zh: "打开右侧 Git 变更审查面板，或执行 /review ai（结构化评审）/ /review security（纯 Rust 安全影响扫描）",
+        summary_en: "Toggle Git review pane, or run `/review ai` / `/review security` static impact audit",
     },
     SlashCommandSpec {
         name: "import",
@@ -132,9 +132,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "mcp",
         aliases: &[],
-        usage: "/mcp",
-        summary_zh: "列出已连接的 MCP 服务器、工具数量与延迟加载统计",
-        summary_en: "List connected MCP servers, exposed tool counts, and deferred-loading stats",
+        usage: "/mcp [list|reload|login <id>]",
+        summary_zh: "查看 MCP 服务状态、热重载连接（reload）或跳转 OAuth 登录配置（login）",
+        summary_en: "Inspect MCP server status, hot-reload servers (`reload`), or open OAuth login (`login`)",
     },
     SlashCommandSpec {
         name: "clean",
@@ -153,9 +153,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "fast",
         aliases: &["tier"],
-        usage: "/fast [on|off|flex]",
-        summary_zh: "切换 Fast Mode 加速推理通道 (`service_tier`: priority / flex / auto)",
-        summary_en: "Toggle Fast Mode inference tier (`service_tier`: priority / flex / auto)",
+        usage: "/tier [ultrafast|fast|flex|auto]",
+        summary_zh: "切换推理速度档位 (`service_tier`: ultrafast / priority / flex / auto)",
+        summary_en: "Switch inference speed tier (`service_tier`: ultrafast / priority / flex / auto)",
     },
     SlashCommandSpec {
         name: "doctor",
@@ -241,10 +241,12 @@ pub enum SlashCommand {
     Help { topic: Option<String> },
     NewSession,
     ForkSession,
+    ForkWorktreeSession,
     SwitchMode { mode: Option<String> },
     SwitchModel { model: Option<String> },
     ToggleReview,
     RunAiReview,
+    RunSecurityReview,
     ImportExternal { source: Option<String> },
     OpenSettings { section: Option<String> },
     InitWorkspace { notes: Option<String> },
@@ -255,6 +257,8 @@ pub enum SlashCommand {
     ShowStatus,
     ExportSession { format: Option<String> },
     McpStatus,
+    McpReload,
+    McpLogin { server: Option<String> },
     CleanWorktrees,
     SwitchProfile { name: Option<String> },
     SwitchFast { mode: Option<String> },
@@ -313,12 +317,20 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         }
         "help" | "?" => Some(SlashCommand::Help { topic: opt_rest }),
         "new" | "clear" => Some(SlashCommand::NewSession),
-        "fork" => Some(SlashCommand::ForkSession),
+        "fork" => {
+            if rest.eq_ignore_ascii_case("worktree") || rest.eq_ignore_ascii_case("wt") {
+                Some(SlashCommand::ForkWorktreeSession)
+            } else {
+                Some(SlashCommand::ForkSession)
+            }
+        }
         "mode" => Some(SlashCommand::SwitchMode { mode: opt_rest }),
         "model" => Some(SlashCommand::SwitchModel { model: opt_rest }),
         "review" => {
             if rest.eq_ignore_ascii_case("ai") || rest.eq_ignore_ascii_case("run") {
                 Some(SlashCommand::RunAiReview)
+            } else if rest.eq_ignore_ascii_case("security") || rest.eq_ignore_ascii_case("sec") {
+                Some(SlashCommand::RunSecurityReview)
             } else {
                 Some(SlashCommand::ToggleReview)
             }
@@ -341,7 +353,21 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         }),
         "status" => Some(SlashCommand::ShowStatus),
         "export" => Some(SlashCommand::ExportSession { format: opt_rest }),
-        "mcp" => Some(SlashCommand::McpStatus),
+        "mcp" => {
+            let lower_rest = rest.to_ascii_lowercase();
+            if lower_rest == "reload" || lower_rest == "refresh" {
+                Some(SlashCommand::McpReload)
+            } else if lower_rest == "login" || lower_rest.starts_with("login ") {
+                let srv = rest
+                    .get(5..)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                Some(SlashCommand::McpLogin { server: srv })
+            } else {
+                Some(SlashCommand::McpStatus)
+            }
+        }
         "clean" => Some(SlashCommand::CleanWorktrees),
         "profile" => Some(SlashCommand::SwitchProfile { name: opt_rest }),
         "fast" | "tier" => Some(SlashCommand::SwitchFast { mode: opt_rest }),
@@ -615,6 +641,24 @@ mod tests {
             parse_slash_command("/vim on"),
             Some(SlashCommand::ToggleVim {
                 enabled: Some(true)
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/fork worktree"),
+            Some(SlashCommand::ForkWorktreeSession)
+        );
+        assert_eq!(
+            parse_slash_command("/review security"),
+            Some(SlashCommand::RunSecurityReview)
+        );
+        assert_eq!(
+            parse_slash_command("/mcp reload"),
+            Some(SlashCommand::McpReload)
+        );
+        assert_eq!(
+            parse_slash_command("/mcp login github"),
+            Some(SlashCommand::McpLogin {
+                server: Some("github".into())
             })
         );
     }

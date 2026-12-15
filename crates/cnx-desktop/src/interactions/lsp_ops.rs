@@ -391,6 +391,7 @@ impl PiDesktopApp {
         self.native_ui.native_helper_poller = Some(cx.spawn(async move |this, cx| {
             let mut last_tray_seq = u64::MAX;
             let mut idle_ticks = 0u8;
+            let mut live_frame_tick = 0u8;
             loop {
                 let poll_ms = if bc.is_open() || idle_ticks < 20 {
                     220
@@ -534,6 +535,17 @@ impl PiDesktopApp {
                                 }
                             }
                         }
+                        if this.native_ui.browser_canvas.is_open()
+                            && this.native_ui.browser_canvas.is_live_stream_active()
+                            && !this.dev_preview.preview_cdp_busy
+                            && this.review_ui.review_visible
+                            && this.overlay_ui.right_panel_tab == RightPanelTab::Preview
+                        {
+                            live_frame_tick = live_frame_tick.wrapping_add(1);
+                            if live_frame_tick.is_multiple_of(2) {
+                                this.capture_cdp_preview_silent_action(cx);
+                            }
+                        }
                         if changed {
                             cx.notify();
                         }
@@ -552,16 +564,39 @@ impl PiDesktopApp {
         }));
     }
 
+    pub fn force_close_browser_canvas_action(&mut self, cx: &mut Context<Self>) {
+        self.aux_ui.browser_dirty_nav_confirm = None;
+        self.native_ui.browser_canvas.close();
+        self.dev_preview.preview_live_auto_refresh = false;
+        self.runtime.spawn(async move {
+            cnx_runtime::close_live_cdp_preview().await;
+        });
+        self.sync_remote.browser_cdp_notice = self
+            .tr(
+                "已关闭纯 GPUI 浏览器画布",
+                "Closed Pure-GPUI Browser Canvas",
+            )
+            .into();
+        cx.notify();
+    }
+
     pub fn toggle_browser_canvas_action(&mut self, cx: &mut Context<Self>) {
         if self.native_ui.browser_canvas.is_open() {
-            self.native_ui.browser_canvas.close();
-            self.sync_remote.browser_cdp_notice = self
-                .tr(
-                    "已关闭纯 GPUI 浏览器画布",
-                    "Closed Pure-GPUI Browser Canvas",
-                )
-                .into();
-            cx.notify();
+            let check_worker = self
+                .runtime
+                .spawn(async move { cnx_runtime::check_live_cdp_preview_unsaved_changes().await });
+            cx.spawn(async move |this, cx| {
+                let dirty = check_worker.await.unwrap_or(false);
+                let _ = this.update(cx, |this, cx| {
+                    if dirty {
+                        this.aux_ui.browser_dirty_nav_confirm = Some("__CLOSE__".to_string());
+                        cx.notify();
+                    } else {
+                        this.force_close_browser_canvas_action(cx);
+                    }
+                });
+            })
+            .detach();
             return;
         }
         let raw_url = self
@@ -571,7 +606,11 @@ impl PiDesktopApp {
             .map(|d| d.preview_url_input.read(cx).value().trim().to_string())
             .unwrap_or_default();
         let url = if raw_url.is_empty() {
-            format!("{}://127.0.0.1:3000", "http")
+            self.dev_preview
+                .dev_server
+                .snapshot()
+                .detected_url
+                .unwrap_or_else(|| format!("{}://127.0.0.1:3000", "http"))
         } else {
             raw_url
         };
@@ -591,8 +630,13 @@ impl PiDesktopApp {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(Ok(())) => {
+                        this.dev_preview.preview_live_auto_refresh = true;
+                        this.dev_preview.preview_canvas_expanded = true;
                         this.sync_remote.browser_cdp_notice = this
-                            .tr("纯 GPUI 浏览器画布已就绪", "Pure-GPUI Browser Canvas ready")
+                            .tr(
+                                "纯 GPUI 浏览器画布实时流已就绪",
+                                "Pure-GPUI Live Browser Canvas ready",
+                            )
                             .into();
                         this.ensure_native_helper_poller(cx);
                         this.capture_cdp_preview_action(cx);

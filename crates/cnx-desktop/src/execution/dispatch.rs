@@ -548,6 +548,11 @@ impl PiDesktopApp {
                     self.fork_active_conversation(window, cx);
                     return;
                 }
+                crate::workbench::SlashCommand::ForkWorktreeSession => {
+                    let sid = self.session.id.clone();
+                    self.fork_conversation_into_worktree(&sid, window, cx);
+                    return;
+                }
                 crate::workbench::SlashCommand::SwitchMode { mode } => {
                     match mode.as_deref().map(|s| s.to_ascii_lowercase()).as_deref() {
                         None => {
@@ -692,6 +697,56 @@ impl PiDesktopApp {
                 }
                 crate::workbench::SlashCommand::RunAiReview => {
                     self.run_structured_ai_review(cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::RunSecurityReview => {
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
+                    let pairs = if let Some(ref sel) = self.review.selected {
+                        if !self.review.diff.trim().is_empty() {
+                            vec![(sel.clone(), self.review.diff.clone())]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        Vec::new()
+                    };
+                    let findings = crate::review::audit_diff_security_impact(&pairs);
+                    let report = if findings.is_empty() {
+                        self.tr(
+                            "**🛡 Diff 安全影响审查**：当前打开的变更未检测到硬编码凭证、TLS 校验绕过、高危动态执行或敏感钩子变更。",
+                            "**🛡 Diff Security Audit**: No hardcoded secrets, TLS bypasses, dynamic exec sinks, or hook surface edits detected in the active diff.",
+                        )
+                        .to_string()
+                    } else {
+                        let bullets: Vec<String> = findings
+                            .iter()
+                            .map(|f| {
+                                format!(
+                                    "- **[{} · {}]** `{}`:L{} — {}\n  `{}`",
+                                    f.severity.label_en(),
+                                    f.rule_id,
+                                    f.file,
+                                    f.line,
+                                    if self.language == Language::Chinese {
+                                        f.title_zh
+                                    } else {
+                                        f.title_en
+                                    },
+                                    f.snippet
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "**🛡 Diff Security Impact Findings ({})**\n{}",
+                            findings.len(),
+                            bullets.join("\n")
+                        )
+                    };
+                    self.session.messages.push(Message::assistant(report));
+                    self.persist_active_session();
+                    self.notify_review(cx);
+                    cx.notify();
                     return;
                 }
                 crate::workbench::SlashCommand::ImportExternal { source } => {
@@ -1017,6 +1072,64 @@ impl PiDesktopApp {
                         lines.join("\n")
                     )));
                     self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::McpReload => {
+                    let enabled: Vec<_> = self
+                        .preferences
+                        .mcp_servers
+                        .iter()
+                        .filter(|s| s.enabled)
+                        .cloned()
+                        .collect();
+                    let count = enabled.len();
+                    for server in enabled {
+                        let mgr = self.mcp_manager.clone();
+                        let srv_id = server.id.clone();
+                        let worker = self
+                            .runtime
+                            .spawn(async move { mgr.connect_server(server).await });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(Ok(fresh)) = worker.await {
+                                let _ = this.update(cx, |this, cx| {
+                                    this.preferences.mcp_cached_tools.insert(srv_id, fresh);
+                                    this.persist_active_session();
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }
+                    self.status_message = if self.language == Language::Chinese {
+                        format!("正在重新连接 {count} 个已启用的 MCP 服务并刷新缓存…")
+                    } else {
+                        format!(
+                            "Reloading {count} enabled MCP server(s) and refreshing schema cache…"
+                        )
+                    };
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::McpLogin { server } => {
+                    self.settings_ui.show_settings = true;
+                    self.settings_ui.settings_section =
+                        crate::ui_primitives::SettingsSection::AgentCapabilities;
+                    self.status_message = match server {
+                        Some(srv) => {
+                            if self.language == Language::Chinese {
+                                format!("已打开 MCP 认证与配置面板（目标服务：{srv}）")
+                            } else {
+                                format!("Opened MCP OAuth & capabilities panel for `{srv}`")
+                            }
+                        }
+                        None => self
+                            .tr(
+                                "已打开 MCP 认证与能力面板",
+                                "Opened MCP OAuth & capabilities panel",
+                            )
+                            .into(),
+                    };
                     cx.notify();
                     return;
                 }

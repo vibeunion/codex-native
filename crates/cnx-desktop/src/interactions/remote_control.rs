@@ -22,8 +22,8 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn toggle_ssh_multiplex(&mut self, checked: bool, cx: &mut Context<Self>) {
-        let prev_cfg = self.preferences.direct_remote.clone();
-        self.preferences.direct_remote.ssh_multiplex = checked;
+        let prev_cfg = self.effective_direct_remote().clone();
+        self.effective_direct_remote_mut().ssh_multiplex = checked;
         if !checked && prev_cfg.ssh_multiplex {
             self.runtime.spawn(async move {
                 cnx_runtime::close_ssh_control_master(&prev_cfg).await;
@@ -60,13 +60,16 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.ensure_sync_remote_inputs(window, cx);
-        self.preferences.direct_remote.mode = cnx_runtime::DirectRemoteMode::Ssh;
-        self.preferences.direct_remote.target = entry.target_spec();
-        if let Some(port) = entry.port {
-            self.preferences.direct_remote.ssh_port = port;
-        }
-        if let Some(ref key) = entry.identity_file {
-            self.preferences.direct_remote.identity_file = key.clone();
+        {
+            let dst = self.effective_direct_remote_mut();
+            dst.mode = cnx_runtime::DirectRemoteMode::Ssh;
+            dst.target = entry.target_spec();
+            if let Some(port) = entry.port {
+                dst.ssh_port = port;
+            }
+            if let Some(ref key) = entry.identity_file {
+                dst.identity_file = key.clone();
+            }
         }
         if let Some(sr) = self.sync_remote.inputs.as_ref() {
             let (t_in, p_in, k_in) = (
@@ -74,9 +77,10 @@ impl PiDesktopApp {
                 sr.direct_remote_port_input.clone(),
                 sr.direct_remote_key_input.clone(),
             );
-            let target_val = self.preferences.direct_remote.target.clone();
-            let port_val = self.preferences.direct_remote.ssh_port.to_string();
-            let key_val = self.preferences.direct_remote.identity_file.clone();
+            let eff = self.effective_direct_remote();
+            let target_val = eff.target.clone();
+            let port_val = eff.ssh_port.to_string();
+            let key_val = eff.identity_file.clone();
             t_in.update(cx, |i, cx| i.set_value(target_val, window, cx));
             p_in.update(cx, |i, cx| i.set_value(port_val, window, cx));
             k_in.update(cx, |i, cx| i.set_value(key_val, window, cx));
@@ -884,6 +888,30 @@ impl PiDesktopApp {
                     .chars()
                     .take(1200)
                     .collect::<String>();
+                let preview_image_data_url = self
+                    .session_ref(sid)
+                    .and_then(|sess| {
+                        sess.messages.iter().rev().take(10).find_map(|m| {
+                            collect_message_remote_images(m)
+                                .into_iter()
+                                .next_back()
+                                .and_then(|att| cnx_runtime::build_remote_image_thumbnail(att, 420))
+                                .map(|thumb| thumb.data_url)
+                        })
+                    })
+                    .or_else(|| {
+                        self.dev_preview
+                            .preview_snapshot_bytes
+                            .as_ref()
+                            .filter(|b| !b.is_empty() && b.len() <= 200_000)
+                            .map(|bytes| {
+                                use base64::Engine as _;
+                                format!(
+                                    "data:image/png;base64,{}",
+                                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                                )
+                            })
+                    });
                 pending_approvals.push(RemotePendingApprovalView {
                     session_id: sid.clone(),
                     thread_title: thread_title.clone(),
@@ -902,6 +930,7 @@ impl PiDesktopApp {
                     } else {
                         risk.summary_en
                     },
+                    preview_image_data_url,
                 });
             }
             if let Some(pq) = run.pending_question.as_ref() {
@@ -1003,7 +1032,7 @@ impl PiDesktopApp {
             relay_snapshot: Some(self.native_ui.remote_gateway.relay_status()),
             whisper_cli_path: Some(voice_cfg.binary_path),
             whisper_model_path: voice_cfg.model_path,
-            direct_remote: Some(self.preferences.direct_remote.clone()),
+            direct_remote: Some(self.effective_direct_remote().clone()),
         }
     }
 }

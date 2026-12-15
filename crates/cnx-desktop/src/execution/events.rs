@@ -107,6 +107,10 @@ impl PiDesktopApp {
                             |action| crate::automation_ui::ActiveAutomationTool {
                                 tool_name: name.clone(),
                                 action,
+                                target_detail:
+                                    crate::automation_ui::extract_automation_target_detail(
+                                        &name, &arguments,
+                                    ),
                                 started_at: std::time::Instant::now(),
                             },
                         );
@@ -187,6 +191,28 @@ impl PiDesktopApp {
                     if name == "desktop" {
                         self.aux_ui.permissions_report =
                             cnx_runtime::tools::desktop::check_permissions();
+                    }
+                    let out_lc = output.to_ascii_lowercase();
+                    if self.session.id == session_id
+                        && (out_lc.contains("blocked by")
+                            || out_lc.contains("permission denied")
+                            || out_lc.contains("operation not permitted")
+                            || out_lc.contains("read-only")
+                            || out_lc.contains("approval denied"))
+                    {
+                        let first_line: String = output
+                            .lines()
+                            .find(|l| !l.trim().is_empty())
+                            .unwrap_or("Blocked by sandbox or policy")
+                            .chars()
+                            .take(120)
+                            .collect();
+                        self.aux_ui.last_blocked_action =
+                            Some(crate::app_state::BlockedActionNotice {
+                                tool_name: name.clone(),
+                                action_preview: name.clone(),
+                                reason: first_line,
+                            });
                     }
                 } else {
                     self.record_tool_diff_for_session(session_id, &id, &name);

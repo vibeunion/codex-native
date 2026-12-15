@@ -73,8 +73,13 @@ impl PiDesktopApp {
                                     && !modifiers.control
                                     && !modifiers.platform
                                     && !modifiers.alt
-                                    && this.accept_composer_prediction(window, cx)
+                                    && (this.try_complete_slash_on_tab(window, cx)
+                                        || this.accept_composer_prediction(window, cx))
                                 {
+                                    cx.stop_propagation();
+                                    return;
+                                }
+                                if this.handle_vim_composer_key_down(event, window, cx) {
                                     cx.stop_propagation();
                                     return;
                                 }
@@ -127,25 +132,7 @@ impl PiDesktopApp {
                                             cx.stop_propagation();
                                         }
                                     }
-                                    if this.preferences.vim_composer_mode {
-                                        if key == "escape" {
-                                            this.aux_ui.vim_normal_mode = true;
-                                            cx.notify();
-                                        } else if this.aux_ui.vim_normal_mode {
-                                            match key {
-                                                "i" | "a" => {
-                                                    this.aux_ui.vim_normal_mode = false;
-                                                    cx.notify();
-                                                    cx.stop_propagation();
-                                                }
-                                                "u" => {
-                                                    let _ = this.undo_composer_draft(window, cx);
-                                                    cx.stop_propagation();
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
+                                    let _ = key;
                                 }
                             }))
                             .on_drop::<gpui::ExternalPaths>(cx.listener(
@@ -331,14 +318,21 @@ impl PiDesktopApp {
                             })
             ;
         let surface = self.append_composer_attachments(surface, c, cx);
-        let tier_str = self.preferences.service_tier.trim();
+        let speed_supported = self.active_provider_supports_speed_tier();
+        let tier_str = if speed_supported {
+            self.preferences.service_tier.trim()
+        } else {
+            ""
+        };
         let tier_mode: &'static str = match tier_str {
+            "ultrafast" => "ultrafast",
             "priority" => "priority",
             "flex" => "flex",
             _ => "",
         };
         let tier_active = !tier_mode.is_empty();
         let tier_lbl = match tier_mode {
+            "ultrafast" => self.tr("⚡⚡ Ultrafast", "⚡⚡ Ultrafast"),
             "priority" => self.tr("⚡ Fast", "⚡ Fast"),
             "flex" => self.tr("Flex", "Flex"),
             _ => self.tr("Auto", "Auto"),

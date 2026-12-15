@@ -90,6 +90,66 @@ impl Tool for McpToolProxy {
     }
 }
 
+pub struct McpLazyToolProxy {
+    exposed_name: String,
+    remote_name: String,
+    description: String,
+    input_schema: Value,
+    config: super::protocol::McpServerConfig,
+    manager: std::sync::Weak<super::manager::McpManager>,
+}
+
+impl McpLazyToolProxy {
+    pub fn new(
+        config: super::protocol::McpServerConfig,
+        descriptor: McpToolDescriptor,
+        manager: std::sync::Weak<super::manager::McpManager>,
+    ) -> Self {
+        let exposed_name = sanitize_mcp_tool_name(&config.id, &descriptor.name);
+        let desc = if descriptor.description.trim().is_empty() {
+            format!("[MCP: {}] {}", config.name, descriptor.name)
+        } else {
+            format!("[MCP: {}] {}", config.name, descriptor.description)
+        };
+        Self {
+            exposed_name,
+            remote_name: descriptor.name,
+            description: desc,
+            input_schema: descriptor.input_schema,
+            config,
+            manager,
+        }
+    }
+}
+
+#[async_trait]
+impl Tool for McpLazyToolProxy {
+    fn name(&self) -> &str {
+        &self.exposed_name
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters_schema(&self) -> Value {
+        self.input_schema.clone()
+    }
+
+    async fn execute(&self, arguments: Value) -> Result<String> {
+        Ok(self.execute_rich(arguments).await?.text)
+    }
+
+    async fn execute_rich(&self, arguments: Value) -> Result<ToolExecutionOutput> {
+        let mgr = self
+            .manager
+            .upgrade()
+            .ok_or_else(|| anyhow::anyhow!("MCP manager already dropped"))?;
+        mgr.ensure_connected_and_call(&self.config, &self.remote_name, arguments)
+            .await
+    }
+}
+
 pub const DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD: usize = 16;
 
 #[derive(Debug, Clone, Default)]

@@ -219,6 +219,26 @@ pub struct Preferences {
     pub viewed_pr_files: HashSet<String>,
     #[serde(default)]
     pub summary_comment_drafts: HashMap<String, String>,
+    #[serde(default)]
+    pub browser_site_download_policies: HashMap<String, cnx_runtime::BrowserSiteDownloadPolicy>,
+    #[serde(default)]
+    pub pr_comment_drafts: HashMap<String, String>,
+    #[serde(default)]
+    pub preferred_markdown_raw_mode: bool,
+    #[serde(default)]
+    pub preferred_tabular_raw_mode: bool,
+    #[serde(default)]
+    pub activity_hide_scheduled: bool,
+    #[serde(default)]
+    pub nav_number_shortcut_target: NavNumberShortcutTarget,
+    #[serde(default)]
+    pub update_app_when_idle: bool,
+    #[serde(default)]
+    pub side_chat_threads: Vec<SideChatThread>,
+    #[serde(default)]
+    pub browser_url_history: Vec<String>,
+    #[serde(default)]
+    pub mcp_cached_tools: HashMap<String, Vec<cnx_runtime::mcp::McpToolDescriptor>>,
 }
 
 const fn default_max_managed_worktrees() -> usize {
@@ -239,6 +259,49 @@ const fn default_terminal_height_px() -> u16 {
 
 fn default_pinned_nav_items() -> Vec<String> {
     vec!["code_review".into()]
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavNumberShortcutTarget {
+    #[default]
+    Threads,
+    RightPanelTabs,
+    Disabled,
+}
+
+impl NavNumberShortcutTarget {
+    pub const ALL: [Self; 3] = [Self::Threads, Self::RightPanelTabs, Self::Disabled];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Threads => Self::RightPanelTabs,
+            Self::RightPanelTabs => Self::Disabled,
+            Self::Disabled => Self::Threads,
+        }
+    }
+
+    pub const fn label_zh_en(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Threads => ("切换会话线程 (⌘1..9)", "Recent Threads (⌘1..9)"),
+            Self::RightPanelTabs => ("切换右侧面板标签 (⌘1..9)", "Right Panel Tabs (⌘1..9)"),
+            Self::Disabled => ("禁用数字快捷键", "Disabled"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SideChatThread {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<cnx_runtime::Message>,
+    #[serde(default)]
+    pub draft: String,
+    #[serde(default)]
+    pub updated_at: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -497,6 +560,16 @@ impl Default for Preferences {
             pinned_prs: Vec::new(),
             viewed_pr_files: HashSet::new(),
             summary_comment_drafts: HashMap::new(),
+            browser_site_download_policies: HashMap::new(),
+            pr_comment_drafts: HashMap::new(),
+            preferred_markdown_raw_mode: false,
+            preferred_tabular_raw_mode: false,
+            activity_hide_scheduled: false,
+            nav_number_shortcut_target: NavNumberShortcutTarget::default(),
+            update_app_when_idle: false,
+            side_chat_threads: Vec::new(),
+            browser_url_history: Vec::new(),
+            mcp_cached_tools: HashMap::new(),
         }
     }
 }
@@ -675,6 +748,8 @@ pub struct ProjectOverrides {
     pub reasoning_effort: Option<cnx_runtime::ReasoningEffort>,
     pub policy_profile: Option<PolicyProfile>,
     pub sandbox_mode: Option<cnx_runtime::SandboxMode>,
+    #[serde(default)]
+    pub direct_remote_override: Option<cnx_runtime::DirectRemoteConfig>,
     #[serde(default)]
     pub additional_workspaces: Vec<String>,
     #[serde(default)]

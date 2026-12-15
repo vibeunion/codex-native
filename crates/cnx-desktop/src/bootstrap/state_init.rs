@@ -367,6 +367,11 @@ pub(super) fn init_github_state() -> app_state::GitHubState {
         gitlab_mrs: Vec::new(),
         code_review_selected_pr: None,
         code_review_right_tab: 0,
+        cr_inline_comment_target: None,
+        cr_inline_comment_input: None,
+        cr_label_filter_input: None,
+        cr_label_popover_open: false,
+        cr_show_collapsed_tests: false,
     }
 }
 
@@ -439,6 +444,7 @@ pub(super) fn init_git_tools_state(
 }
 
 pub(super) fn init_dev_tools_state(
+    preferences: &desktop_state::Preferences,
     window: &mut Window,
     cx: &mut Context<PiDesktopApp>,
 ) -> app_state::FileDevToolsState {
@@ -517,7 +523,7 @@ pub(super) fn init_dev_tools_state(
         file_test_busy: false,
         file_test_last_result: None,
         file_preview_tabular: None,
-        file_tabular_raw_mode: false,
+        file_tabular_raw_mode: preferences.preferred_tabular_raw_mode,
         file_tabular_filter_input: new_input("Filter rows / 搜索单元格...", window, cx),
         file_preview_image: None,
         file_preview_image_meta: None,
@@ -536,7 +542,7 @@ pub(super) fn init_dev_tools_state(
         workspace_task_last_refs: Vec::new(),
         workspace_task_last_output: SharedString::default(),
         file_preview_markdown: None,
-        file_markdown_raw_mode: false,
+        file_markdown_raw_mode: preferences.preferred_markdown_raw_mode,
         file_preview_json: None,
         file_diff_base: None,
         file_local_diff: None,
@@ -845,6 +851,8 @@ pub(super) fn init_workspace_ops_state(
     cx: &mut Context<PiDesktopApp>,
 ) -> app_state::WorkspaceOpsState {
     app_state::WorkspaceOpsState {
+        open_file_tabs: Vec::new(),
+        file_tabs_scroll: ScrollHandle::new(),
         worktree_entries: Vec::new(),
         worktree_health: Vec::new(),
         worktree_loading: false,
@@ -889,6 +897,7 @@ pub(super) fn init_workspace_ops_state(
         }),
         preview_save_notice: String::new(),
         file_preview_pdf: None,
+        pdf_find_input: new_input("在 PDF 中搜索 / Find in PDF...", window, cx),
         file_preview_generation: 0,
         file_tree_show_dotfiles: false,
         file_tree_filter_input: new_input("Filter files...", window, cx),
@@ -926,7 +935,7 @@ pub(super) fn init_workspace_ops_state(
     }
 }
 
-pub(super) fn init_dev_preview_state() -> app_state::DevPreviewState {
+pub(super) fn init_dev_preview_state(cx: &mut Context<PiDesktopApp>) -> app_state::DevPreviewState {
     app_state::DevPreviewState {
         dev_server: Arc::new(cnx_runtime::DevServerManager::new()),
         agent_process_manager: Arc::new(cnx_runtime::ProcessManager::new()),
@@ -945,6 +954,9 @@ pub(super) fn init_dev_preview_state() -> app_state::DevPreviewState {
         preview_canvas_bounds: Arc::new(std::sync::Mutex::new(None)),
         preview_cdp_busy: false,
         preview_live_auto_refresh: false,
+        preview_canvas_expanded: false,
+        preview_canvas_focus: Some(cx.focus_handle().tab_stop(true)),
+        preview_last_hover_at: None,
         agent_proc_expanded_id: None,
         agent_proc_show_exited: false,
         inputs: None,
@@ -1570,6 +1582,18 @@ pub(super) fn init_aux_ui_state(
         side_chat_busy: false,
         side_chat_error: None,
         side_chat_task: None,
+        active_side_chat_id: None,
+        dismissed_interrupted_sessions: HashSet::new(),
+        last_blocked_action: None,
+        worktree_checkout_warning: None,
+        open_file_disk_stamp: None,
+        browser_dirty_nav_confirm: None,
+        status_popover_tab: 0,
+        vim_pending_count: None,
+        vim_pending_d: false,
+        composer_redo_stack: Vec::new(),
+        history_workbench_filter: 0,
+        browser_dom_audit_summary: None,
         split_session_id: None,
         split_thread_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(240.)),
         split_thread_sig: std::cell::Cell::new((0, 0)),

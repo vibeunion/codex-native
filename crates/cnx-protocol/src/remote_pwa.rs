@@ -1221,12 +1221,16 @@ function render() {
 
   for (const ap of (state.pending_approvals || [])) {
     const rCls = "risk-" + (ap.risk_level || "medium");
+    const frameHtml = (ap.preview_image_data_url && String(ap.preview_image_data_url).startsWith("data:image/"))
+      ? `<div style="margin:8px 0;"><img src="${esc(ap.preview_image_data_url)}" style="max-width:100%;max-height:220px;border-radius:8px;border:1px solid var(--border);display:block;" alt="approval-frame"/></div>`
+      : "";
     html += `<div class="card approval-card">
       <div class="row" style="justify-content:space-between;margin-bottom:6px;">
         <strong>需要审批 · ${esc(ap.tool_name)}</strong>
         <span class="badge ${rCls}">${esc(ap.risk_label || ap.risk_level)}</span>
       </div>
       <div style="font-size:12px;color:var(--muted);">${esc(ap.thread_title)} · ${esc(ap.risk_summary || ap.reason)}</div>
+      ${frameHtml}
       <pre class="wrap">${esc(ap.arguments_preview)}</pre>
       <div class="row">
         <button class="btn success" onclick="resolveApproval('${escJsAttr(ap.session_id)}','allow_once')">批准一次</button>

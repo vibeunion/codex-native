@@ -981,8 +981,36 @@ impl PiDesktopApp {
                     should_persist = true;
                 }
             }
-            cnx_runtime::ToolApprovalDecision::AllowOnce
-            | cnx_runtime::ToolApprovalDecision::Deny { .. } => {}
+            cnx_runtime::ToolApprovalDecision::AllowOnce => {
+                self.aux_ui.last_blocked_action = None;
+            }
+            cnx_runtime::ToolApprovalDecision::Deny { ref reason } => {
+                let preview: String = pending
+                    .call
+                    .arguments
+                    .get("command")
+                    .or_else(|| pending.call.arguments.get("path"))
+                    .or_else(|| pending.call.arguments.get("url"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(80).collect())
+                    .unwrap_or_else(|| pending.approval_key.chars().take(80).collect());
+                let why = reason
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        self.tr(
+                            "审批已拒绝（沙盒或权限限制生效）",
+                            "Tool approval denied by user or sandbox policy",
+                        )
+                        .into()
+                    });
+                self.aux_ui.last_blocked_action = Some(crate::app_state::BlockedActionNotice {
+                    tool_name: pending.call.name.clone(),
+                    action_preview: preview,
+                    reason: why,
+                });
+            }
         }
         if let Some(tx) = pending.responder.take() {
             let _ = tx.send(decision);

@@ -81,8 +81,41 @@ pub fn parse_pr_diff_files(raw_diff: &str) -> Vec<(String, String)> {
 
 pub async fn branch_diff_base(workspace: &Path) -> Option<String> {
     let (branches, active) = branch_state(workspace).await;
+    // Prefer remote tracking default branch (`origin/<default>`) so linked worktrees compare
+    // against the remote branch even when a stale local branch shares the same name (Codex 26.1201).
+    if let Ok(sym) = git(
+        workspace,
+        &[
+            "symbolic-ref",
+            "--quiet",
+            "--short",
+            "refs/remotes/origin/HEAD",
+        ],
+    )
+    .await
+    {
+        let remote_head = String::from_utf8_lossy(&sym).trim().to_string();
+        if let Some(short) = remote_head.strip_prefix("origin/") {
+            if short != active && !short.is_empty() {
+                return Some(remote_head);
+            }
+        }
+    }
     for candidate in ["main", "master"] {
-        if candidate != active && branches.iter().any(|b| b == candidate) {
+        if candidate == active {
+            continue;
+        }
+        let remote_ref = format!("refs/remotes/origin/{candidate}");
+        if git(
+            workspace,
+            &["rev-parse", "--verify", "--quiet", &remote_ref],
+        )
+        .await
+        .is_ok()
+        {
+            return Some(format!("origin/{candidate}"));
+        }
+        if branches.iter().any(|b| b == candidate) {
             return Some(candidate.to_string());
         }
     }

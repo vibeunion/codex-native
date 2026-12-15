@@ -25,6 +25,7 @@ mod composer_toolbar;
 mod draft_prompts;
 mod empty_suggestions;
 mod header;
+mod math_render;
 pub(crate) mod mentions;
 mod message;
 mod message_actions;
@@ -40,7 +41,9 @@ mod skills_view;
 pub(crate) mod slash_commands;
 mod splitters;
 mod views;
+mod vim_slash;
 pub(crate) mod work_group;
+mod workbench_insights;
 pub(crate) use presentation::ReasoningSummaryRoll;
 pub(super) use presentation::*;
 
@@ -1591,7 +1594,12 @@ impl Render for PiDesktopApp {
                     this.stop_run(cx);
                 }
             }))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.native_ui.last_user_activity_at = std::time::Instant::now();
+                if this.handle_numbered_nav_shortcut(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let mods = event.keystroke.modifiers;
                 if mods.alt
                     && !mods.control

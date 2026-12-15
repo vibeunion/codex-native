@@ -820,6 +820,20 @@ impl PiDesktopApp {
                         let remote_enabled = self.remote_sandbox_plugin_enabled();
                         let new_remote_lbl =
                             self.tr("新建远程容器线程", "New Remote Sandbox Thread");
+                        let active_eff_remote = active_group.then(|| self.effective_direct_remote().clone());
+                        let ssh_hosts_for_menu: Vec<(String, String)> = if active_group {
+                            self.sync_remote
+                                .ssh_discovered_hosts
+                                .iter()
+                                .take(5)
+                                .map(|e| (e.alias.clone(), e.target_spec()))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let bind_local_lbl = self.tr("执行目标：本地 (Local)", "Target: Local");
+                        let handoff_ssh_lbl = self.tr("本地 ⇄ SSH 无缝移交", "Handoff Local ⇄ SSH");
+                        let is_zh_menu = self.language == Language::Chinese;
 
                         let mut group_col = div()
                             .id(format!("proj-group-{}", group.root.to_string_lossy()))
@@ -902,6 +916,23 @@ impl PiDesktopApp {
                                                             .child(self.tr("离线", "Offline")),
                                                     )
                                                 })
+                                                .when_some(
+                                                    active_eff_remote
+                                                        .as_ref()
+                                                        .filter(|r| r.enabled && !r.target.trim().is_empty()),
+                                                    |row, r| {
+                                                        row.child(
+                                                            div()
+                                                                .px(px(5.))
+                                                                .py(px(1.))
+                                                                .rounded(px(4.))
+                                                                .bg(rgba(c.card_user_bg))
+                                                                .text_size(px(9.5))
+                                                                .text_color(rgb(c.accent_green))
+                                                                .child(format!("{}:{}", r.mode.label(), r.target.trim())),
+                                                        )
+                                                    },
+                                                )
                                                 .when(running_count > 0, |row| {
                                                     row.child(
                                                         div()
@@ -1031,6 +1062,72 @@ impl PiDesktopApp {
                                                                 );
                                                             }),
                                                     )
+                                                } else {
+                                                    menu
+                                                };
+                                                let menu = if active_group {
+                                                    let cur_remote_on = active_eff_remote
+                                                        .as_ref()
+                                                        .is_some_and(|r| r.enabled);
+                                                    let cur_target = active_eff_remote
+                                                        .as_ref()
+                                                        .map(|r| r.target.clone())
+                                                        .unwrap_or_default();
+                                                    let app_local = app.clone();
+                                                    let app_handoff = app.clone();
+                                                    let mut m = menu
+                                                        .separator()
+                                                        .item(
+                                                            PopupMenuItem::new(bind_local_lbl)
+                                                                .checked(!cur_remote_on)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = app_local.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.bind_active_project_ssh_host(None, cx);
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        )
+                                                        .item(
+                                                            PopupMenuItem::new(handoff_ssh_lbl)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = app_handoff.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.handoff_thread_local_ssh_action(cx);
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        );
+                                                    for (alias, spec) in &ssh_hosts_for_menu {
+                                                        let app_ssh = app.clone();
+                                                        let spec_bind = spec.clone();
+                                                        let checked = cur_remote_on
+                                                            && (cur_target == *spec
+                                                                || cur_target == *alias);
+                                                        let lbl = if is_zh_menu {
+                                                            format!("绑定 SSH：{alias}")
+                                                        } else {
+                                                            format!("Bind SSH: {alias}")
+                                                        };
+                                                        m = m.item(
+                                                            PopupMenuItem::new(lbl)
+                                                                .checked(checked)
+                                                                .on_click(move |_, _, cx| {
+                                                                    let _ = app_ssh.update(
+                                                                        cx,
+                                                                        |this, cx| {
+                                                                            this.bind_active_project_ssh_host(
+                                                                                Some(spec_bind.clone()),
+                                                                                cx,
+                                                                            );
+                                                                        },
+                                                                    );
+                                                                }),
+                                                        );
+                                                    }
+                                                    m
                                                 } else {
                                                     menu
                                                 };
@@ -2129,13 +2226,37 @@ impl PiDesktopApp {
                                             });
                                         },
                                     ))
-                                    .item(PopupMenuItem::new(fork_label).on_click(
+                                    .item(PopupMenuItem::new(fork_label).on_click({
+                                        let fork_app_plain = fork_app.clone();
+                                        let fork_target_plain = fork_target.clone();
                                         move |_, window, cx| {
-                                            let _ = fork_app.update(cx, |this, cx| {
-                                                this.fork_conversation(&fork_target, window, cx);
+                                            let _ = fork_app_plain.update(cx, |this, cx| {
+                                                this.fork_conversation(
+                                                    &fork_target_plain,
+                                                    window,
+                                                    cx,
+                                                );
                                             });
-                                        },
-                                    ));
+                                        }
+                                    }))
+                                    .item(
+                                        PopupMenuItem::new(if is_zh {
+                                            "分叉到独立 Worktree"
+                                        } else {
+                                            "Fork into new worktree"
+                                        })
+                                        .on_click(
+                                            move |_, window, cx| {
+                                                let _ = fork_app.update(cx, |this, cx| {
+                                                    this.fork_conversation_into_worktree(
+                                                        &fork_target,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
+                                    );
                                 if !move_targets.is_empty() {
                                     menu = menu.separator();
                                     for (proj_root, proj_name) in &move_targets {

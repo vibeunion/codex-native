@@ -388,6 +388,10 @@ impl PiDesktopApp {
                         .child(self.ws_ops.ws_search_notice.clone()),
                 )
             })
+            .when_some(
+                self.render_search_extension_facets(colors, cx),
+                |col, bar| col.child(bar),
+            )
             .when(!self.ws_ops.ws_hybrid_results.is_empty(), |col| {
                 col.child(
                     div()
@@ -790,8 +794,141 @@ impl PiDesktopApp {
                             .on_click(cx.listener(|this, _, _window, cx| {
                                 this.choose_browser_download_dir_action(cx);
                             })),
+                    )
+                    .child({
+                        let site_policy = cnx_runtime::extract_browser_site_origin(
+                            &self.current_preview_target_url(cx),
+                        )
+                        .and_then(|orig| {
+                            self.preferences
+                                .browser_site_download_policies
+                                .get(&orig)
+                                .copied()
+                        })
+                        .unwrap_or(cnx_runtime::BrowserSiteDownloadPolicy::Ask);
+                        let (dl_zh, dl_en) = site_policy.label_zh_en();
+                        Button::new("ds-browser-site-dl-policy")
+                            .ghost()
+                            .xsmall()
+                            .selected(site_policy == cnx_runtime::BrowserSiteDownloadPolicy::Allow)
+                            .child(self.tr(dl_zh, dl_en))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cycle_browser_site_download_policy_action(cx);
+                            }))
+                    })
+                    .child(
+                        Button::new("ds-browser-expand-btn")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.dev_preview.preview_canvas_expanded)
+                            .child(if self.dev_preview.preview_canvas_expanded {
+                                self.tr("收起画布 (240px)", "Compact (240px)")
+                            } else {
+                                self.tr("展开画布 (520px)", "Expand (520px)")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dev_preview.preview_canvas_expanded =
+                                    !this.dev_preview.preview_canvas_expanded;
+                                cx.notify();
+                            })),
                     ),
             )
+            .child(self.render_browser_dom_audit_strip(colors, cx))
+            .when(!self.preferences.browser_url_history.is_empty(), |col| {
+                let hist = self.preferences.browser_url_history.clone();
+                col.child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(colors.foreground_subtle))
+                                .child(self.tr("最近访问:", "Recent:")),
+                        )
+                        .children(hist.into_iter().take(6).enumerate().map(|(h_idx, h_url)| {
+                            let nav_url = h_url.clone();
+                            let short_lbl: String = h_url
+                                .trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .chars()
+                                .take(28)
+                                .collect();
+                            Button::new(("ds-url-hist", h_idx))
+                                .ghost()
+                                .xsmall()
+                                .tooltip(h_url)
+                                .child(short_lbl)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    if let Some(ref dp) = this.dev_preview.inputs {
+                                        let u = nav_url.clone();
+                                        dp.preview_url_input
+                                            .update(cx, |inp, cx| inp.set_value(u, window, cx));
+                                    }
+                                    this.capture_cdp_preview_action(cx);
+                                }))
+                        })),
+                )
+            })
+            .when_some(self.aux_ui.browser_dirty_nav_confirm.clone(), |col, pending_target| {
+                let is_closing = pending_target == "__CLOSE__";
+                col.child(
+                    div()
+                        .id("browser-beforeunload-confirm-bar")
+                        .p_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(colors.link))
+                        .bg(rgba(colors.card_user_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(rgb(colors.text_primary))
+                                .child(if is_closing {
+                                    self.tr(
+                                        "当前页面包含未保存表单输入，确认放弃修改并关闭画布？",
+                                        "Unsaved form changes detected on this page. Close anyway?",
+                                    )
+                                } else {
+                                    self.tr(
+                                        "当前页面包含未保存表单输入，确认离开并跳转新地址？",
+                                        "Unsaved form changes detected. Leave this page anyway?",
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    Button::new("browser-beforeunload-stay")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(self.tr("留在当前页", "Stay"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.aux_ui.browser_dirty_nav_confirm = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("browser-beforeunload-leave")
+                                        .primary()
+                                        .xsmall()
+                                        .child(self.tr("放弃修改并继续", "Leave Page"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_browser_dirty_navigation_action(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .h_flex()
@@ -1429,6 +1566,12 @@ impl PiDesktopApp {
             .when_some(self.dev_preview.preview_snapshot_image.clone(), |col, img_handle| {
                 let bounds_write = self.dev_preview.preview_canvas_bounds.clone();
                 let bounds_read = self.dev_preview.preview_canvas_bounds.clone();
+                let bounds_right = self.dev_preview.preview_canvas_bounds.clone();
+                let bounds_move = self.dev_preview.preview_canvas_bounds.clone();
+                let bounds_scroll = self.dev_preview.preview_canvas_bounds.clone();
+                let canvas_focus = self.dev_preview.preview_canvas_focus.clone();
+                let canvas_focus_click = canvas_focus.clone();
+                let expanded = self.dev_preview.preview_canvas_expanded;
                 col.child(
                     div()
                         .p_2()
@@ -1443,9 +1586,19 @@ impl PiDesktopApp {
                                 .id("ds-preview-click-canvas")
                                 .relative()
                                 .cursor_crosshair()
+                                .when_some(canvas_focus, |el, fh| el.track_focus(&fh))
+                                .on_key_down(cx.listener(
+                                    |this, ev: &gpui::KeyDownEvent, _window, cx| {
+                                        this.handle_browser_canvas_key_down(ev, cx);
+                                        cx.stop_propagation();
+                                    },
+                                ))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                                        if let Some(ref fh) = canvas_focus_click {
+                                            window.focus(fh, cx);
+                                        }
                                         if let Ok(guard) = bounds_read.lock() {
                                             if let Some(b) = *guard {
                                                 let w = f32::from(b.size.width).max(1.0);
@@ -1473,9 +1626,112 @@ impl PiDesktopApp {
                                         }
                                     }),
                                 )
+                                .on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(move |this, ev: &gpui::MouseDownEvent, _window, cx| {
+                                        if this.overlay_ui.preview_mode
+                                            != PreviewInteractionMode::Interact
+                                        {
+                                            return;
+                                        }
+                                        if let Ok(guard) = bounds_right.lock() {
+                                            if let Some(b) = *guard {
+                                                let w = f32::from(b.size.width).max(1.0);
+                                                let h = f32::from(b.size.height).max(1.0);
+                                                let x = (f32::from(ev.position.x - b.origin.x) / w)
+                                                    .clamp(0.0, 1.0);
+                                                let y = (f32::from(ev.position.y - b.origin.y) / h)
+                                                    .clamp(0.0, 1.0);
+                                                this.preview_cdp_interact_action(
+                                                    cnx_runtime::CdpInteractionKind::RightClick {
+                                                        x_norm: x,
+                                                        y_norm: y,
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    }),
+                                )
+                                .on_mouse_move(cx.listener(
+                                    move |this, ev: &gpui::MouseMoveEvent, _window, cx| {
+                                        if this.overlay_ui.preview_mode
+                                            != PreviewInteractionMode::Interact
+                                            || !this.native_ui.browser_canvas.is_takeover_active()
+                                            || this.dev_preview.preview_cdp_busy
+                                        {
+                                            return;
+                                        }
+                                        let now = std::time::Instant::now();
+                                        if this
+                                            .dev_preview
+                                            .preview_last_hover_at
+                                            .is_some_and(|t| {
+                                                now.duration_since(t)
+                                                    < std::time::Duration::from_millis(220)
+                                            })
+                                        {
+                                            return;
+                                        }
+                                        if let Ok(guard) = bounds_move.lock() {
+                                            if let Some(b) = *guard {
+                                                let w = f32::from(b.size.width).max(1.0);
+                                                let h = f32::from(b.size.height).max(1.0);
+                                                let x = (f32::from(ev.position.x - b.origin.x) / w)
+                                                    .clamp(0.0, 1.0);
+                                                let y = (f32::from(ev.position.y - b.origin.y) / h)
+                                                    .clamp(0.0, 1.0);
+                                                this.dev_preview.preview_last_hover_at = Some(now);
+                                                this.preview_cdp_interact_action(
+                                                    cnx_runtime::CdpInteractionKind::MouseMove {
+                                                        x_norm: x,
+                                                        y_norm: y,
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    },
+                                ))
+                                .on_scroll(cx.listener(
+                                    move |this, ev: &gpui::ScrollEvent, _window, cx| {
+                                        if this.overlay_ui.preview_mode
+                                            != PreviewInteractionMode::Interact
+                                            || this.dev_preview.preview_cdp_busy
+                                        {
+                                            return;
+                                        }
+                                        let dy = match ev.delta {
+                                            gpui::ScrollDelta::Pixels(pt) => -f32::from(pt.y),
+                                            gpui::ScrollDelta::Lines(pt) => -pt.y * 40.0,
+                                        };
+                                        if dy.abs() < 4.0 {
+                                            return;
+                                        }
+                                        if let Ok(guard) = bounds_scroll.lock() {
+                                            if let Some(b) = *guard {
+                                                let w = f32::from(b.size.width).max(1.0);
+                                                let h = f32::from(b.size.height).max(1.0);
+                                                let x = (f32::from(ev.position.x - b.origin.x) / w)
+                                                    .clamp(0.0, 1.0);
+                                                let y = (f32::from(ev.position.y - b.origin.y) / h)
+                                                    .clamp(0.0, 1.0);
+                                                cx.stop_propagation();
+                                                this.preview_cdp_interact_action(
+                                                    cnx_runtime::CdpInteractionKind::Scroll {
+                                                        x_norm: x,
+                                                        y_norm: y,
+                                                        delta_y: dy.clamp(-720.0, 720.0),
+                                                    },
+                                                    cx,
+                                                );
+                                            }
+                                        }
+                                    },
+                                ))
                                 .child(
                                     gpui_kit::img(img_handle)
-                                        .max_h(px(240.))
+                                        .max_h(if expanded { px(520.) } else { px(240.) })
                                         .w_full()
                                         .object_fit(gpui_kit::ObjectFit::Contain)
                                         .rounded(px(6.)),

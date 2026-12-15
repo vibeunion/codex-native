@@ -697,14 +697,46 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn active_provider_supports_speed_tier(&self) -> bool {
+        let model_lc = self.effective_model_id().to_ascii_lowercase();
+        let base_lc = self.api_base.to_ascii_lowercase();
+        let is_bedrock_or_vertex = matches!(
+            self.preferences.auth_provider,
+            Some(cnx_runtime::auth::AuthProvider::AwsBedrock)
+        ) || base_lc.contains("amazonaws.com")
+            || base_lc.contains("aiplatform.googleapis.com")
+            || base_lc.contains("vertexai")
+            || model_lc.starts_with("anthropic.")
+            || model_lc.contains("bedrock");
+        !is_bedrock_or_vertex
+    }
+
     pub(crate) fn set_service_tier_mode(&mut self, raw: &str, cx: &mut Context<Self>) {
+        if !self.active_provider_supports_speed_tier() && !raw.trim().is_empty() {
+            self.preferences.service_tier.clear();
+            self.status_message = self
+                .tr(
+                    "当前托管渠道 (Bedrock/Vertex) 不支持速度档位覆盖，已保持默认 Auto",
+                    "Current provider (Bedrock/Vertex) does not support speed tier overrides; kept Auto",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
         let normalized = match raw.trim().to_ascii_lowercase().as_str() {
+            "ultrafast" | "ultra" => "ultrafast",
             "on" | "fast" | "priority" | "1" | "true" => "priority",
             "flex" => "flex",
             _ => "",
         };
         self.preferences.service_tier = normalized.to_string();
         self.status_message = match normalized {
+            "ultrafast" => self
+                .tr(
+                    "已开启 Ultrafast 极速推理档位 (ultrafast)",
+                    "Ultrafast tier enabled (ultrafast)",
+                )
+                .into(),
             "priority" => self
                 .tr(
                     "已开启 Fast Mode (priority)",
@@ -723,8 +755,13 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn cycle_service_tier(&mut self, cx: &mut Context<Self>) {
+        if !self.active_provider_supports_speed_tier() {
+            self.set_service_tier_mode("", cx);
+            return;
+        }
         let next = match self.preferences.service_tier.trim() {
-            "" => "priority",
+            "" => "ultrafast",
+            "ultrafast" => "priority",
             "priority" => "flex",
             _ => "",
         };
@@ -762,6 +799,230 @@ impl PiDesktopApp {
                 "Approved. Please proceed to execute the plan above.",
             )
             .to_string();
+        self.submit_prompt(prompt, cx);
+    }
+
+    pub(crate) fn approve_plan_clear_context_and_implement(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_session_executing(&self.session.id) {
+            return;
+        }
+        let Some(plan_text) = self
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())
+            .map(|m| m.content.trim().to_string())
+        else {
+            self.approve_plan_and_execute(cx);
+            return;
+        };
+        let parent_id = self.session.id.clone();
+        let parent_title = self.session.title.clone();
+        let wt_path = self.session.worktree_path.clone();
+        let wt_branch = self.session.worktree_branch.clone();
+        let base_branch = self.session.base_branch.clone();
+        self.plan_mode_sessions.remove(&parent_id);
+        self.persist_active_session();
+
+        self.new_conversation(window, cx);
+        self.session.parent_session_id = Some(parent_id);
+        self.session.worktree_path = wt_path;
+        self.session.worktree_branch = wt_branch;
+        self.session.base_branch = base_branch;
+        if !parent_title.trim().is_empty() {
+            self.session.title = if self.language == Language::Chinese {
+                format!("{parent_title} (按计划实施)")
+            } else {
+                format!("{parent_title} (Implement Plan)")
+            };
+        }
+        let handoff_prompt = if self.language == Language::Chinese {
+            format!(
+                "已批准以下实施计划（已在干净上下文中开启新会话）。请严格按照该计划逐步实施并验证：\n\n{plan_text}"
+            )
+        } else {
+            format!(
+                "Approved implementation plan (handed off into a clean context). Execute and verify step-by-step:\n\n{plan_text}"
+            )
+        };
+        self.submit_prompt(handoff_prompt, cx);
+    }
+
+    pub(crate) fn block_delete_if_fork_parent(&mut self, id: &str, cx: &mut Context<Self>) -> bool {
+        let dependent_title =
+            if self.session.id != id && self.session.parent_session_id.as_deref() == Some(id) {
+                Some(self.session.title.clone())
+            } else {
+                self.session_history
+                    .values()
+                    .find(|s| s.id != id && s.parent_session_id.as_deref() == Some(id))
+                    .map(|s| s.title.clone())
+            };
+        if let Some(child_title) = dependent_title {
+            self.status_message = if self.language == Language::Chinese {
+                format!(
+                    "无法删除该会话：分叉会话「{child_title}」仍引用其历史记录（请先清理分叉会话）。"
+                )
+            } else {
+                format!(
+                    "Cannot delete yet: forked chat \"{child_title}\" still references this chat's history."
+                )
+            };
+            self.run_error = Some(self.status_message.clone());
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn fork_conversation_into_worktree(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_session_executing(id) {
+            return;
+        }
+        self.persist_active_session();
+        if !self.ensure_session_loaded(id) {
+            return;
+        }
+        let Some(source) = (if self.session.id == id {
+            Some(self.session.clone())
+        } else {
+            self.session_history.get(id).cloned()
+        }) else {
+            return;
+        };
+        let repo_dir = self.session_workspace_dir(id);
+        let new_id = desktop_state::new_id();
+        let mut forked = self.prepare_forked_session(&source, &new_id, cx);
+        let suffix = self.tr(" [Worktree]", " [Worktree]");
+        if !forked.title.ends_with(suffix) {
+            forked.title.push_str(suffix);
+        }
+        match cnx_runtime::worktree::create_thread_worktree(&repo_dir, &new_id) {
+            Ok(wt) => {
+                if let Some(warn) =
+                    cnx_runtime::worktree::verify_worktree_checkout_complete(&wt.path)
+                {
+                    self.aux_ui.worktree_checkout_warning = Some(warn);
+                    // Keep last good workspace snapshot instead of switching to incomplete checkout.
+                } else {
+                    self.aux_ui.worktree_checkout_warning = None;
+                    forked.worktree_path = Some(wt.path.to_string_lossy().into_owned());
+                    forked.worktree_branch = Some(wt.branch);
+                    forked.base_branch = Some(wt.base_branch);
+                }
+            }
+            Err(err) => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("创建分叉 Worktree 失败：{err}")
+                } else {
+                    format!("Failed to create fork worktree: {err}")
+                };
+                self.run_error = Some(self.status_message.clone());
+                cx.notify();
+                return;
+            }
+        }
+        if let Some(source_state) = self.task_states.get(id).cloned() {
+            let mut cloned_state = source_state;
+            cloned_state.error = None;
+            cloned_state.queue_paused = false;
+            self.task_states.insert(new_id.clone(), cloned_state);
+        }
+        self.session_summaries.insert(
+            new_id.clone(),
+            desktop_state::SessionSummary::from_session(&forked),
+        );
+        self.session_history.insert(new_id.clone(), forked.clone());
+        self.conversations.insert(
+            0,
+            crate::ConversationItem {
+                id: new_id.clone(),
+                title: forked.title.clone(),
+                is_active: false,
+            },
+        );
+        let previous = self.session.id.clone();
+        if self.switch_to_session(&new_id, window, cx) {
+            crate::interactions::push_nav_history(&mut self.overlay_ui.nav_back_stack, &previous);
+            self.overlay_ui.nav_forward_stack.clear();
+            self.status_message = if self.language == Language::Chinese {
+                format!("已分叉会话至独立 Worktree：{}", forked.title)
+            } else {
+                format!("Forked chat into new worktree: {}", forked.title)
+            };
+            self.refresh_review(cx);
+            cx.emit(projects::ProjectEvent::RefreshTree);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn is_active_session_interrupted_resumable_24h(&self) -> bool {
+        if self.is_executing
+            || self.is_session_executing(&self.session.id)
+            || self
+                .aux_ui
+                .dismissed_interrupted_sessions
+                .contains(&self.session.id)
+        {
+            return false;
+        }
+        let norm_ms = |raw: i64| {
+            if raw > 0 && raw < 10_000_000_000 {
+                raw.saturating_mul(1000)
+            } else {
+                raw
+            }
+        };
+        let now_ms = norm_ms(desktop_state::now() as i64);
+        let updated_ms = norm_ms(self.session.updated_at);
+        if updated_ms <= 0 || (now_ms - updated_ms) > 86_400_000 {
+            return false;
+        }
+        let Some(last_non_sys) = self
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role != cnx_runtime::Role::System)
+        else {
+            return false;
+        };
+        match last_non_sys.role {
+            cnx_runtime::Role::User => true,
+            cnx_runtime::Role::Tool => last_non_sys.tool_result.as_ref().is_some_and(|tr| {
+                let low = tr.output.to_ascii_lowercase();
+                low.contains("interrupted") || tr.output.contains("中断")
+            }),
+            cnx_runtime::Role::Assistant => {
+                last_non_sys.content.trim().is_empty()
+                    && last_non_sys
+                        .tool_calls
+                        .as_ref()
+                        .is_some_and(|c| !c.is_empty())
+            }
+            cnx_runtime::Role::System => false,
+        }
+    }
+
+    pub(crate) fn resume_interrupted_24h_session(&mut self, cx: &mut Context<Self>) {
+        let sid = self.session.id.clone();
+        self.aux_ui.dismissed_interrupted_sessions.insert(sid);
+        let prompt = if self.language == Language::Chinese {
+            "继续执行刚才因退出或中断而未完成的任务，先快速核对当前工作区状态，然后完成剩余步骤。"
+                .to_string()
+        } else {
+            "Resume the interrupted task from where it stopped: verify the current workspace state and complete the remaining steps.".to_string()
+        };
         self.submit_prompt(prompt, cx);
     }
 
@@ -1842,7 +2103,8 @@ impl PiDesktopApp {
                         });
                     })
                     .detach();
-                } else if self.preferences.direct_remote.enabled {
+                } else if self.effective_direct_remote().enabled {
+                    let target_host = self.effective_direct_remote().target.clone();
                     self.project_nav.draft_execution_target =
                         crate::ui_state::DraftExecutionTarget::Cloud;
                     if self.session.messages.is_empty() {
@@ -1859,15 +2121,9 @@ impl PiDesktopApp {
                         self.persist_active_session();
                     }
                     self.status_message = if self.language == Language::Chinese {
-                        format!(
-                            "执行环境：远程主机 ({})",
-                            self.preferences.direct_remote.target
-                        )
+                        format!("执行环境：远程主机 ({target_host})")
                     } else {
-                        format!(
-                            "Execution target: Remote ({})",
-                            self.preferences.direct_remote.target
-                        )
+                        format!("Execution target: Remote ({target_host})")
                     };
                     self.notify_composer(cx);
                     cx.notify();
@@ -2020,10 +2276,10 @@ impl PiDesktopApp {
                                 i.set_value(cfg.remote_workdir.clone(), window, cx)
                             });
                         }
-                        this.preferences.direct_remote = cfg.clone();
+                        this.project_overrides.direct_remote_override = Some(cfg.clone());
                         this.persist_active_session();
                         this.ws_ops.worktree_notice = format!(
-                            "DevContainer attached ({} -> {})",
+                            "DevContainer attached for project ({} -> {})",
                             cfg.target, cfg.remote_workdir
                         );
                     }
@@ -2052,15 +2308,11 @@ impl PiDesktopApp {
                 this.ws_ops.devcontainer_busy = false;
                 match res {
                     Ok(Ok(())) => {
-                        if this.preferences.direct_remote.mode
-                            == cnx_runtime::DirectRemoteMode::DockerExec
-                            && this
-                                .preferences
-                                .direct_remote
-                                .target
-                                .starts_with("codex-devc-")
+                        let eff = this.effective_direct_remote();
+                        if eff.mode == cnx_runtime::DirectRemoteMode::DockerExec
+                            && eff.target.starts_with("codex-devc-")
                         {
-                            this.preferences.direct_remote.enabled = false;
+                            this.effective_direct_remote_mut().enabled = false;
                             this.persist_active_session();
                         }
                         this.ws_ops.worktree_notice = this

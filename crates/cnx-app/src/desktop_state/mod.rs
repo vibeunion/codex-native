@@ -21,8 +21,8 @@ pub use preferences::{
     apply_safe_settings_bundle_json, check_budget_status_localized, commit_ui_font_size,
     current_local_hour, export_safe_settings_bundle_json, is_in_quiet_hours,
     record_recent_reviewed_pr, toggle_pinned_message_id, ui_text_px, BudgetConfig,
-    DesktopSettingsBundle, ModelRoutingConfig, Preferences, ProjectOverrides, RecentReviewedPr,
-    SavedTerminalAction, SidebarSortMode,
+    DesktopSettingsBundle, ModelRoutingConfig, NavNumberShortcutTarget, Preferences,
+    ProjectOverrides, RecentReviewedPr, SavedTerminalAction, SideChatThread, SidebarSortMode,
 };
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};

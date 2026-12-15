@@ -194,7 +194,9 @@ pub fn summarize_usage(
             .saturating_add(ev.cached_input_tokens);
         summary.total_output_tokens = summary.total_output_tokens.saturating_add(ev.output_tokens);
         summary.total_cost_usd += ev.cost_usd;
-        if ev.service_tier.eq_ignore_ascii_case("priority") {
+        if ev.service_tier.eq_ignore_ascii_case("priority")
+            || ev.service_tier.eq_ignore_ascii_case("ultrafast")
+        {
             summary.fast_tier_requests += 1;
         }
         total_dur += ev.duration_ms as u128;

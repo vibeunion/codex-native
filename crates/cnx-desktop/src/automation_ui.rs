@@ -11,11 +11,13 @@ use std::time::Instant;
 
 mod mcp_extensions;
 mod permissions;
+pub use permissions::extract_automation_target_detail;
 
 #[derive(Clone, Debug)]
 pub struct ActiveAutomationTool {
     pub tool_name: String,
     pub action: String,
+    pub target_detail: String,
     pub started_at: Instant,
 }
 
@@ -330,6 +332,7 @@ impl PiDesktopApp {
         let snap = crate::floating_hud::HudSnapshot {
             tool_name: active.tool_name,
             action: active.action,
+            target_detail: active.target_detail,
             started_at: active.started_at,
             language: self.language,
             dark,
@@ -501,6 +504,7 @@ mod tests {
         let active = ActiveAutomationTool {
             tool_name: "browser".into(),
             action: "click".into(),
+            target_detail: String::new(),
             started_at: Instant::now(),
         };
         assert!(should_show_floating_stop_bar(true, Some(&active)));

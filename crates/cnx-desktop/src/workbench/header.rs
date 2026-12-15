@@ -558,17 +558,24 @@ impl PiDesktopApp {
                                 .when(
                                     chrome.context_pills
                                         && self.session.remote_sandbox_id.is_none()
-                                        && self.preferences.direct_remote.enabled
-                                        && !self.preferences.direct_remote.target.trim().is_empty(),
+                                        && self.effective_direct_remote().enabled
+                                        && !self.effective_direct_remote().target.trim().is_empty(),
                                     |row| {
+                                        let eff = self.effective_direct_remote();
+                                        let scoped = self
+                                            .project_overrides
+                                            .direct_remote_override
+                                            .is_some();
                                         let label = format!(
-                                            "{}: {}",
-                                            self.preferences.direct_remote.mode.label(),
-                                            self.preferences.direct_remote.target.trim()
+                                            "{}{}: {} ⇄",
+                                            if scoped { "[Proj] " } else { "" },
+                                            eff.mode.label(),
+                                            eff.target.trim()
                                         );
                                         row.child(
                                             div()
                                                 .id("header-direct-remote-pill")
+                                                .cursor_pointer()
                                                 .h_flex()
                                                 .items_center()
                                                 .px(px(8.))
@@ -577,6 +584,9 @@ impl PiDesktopApp {
                                                 .border_1()
                                                 .border_color(rgba(c.card_border))
                                                 .bg(rgba(c.card_user_bg))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.handoff_thread_local_ssh_action(cx);
+                                                }))
                                                 .child(
                                                     div()
                                                         .text_size(px(11.))
@@ -1009,6 +1019,23 @@ impl PiDesktopApp {
                                         },
                                     ));
 
+                                    let app_fork_wt = app.clone();
+                                    let fork_wt_lbl = if is_zh {
+                                        "分叉会话到独立 Worktree"
+                                    } else {
+                                        "Fork Chat into New Worktree"
+                                    };
+                                    m = m.item(PopupMenuItem::new(fork_wt_lbl).on_click(
+                                        move |_, window, cx| {
+                                            let _ = app_fork_wt.update(cx, |this, cx| {
+                                                let sid = this.session.id.clone();
+                                                this.fork_conversation_into_worktree(
+                                                    &sid, window, cx,
+                                                );
+                                            });
+                                        },
+                                    ));
+
                                     let app_expand = app.clone();
                                     let expand_lbl = match (is_zh, any_expanded) {
                                         (true, true) => "收起全部工具卡片",
@@ -1313,13 +1340,22 @@ impl PiDesktopApp {
                                 div()
                                     .text_size(self.ui_text(13.))
                                     .font_semibold()
-                                    .child(self.tr("临时侧边问答 (Side-Chat)", "Ephemeral Side-Chat")),
+                                    .child(self.tr("多标签侧边问答 (Side-Chat)", "Side-Chat")),
                             ),
                     )
                     .child(
                         div()
                             .h_flex()
                             .gap(px(4.))
+                            .child(
+                                Button::new("side-chat-new-tab")
+                                    .ghost()
+                                    .xsmall()
+                                    .child("+")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.create_new_side_chat_tab(window, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("side-chat-insert")
                                     .ghost()
@@ -1347,6 +1383,74 @@ impl PiDesktopApp {
                             ),
                     ),
             )
+            .when(!self.preferences.side_chat_threads.is_empty(), |panel| {
+                let active_id = self.aux_ui.active_side_chat_id.clone();
+                let tabs_snapshot = self.preferences.side_chat_threads.clone();
+                panel.child(
+                    div()
+                        .id("side-chat-tabs-bar")
+                        .w_full()
+                        .overflow_x_scroll()
+                        .px_2()
+                        .py(px(4.))
+                        .border_b_1()
+                        .border_color(rgba(c.card_border))
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .children(tabs_snapshot.into_iter().enumerate().map(|(t_idx, tab)| {
+                            let is_active = active_id.as_deref() == Some(tab.id.as_str());
+                            let tid_sel = tab.id.clone();
+                            let tid_close = tab.id;
+                            div()
+                                .id(("side-chat-tab-pill", t_idx))
+                                .cursor_pointer()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(if is_active {
+                                    rgb(c.link)
+                                } else {
+                                    rgba(c.card_border)
+                                })
+                                .bg(if is_active {
+                                    gpui::Hsla::from(rgba(c.card_user_bg))
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .h_flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_side_chat_tab(tid_sel.clone(), window, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .font_medium()
+                                        .text_color(if is_active {
+                                            rgb(c.text_primary)
+                                        } else {
+                                            rgba(c.foreground_subtle)
+                                        })
+                                        .child(tab.title),
+                                )
+                                .child(
+                                    div()
+                                        .id(("side-chat-tab-x", t_idx))
+                                        .px(px(2.))
+                                        .text_size(px(10.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_side_chat_tab(tid_close.clone(), window, cx);
+                                        }))
+                                        .child("×"),
+                                )
+                        })),
+                )
+            })
             .child(
                 div()
                     .id("side-chat-scroll")

@@ -151,8 +151,19 @@ impl PiDesktopApp {
             let visible_count = matched_indices.as_ref().map_or(lines.len(), |v| v.len());
             if term_query.is_empty() && self.terminal_ui.terminal_last_ver.get() != (tab_hash, ver)
             {
+                let (prev_hash, _) = self.terminal_ui.terminal_last_ver.get();
                 self.terminal_ui.terminal_last_ver.set((tab_hash, ver));
-                self.terminal_ui.terminal_pty_scroll.scroll_to_bottom();
+                // Preserve scrollback position when the user has scrolled up inside the same PTY tab (`26.1201`)
+                let scrolled_up_in_same_tab = prev_hash == tab_hash && {
+                    let st = self.terminal_ui.terminal_pty_scroll.0.borrow();
+                    let off_y = f32::from(st.base_handle.offset().y);
+                    let max_y = f32::from(st.base_handle.max_offset().y);
+                    // In GPUI scroll handles, offset.y is <= 0; bottom is near -max_y
+                    max_y > 24.0 && (off_y + max_y) > 28.0
+                };
+                if !scrolled_up_in_same_tab {
+                    self.terminal_ui.terminal_pty_scroll.scroll_to_bottom();
+                }
             }
             let split_tab = self
                 .terminal_ui
@@ -703,6 +714,16 @@ impl PiDesktopApp {
                             ),
                     )
                 },
+            )
+            .when_some(
+                (!show_logs)
+                    .then(|| {
+                        active_pty_snapshot.as_ref().and_then(|(_, _, lns)| {
+                            self.render_pty_smart_triage_bar(lns, colors, cx)
+                        })
+                    })
+                    .flatten(),
+                |col, bar| col.child(bar),
             )
             .when(!show_logs, |col| {
                 let ws = self.active_workspace_dir();

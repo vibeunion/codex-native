@@ -255,6 +255,7 @@ impl PiDesktopApp {
                             ),
                     ),
             )
+            .child(self.render_skills_workspace_recommender_and_mcp_cache(c, cx))
             // Collapsible "+ 添加 / 录制" Drawer
             .when(
                 self.skill_prompt.skill_add_drawer_open || self.skill_prompt.skill_record_open,

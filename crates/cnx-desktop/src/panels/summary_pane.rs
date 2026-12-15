@@ -127,6 +127,9 @@ impl PiDesktopApp {
                     .p_3()
                     .v_flex()
                     .gap_3()
+                    .child(
+                        self.render_summary_handoff_and_budget_bar(&sources, &artifacts, is_zh, cx),
+                    )
                     .when(filter == 0 || filter == 1, |col| {
                         col.child(self.render_summary_plan_section(task_state, is_zh, cx))
                     })

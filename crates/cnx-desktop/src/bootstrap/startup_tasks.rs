@@ -481,9 +481,22 @@ impl PiDesktopApp {
                 }
                 for server in newly_added_enabled {
                     let mgr = this.mcp_manager.clone();
-                    this.runtime.spawn(async move {
-                        let _ = mgr.connect_server(server).await;
-                    });
+                    let srv_id = server.id.clone();
+                    let cached = this.preferences.mcp_cached_tools.get(&srv_id).cloned();
+                    let worker = this
+                        .runtime
+                        .spawn(async move { mgr.boot_server_smart(server, cached).await });
+                    cx.spawn(async move |this, cx| {
+                        if let Ok(Ok(Some(fresh_tools))) = worker.await {
+                            let _ = this.update(cx, |this, _| {
+                                this.preferences
+                                    .mcp_cached_tools
+                                    .insert(srv_id, fresh_tools);
+                                this.persist_active_session();
+                            });
+                        }
+                    })
+                    .detach();
                 }
                 if this.skill_registry.skills().is_empty() {
                     this.skill_registry = skill_registry;
@@ -596,6 +609,34 @@ impl PiDesktopApp {
             })
             .detach();
         }
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(60))
+                .await;
+            let alive = this
+                .update(cx, |this, cx| {
+                    this.maybe_trigger_idle_app_update(cx);
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let alive = this
+                .update(cx, |this, cx| {
+                    this.poll_open_file_preview_disk_changes(cx);
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
         #[cfg(target_os = "windows")]
         {
             let probe = cx
