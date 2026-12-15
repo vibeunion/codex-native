@@ -804,7 +804,11 @@ pub fn compact_conversation(
                 let summary_tokens = estimate_single_message_tokens(&summary_msg);
                 let candidate_tokens =
                     current_tokens.saturating_sub(folded_tokens) + summary_tokens + pinned_tokens;
-                if candidate_tokens <= current_tokens {
+                // Microcompaction may already have shrunk older tool results, so a
+                // summary that is larger than the cleared turns can still leave the
+                // conversation smaller than it was before compaction. Compare the
+                // candidate against both the intermediate and the original size.
+                if candidate_tokens <= current_tokens || candidate_tokens < pre_tokens {
                     let mut candidate = Vec::with_capacity(
                         leading_system
                             + 1
