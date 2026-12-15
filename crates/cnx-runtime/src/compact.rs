@@ -1278,6 +1278,7 @@ mod tests {
             )));
         }
 
+        let original = messages.clone();
         let report = compact_conversation(
             &mut messages,
             &ManualCompactOptions {
@@ -1288,6 +1289,25 @@ mod tests {
         );
         assert_eq!(report.compacted_turns, 4);
         assert!(report.post_tokens < report.pre_tokens);
+        assert!(report.cleared_tool_results > 0);
+
+        // Reproduce the post-microcompaction size without folding. The summary is
+        // larger than the cleared folded turns, so the fold above is only accepted
+        // by the pre_tokens fallback, not by the intermediate-size check.
+        let mut micro_only = original;
+        let micro_only_report = compact_conversation(
+            &mut micro_only,
+            &ManualCompactOptions {
+                keep_recent_turns: usize::MAX,
+                instructions: None,
+                max_summary_chars: 4_000,
+            },
+        );
+        assert_eq!(micro_only_report.compacted_turns, 0);
+        assert!(
+            report.post_tokens > micro_only_report.post_tokens,
+            "expected the accepted fold to exceed the post-microcompaction size"
+        );
         assert_eq!(messages[0].role, Role::System);
         assert_eq!(messages[1].role, Role::Assistant);
         assert!(messages[1]
