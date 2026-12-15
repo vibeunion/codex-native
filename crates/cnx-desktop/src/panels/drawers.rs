@@ -328,17 +328,20 @@ impl PiDesktopApp {
         };
 
         let active_tab_id = self.pty_manager.active_tab_id.clone();
+        let more_open = self.overlay_ui.terminal_more_open;
         div()
             .w_full()
             .h(height)
             .flex_shrink_0()
             .overflow_hidden()
-            .p_3()
+            .px_3()
+            .pb_3()
             .border_t_1()
             .border_color(rgba(colors.card_border))
             .bg(rgb(colors.card_bg))
             .v_flex()
             .gap_2()
+            .child(self.terminal_resize_splitter((height / 0.65).max(px(900.)), cx))
             .child(
                 div()
                     .h_flex()
@@ -408,40 +411,6 @@ impl PiDesktopApp {
                                 this.notify_terminal(cx);
                             })),
                         )
-                        .child(
-                            Button::new("pty-dup-tab")
-                                .ghost()
-                                .xsmall()
-                                .tooltip(self.tr("按当前目录克隆终端", "Clone tab in tracked CWD"))
-                                .child(self.tr("克隆", "Clone"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.duplicate_active_terminal_tab_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-restart-tab")
-                                .ghost()
-                                .xsmall()
-                                .tooltip(self.tr("原地重启当前 Shell", "Restart active Shell"))
-                                .child(self.tr("重启", "Restart"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.restart_active_terminal_tab_action(cx);
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(88.))
-                                .child(Input::new(&self.terminal_ui.pty_rename_input).h(px(22.))),
-                        )
-                        .child(
-                            Button::new("pty-rename-btn")
-                                .ghost()
-                                .xsmall()
-                                .child(self.tr("改名", "Rename"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.rename_active_terminal_tab_action(window, cx);
-                                })),
-                        )
                     })
                     .child(div().flex_1())
                     .when(!show_logs, |hdr| {
@@ -471,91 +440,6 @@ impl PiDesktopApp {
                                 })),
                         )
                         .child(
-                            Button::new("term-export-log")
-                                .ghost()
-                                .xsmall()
-                                .tooltip(self.tr(
-                                    "导出终端缓冲到工作区 .log 文件",
-                                    "Export terminal buffer to workspace .log file",
-                                ))
-                                .child(self.tr("导出日志", "Export Log"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_active_terminal_log_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-tab-key")
-                                .ghost()
-                                .xsmall()
-                                .child("Tab")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.pty_manager.active_tab() {
-                                        let _ = tab.send_tab();
-                                    }
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-up-key")
-                                .ghost()
-                                .xsmall()
-                                .child("↑")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.pty_manager.active_tab() {
-                                        let _ = tab.send_up_arrow();
-                                    }
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-down-key")
-                                .ghost()
-                                .xsmall()
-                                .child("↓")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.pty_manager.active_tab() {
-                                        let _ = tab.send_down_arrow();
-                                    }
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-ctrl-c")
-                                .ghost()
-                                .xsmall()
-                                .child("Ctrl+C")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.pty_manager.active_tab() {
-                                        let _ = tab.send_ctrl_c();
-                                    }
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-ctrl-d")
-                                .ghost()
-                                .xsmall()
-                                .child("Ctrl+D")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.pty_manager.active_tab() {
-                                        let _ = tab.send_ctrl_d();
-                                    }
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-ctrl-l")
-                                .ghost()
-                                .xsmall()
-                                .child("Ctrl+L")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.pty_manager.active_tab() {
-                                        let _ = tab.send_ctrl_l();
-                                    }
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
                             Button::new("pty-copy")
                                 .ghost()
                                 .xsmall()
@@ -579,38 +463,15 @@ impl PiDesktopApp {
                                 })),
                         )
                         .child(
-                            Button::new("pty-sync-cwd")
+                            Button::new("pty-more-actions-btn")
                                 .ghost()
                                 .xsmall()
-                                .tooltip(self.tr(
-                                    "切换至当前工作区/Worktree目录",
-                                    "cd into active workspace/worktree",
-                                ))
-                                .child("Sync CWD")
+                                .selected(more_open)
+                                .child("⋯")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_active_terminal_cwd_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-broadcast-toggle")
-                                .ghost()
-                                .xsmall()
-                                .selected(self.terminal_ui.terminal_broadcast_open)
-                                .child(self.tr("广播", "Broadcast"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.terminal_ui.terminal_broadcast_open =
-                                        !this.terminal_ui.terminal_broadcast_open;
+                                    this.overlay_ui.terminal_more_open =
+                                        !this.overlay_ui.terminal_more_open;
                                     this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-snippets-toggle")
-                                .ghost()
-                                .xsmall()
-                                .selected(self.terminal_ui.pty_snippets_open)
-                                .child(self.tr("命令库", "Snippets"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_pty_snippets_action(window, cx);
                                 })),
                         )
                     })
@@ -637,6 +498,73 @@ impl PiDesktopApp {
                     )
                     .child(close),
             )
+            .when(more_open && !show_logs, |col| {
+                col.child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Button::new("pty-dup-tab")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("克隆标签", "Clone"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.duplicate_active_terminal_tab_action(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pty-restart-tab")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("重启 Shell", "Restart"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.restart_active_terminal_tab_action(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pty-sync-cwd")
+                                .ghost()
+                                .xsmall()
+                                .child("Sync CWD")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.sync_active_terminal_cwd_action(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("term-export-log")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("导出日志", "Export Log"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.export_active_terminal_log_action(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pty-broadcast-toggle")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.terminal_ui.terminal_broadcast_open)
+                                .child(self.tr("广播", "Broadcast"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.terminal_ui.terminal_broadcast_open =
+                                        !this.terminal_ui.terminal_broadcast_open;
+                                    this.notify_terminal(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pty-snippets-toggle")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.terminal_ui.pty_snippets_open)
+                                .child(self.tr("命令库", "Snippets"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_pty_snippets_action(window, cx);
+                                })),
+                        ),
+                )
+            })
             .child({
                 let ws_key = self.active_workspace_dir().display().to_string();
                 let saved_actions = self
@@ -1438,6 +1366,7 @@ impl PiDesktopApp {
             .into_any_element()
     }
 
+    #[allow(dead_code)]
     pub fn artifact_pane_view(
         &self,
         colors: &ThemeColors,

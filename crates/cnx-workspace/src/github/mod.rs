@@ -1,8 +1,16 @@
 mod actions;
 mod export;
+mod gitlab;
 mod issues;
 mod prs;
 mod security;
+
+pub use gitlab::{
+    detect_code_review_host, fetch_gitlab_mr_diff, fetch_gitlab_mr_notes,
+    list_github_prs_for_inbox, list_gitlab_open_mrs, parse_glab_mr_list_json,
+    parse_glab_mr_notes_json, split_unified_diff_by_file, submit_gitlab_mr_note,
+    viewed_pr_revision_key, CodeReviewHost, PrInboxSection,
+};
 
 pub use actions::{
     apply_deployment_status_json, audit_local_workflows, audit_workflow_yaml, cancel_workflow_run,

@@ -40,8 +40,8 @@ pub use cnx_providers::{
     auth, codex_config, keychain, local_llm, model_capabilities, provider, provider_registry, proxy,
 };
 pub use cnx_sandbox::{
-    command_guard, container_runtime, devcontainer, network_guard, process_manager, remote_sandbox,
-    sandbox, ssh_bridge,
+    command_guard, container_runtime, devcontainer, maybe_run_windows_sandbox_helper_from_args,
+    network_guard, process_manager, remote_sandbox, sandbox, ssh_bridge, windows_sandbox,
 };
 pub use cnx_tools::{
     codebase_index, codex_memories, lsp, skill_recorder, skills, tools, workspace_context,
@@ -123,8 +123,8 @@ pub use local_llm::{
 };
 pub use local_memory::{
     default_memory_store_path, distill_session_memories, export_workspace_memory_md,
-    format_memories_appendix, load_memories, merge_memories, save_memories, MemoryItem,
-    MemoryScope,
+    format_memories_appendix, load_memories, merge_memories, save_memories, toggle_memory_pin,
+    toggle_memory_scope, update_memory_item, MemoryItem, MemoryScope,
 };
 pub use marketplace::{
     builtin_offline_marketplace_index, load_cached_or_builtin_index, MarketplaceIndex,
@@ -208,14 +208,21 @@ pub use tools::ask_user::{
 };
 pub use tools::browser::{
     capture_cdp_preview, chrome_debug_launch_command, inspect_cdp_element_at, interact_cdp_preview,
-    launch_chrome_with_debugging, probe_chrome_cdp, CdpDomHit, CdpInteractionKind,
-    CdpPreviewCapture, ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
+    is_browser_user_takeover, launch_chrome_with_debugging, probe_chrome_cdp,
+    remembered_browser_download_dir, set_browser_user_takeover,
+    set_remembered_browser_download_dir, CdpDomHit, CdpInteractionKind, CdpPreviewCapture,
+    ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
 };
 pub use tools::image_gen::GenerateImageTool;
 pub use tools::image_utils::render_visual_pins_overlay;
 pub use tools::image_utils::VisualPin;
 pub use tools::office::{
-    extract_pdf_preview, DocxReader, PdfPreview, TableData, XlsxReader, XlsxWorkbookPreview,
+    extract_pdf_preview, DocxReader, DocxWriteOptions, DocxWriter, PdfPreview, PptxDeckPreview,
+    PptxReader, PptxSlideContent, PptxSlideInput, PptxSlideLayout, PptxWriteOptions, PptxWriter,
+    TableData, XlsxReader, XlsxSheetInput, XlsxWorkbookPreview, XlsxWriteOptions, XlsxWriter,
+};
+pub use tools::schedule_followup::{
+    drain_scheduled_followups, enqueue_scheduled_followup, ScheduledFollowupRequest,
 };
 pub use tools::web::{WebSearchBackend, WebSearchConfig, WebSearchTool};
 pub use tools::{Tool, ToolRegistry};

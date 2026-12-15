@@ -462,14 +462,60 @@ impl PiDesktopApp {
                                             .gap(px(4.))
                                             .child(
                                                 div()
-                                                    .text_size(self.ui_text(12.))
-                                                    .font_semibold()
-                                                    .child(format!(
-                                                        "{} ({} {})",
-                                                        t.skills_record_title,
-                                                        recorded.len(),
-                                                        t.skills_record_steps_unit
-                                                    )),
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(self.ui_text(12.))
+                                                            .font_semibold()
+                                                            .child(format!(
+                                                                "{} ({} {})",
+                                                                t.skills_record_title,
+                                                                recorded.len(),
+                                                                t.skills_record_steps_unit
+                                                            )),
+                                                    )
+                                                    .child({
+                                                        let rec_active = self
+                                                            .native_ui
+                                                            .live_skill_recorder
+                                                            .is_recording();
+                                                        let rec_steps = self
+                                                            .native_ui
+                                                            .live_skill_recorder
+                                                            .step_count();
+                                                        let btn_lbl = if rec_active {
+                                                            if is_zh {
+                                                                format!(
+                                                                    "● 停止桌面录制 ({rec_steps}) 并生成脱敏 SKILL.md"
+                                                                )
+                                                            } else {
+                                                                format!(
+                                                                    "● Stop Desktop Record ({rec_steps}) -> SKILL.md"
+                                                                )
+                                                            }
+                                                        } else if is_zh {
+                                                            "● 开始非侵入式桌面录制 (Record & Replay)"
+                                                                .into()
+                                                        } else {
+                                                            "● Start Live Desktop Record & Replay"
+                                                                .into()
+                                                        };
+                                                        Button::new("live-desktop-skill-record-btn")
+                                                            .small()
+                                                            .when(rec_active, |b| b.danger())
+                                                            .when(!rec_active, |b| b.secondary())
+                                                            .child(btn_lbl)
+                                                            .on_click(cx.listener(
+                                                                |this, _, window, cx| {
+                                                                    this.toggle_live_skill_recording_action(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    }),
                                             )
                                             .child(
                                                 div()

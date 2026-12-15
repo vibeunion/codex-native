@@ -45,6 +45,31 @@ async fn file_tools_reject_absolute_and_relative_paths_outside_the_workspace() {
         .await
         .is_err());
     assert!(!parent.path().join("new.txt").exists());
+    assert!(registry
+        .get("office")
+        .unwrap()
+        .execute(
+            json!({"action": "docx_write", "file_path": "../outside.docx", "content": "# escape"})
+        )
+        .await
+        .is_err());
+    assert!(!parent.path().join("outside.docx").exists());
+    assert!(registry
+        .get("office")
+        .unwrap()
+        .execute(
+            json!({"action": "xlsx_write", "file_path": "../outside.xlsx", "content": "a,b\n1,2"})
+        )
+        .await
+        .is_err());
+    assert!(!parent.path().join("outside.xlsx").exists());
+    assert!(registry
+        .get("office")
+        .unwrap()
+        .execute(json!({"action": "pptx_write", "file_path": "../outside.pptx", "title": "escape"}))
+        .await
+        .is_err());
+    assert!(!parent.path().join("outside.pptx").exists());
 }
 
 #[tokio::test]

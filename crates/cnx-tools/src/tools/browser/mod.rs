@@ -97,6 +97,34 @@ pub struct CdpDomHit {
     pub rect_y: Option<f32>,
     pub rect_w: Option<f32>,
     pub rect_h: Option<f32>,
+    pub codex_annotation: Option<String>,
+}
+
+static BROWSER_USER_TAKEOVER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static BROWSER_DOWNLOAD_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_browser_user_takeover(active: bool) {
+    BROWSER_USER_TAKEOVER.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn is_browser_user_takeover() -> bool {
+    BROWSER_USER_TAKEOVER.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+pub fn set_remembered_browser_download_dir(dir: Option<PathBuf>) {
+    let cell = BROWSER_DOWNLOAD_DIR.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = dir.filter(|p| !p.as_os_str().is_empty());
+    }
+}
+
+pub fn remembered_browser_download_dir() -> Option<PathBuf> {
+    BROWSER_DOWNLOAD_DIR
+        .get()
+        .and_then(|c| c.lock().ok())
+        .and_then(|g| g.clone())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -684,6 +712,19 @@ impl Tool for BrowserTool {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Missing required 'action' argument"))?;
+
+        if is_browser_user_takeover()
+            && matches!(
+                action,
+                "open" | "navigate" | "click" | "type" | "eval" | "close"
+            )
+        {
+            return Ok(ToolExecutionOutput::text(
+                "Browser session is currently in manual User Takeover ('Take over' mode in Preview). \
+                 Wait for the user to click 'Return control' before running mutating browser actions \
+                 (read-only 'snapshot' and 'screenshot' remain available).",
+            ));
+        }
 
         match action {
             "open" => {

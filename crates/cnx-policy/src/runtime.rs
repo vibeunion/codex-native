@@ -606,7 +606,8 @@ pub fn evaluate_tool_policy_with_rules(
     rules: &[ApprovalRule],
 ) -> ToolPolicyVerdict {
     if sandbox_mode == cnx_sandbox::sandbox::SandboxMode::ReadOnly
-        && matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+        && (matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+            || is_office_write_action(tool_name, arguments))
     {
         return ToolPolicyVerdict::Deny {
             reason:
@@ -655,6 +656,14 @@ pub fn is_desktop_write_action(arguments: &serde_json::Value) -> bool {
     )
 }
 
+pub fn is_office_write_action(tool_name: &str, arguments: &serde_json::Value) -> bool {
+    tool_name == "office"
+        && matches!(
+            arguments.get("action").and_then(|v| v.as_str()),
+            Some("docx_write" | "xlsx_write" | "pptx_write")
+        )
+}
+
 pub fn evaluate_tool_policy(
     profile: PolicyProfile,
     tool_name: &str,
@@ -671,7 +680,8 @@ pub fn evaluate_tool_policy_full(
     sandbox_mode: cnx_sandbox::sandbox::SandboxMode,
 ) -> ToolPolicyVerdict {
     if sandbox_mode == cnx_sandbox::sandbox::SandboxMode::ReadOnly
-        && matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+        && (matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
+            || is_office_write_action(tool_name, arguments))
     {
         return ToolPolicyVerdict::Deny {
             reason:
@@ -823,7 +833,14 @@ pub fn evaluate_tool_policy_with_options(
                     .unwrap_or("unknown");
                 if matches!(
                     action,
-                    "csv_query" | "table_stats" | "docx_read" | "docx_stats" | "chart_bar"
+                    "csv_query"
+                        | "table_stats"
+                        | "xlsx_read"
+                        | "docx_read"
+                        | "docx_stats"
+                        | "pptx_read"
+                        | "read_pdf"
+                        | "chart_bar"
                 ) {
                     return ToolPolicyVerdict::Allow;
                 }
@@ -1524,5 +1541,64 @@ mod tests {
             "bash:curl",
         );
         assert_eq!(crit_cmd.level, ApprovalRiskLevel::Critical);
+    }
+
+    #[test]
+    fn office_triad_writes_and_reads_respect_readonly_sandbox_and_profiles() {
+        for (action, file) in [
+            ("docx_write", "report.docx"),
+            ("xlsx_write", "sheet.xlsx"),
+            ("pptx_write", "deck.pptx"),
+        ] {
+            let write_req = json!({
+                "action": action,
+                "file_path": file,
+                "content": "# Demo"
+            });
+            assert!(matches!(
+                evaluate_tool_policy_full(
+                    PolicyProfile::PiBalanced,
+                    "office",
+                    &write_req,
+                    true,
+                    cnx_sandbox::sandbox::SandboxMode::ReadOnly,
+                ),
+                ToolPolicyVerdict::Deny { .. }
+            ));
+            assert_eq!(
+                evaluate_tool_policy_full(
+                    PolicyProfile::PiBalanced,
+                    "office",
+                    &write_req,
+                    true,
+                    cnx_sandbox::sandbox::SandboxMode::WorkspaceWrite,
+                ),
+                ToolPolicyVerdict::Allow
+            );
+            let expected_key = format!("office:{action}");
+            assert!(matches!(
+                evaluate_tool_policy(PolicyProfile::CodexStrict, "office", &write_req),
+                ToolPolicyVerdict::RequireApproval { approval_key, .. } if approval_key == expected_key
+            ));
+        }
+
+        for (read_action, file) in [
+            ("docx_read", "report.docx"),
+            ("xlsx_read", "sheet.xlsx"),
+            ("pptx_read", "deck.pptx"),
+            ("read_pdf", "doc.pdf"),
+        ] {
+            let read_req = json!({ "action": read_action, "file_path": file });
+            assert_eq!(
+                evaluate_tool_policy_full(
+                    PolicyProfile::CodexStrict,
+                    "office",
+                    &read_req,
+                    true,
+                    cnx_sandbox::sandbox::SandboxMode::ReadOnly,
+                ),
+                ToolPolicyVerdict::Allow
+            );
+        }
     }
 }

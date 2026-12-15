@@ -362,6 +362,11 @@ pub(super) fn init_github_state() -> app_state::GitHubState {
         gh_timeline_busy: false,
         gh_timeline_events: Vec::new(),
         gh_recents_open: true,
+        code_review_host: github::CodeReviewHost::GitHub,
+        code_review_inbox_section: github::PrInboxSection::Assigned,
+        gitlab_mrs: Vec::new(),
+        code_review_selected_pr: None,
+        code_review_right_tab: 0,
     }
 }
 
@@ -538,6 +543,27 @@ pub(super) fn init_dev_tools_state(
         file_binary_inspect: None,
         file_hex_mode: false,
         file_config_inspect: None,
+        file_preview_pptx: None,
+        pptx_slide_idx: 0,
+        pptx_zoom_pct: 100,
+        file_preview_docx_blocks: None,
+        file_preview_xlsx: None,
+        pdf_raster_page: None,
+        pdf_page_idx: 1,
+        pdf_zoom_pct: 100,
+        pdf_page_image: None,
+        pdf_search_input: new_input("在 PDF 中搜索文本 / Search in PDF...", window, cx),
+        pdf_pins: Vec::new(),
+        tabular_sort_col: None,
+        tabular_sort_order: file_browser::TabularSortOrder::Asc,
+        archive_entries: None,
+        archive_selected_path: None,
+        archive_selected_member: None,
+        archive_member_image: None,
+        latex_compile_preview: None,
+        html_svg_preview: None,
+        html_svg_raster_image: None,
+        html_svg_raw_mode: false,
     }
 }
 

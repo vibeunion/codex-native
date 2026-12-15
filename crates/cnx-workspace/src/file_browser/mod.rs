@@ -5,12 +5,14 @@ mod code_inspect;
 mod data_preview;
 mod devops;
 mod env;
+mod rich_preview;
 mod workspace_ops;
 
 pub use code_inspect::*;
 pub use data_preview::*;
 pub use devops::*;
 pub use env::*;
+pub use rich_preview::*;
 pub use workspace_ops::*;
 
 pub struct BoundedCommandOutput {
@@ -340,7 +342,7 @@ pub(crate) fn validate_safe_rel_path(rel_path: &str) -> anyhow::Result<PathBuf> 
     Ok(normalized)
 }
 
-pub(crate) fn resolve_safe_workspace_existing_path(
+pub fn resolve_safe_workspace_existing_path(
     workspace: &Path,
     rel_path: &str,
 ) -> anyhow::Result<PathBuf> {

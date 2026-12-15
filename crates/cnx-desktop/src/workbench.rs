@@ -15,12 +15,15 @@ mod approval_card;
 mod automations_view;
 mod chat;
 mod clone_modal;
+mod code_review_view;
 mod composer;
 mod composer_attachments;
 mod composer_banners;
 mod composer_footer;
+mod composer_predictions;
 mod composer_toolbar;
 mod draft_prompts;
+mod empty_suggestions;
 mod header;
 pub(crate) mod mentions;
 mod message;
@@ -35,6 +38,7 @@ mod sidebar_projects;
 mod sidebar_search;
 mod skills_view;
 pub(crate) mod slash_commands;
+mod splitters;
 mod views;
 pub(crate) mod work_group;
 pub(crate) use presentation::ReasoningSummaryRoll;
@@ -248,6 +252,7 @@ pub(crate) fn policy_mode_label(
 }
 
 /// Shell geometry from the pinned native desktop sidebar and header contract.
+#[allow(dead_code)]
 const SIDEBAR_WIDTH: Pixels = px(268.);
 const SIDEBAR_HIDE_BREAKPOINT: Pixels = px(820.);
 const WORKBENCH_HEADER_HEIGHT: Pixels = px(48.);
@@ -295,12 +300,12 @@ const HEADER_TITLE_FLOOR: f32 = 72.;
 /// Icon buttons plus the shorter thread labels (outline, notes, errors, view,
 /// activity, CLI, HTML, open). Kept smaller than the full Chinese label row so
 /// a typical 1366px window with the sidebar still shows those labels.
-const HEADER_CORE_ACTIONS: f32 = 600.;
+const HEADER_CORE_ACTIONS: f32 = 360.;
 const HEADER_SANDBOX_PILL: f32 = 96.;
-const HEADER_SECONDARY_ACTIONS: f32 = 200.;
-/// Path, branch, model, Quick Ask, and worktree controls. High so they cannot
-/// sit on top of thread labels at typical widths.
-const HEADER_CONTEXT_PILLS: f32 = 520.;
+const HEADER_SECONDARY_ACTIONS: f32 = 160.;
+/// Path, branch, model, Quick Ask, and worktree controls.
+/// Sized so 1366px–1440px laptop viewports keep Git branch & Worktree handoff pills visible.
+const HEADER_CONTEXT_PILLS: f32 = 320.;
 /// Compact nav (five 28px targets) plus the Windows left inset.
 const HEADER_COMPACT_CHROME: f32 = 188.;
 
@@ -379,6 +384,7 @@ fn header_context_pill_row() -> Div {
         .gap_2()
 }
 
+#[allow(dead_code)]
 fn chat_content_width(
     viewport_width: Pixels,
     sidebar_preference: bool,
@@ -393,6 +399,16 @@ fn chat_content_width(
         width -= crate::ui_primitives::REVIEW_SIDE_PANE_WIDTH;
     }
     width
+}
+
+/// The split-pane thread shares the conversation row 50/50 with the main view.
+/// The 1px divider sits between the two panes.
+fn split_pane_content_width(width: Pixels, split_visible: bool, narrow_pane: bool) -> Pixels {
+    if split_visible && !narrow_pane {
+        ((width - px(1.)) / 2.).max(px(0.))
+    } else {
+        width.max(px(0.))
+    }
 }
 
 fn sidebar_action(id: impl Into<ElementId>, label: impl Into<SharedString>, icon: Glyph) -> Button {
@@ -1431,9 +1447,11 @@ impl Render for PiDesktopApp {
             self.ensure_skill_prompt_inputs(window, cx);
             self.settings_view(window, &colors, cx)
         } else {
-            if workflow_pane && narrow_review {
-                self.workflow_pane_view(&colors, cx)
-            } else if self.review_ui.review_visible && narrow_review {
+            if (self.review_ui.review_visible
+                || workflow_pane
+                || (self.artifact_visible && self.artifact_pane.is_some()))
+                && narrow_review
+            {
                 if self.overlay_ui.right_panel_tab == RightPanelTab::GitHub {
                     self.ensure_github_inputs(window, cx);
                 } else if self.overlay_ui.right_panel_tab == RightPanelTab::Preview {
@@ -1447,6 +1465,7 @@ impl Render for PiDesktopApp {
             } else {
                 match self.sidebar.selected_nav {
                     "activity" => self.activity_center_view(&colors, cx),
+                    "code_review" => self.code_review_view(cx),
                     "skills" => {
                         self.ensure_skill_prompt_inputs(window, cx);
                         self.ensure_sync_remote_inputs(window, cx);
@@ -1664,6 +1683,21 @@ impl Render for PiDesktopApp {
             .relative()
             .size_full()
             .h_flex()
+            .on_mouse_move(cx.listener(|this, ev: &gpui::MouseMoveEvent, window, cx| {
+                this.handle_workbench_splitter_mouse_move(ev, window, cx);
+            }))
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.handle_workbench_splitter_mouse_up(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                cx.listener(|this, _: &gpui::MouseUpEvent, _, cx| {
+                    this.handle_workbench_splitter_mouse_up(cx);
+                }),
+            )
             .on_drop::<gpui::ExternalPaths>(cx.listener(
                 |this, paths: &gpui::ExternalPaths, window, cx| {
                     this.handle_dropped_external_paths(&paths.0, window, cx);
@@ -1680,6 +1714,7 @@ impl Render for PiDesktopApp {
                         .map(|v| v.into_any_element())
                         .unwrap_or_else(|| self.sidebar(&colors, cx)),
                 )
+                .child(self.sidebar_resize_splitter(cx))
             })
             .child(
                 div()
@@ -1707,59 +1742,35 @@ impl Render for PiDesktopApp {
                             .min_h_0()
                             .min_w_0()
                             .child(body)
-                            .when(workflow_pane && !narrow_review, |root| {
-                                root.child(
-                                    div()
-                                        .w(crate::ui_primitives::REVIEW_SIDE_PANE_WIDTH)
-                                        .flex_shrink_0()
-                                        .h_full()
-                                        .border_l_1()
-                                        .border_color(rgba(colors.card_border))
-                                        .child(self.workflow_pane_view(&colors, cx)),
-                                )
-                            })
                             .when(
-                                self.review_ui.review_visible
-                                    && !workflow_pane
+                                (self.review_ui.review_visible
+                                    || workflow_pane
+                                    || (self.artifact_visible && self.artifact_pane.is_some()))
                                     && !narrow_review
                                     && !self.settings_ui.show_settings,
                                 |root| {
-                                    root.child(
-                                        div()
-                                            .w(crate::ui_primitives::REVIEW_SIDE_PANE_WIDTH)
-                                            .flex_shrink_0()
-                                            .h_full()
-                                            .border_l_1()
-                                            .border_color(rgba(colors.card_border))
-                                            .child(
-                                                self.sub_views
-                                                    .review_pane_view
-                                                    .clone()
-                                                    .map(|v| v.into_any_element())
-                                                    .unwrap_or_else(|| {
-                                                        self.review_view(&colors, cx)
-                                                    }),
-                                            ),
-                                    )
-                                },
-                            )
-                            .when(
-                                self.artifact_visible
-                                    && self.artifact_pane.is_some()
-                                    && !workflow_pane
-                                    && !self.review_ui.review_visible
-                                    && !narrow_review
-                                    && !self.settings_ui.show_settings,
-                                |root| {
-                                    root.child(
-                                        div()
-                                            .w(crate::ui_primitives::REVIEW_SIDE_PANE_WIDTH)
-                                            .flex_shrink_0()
-                                            .h_full()
-                                            .border_l_1()
-                                            .border_color(rgba(colors.card_border))
-                                            .child(self.artifact_pane_view(&colors, window, cx)),
-                                    )
+                                    let right_w = crate::ui_primitives::effective_right_panel_width(
+                                        viewport_width,
+                                        self.preferences.right_panel_width_px,
+                                    );
+                                    root.child(self.right_panel_resize_splitter(viewport_width, cx))
+                                        .child(
+                                            div()
+                                                .w(right_w)
+                                                .flex_shrink_0()
+                                                .h_full()
+                                                .border_l_1()
+                                                .border_color(rgba(colors.card_border))
+                                                .child(
+                                                    self.sub_views
+                                                        .review_pane_view
+                                                        .clone()
+                                                        .map(|v| v.into_any_element())
+                                                        .unwrap_or_else(|| {
+                                                            self.review_view(&colors, cx)
+                                                        }),
+                                                ),
+                                        )
                                 },
                             )
                             .when(
@@ -1778,8 +1789,9 @@ impl Render for PiDesktopApp {
                                     .unwrap_or_else(|| {
                                         self.terminal_drawer(
                                             &colors,
-                                            crate::ui_primitives::command_drawer_height(
+                                            crate::ui_primitives::effective_terminal_drawer_height(
                                                 window.viewport_size().height,
+                                                self.preferences.terminal_height_px,
                                             ),
                                             cx,
                                         )
@@ -1956,14 +1968,15 @@ mod tests {
         reasoning_summary_is_streaming, reasoning_summary_row_width, reasoning_summary_scroll_left,
         reasoning_summary_text_budget, replace_reasoning_roll, resolve_greeting_font_size,
         resolve_queued_summary_playback, settle_reasoning_roll, sidebar_is_visible,
-        skills_list_surface, split_user_input_epilogue, summary_disclosure_is_visible,
-        sync_reasoning_summary_roll, terminal_summary_hides_detail, tool_output_chrome,
-        tool_summary_copy, transcript_content_width, transcript_message_is_work,
-        transcript_row_top, transcript_turn_padding, trim_epilogue_lead, user_message_bubble_width,
-        user_message_content_is_expandable, user_message_line_height, visible_reasoning_summary,
-        CivilTime, ErrorBannerTone, Glyph, GreetingSlot, ReasoningSummaryRoll, SlashCommand,
-        ThemeColors, ToolKindLabel, ToolSummaryPhase, ASSISTANT_BLOCK_GAP_REM, ASSISTANT_CODE_FONT,
-        ASSISTANT_CODE_RADIUS, ASSISTANT_HEADING_PADDING_BOTTOM, ASSISTANT_HEADING_PADDING_TOP,
+        skills_list_surface, split_pane_content_width, split_user_input_epilogue,
+        summary_disclosure_is_visible, sync_reasoning_summary_roll, terminal_summary_hides_detail,
+        tool_output_chrome, tool_summary_copy, transcript_content_width,
+        transcript_message_is_work, transcript_row_top, transcript_turn_padding,
+        trim_epilogue_lead, user_message_bubble_width, user_message_content_is_expandable,
+        user_message_line_height, visible_reasoning_summary, CivilTime, ErrorBannerTone, Glyph,
+        GreetingSlot, ReasoningSummaryRoll, SlashCommand, ThemeColors, ToolKindLabel,
+        ToolSummaryPhase, ASSISTANT_BLOCK_GAP_REM, ASSISTANT_CODE_FONT, ASSISTANT_CODE_RADIUS,
+        ASSISTANT_HEADING_PADDING_BOTTOM, ASSISTANT_HEADING_PADDING_TOP,
         ASSISTANT_TABLE_CELL_PADDING_Y, ASSISTANT_TABLE_RADIUS, DRAFT_SUGGESTED_PROMPTS,
         SIDEBAR_HIDE_BREAKPOINT, SIDEBAR_HISTORY_ROW_HEIGHT, SIDEBAR_NAV_RADIUS,
         SIDEBAR_NAV_ROW_HEIGHT, SIDEBAR_NAV_TO_TASKS_GAP, SIDEBAR_WIDTH,
@@ -2163,9 +2176,17 @@ mod tests {
         assert!(!sidebar_is_visible(true, px(819.)));
         assert!(sidebar_is_visible(true, px(820.)));
         assert_eq!(chat_content_width(px(1180.), true, false, false), px(912.));
-        assert_eq!(chat_content_width(px(1180.), true, true, false), px(532.));
+        assert_eq!(chat_content_width(px(1180.), true, true, false), px(492.));
         assert_eq!(chat_content_width(px(1179.), true, true, true), px(911.));
         assert_eq!(chat_content_width(px(819.), true, false, true), px(819.));
+    }
+
+    #[test]
+    fn split_pane_halves_the_conversation_width() {
+        assert_eq!(split_pane_content_width(px(912.), true, false), px(455.5));
+        assert_eq!(split_pane_content_width(px(912.), false, false), px(912.));
+        assert_eq!(split_pane_content_width(px(912.), true, true), px(912.));
+        assert_eq!(split_pane_content_width(px(0.), true, false), px(0.));
     }
 
     #[test]
@@ -2199,18 +2220,17 @@ mod tests {
 
     #[test]
     fn header_chrome_keeps_action_labels_clear_of_status_pills() {
-        // 1440px window with the 268px sidebar. Thread labels stay; the path /
-        // branch / Quick Ask pills that were painting over 目录/便签 do not.
+        // 1440px and 1366px laptops with 268px sidebar keep active Git branch &
+        // Worktree handoff context pills visible alongside decluttered thread actions.
         let typical = super::header_chrome(px(1440.) - super::SIDEBAR_WIDTH, false);
         assert!(typical.sandbox_pill);
         assert!(typical.secondary_actions);
-        assert!(!typical.context_pills);
+        assert!(typical.context_pills);
 
-        // 1366px with the sidebar still has room for the shorter action labels.
         let laptop = super::header_chrome(px(1366.) - super::SIDEBAR_WIDTH, false);
         assert!(laptop.secondary_actions);
         assert!(laptop.sandbox_pill);
-        assert!(!laptop.context_pills);
+        assert!(laptop.context_pills);
 
         // Full HD with the sidebar fits the context pills beside the actions.
         let wide = super::header_chrome(px(1920.) - super::SIDEBAR_WIDTH, false);

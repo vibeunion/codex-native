@@ -44,38 +44,9 @@ impl PiDesktopApp {
                     div()
                         .h_flex()
                         .flex_wrap()
+                        .items_center()
                         .gap(px(4.))
                         .mt(px(4.))
-                        .child(
-                            Button::new("review-copy-patch-btn")
-                                .ghost()
-                                .xsmall()
-                                .disabled(self.review_ui.review_action_busy)
-                                .child(self.tr("复制 Patch", "Copy Patch"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_review_workspace_patch_action(true, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("review-export-patch-btn")
-                                .ghost()
-                                .xsmall()
-                                .disabled(self.review_ui.review_action_busy)
-                                .child(self.tr("导出 .patch", "Export .patch"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_review_workspace_patch_action(false, cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("review-apply-clip-patch-btn")
-                                .ghost()
-                                .xsmall()
-                                .disabled(self.review_ui.review_action_busy)
-                                .child(self.tr("应用剪贴板 Patch", "Apply Clipboard Patch"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.apply_clipboard_patch_action(cx);
-                                })),
-                        )
                         .child(
                             Button::new("review-ignore-ws-btn")
                                 .ghost()
@@ -104,10 +75,57 @@ impl PiDesktopApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.step_review_hunk(1, cx);
                                 })),
-                        ),
+                        )
+                        .child(
+                            Button::new("review-toolbar-more-btn")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.overlay_ui.review_toolbar_more_open)
+                                .child(self.tr("⋯ 补丁与基准", "⋯ Patch & Base"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.overlay_ui.review_toolbar_more_open =
+                                        !this.overlay_ui.review_toolbar_more_open;
+                                    this.notify_review(cx);
+                                })),
+                        )
+                        .when(self.overlay_ui.review_toolbar_more_open, |row| {
+                            row.child(
+                                Button::new("review-copy-patch-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(self.review_ui.review_action_busy)
+                                    .child(self.tr("复制 Patch", "Copy Patch"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_review_workspace_patch_action(true, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("review-export-patch-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(self.review_ui.review_action_busy)
+                                    .child(self.tr("导出 .patch", "Export .patch"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.export_review_workspace_patch_action(false, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("review-apply-clip-patch-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(self.review_ui.review_action_busy)
+                                    .child(self.tr("应用剪贴板 Patch", "Apply Clipboard Patch"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.apply_clipboard_patch_action(cx);
+                                    })),
+                            )
+                        }),
                 ),
             )
-            .when(self.review.mode == review::ReviewMode::Branch, |col| {
+            .when(
+                self.review.mode == review::ReviewMode::Branch
+                    && self.overlay_ui.review_toolbar_more_open,
+                |col| {
                 let mut candidates: Vec<(Option<String>, String)> = vec![
                     (None, "Auto".into()),
                     (Some("HEAD~1".into()), "HEAD~1".into()),
@@ -823,6 +841,7 @@ impl PiDesktopApp {
 
     pub(super) fn active_right_panel_title(&self) -> &'static str {
         match self.overlay_ui.right_panel_tab {
+            RightPanelTab::Summary => self.tr("摘要", "Summary"),
             RightPanelTab::Diff => self.tr("变更", "Changes"),
             RightPanelTab::Files => self.tr("文件", "Files"),
             RightPanelTab::Preview => self.tr("预览", "Preview"),

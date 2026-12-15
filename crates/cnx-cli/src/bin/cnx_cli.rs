@@ -75,6 +75,9 @@ async fn run_single_turn_with_failover(
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if let Some(exit_code) = cnx_runtime::maybe_run_windows_sandbox_helper_from_args() {
+        std::process::exit(exit_code);
+    }
     let parsed = parse_cli_args(std::env::args().skip(1))?;
     let shared_dir = default_shared_sessions_dir();
 

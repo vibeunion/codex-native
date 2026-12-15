@@ -10,6 +10,7 @@ pub mod process_manager;
 pub mod remote_sandbox;
 pub mod sandbox;
 pub mod ssh_bridge;
+pub mod windows_sandbox;
 
 pub use command_guard::{analyze_command_safety, CommandRiskFinding, CommandRiskLevel};
 pub use encoding::{decode_process_output, StreamingOutputDecoder};
@@ -27,4 +28,8 @@ pub use ssh_bridge::{
     close_ssh_control_master, discover_default_ssh_config_hosts, discover_ssh_config_hosts,
     normalize_remote_workspace_path, register_direct_remote_tools, DirectRemoteConfig,
     DirectRemoteMode, SshHostEntry,
+};
+pub use windows_sandbox::{
+    enable_self_hosted_windows_sandbox, is_self_hosted_windows_sandbox_enabled,
+    maybe_run_windows_sandbox_helper_from_args, WINDOWS_SANDBOX_HELPER_ARG,
 };

@@ -58,6 +58,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new("escape", Dismiss, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-d"), ToggleReview, Some("Desktop")),
         KeyBinding::new(primary_key!("j"), ToggleTerminal, Some("Desktop")),
+        KeyBinding::new("ctrl-`", ToggleTerminal, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-v"), PasteImage, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-p"), TogglePlanMode, Some("Desktop")),
         KeyBinding::new(primary_key!("f"), FindInThread, Some("Desktop")),
@@ -477,19 +478,35 @@ pub(crate) fn section_from_key(key: Option<&str>) -> SettingsSection {
     }
 }
 
-pub(crate) const REVIEW_SIDE_PANE_WIDTH: Pixels = px(380.);
-pub(crate) const REVIEW_SINGLE_COLUMN_BREAKPOINT: Pixels = px(1180.);
-const COMMAND_DRAWER_MAX_HEIGHT: Pixels = px(210.);
-const COMMAND_DRAWER_VIEWPORT_RATIO: f32 = 0.3;
+#[allow(dead_code)]
+pub(crate) const REVIEW_SIDE_PANE_WIDTH: Pixels = px(420.);
+pub(crate) const SIDE_CHAT_DRAWER_WIDTH: Pixels = px(340.);
+pub(crate) const REVIEW_SINGLE_COLUMN_BREAKPOINT: Pixels = px(960.);
+#[allow(dead_code)]
+pub(crate) const DEFAULT_TERMINAL_HEIGHT_PX: u16 = 240;
 
 /// Below this width Review replaces the conversation instead of sharing the row.
 pub(crate) fn review_uses_single_column(width: Pixels) -> bool {
     width < REVIEW_SINGLE_COLUMN_BREAKPOINT
 }
 
-/// Keep the command runner as a shallow bottom drawer, never a full terminal.
+pub(crate) fn effective_sidebar_width_px(pref_px: u16) -> Pixels {
+    px(f32::from(pref_px.clamp(220, 420)))
+}
+
+pub(crate) fn effective_right_panel_width(viewport_width: Pixels, pref_px: u16) -> Pixels {
+    let max_px = (f32::from(viewport_width) * 0.70).max(360.0);
+    px(f32::from(pref_px).clamp(360.0, max_px))
+}
+
+pub(crate) fn effective_terminal_drawer_height(viewport_height: Pixels, pref_px: u16) -> Pixels {
+    let max_px = (f32::from(viewport_height) * 0.65).max(160.0);
+    px(f32::from(pref_px).clamp(160.0, max_px))
+}
+
+#[allow(dead_code)]
 pub(crate) fn command_drawer_height(viewport_height: Pixels) -> Pixels {
-    (viewport_height * COMMAND_DRAWER_VIEWPORT_RATIO).min(COMMAND_DRAWER_MAX_HEIGHT)
+    effective_terminal_drawer_height(viewport_height, DEFAULT_TERMINAL_HEIGHT_PX)
 }
 
 /// native desktop conversation content column: `calc(100% - 6rem)`, max 4xl at the

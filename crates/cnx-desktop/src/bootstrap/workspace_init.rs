@@ -288,7 +288,21 @@ impl PiDesktopApp {
                 let _ = mgr.connect_server(server).await;
             });
         }
-        let native_webview = native_webview::NativeWebViewController::new();
+        let browser_canvas = cdp_canvas::PureGpuiBrowserController::new(
+            preferences
+                .browser_download_dir
+                .as_deref()
+                .map(PathBuf::from),
+        );
+        let live_skill_recorder = skill_capture::LiveSkillRecorder::new();
+        let summary_draft_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("记录待评审草稿 / Auto-saved review draft...")
+        });
+        if let Some(saved_draft) = preferences.summary_comment_drafts.get(&session.id).cloned() {
+            if !saved_draft.is_empty() {
+                summary_draft_input.update(cx, |inp, cx| inp.set_value(saved_draft, window, cx));
+            }
+        }
         let headless_test = crate::headless_platform::is_headless_requested();
         let show_pwsh_banner = !preferences.dismissed_powershell_banner;
         let native_tray = native_tray::NativeTrayController::new();
@@ -457,6 +471,13 @@ impl PiDesktopApp {
                 nav_forward_stack: Vec::new(),
                 right_panel_tab: RightPanelTab::Diff,
                 preview_mode: PreviewInteractionMode::default(),
+                active_splitter_drag: None,
+                ephemeral_slash_card: None,
+                composer_prediction: None,
+                summary_section_filter: 0,
+                summary_draft_input,
+                terminal_more_open: false,
+                review_toolbar_more_open: false,
             },
             transcript_ui: ui_state::TranscriptUiState {
                 expanded_tools: saved.expanded_tools,
@@ -469,7 +490,8 @@ impl PiDesktopApp {
                 voice_input,
                 voice_status: voice_input::VoiceStatus::Idle,
                 whisper_status,
-                native_webview,
+                browser_canvas,
+                live_skill_recorder,
                 native_tray,
                 native_helper_poller: None,
                 show_onboard_banner: true,

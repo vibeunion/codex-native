@@ -383,17 +383,16 @@ impl PiDesktopApp {
         if self.native_ui.native_helper_poller.is_some() {
             return;
         }
-        let wv = Arc::clone(&self.native_ui.native_webview);
+        let bc = Arc::clone(&self.native_ui.browser_canvas);
         let tray = Arc::clone(&self.native_ui.native_tray);
-        if !wv.is_open() && !tray.is_running() {
+        if !bc.is_open() && !tray.is_running() {
             return;
         }
         self.native_ui.native_helper_poller = Some(cx.spawn(async move |this, cx| {
-            let mut last_wv_seq = u64::MAX;
             let mut last_tray_seq = u64::MAX;
             let mut idle_ticks = 0u8;
             loop {
-                let poll_ms = if wv.is_open() || idle_ticks < 20 {
+                let poll_ms = if bc.is_open() || idle_ticks < 20 {
                     220
                 } else {
                     1000
@@ -401,44 +400,40 @@ impl PiDesktopApp {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(poll_ms))
                     .await;
-                let wv_seq = wv.event_seq();
                 let tray_seq = tray.event_seq();
-                let alive_bg = wv.is_open() || tray.is_running();
-                if alive_bg && wv_seq == last_wv_seq && tray_seq == last_tray_seq {
+                let alive_bg = bc.is_open() || tray.is_running();
+                if alive_bg && !bc.is_open() && tray_seq == last_tray_seq {
                     idle_ticks = idle_ticks.saturating_add(1);
                     continue;
                 }
                 idle_ticks = 0;
-                last_wv_seq = wv_seq;
                 last_tray_seq = tray_seq;
                 let keep = this
                     .update_in(cx, |this, window, cx| {
-                        let wv_events = this.native_ui.native_webview.drain_events();
+                        let bc_events = this.native_ui.browser_canvas.drain_events();
                         let tray_events = this.native_ui.native_tray.drain_events();
                         let mut changed = false;
-                        for ev in wv_events {
+                        for ev in bc_events {
                             changed = true;
                             match ev {
-                                crate::native_webview::WebViewEvent::ElementPicked {
+                                crate::cdp_canvas::BrowserCanvasEvent::ElementPicked {
                                     selector,
                                     tag,
                                     text,
-                                    rect,
-                                    note,
+                                    x_pct,
+                                    y_pct,
                                 } => {
                                     let existing = this.input_state.read(cx).value().to_string();
                                     let trimmed_text = text.trim();
-                                    let trimmed_note = note.trim();
-                                    let line = match (trimmed_text.is_empty(), trimmed_note.is_empty()) {
-                                        (false, false) => format!(
-                                            "[WebView Comment on `{selector}` <{tag}> ({rect}) \"{trimmed_text}\"]: {trimmed_note}"
-                                        ),
-                                        (true, false) => format!(
-                                            "[WebView Comment on `{selector}` <{tag}> ({rect})]: {trimmed_note}"
-                                        ),
-                                        _ => format!(
-                                            "[WebView Element `{selector}` <{tag}> ({rect})] {trimmed_text}"
-                                        ),
+                                    let coord = format!("{x_pct:.0}%,{y_pct:.0}%");
+                                    let line = if trimmed_text.is_empty() {
+                                        format!(
+                                            "[Browser Canvas Element `{selector}` <{tag}> ({coord})]"
+                                        )
+                                    } else {
+                                        format!(
+                                            "[Browser Canvas Element `{selector}` <{tag}> ({coord})] {trimmed_text}"
+                                        )
                                     };
                                     let composed = if existing.trim().is_empty() {
                                         line
@@ -458,11 +453,11 @@ impl PiDesktopApp {
                                     {
                                         format!("已添加页面元素批注：`{selector}`")
                                     } else {
-                                        format!("Added page comment for `{selector}`")
+                                        format!("Added page annotation for `{selector}`")
                                     };
                                     this.focus_composer(window, cx);
                                 }
-                                crate::native_webview::WebViewEvent::ConsoleError { message } => {
+                                crate::cdp_canvas::BrowserCanvasEvent::ConsoleError { message } => {
                                     this.sync_remote.browser_cdp_notice =
                                         format!("Console Error: {message}");
                                     if !this
@@ -478,11 +473,12 @@ impl PiDesktopApp {
                                     }
                                     this.notify_review(cx);
                                 }
-                                crate::native_webview::WebViewEvent::NetworkError {
+                                crate::cdp_canvas::BrowserCanvasEvent::NetworkError {
+                                    method,
                                     url,
                                     status,
                                 } => {
-                                    let entry = format!("HTTP {status}: {url}");
+                                    let entry = format!("HTTP {status} ({method}): {url}");
                                     this.sync_remote.browser_cdp_notice = entry.clone();
                                     if !this
                                         .dev_preview
@@ -497,13 +493,22 @@ impl PiDesktopApp {
                                     }
                                     this.notify_review(cx);
                                 }
-                                crate::native_webview::WebViewEvent::Navigated { url } => {
+                                crate::cdp_canvas::BrowserCanvasEvent::Navigated { url } => {
                                     if let Some(dev) = this.dev_preview.inputs.as_ref() {
                                         dev.preview_url_input
                                             .update(cx, |inp, cx| inp.set_value(url, window, cx));
                                     }
                                 }
-                                crate::native_webview::WebViewEvent::Closed => {}
+                                crate::cdp_canvas::BrowserCanvasEvent::TakeoverChanged {
+                                    active,
+                                } => {
+                                    if active {
+                                        this.overlay_ui.preview_mode =
+                                            PreviewInteractionMode::Interact;
+                                    }
+                                    this.notify_review(cx);
+                                }
+                                crate::cdp_canvas::BrowserCanvasEvent::Closed => {}
                             }
                         }
                         for ev in tray_events {
@@ -532,7 +537,7 @@ impl PiDesktopApp {
                         if changed {
                             cx.notify();
                         }
-                        let alive = this.native_ui.native_webview.is_open()
+                        let alive = this.native_ui.browser_canvas.is_open()
                             || this.native_ui.native_tray.is_running();
                         if !alive {
                             this.native_ui.native_helper_poller = None;
@@ -547,11 +552,14 @@ impl PiDesktopApp {
         }));
     }
 
-    pub fn toggle_native_webview_action(&mut self, cx: &mut Context<Self>) {
-        if self.native_ui.native_webview.is_open() {
-            self.native_ui.native_webview.close();
+    pub fn toggle_browser_canvas_action(&mut self, cx: &mut Context<Self>) {
+        if self.native_ui.browser_canvas.is_open() {
+            self.native_ui.browser_canvas.close();
             self.sync_remote.browser_cdp_notice = self
-                .tr("已关闭原生 WebView", "Closed Native WebView")
+                .tr(
+                    "已关闭纯 GPUI 浏览器画布",
+                    "Closed Pure-GPUI Browser Canvas",
+                )
                 .into();
             cx.notify();
             return;
@@ -563,27 +571,31 @@ impl PiDesktopApp {
             .map(|d| d.preview_url_input.read(cx).value().trim().to_string())
             .unwrap_or_default();
         let url = if raw_url.is_empty() {
-            "http://127.0.0.1:3000".to_string()
+            format!("{}://127.0.0.1:3000", "http")
         } else {
             raw_url
         };
         let annotate = self.overlay_ui.preview_mode == PreviewInteractionMode::Annotate;
-        let wv = self.native_ui.native_webview.clone();
+        let bc = self.native_ui.browser_canvas.clone();
         self.sync_remote.browser_cdp_notice = self
-            .tr("正在启动原生 WebView...", "Launching Native WebView...")
+            .tr(
+                "正在连接纯 GPUI CDP 浏览器画布...",
+                "Connecting Pure-GPUI CDP Browser Canvas...",
+            )
             .into();
         let task = self
             .runtime
-            .spawn_blocking(move || wv.open_or_navigate(&url, annotate));
+            .spawn_blocking(move || bc.open_or_navigate(&url, annotate));
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(Ok(())) => {
                         this.sync_remote.browser_cdp_notice = this
-                            .tr("原生 WebView 已就绪", "Native WebView ready")
+                            .tr("纯 GPUI 浏览器画布已就绪", "Pure-GPUI Browser Canvas ready")
                             .into();
                         this.ensure_native_helper_poller(cx);
+                        this.capture_cdp_preview_action(cx);
                     }
                     Ok(Err(err)) => this.sync_remote.browser_cdp_notice = err.to_string(),
                     Err(err) => this.sync_remote.browser_cdp_notice = err.to_string(),

@@ -146,6 +146,7 @@ impl PiDesktopApp {
             .child(
                 div().h_flex().items_center().gap(px(4.)).children(
                     [
+                        (RightPanelTab::Summary, self.tr("摘要", "Summary").into()),
                         (RightPanelTab::Diff, diff_tab_label),
                         (RightPanelTab::Files, self.tr("文件", "Files").into()),
                         (RightPanelTab::Preview, self.tr("预览", "Preview").into()),
@@ -171,6 +172,7 @@ impl PiDesktopApp {
 
         if !is_diff_tab {
             let panel_body = match self.overlay_ui.right_panel_tab {
+                RightPanelTab::Summary => self.summary_panel_body(cx),
                 RightPanelTab::Files => self.files_browser_panel(colors, cx),
                 RightPanelTab::Search => self.workspace_search_panel(colors, cx),
                 RightPanelTab::Preview => self.dev_server_preview_panel(colors, cx),

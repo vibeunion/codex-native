@@ -142,6 +142,7 @@ impl PiDesktopApp {
             self.t().settings.into()
         } else {
             match self.sidebar.selected_nav {
+                "code_review" => self.tr("代码评审", "Code Review").into(),
                 "skills" => self.t().skills_tools.into(),
                 "automations" => self.t().automations.into(),
                 _ => {
@@ -155,10 +156,21 @@ impl PiDesktopApp {
             }
         };
         let sidebar_open = self.sidebar.sidebar_visible && !self.settings_ui.show_settings;
-        let side_pane_shares_row = (self.review_ui.review_visible || self.workflow_pane_active())
+        let side_pane_shares_row = (self.review_ui.review_visible
+            || self.workflow_pane_active()
+            || (self.artifact_visible && self.artifact_pane.is_some()))
             && !crate::ui_primitives::review_uses_single_column(viewport_width);
-        let header_width =
-            chat_content_width(viewport_width, sidebar_open, side_pane_shares_row, false);
+        let mut header_width = viewport_width;
+        if sidebar_is_visible(sidebar_open, viewport_width) {
+            header_width -=
+                crate::ui_primitives::effective_sidebar_width_px(self.preferences.sidebar_width_px);
+        }
+        if side_pane_shares_row {
+            header_width -= crate::ui_primitives::effective_right_panel_width(
+                viewport_width,
+                self.preferences.right_panel_width_px,
+            );
+        }
         let chrome = header_chrome(header_width, compact);
         let has_messages = !self.session.messages.is_empty();
         let has_custom_caption_controls = cfg!(target_os = "windows")
@@ -310,6 +322,26 @@ impl PiDesktopApp {
                                         .text_color(rgb(c.text_primary))
                                         .child(title),
                                 )
+                                .when(self.native_ui.live_skill_recorder.is_recording(), |row| {
+                                    let steps = self.native_ui.live_skill_recorder.step_count();
+                                    let lbl = if self.language == Language::Chinese {
+                                        format!("● 录制技能中 ({steps}) · 点击停止")
+                                    } else {
+                                        format!("● Recording Skill ({steps}) · Stop")
+                                    };
+                                    row.child(
+                                        Button::new("header-live-skill-rec-pill")
+                                            .danger()
+                                            .xsmall()
+                                            .h(px(22.))
+                                            .px(px(8.))
+                                            .rounded_full()
+                                            .child(lbl)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.toggle_live_skill_recording_action(window, cx);
+                                            })),
+                                    )
+                                })
                                 .when(
                                     chrome.sandbox_pill
                                         && cnx_runtime::is_sandbox_degraded(
@@ -803,8 +835,9 @@ impl PiDesktopApp {
                         .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
                     )
                     .child({
-                        let pane_open =
-                            self.review_ui.review_visible || self.workflow_pane_active();
+                        let pane_open = self.review_ui.review_visible
+                            || self.workflow_pane_active()
+                            || (self.artifact_visible && self.artifact_pane.is_some());
                         let glyph = if pane_open {
                             Glyph::PanelRightClose
                         } else {
@@ -1254,7 +1287,7 @@ impl PiDesktopApp {
     }
     pub(super) fn side_chat_drawer(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .w(px(340.))
+            .w(crate::ui_primitives::SIDE_CHAT_DRAWER_WIDTH)
             .flex_shrink_0()
             .h_full()
             .border_l_1()

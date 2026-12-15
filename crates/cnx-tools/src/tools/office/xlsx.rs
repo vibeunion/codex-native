@@ -162,7 +162,7 @@ impl XlsxReader {
     }
 }
 
-fn decode_xml_entities_lenient(mut remaining: &str) -> String {
+pub(super) fn decode_xml_entities_lenient(mut remaining: &str) -> String {
     let mut decoded = String::with_capacity(remaining.len());
     while let Some(start) = remaining.find('&') {
         decoded.push_str(&remaining[..start]);
@@ -179,7 +179,7 @@ fn decode_xml_entities_lenient(mut remaining: &str) -> String {
     decoded
 }
 
-fn extract_xml_attr(tag_raw: &str, attr_name: &str) -> Option<String> {
+pub(super) fn extract_xml_attr(tag_raw: &str, attr_name: &str) -> Option<String> {
     let mut rest = tag_raw;
     while let Some(pos) = rest.find(attr_name) {
         let before_ok = pos == 0
@@ -203,7 +203,7 @@ fn extract_xml_attr(tag_raw: &str, attr_name: &str) -> Option<String> {
     None
 }
 
-fn local_tag_name(raw_name: &str) -> &str {
+pub(super) fn local_tag_name(raw_name: &str) -> &str {
     let clean = raw_name.trim_end_matches('/');
     match clean.rsplit_once(':') {
         Some((prefix, local)) if prefix.starts_with('/') => {
@@ -382,7 +382,7 @@ fn parse_excel_col_index(cell_ref: &str) -> Option<usize> {
     Some(acc - 1)
 }
 
-fn excel_col_label(mut zero_based: usize) -> String {
+pub(super) fn excel_col_label(mut zero_based: usize) -> String {
     let mut chars = Vec::new();
     loop {
         let rem = zero_based % 26;

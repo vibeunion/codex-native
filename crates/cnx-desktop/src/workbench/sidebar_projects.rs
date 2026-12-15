@@ -92,6 +92,13 @@ pub(super) fn summarize_active_sidebar_filters(
     (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
+pub(super) fn should_show_recents_section(
+    active_is_standalone: bool,
+    recents_count: usize,
+) -> bool {
+    active_is_standalone || recents_count > 0
+}
+
 pub(super) fn disambiguated_project_label(
     group_name: &str,
     root: &std::path::Path,
@@ -618,6 +625,8 @@ impl PiDesktopApp {
                             self.tr("从 GitHub 克隆...", "Clone from GitHub...");
                         let import_codex_lbl =
                             self.tr("从 Codex 导入...", "Import from Codex...");
+                        let standalone_chat_lbl =
+                            self.tr("新建无项目独立会话", "New Standalone Thread");
                         div()
                             .h_flex()
                             .items_center()
@@ -698,8 +707,21 @@ impl PiDesktopApp {
                                                     ),
                                                 );
                                             let app_extra = app4.clone();
-                                            let mut menu = if !active_is_standalone {
-                                                menu.separator().item(
+                                            let app_standalone = app4.clone();
+                                            let mut menu = menu.separator().item(
+                                                PopupMenuItem::new(standalone_chat_lbl).on_click(
+                                                    move |_, _, cx| {
+                                                        let _ =
+                                                            app_standalone.update(cx, |this, cx| {
+                                                                this.start_standalone_conversation(
+                                                                    cx,
+                                                                );
+                                                            });
+                                                    },
+                                                ),
+                                            );
+                                            if !active_is_standalone {
+                                                menu = menu.item(
                                                     PopupMenuItem::new(attach_extra_top_lbl)
                                                         .on_click(move |_, _, cx| {
                                                             let _ = app_extra.update(
@@ -709,10 +731,8 @@ impl PiDesktopApp {
                                                                 },
                                                             );
                                                         }),
-                                                )
-                                            } else {
-                                                menu
-                                            };
+                                                );
+                                            }
                                             if has_groups {
                                                 menu = menu.item(
                                                     PopupMenuItem::new(collapse_all_lbl).on_click(
@@ -1226,7 +1246,7 @@ impl PiDesktopApp {
                         group_col
                     })),
             )
-            .child({
+            .children({
                 let recents_collapsed = self.project_nav.recents_collapsed;
                 let mut external_standalone: Vec<&projects::ProjectThreadItem> =
                     if !active_is_standalone {
@@ -1256,12 +1276,13 @@ impl PiDesktopApp {
                 } else {
                     external_standalone.len()
                 };
-                div()
-                    .id("sidebar-recents-section")
-                    .v_flex()
-                    .gap(px(1.))
-                    .pt(px(10.))
-                    .child(
+                should_show_recents_section(active_is_standalone, recents_count).then(|| {
+                    div()
+                        .id("sidebar-recents-section")
+                        .v_flex()
+                        .gap(px(1.))
+                        .pt(px(10.))
+                        .child(
                         div()
                             .px_1()
                             .h(px(28.))
@@ -1392,6 +1413,7 @@ impl PiDesktopApp {
                             )
                         }
                     })
+                })
             })
             .when(
                 self.codex_eco.codex_workspace_unimported > 0
@@ -1709,41 +1731,62 @@ impl PiDesktopApp {
                     })),
                 ),
             )
-            .child(
-                icon_button(
-                    format!(
-                        "{id_prefix}-split-{}-{}",
-                        project_root.to_string_lossy(),
-                        split_tid
-                    ),
-                    self.tr("分屏并排打开", "Open in Split Pane"),
-                    Glyph::PanelRightOpen,
-                )
-                .w(px(22.))
-                .h(px(22.))
+            .child({
+                let app = cx.entity().downgrade();
+                let open_lbl = self.tr("打开线程", "Open thread");
+                let split_lbl = self.tr("分屏并排打开", "Open in Split Pane");
+                let r_open = project_root.to_path_buf();
+                let tid_open = pop_tid.clone();
+                Button::new(format!(
+                    "{id_prefix}-menu-{}-{}",
+                    project_root.to_string_lossy(),
+                    pop_tid
+                ))
+                .ghost()
+                .small()
+                .w(px(24.))
+                .h(px(24.))
+                .p_0()
                 .flex_shrink_0()
+                .icon(Glyph::Ellipsis)
                 .selected(is_split)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_split_pane_session(split_tid.clone(), cx);
-                })),
-            )
-            .child(
-                icon_button(
-                    format!(
-                        "{id_prefix}-popout-{}-{}",
-                        project_root.to_string_lossy(),
-                        pop_tid
-                    ),
-                    pop_lbl,
-                    Glyph::ExternalLink,
+                .accessibility_label(self.tr("会话操作", "Session actions"))
+                .dropdown_menu_with_anchor(
+                    Anchor::BottomRight,
+                    move |menu, _, _| {
+                        let app_open = app.clone();
+                        let app_split = app.clone();
+                        let app_pop = app.clone();
+                        let r_target = r_open.clone();
+                        let tid_target = tid_open.clone();
+                        let split_target = split_tid.clone();
+                        let pop_target = pop_tid.clone();
+                        menu.item(PopupMenuItem::new(open_lbl).on_click(move |_, _, cx| {
+                            let _ = app_open.update(cx, |this, cx| {
+                                this.open_project_thread(
+                                    r_target.clone(),
+                                    Some(tid_target.clone()),
+                                    false,
+                                    false,
+                                    cx,
+                                );
+                            });
+                        }))
+                        .item(PopupMenuItem::new(split_lbl).checked(is_split).on_click(
+                            move |_, _, cx| {
+                                let _ = app_split.update(cx, |this, cx| {
+                                    this.toggle_split_pane_session(split_target.clone(), cx);
+                                });
+                            },
+                        ))
+                        .item(PopupMenuItem::new(pop_lbl).on_click(move |_, _, cx| {
+                            let _ = app_pop.update(cx, |this, cx| {
+                                this.popout_session_live(pop_target.clone(), cx);
+                            });
+                        }))
+                    },
                 )
-                .w(px(22.))
-                .h(px(22.))
-                .flex_shrink_0()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.popout_session_live(pop_tid.clone(), cx);
-                })),
-            )
+            })
     }
 
     fn render_sidebar_conversation_row(
@@ -1833,10 +1876,6 @@ impl PiDesktopApp {
                 .any(|i| !i.archived && i.unread && i.session_id == entry.id);
         let row_queued = self.follow_up_queues.get(&entry.id).map_or(0, Vec::len)
             + self.task_states.get(&entry.id).map_or(0, |s| s.queue.len());
-        let row_workflows = self
-            .task_states
-            .get(&entry.id)
-            .map_or(0, |s| s.workflows.len());
         let row_has_error = self
             .task_states
             .get(&entry.id)
@@ -2028,17 +2067,6 @@ impl PiDesktopApp {
                                                 .text_size(px(10.))
                                                 .text_color(rgb(c.link))
                                                 .child(format!("Q:{row_queued}")),
-                                        )
-                                    })
-                                    .when(row_workflows > 0, |row| {
-                                        row.child(
-                                            div()
-                                                .px(px(4.))
-                                                .rounded(px(4.))
-                                                .bg(rgba(c.card_user_bg))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(c.link))
-                                                .child(format!("WF:{row_workflows}")),
                                         )
                                     }),
                             )
@@ -2375,5 +2403,12 @@ mod tests {
             disambiguated_project_label("app", Path::new("/Users/dev/work/app"), true),
             "app (work)"
         );
+    }
+
+    #[test]
+    fn recents_section_hides_when_inactive_and_empty() {
+        assert!(!super::should_show_recents_section(false, 0));
+        assert!(super::should_show_recents_section(false, 2));
+        assert!(super::should_show_recents_section(true, 0));
     }
 }

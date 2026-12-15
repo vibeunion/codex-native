@@ -122,6 +122,59 @@ impl ThemeColors {
             ],
         }
     }
+
+    pub fn semantic(&self, is_dark: bool) -> SemanticColors {
+        use gpui_kit::gpui::{rgb, rgba};
+        SemanticColors {
+            surface: rgb(self.root_bg).into(),
+            panel_surface: rgb(self.panel_bg).into(),
+            border_subtle: rgba(self.card_border).into(),
+            border: rgba(self.dock_border_active).into(),
+            active_row: rgba(self.selected).into(),
+            hover_row: rgba(self.hover).into(),
+            text: rgb(self.text_primary).into(),
+            text_muted: rgba(self.muted_foreground).into(),
+            link: rgb(self.link).into(),
+            warning_text: rgb(self.workflow_active).into(),
+            warning_surface: rgba(if is_dark { 0xff8a3024 } else { 0xe07b0018 }).into(),
+            warning_border: rgba(if is_dark { 0xff8a304d } else { 0xe07b0045 }).into(),
+            success_text: rgb(self.accent_green).into(),
+            success_surface: rgba(if is_dark { 0x46bf7224 } else { 0x1e8a3e18 }).into(),
+            success_border: rgba(if is_dark { 0x46bf724d } else { 0x1e8a3e45 }).into(),
+            danger_text: rgb(self.workflow_error).into(),
+            danger_surface: rgba(self.destructive_surface).into(),
+            danger_border: rgba(self.destructive_border).into(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub const MONO_FONT_FAMILY: &str = "Menlo";
+#[cfg(target_os = "windows")]
+pub const MONO_FONT_FAMILY: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const MONO_FONT_FAMILY: &str = "DejaVu Sans Mono";
+
+#[derive(Clone, Copy)]
+pub struct SemanticColors {
+    pub surface: gpui_kit::Hsla,
+    pub panel_surface: gpui_kit::Hsla,
+    pub border_subtle: gpui_kit::Hsla,
+    pub border: gpui_kit::Hsla,
+    pub active_row: gpui_kit::Hsla,
+    pub hover_row: gpui_kit::Hsla,
+    pub text: gpui_kit::Hsla,
+    pub text_muted: gpui_kit::Hsla,
+    pub link: gpui_kit::Hsla,
+    pub warning_text: gpui_kit::Hsla,
+    pub warning_surface: gpui_kit::Hsla,
+    pub warning_border: gpui_kit::Hsla,
+    pub success_text: gpui_kit::Hsla,
+    pub success_surface: gpui_kit::Hsla,
+    pub success_border: gpui_kit::Hsla,
+    pub danger_text: gpui_kit::Hsla,
+    pub danger_surface: gpui_kit::Hsla,
+    pub danger_border: gpui_kit::Hsla,
 }
 
 #[cfg(test)]

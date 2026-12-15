@@ -131,6 +131,11 @@ pub(crate) struct GitHubState {
     pub(crate) gh_timeline_busy: bool,
     pub(crate) gh_timeline_events: Vec<github::GhTimelineEvent>,
     pub(crate) gh_recents_open: bool,
+    pub(crate) code_review_host: github::CodeReviewHost,
+    pub(crate) code_review_inbox_section: github::PrInboxSection,
+    pub(crate) gitlab_mrs: Vec<github::GhPrSummary>,
+    pub(crate) code_review_selected_pr: Option<u64>,
+    pub(crate) code_review_right_tab: u8,
 }
 
 pub(crate) struct GitToolsState {
@@ -278,6 +283,28 @@ pub(crate) struct FileDevToolsState {
     pub(crate) file_binary_inspect: Option<file_browser::BinaryFileInspect>,
     pub(crate) file_hex_mode: bool,
     pub(crate) file_config_inspect: Option<file_browser::ConfigInspectResult>,
+    pub(crate) file_preview_pptx: Option<cnx_runtime::PptxDeckPreview>,
+    pub(crate) pptx_slide_idx: usize,
+    pub(crate) pptx_zoom_pct: u16,
+    pub(crate) file_preview_docx_blocks: Option<Vec<file_browser::DocxPreviewBlock>>,
+    pub(crate) file_preview_xlsx: Option<cnx_runtime::XlsxWorkbookPreview>,
+    pub(crate) pdf_raster_page: Option<file_browser::PdfRasterPage>,
+    pub(crate) pdf_page_idx: usize,
+    pub(crate) pdf_zoom_pct: u16,
+    pub(crate) pdf_page_image: Option<Arc<gpui_kit::Image>>,
+    pub(crate) pdf_search_input: Entity<InputState>,
+    #[allow(dead_code)]
+    pub(crate) pdf_pins: Vec<(usize, f32, f32, String)>,
+    pub(crate) tabular_sort_col: Option<usize>,
+    pub(crate) tabular_sort_order: file_browser::TabularSortOrder,
+    pub(crate) archive_entries: Option<Vec<file_browser::ArchiveEntryMeta>>,
+    pub(crate) archive_selected_path: Option<String>,
+    pub(crate) archive_selected_member: Option<file_browser::ArchiveMemberPreview>,
+    pub(crate) archive_member_image: Option<Arc<gpui_kit::Image>>,
+    pub(crate) latex_compile_preview: Option<file_browser::LatexCompilePreview>,
+    pub(crate) html_svg_preview: Option<file_browser::HtmlSvgPreview>,
+    pub(crate) html_svg_raster_image: Option<Arc<gpui_kit::Image>>,
+    pub(crate) html_svg_raw_mode: bool,
 }
 
 pub(crate) struct AgentConfigState {
@@ -450,6 +477,7 @@ pub(crate) struct TerminalUiState {
     pub(crate) terminal_search_input: Entity<InputState>,
     pub(crate) terminal_split_tab_id: Option<String>,
     pub(crate) terminal_pty_focus: FocusHandle,
+    #[allow(dead_code)]
     pub(crate) pty_rename_input: Entity<InputState>,
     pub(crate) terminal_broadcast_open: bool,
     pub(crate) terminal_broadcast_input: Entity<InputState>,

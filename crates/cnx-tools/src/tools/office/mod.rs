@@ -8,16 +8,25 @@ use std::path::{Path, PathBuf};
 use super::{Tool, WorkspacePath};
 
 mod docx;
+mod docx_writer;
 mod pdf;
+mod pptx;
 mod slides;
 mod table;
 mod xlsx;
+mod xlsx_writer;
 
 pub use docx::DocxReader;
+pub use docx_writer::{DocxWriteOptions, DocxWriter};
 pub use pdf::{extract_pdf_preview, PdfPreview};
+pub use pptx::{
+    PptxDeckPreview, PptxReader, PptxSlideContent, PptxSlideInput, PptxSlideLayout,
+    PptxWriteOptions, PptxWriter,
+};
 pub use slides::{AsciiChart, ReportInput, SlidesGenerator};
 pub use table::{TableData, TableQuery};
 pub use xlsx::{XlsxReader, XlsxWorkbookPreview};
+pub use xlsx_writer::{XlsxSheetInput, XlsxWriteOptions, XlsxWriter};
 
 const MAX_OFFICE_TEXT_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -108,7 +117,7 @@ impl Tool for OfficeTool {
     }
 
     fn description(&self) -> &str {
-        "Native Rust high-performance office suite tool. Supports querying/filtering/aggregating CSV and TSV tables, two-way Markdown table conversion, XLSX spreadsheet inspection, DOCX/PDF text extraction, presentation slide deck generation (Marp/Slidev), ASCII/Unicode charts, and formal office reports."
+        "Native Rust zero-dependency office suite tool. Supports reading and generating Word (.docx: 'docx_write'/'docx_read'/'docx_stats'), Excel (.xlsx: 'xlsx_write'/'xlsx_read'), and PowerPoint (.pptx: 'pptx_write'/'pptx_read'), PDF text extraction ('read_pdf'), CSV/TSV table querying/statistics/Markdown conversion, Marp slide decks ('slides_gen'), Unicode charts ('chart_bar'), and formal reports ('report_gen')."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -124,52 +133,40 @@ impl Tool for OfficeTool {
                         "table": {"type": "object", "required": ["headers", "rows"], "properties": {"headers": {"type": "array", "items": {"type": "string"}}, "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}}}}
                     }
                 },
+                "sheets": {
+                    "type": "array",
+                    "description": "Optional multi-sheet array for 'xlsx_write': [{name, headers, rows}]",
+                    "items": { "type": "object", "required": ["name", "headers", "rows"], "properties": { "name": {"type": "string"}, "headers": {"type": "array", "items": {"type": "string"}}, "rows": {"type": "array", "items": {"type": "array", "items": {"type": "string"}}} } }
+                },
+                "slides_data": {
+                    "type": "array",
+                    "description": "Optional structured slides array for 'pptx_write': [{layout?, title, subtitle?, bullets?, left_title?, left_bullets?, right_title?, right_bullets?, table?, notes?}]",
+                    "items": { "type": "object" }
+                },
                 "action": {
                     "type": "string",
-                    "enum": ["csv_query", "csv_to_md", "md_to_csv", "table_stats", "xlsx_read", "docx_read", "docx_stats", "read_pdf", "slides_gen", "chart_bar", "report_gen"],
-                    "description": "Office action: 'csv_query' (filter/sort/query CSV data), 'csv_to_md' (convert CSV to Markdown table), 'md_to_csv' (convert Markdown table to CSV), 'table_stats' (compute column statistics), 'xlsx_read' (read sheets and Markdown table from .xlsx workbook), 'docx_read' (read text from .docx file), 'docx_stats' (word/char count of docx or text), 'read_pdf' (extract text and page metadata from .pdf file), 'slides_gen' (generate slide deck), 'chart_bar' (generate ASCII bar chart), 'report_gen' (generate complete office report)"
+                    "enum": ["csv_query", "csv_to_md", "md_to_csv", "table_stats", "xlsx_write", "xlsx_read", "docx_write", "docx_read", "docx_stats", "pptx_write", "pptx_read", "read_pdf", "slides_gen", "chart_bar", "report_gen"],
+                    "description": "Office action: 'docx_write' (generate Word .docx), 'docx_read' (read .docx), 'docx_stats' (word/char stats), 'xlsx_write' (generate single/multi-sheet Excel .xlsx with frozen header & auto-width), 'xlsx_read' (read .xlsx), 'pptx_write' (generate 16:9 PowerPoint .pptx), 'pptx_read' (read .pptx slides & notes), 'read_pdf' (read .pdf), 'csv_query', 'csv_to_md', 'md_to_csv', 'table_stats', 'slides_gen' (Marp .md), 'chart_bar', 'report_gen'"
                 },
-                "file_path": {
-                    "type": "string",
-                    "description": "Path to target file (CSV, TSV, XLSX, DOCX, PDF, or Markdown) relative to workspace or absolute"
-                },
-                "sheet": {
-                    "type": "string",
-                    "description": "Optional worksheet name or 1-based index for 'xlsx_read'"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Inline CSV, TSV, or Markdown content to process directly"
-                },
-                "delimiter": {
-                    "type": "string",
-                    "description": "Delimiter for CSV/TSV, default is ',' (or '\\t' for TSV)"
-                },
+                "file_path": { "type": "string", "description": "Target workspace path (output .docx/.xlsx/.pptx path for write actions; input file path for read actions)" },
+                "source_path": { "type": "string", "description": "Optional input Markdown/CSV/TSV/JSON path inside workspace to convert for 'docx_write', 'xlsx_write', or 'pptx_write'" },
+                "author": { "type": "string", "description": "Optional author metadata for 'docx_write', 'xlsx_write', or 'pptx_write'" },
+                "sheet": { "type": "string", "description": "Optional worksheet name (for 'xlsx_write' default sheet or 'xlsx_read' target sheet/1-based index)" },
+                "content": { "type": "string", "description": "Inline Markdown, Marp deck, or CSV/TSV content" },
+                "delimiter": { "type": "string", "description": "Delimiter for CSV/TSV, default is ',' (or '\\t' for TSV)" },
                 "filter_col": { "type": "string", "description": "Column name to filter by" },
                 "filter_op": { "type": "string", "description": "Filter operator: '=', '!=', 'contains', '>', '<', '>=', '<='" },
                 "filter_val": { "type": "string", "description": "Value to match for filter" },
-                "select_cols": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "List of columns to select in output"
-                },
+                "select_cols": { "type": "array", "items": { "type": "string" }, "description": "List of columns to select in output" },
                 "sort_by": { "type": "string", "description": "Column name to sort by" },
                 "ascending": { "type": "boolean", "description": "Sort direction (default true)" },
                 "limit": { "type": "integer", "description": "Max rows to return" },
                 "target_col": { "type": "string", "description": "Target column name for 'table_stats'" },
-                "title": { "type": "string", "description": "Title for slide deck or report" },
-                "topic": { "type": "string", "description": "Topic or subtitle for slides/report" },
+                "title": { "type": "string", "description": "Title for document, workbook, slide deck, or report" },
+                "topic": { "type": "string", "description": "Topic or subtitle for slides/pptx/report" },
                 "num_slides": { "type": "integer", "minimum": 3, "maximum": 100, "default": 5, "description": "Total number of slides, including title, agenda and Q&A (3 to 100, default 5)" },
-                "labels": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Labels for bar chart"
-                },
-                "values": {
-                    "type": "array",
-                    "items": { "type": "number" },
-                    "description": "Values for bar chart"
-                }
+                "labels": { "type": "array", "items": { "type": "string" }, "description": "Labels for bar chart" },
+                "values": { "type": "array", "items": { "type": "number" }, "description": "Values for bar chart" }
             },
             "required": ["action"]
         })
@@ -312,6 +309,7 @@ impl Tool for OfficeTool {
                 .await
                 .context("Office table_stats worker panicked")?
             }
+            "xlsx_write" => xlsx_writer::execute_xlsx_write(&self.workspace, &arguments).await,
             "xlsx_read" => {
                 let path_str = arguments
                     .get("file_path")
@@ -333,6 +331,9 @@ impl Tool for OfficeTool {
                 .await
                 .context("Office xlsx_read worker panicked")?
             }
+            "docx_write" => docx_writer::execute_docx_write(&self.workspace, &arguments).await,
+            "pptx_write" => pptx::execute_pptx_write(&self.workspace, &arguments).await,
+            "pptx_read" => pptx::execute_pptx_read(&self.workspace, &arguments).await,
             "docx_read" => {
                 let path_str = arguments
                     .get("file_path")

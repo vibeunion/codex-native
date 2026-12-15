@@ -19,6 +19,7 @@ mod agentconfig_sync;
 mod app_state;
 mod automation_ui;
 mod bootstrap;
+mod cdp_canvas;
 mod command_palette;
 mod execution;
 mod file_summary;
@@ -29,7 +30,6 @@ mod installer;
 mod interactions;
 mod mermaid;
 mod native_tray;
-mod native_webview;
 mod notifications;
 #[cfg(feature = "nsh-ui")]
 mod nsh_runtime;
@@ -42,6 +42,7 @@ mod pty_terminal;
 mod screenshot_capture;
 mod settings;
 mod single_instance;
+mod skill_capture;
 mod skill_i18n;
 mod sub_views;
 mod syntax;
@@ -97,6 +98,7 @@ pub enum ArtifactViewMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum RightPanelTab {
+    Summary,
     #[default]
     Diff,
     Files,
@@ -273,6 +275,9 @@ fn mask_api_key(key: &str, language: Language) -> String {
     }
 }
 fn main() {
+    if let Some(exit_code) = cnx_runtime::maybe_run_windows_sandbox_helper_from_args() {
+        std::process::exit(exit_code);
+    }
     match installer::handle_cli_args() {
         Ok(true) => return,
         Ok(false) => {}

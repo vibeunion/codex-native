@@ -1137,6 +1137,8 @@ impl PiDesktopApp {
         self.dev_tools.file_hex_mode = false;
         self.dev_tools.file_config_inspect = None;
         self.git_tools.confirm_restore_file_ref = None;
+        self.reset_rich_file_preview_state();
+        self.spawn_rich_file_preview_loader(ws.clone(), rel_path.clone(), generation, cx);
         let lower_rel = rel_path.to_ascii_lowercase();
         if lower_rel.ends_with(".pdf") {
             self.ws_ops.selected_preview_file = Some(rel_path.clone());

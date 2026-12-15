@@ -213,7 +213,9 @@ impl PiDesktopApp {
         div()
             .id("workbench-sidebar")
             .v_flex()
-            .w(SIDEBAR_WIDTH)
+            .w(crate::ui_primitives::effective_sidebar_width_px(
+                self.preferences.sidebar_width_px,
+            ))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -397,7 +399,7 @@ impl PiDesktopApp {
                                         div()
                                             .min_w_0()
                                             .truncate()
-                                            .child(self.tr("新建任务", "New Task")),
+                                            .child(self.tr("新线程", "New thread")),
                                     )
                                     .child(
                                         div()
@@ -413,7 +415,7 @@ impl PiDesktopApp {
                                             }),
                                     ),
                             )
-                            .accessibility_label(self.tr("新建任务", "New Task"))
+                            .accessibility_label(self.tr("新线程", "New thread"))
                             .on_click(
                                 cx.listener(|this, _, window, cx| {
                                     this.new_conversation(window, cx)
@@ -445,6 +447,27 @@ impl PiDesktopApp {
                                 this.settings_ui.show_settings = false;
                                 cx.notify();
                             })),
+                    )
+                    .when(
+                        self.is_code_review_nav_pinned()
+                            || self.sidebar.selected_nav == "code_review",
+                        |nav| {
+                            let active = self.sidebar.selected_nav == "code_review"
+                                && !self.settings_ui.show_settings;
+                            nav.child(
+                                sidebar_action(
+                                    "code-review-nav",
+                                    self.tr("代码评审", "Code Review"),
+                                    Glyph::GitPullRequest,
+                                )
+                                .w_full()
+                                .selected(active)
+                                .toggled(active)
+                                .on_click(cx.listener(
+                                    |this, _, w, cx| this.open_code_review_workbench_action(w, cx),
+                                )),
+                            )
+                        },
                     ),
             )
             // Spacing to divider: 21pt (42 Retina px), landing divider at Retina y=352

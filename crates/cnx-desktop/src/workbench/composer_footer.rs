@@ -68,6 +68,16 @@ impl PiDesktopApp {
                             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                                 let modifiers = event.keystroke.modifiers;
                                 let key = event.keystroke.key.as_str();
+                                if key == "tab"
+                                    && !modifiers.shift
+                                    && !modifiers.control
+                                    && !modifiers.platform
+                                    && !modifiers.alt
+                                    && this.accept_composer_prediction(window, cx)
+                                {
+                                    cx.stop_propagation();
+                                    return;
+                                }
                                 if this.is_executing
                                     && key == "enter"
                                     && (modifiers.platform || modifiers.control || modifiers.alt)
@@ -362,7 +372,15 @@ impl PiDesktopApp {
         if plan_active {
             run_options_tip.push_str(self.tr(" · 计划模式", " · Plan Mode"));
         }
+        let current_draft_val = self.input_state.read(cx).value().to_string();
         surface
+                            .when_some(
+                                self.render_composer_prediction_and_lint_bars(
+                                    &current_draft_val,
+                                    cx,
+                                ),
+                                |s, bar| s.child(bar),
+                            )
                             .child(
                                 Textarea::new(&self.input_state)
                                     .appearance(false)
