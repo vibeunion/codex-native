@@ -78,6 +78,160 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub fn download_remote_preview_file_copy_action(
+        &mut self,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = rel_path.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let dest_dir = cnx_protocol::paths::user_home_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Downloads");
+        let direct_cfg = self.effective_direct_remote().clone();
+        if direct_cfg.enabled {
+            let req_rel = clean.clone();
+            let dest_clone = dest_dir.clone();
+            let worker = self.runtime.spawn(async move {
+                cnx_runtime::ssh_bridge::download_direct_remote_file(
+                    &direct_cfg,
+                    &req_rel,
+                    &dest_clone,
+                )
+                .await
+            });
+            cx.spawn(async move |this, cx| {
+                let res = worker.await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(Ok(saved_path)) => {
+                            let msg = if this.language == Language::Chinese {
+                                format!("已下载副本到 {}", saved_path.display())
+                            } else {
+                                format!("Downloaded a copy to {}", saved_path.display())
+                            };
+                            this.review_ui.review_action_notice = msg.clone();
+                            this.status_message = msg;
+                        }
+                        Ok(Err(err)) => {
+                            this.review_ui.review_action_notice =
+                                format!("Download failed: {err:#}");
+                        }
+                        Err(err) => {
+                            this.review_ui.review_action_notice = format!("Download failed: {err}");
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        }
+        if let Some(sid) = self.session.remote_sandbox_id.clone() {
+            let client = match self.current_remote_sandbox_client(cx) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.review_ui.review_action_notice = err.to_string();
+                    cx.notify();
+                    return;
+                }
+            };
+            let req_rel = clean.clone();
+            let dest_clone = dest_dir.clone();
+            let worker = self.runtime.spawn(async move {
+                let content = client.read_file(&sid, &req_rel).await?;
+                tokio::fs::create_dir_all(&dest_clone).await?;
+                let target =
+                    cnx_runtime::ssh_bridge::resolve_unique_download_dest(&dest_clone, &req_rel);
+                tokio::fs::write(&target, content.as_bytes()).await?;
+                Ok::<std::path::PathBuf, anyhow::Error>(target)
+            });
+            cx.spawn(async move |this, cx| {
+                let res = worker.await;
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(Ok(saved_path)) => {
+                            let msg = if this.language == Language::Chinese {
+                                format!("已下载副本到 {}", saved_path.display())
+                            } else {
+                                format!("Downloaded a copy to {}", saved_path.display())
+                            };
+                            this.review_ui.review_action_notice = msg.clone();
+                            this.status_message = msg;
+                        }
+                        Ok(Err(err)) => {
+                            this.review_ui.review_action_notice =
+                                format!("Download failed: {err:#}");
+                        }
+                        Err(err) => {
+                            this.review_ui.review_action_notice = format!("Download failed: {err}");
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    pub fn poll_open_file_preview_disk_changes(&mut self, cx: &mut Context<Self>) {
+        // Automatically harvest any newly connected MCP tool catalogs into persistent cache
+        // so subsequent app launches boot Stdio MCP servers lazily with zero child processes.
+        let live_catalogs = self.mcp_manager.connected_tool_catalogs();
+        let mut mcp_cache_updated = false;
+        for (srv_id, tools) in live_catalogs {
+            let needs_update = self
+                .preferences
+                .mcp_cached_tools
+                .get(&srv_id)
+                .is_none_or(|prev| prev.len() != tools.len());
+            if needs_update {
+                self.preferences.mcp_cached_tools.insert(srv_id, tools);
+                mcp_cache_updated = true;
+            }
+        }
+        if mcp_cache_updated {
+            self.persist_active_session();
+        }
+
+        if self.ws_ops.preview_edit_mode
+            || self.session.remote_sandbox_id.is_some()
+            || self.effective_direct_remote().enabled
+        {
+            return;
+        }
+        let Some(rel) = self.ws_ops.selected_preview_file.clone() else {
+            self.aux_ui.open_file_disk_stamp = None;
+            return;
+        };
+        let ws = self.active_workspace_dir();
+        let full = cnx_protocol::paths::join_relative_components(&ws, std::path::Path::new(&rel));
+        let Ok(meta) = std::fs::metadata(&full) else {
+            return;
+        };
+        let len = meta.len();
+        let mtime_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let next_stamp = (rel.clone(), len, mtime_ns);
+        match &self.aux_ui.open_file_disk_stamp {
+            Some(prev) if prev.0 == rel && (prev.1 != len || prev.2 != mtime_ns) => {
+                self.aux_ui.open_file_disk_stamp = Some(next_stamp);
+                let keep_line = self.ws_ops.preview_line_start;
+                self.open_file_preview_with_line(rel, keep_line, cx);
+            }
+            Some(prev) if prev == &next_stamp => {}
+            _ => {
+                self.aux_ui.open_file_disk_stamp = Some(next_stamp);
+            }
+        }
+    }
+
     pub fn toggle_pin_workspace_file(&mut self, rel_path: String, cx: &mut Context<Self>) {
         let clean = rel_path.trim().to_string();
         if clean.is_empty() {
@@ -115,6 +269,41 @@ impl PiDesktopApp {
         self.preferences.auto_check_updates = !self.preferences.auto_check_updates;
         self.schedule_save(cx);
         cx.notify();
+    }
+
+    pub fn toggle_update_app_when_idle(&mut self, cx: &mut Context<Self>) {
+        self.preferences.update_app_when_idle = !self.preferences.update_app_when_idle;
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn maybe_trigger_idle_app_update(&mut self, cx: &mut Context<Self>) {
+        if !self.preferences.update_app_when_idle
+            || self.is_executing
+            || !self.active_runs.is_empty()
+            || self.sync_remote.update_checking
+            || self.sync_remote.update_downloading
+            || self.preferences.update_repo.trim().is_empty()
+        {
+            return;
+        }
+        if self.native_ui.last_user_activity_at.elapsed() < std::time::Duration::from_secs(15 * 60)
+        {
+            return;
+        }
+        self.native_ui.last_user_activity_at = std::time::Instant::now();
+        if self.sync_remote.update_downloaded_path.is_some() {
+            self.open_downloaded_update(cx);
+        } else if self
+            .sync_remote
+            .update_info
+            .as_ref()
+            .is_some_and(|info| info.has_update)
+        {
+            self.download_available_update(cx);
+        } else {
+            self.check_for_updates_now(cx);
+        }
     }
 
     pub fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
@@ -1378,17 +1567,28 @@ impl PiDesktopApp {
     // ── IDE Open-at-Line & File Quick-Edit ──────────────────────────────────
 
     pub fn toggle_preview_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.ws_ops.selected_preview_file.is_none() {
+        let Some(cur_rel) = self.ws_ops.selected_preview_file.clone() else {
             return;
-        }
-        self.ws_ops.preview_edit_mode = !self.ws_ops.preview_edit_mode;
-        self.ws_ops.preview_save_notice.clear();
+        };
         if self.ws_ops.preview_edit_mode {
-            let content = self.ws_ops.preview_file_content.clone();
+            self.stash_current_open_file_tab_state(cx);
+            self.ws_ops.preview_edit_mode = false;
+            self.ws_ops.preview_save_notice.clear();
+        } else {
+            self.ws_ops.preview_edit_mode = true;
+            self.ws_ops.preview_save_notice.clear();
+            let initial = self
+                .ws_ops
+                .open_file_tabs
+                .iter()
+                .find(|t| t.rel_path == cur_rel)
+                .and_then(|t| t.unsaved_buffer.clone())
+                .unwrap_or_else(|| self.ws_ops.preview_file_content.clone());
             self.ws_ops
                 .preview_edit_input
-                .update(cx, |i, cx| i.set_value(content, window, cx));
+                .update(cx, |i, cx| i.set_value(initial, window, cx));
         }
+        self.notify_review(cx);
         cx.notify();
     }
 
@@ -1405,6 +1605,31 @@ impl PiDesktopApp {
         let updated = self.ws_ops.preview_edit_input.read(cx).value().to_string();
         match file_browser::write_workspace_file(&ws, &safe, &updated) {
             Ok(()) => {
+                if let Some(tab) = self
+                    .ws_ops
+                    .open_file_tabs
+                    .iter_mut()
+                    .find(|t| t.rel_path == rel)
+                {
+                    tab.unsaved_buffer = None;
+                }
+                if file_browser::is_tabular_data_path(&rel) {
+                    *self.caches.tabular_filter_cache.borrow_mut() = None;
+                    self.dev_tools.file_preview_tabular =
+                        Some(file_browser::parse_tabular_preview(&rel, &updated, 200));
+                }
+                if file_browser::is_markdown_path(&rel) {
+                    self.dev_tools.file_preview_markdown =
+                        Some(file_browser::parse_markdown_preview(&updated));
+                }
+                if file_browser::is_json_path(&rel) {
+                    self.dev_tools.file_preview_json =
+                        Some(file_browser::inspect_json_document(&updated));
+                }
+                if file_browser::is_toml_or_yaml_path(&rel) {
+                    self.dev_tools.file_config_inspect =
+                        Some(file_browser::inspect_toml_or_yaml(&rel, &updated));
+                }
                 self.ws_ops.preview_file_content = updated;
                 self.ws_ops.preview_edit_mode = false;
                 self.ws_ops.preview_save_notice = self.tr("已保存修改", "Saved file edits").into();
@@ -1414,12 +1639,23 @@ impl PiDesktopApp {
             }
             Err(err) => self.ws_ops.preview_save_notice = format!("Save failed: {err}"),
         }
+        self.notify_review(cx);
         cx.notify();
     }
 
     pub fn revert_preview_file_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.ws_ops.preview_edit_mode {
             return;
+        };
+        if let Some(ref rel) = self.ws_ops.selected_preview_file {
+            if let Some(tab) = self
+                .ws_ops
+                .open_file_tabs
+                .iter_mut()
+                .find(|t| &t.rel_path == rel)
+            {
+                tab.unsaved_buffer = None;
+            }
         }
         let original = self.ws_ops.preview_file_content.clone();
         self.ws_ops
@@ -1427,6 +1663,7 @@ impl PiDesktopApp {
             .update(cx, |i, cx| i.set_value(original, window, cx));
         self.ws_ops.preview_save_notice =
             self.tr("已还原未保存修改", "Reverted unsaved edits").into();
+        self.notify_review(cx);
         cx.notify();
     }
 
@@ -1833,19 +2070,165 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    // ── Direct SSH / Docker DevContainer Bridge ─────────────────────────────
+    // ── Direct SSH / Docker DevContainer Bridge (Global + Per-Project) ──────
+
+    pub(crate) fn effective_direct_remote(&self) -> &cnx_runtime::DirectRemoteConfig {
+        self.project_overrides
+            .direct_remote_override
+            .as_ref()
+            .unwrap_or(&self.preferences.direct_remote)
+    }
+
+    pub(crate) fn effective_direct_remote_mut(&mut self) -> &mut cnx_runtime::DirectRemoteConfig {
+        if let Some(ref mut ovr) = self.project_overrides.direct_remote_override {
+            ovr
+        } else {
+            &mut self.preferences.direct_remote
+        }
+    }
+
+    pub(crate) fn toggle_project_direct_remote_scope(&mut self, cx: &mut Context<Self>) {
+        if self.project_overrides.direct_remote_override.is_some() {
+            self.project_overrides.direct_remote_override = None;
+            self.sync_remote.direct_remote_notice = self
+                .tr(
+                    "已切回全局默认远程配置",
+                    "Switched back to global remote config",
+                )
+                .into();
+        } else {
+            self.project_overrides.direct_remote_override =
+                Some(self.preferences.direct_remote.clone());
+            self.sync_remote.direct_remote_notice = self
+                .tr(
+                    "已为此项目启用独立 SSH / DevContainer 远程绑定",
+                    "Enabled per-project SSH / DevContainer remote binding",
+                )
+                .into();
+        }
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn bind_active_project_ssh_host(
+        &mut self,
+        host_spec: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut cfg = self.effective_direct_remote().clone();
+        match host_spec {
+            Some(spec) => {
+                cfg.enabled = true;
+                cfg.mode = cnx_runtime::DirectRemoteMode::Ssh;
+                if let Some(entry) = self
+                    .sync_remote
+                    .ssh_discovered_hosts
+                    .iter()
+                    .find(|e| e.target_spec() == spec || e.alias == spec)
+                {
+                    cfg.target = entry.target_spec();
+                    if let Some(port) = entry.port {
+                        cfg.ssh_port = port;
+                    }
+                    if let Some(ref key) = entry.identity_file {
+                        cfg.identity_file = key.clone();
+                    }
+                } else {
+                    cfg.target = spec;
+                }
+                self.status_message = if self.language == Language::Chinese {
+                    format!("当前项目已绑定 SSH 远程主机：{}", cfg.target)
+                } else {
+                    format!("Bound active project to SSH host: {}", cfg.target)
+                };
+            }
+            None => {
+                cfg.enabled = false;
+                self.status_message = self
+                    .tr(
+                        "当前项目已绑定为本地执行 (Local)",
+                        "Bound active project to Local execution",
+                    )
+                    .into();
+            }
+        }
+        self.project_overrides.direct_remote_override = Some(cfg);
+        self.schedule_save(cx);
+        self.notify_sidebar(cx);
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn handoff_thread_local_ssh_action(&mut self, cx: &mut Context<Self>) {
+        let mut cfg = self.effective_direct_remote().clone();
+        if !cfg.enabled {
+            if cfg.target.trim().is_empty() {
+                if let Some(first) = self.sync_remote.ssh_discovered_hosts.first() {
+                    cfg.mode = cnx_runtime::DirectRemoteMode::Ssh;
+                    cfg.target = first.target_spec();
+                    if let Some(port) = first.port {
+                        cfg.ssh_port = port;
+                    }
+                    if let Some(ref key) = first.identity_file {
+                        cfg.identity_file = key.clone();
+                    }
+                } else {
+                    self.settings_ui.show_settings = true;
+                    self.settings_ui.settings_section =
+                        crate::ui_primitives::SettingsSection::AgentConfig;
+                    self.status_message = self
+                        .tr(
+                            "请先配置 SSH 目标主机以启用本地 ⇄ SSH 无缝移交",
+                            "Configure an SSH host first to hand off between Local and SSH",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
+                }
+            }
+            cfg.enabled = true;
+            self.status_message = if self.language == Language::Chinese {
+                format!(
+                    "已将当前项目会话无缝移交至 {} ({}) · 共享 Git 仓库上下文",
+                    cfg.mode.label(),
+                    cfg.target
+                )
+            } else {
+                format!(
+                    "Handed off session to {} ({}) with shared Git context",
+                    cfg.mode.label(),
+                    cfg.target
+                )
+            };
+        } else {
+            let prev_target = cfg.target.clone();
+            cfg.enabled = false;
+            self.status_message = if self.language == Language::Chinese {
+                format!("已将当前项目会话从远程 ({prev_target}) 无缝切回本地工作区执行")
+            } else {
+                format!("Handed off session from remote ({prev_target}) back to Local workspace")
+            };
+        }
+        self.project_overrides.direct_remote_override = Some(cfg);
+        self.schedule_save(cx);
+        self.notify_sidebar(cx);
+        self.notify_composer(cx);
+        cx.notify();
+    }
 
     pub fn toggle_direct_remote_enabled(&mut self, cx: &mut Context<Self>) {
-        self.preferences.direct_remote.enabled = !self.preferences.direct_remote.enabled;
+        let next = !self.effective_direct_remote().enabled;
+        self.effective_direct_remote_mut().enabled = next;
         self.schedule_save(cx);
         cx.notify();
     }
 
     pub fn toggle_direct_remote_mode(&mut self, cx: &mut Context<Self>) {
-        self.preferences.direct_remote.mode = match self.preferences.direct_remote.mode {
+        let next = match self.effective_direct_remote().mode {
             cnx_runtime::DirectRemoteMode::Ssh => cnx_runtime::DirectRemoteMode::DockerExec,
             cnx_runtime::DirectRemoteMode::DockerExec => cnx_runtime::DirectRemoteMode::Ssh,
         };
+        self.effective_direct_remote_mut().mode = next;
         self.schedule_save(cx);
         cx.notify();
     }
@@ -1879,12 +2262,13 @@ impl PiDesktopApp {
             .value()
             .trim()
             .to_string();
-        self.preferences.direct_remote.target = target;
-        self.preferences.direct_remote.remote_workdir = remote_workdir;
+        let dst = self.effective_direct_remote_mut();
+        dst.target = target;
+        dst.remote_workdir = remote_workdir;
         if let Some(port) = parsed_port {
-            self.preferences.direct_remote.ssh_port = port;
+            dst.ssh_port = port;
         }
-        self.preferences.direct_remote.identity_file = identity_file;
+        dst.identity_file = identity_file;
         self.schedule_save(cx);
         self.sync_remote.direct_remote_notice = self
             .tr(
@@ -1900,7 +2284,7 @@ impl PiDesktopApp {
         if self.sync_remote.direct_remote_busy {
             return;
         }
-        let cfg = self.preferences.direct_remote.clone();
+        let cfg = self.effective_direct_remote().clone();
         self.sync_remote.direct_remote_busy = true;
         self.sync_remote.direct_remote_notice = self
             .tr(
@@ -1933,13 +2317,196 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    // ── Side-Chat (Ephemeral Thread) ─────────────────────────────────────────
+    // ── Side-Chat (Multi-Tab Persistent Threads) ─────────────────────────────
+
+    pub(crate) fn ensure_side_chat_threads_ready(&mut self) {
+        if self.preferences.side_chat_threads.is_empty() {
+            let id = desktop_state::new_id();
+            let title = if self.language == Language::Chinese {
+                "问答 1".to_string()
+            } else {
+                "Side 1".to_string()
+            };
+            self.preferences
+                .side_chat_threads
+                .push(desktop_state::SideChatThread {
+                    id: id.clone(),
+                    title,
+                    parent_session_id: Some(self.session.id.clone()),
+                    messages: self.aux_ui.side_chat_messages.clone(),
+                    draft: String::new(),
+                    updated_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                });
+            self.aux_ui.active_side_chat_id = Some(id);
+            return;
+        }
+        let valid_active = self.aux_ui.active_side_chat_id.as_ref().is_some_and(|aid| {
+            self.preferences
+                .side_chat_threads
+                .iter()
+                .any(|t| &t.id == aid)
+        });
+        if !valid_active {
+            if let Some(first) = self.preferences.side_chat_threads.first() {
+                self.aux_ui.active_side_chat_id = Some(first.id.clone());
+                self.aux_ui.side_chat_messages = first.messages.clone();
+            }
+        }
+    }
+
+    fn sync_active_side_chat_to_store(&mut self, draft_override: Option<String>) {
+        self.ensure_side_chat_threads_ready();
+        let Some(active_id) = self.aux_ui.active_side_chat_id.clone() else {
+            return;
+        };
+        if let Some(tab) = self
+            .preferences
+            .side_chat_threads
+            .iter_mut()
+            .find(|t| t.id == active_id)
+        {
+            tab.messages = self.aux_ui.side_chat_messages.clone();
+            if let Some(d) = draft_override {
+                tab.draft = d;
+            }
+            if let Some(first_user) = tab
+                .messages
+                .iter()
+                .find(|m| m.role == cnx_runtime::Role::User && !m.content.trim().is_empty())
+            {
+                let derived: String = first_user.content.trim().chars().take(16).collect();
+                if !derived.is_empty() {
+                    tab.title = derived;
+                }
+            }
+            tab.updated_at = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+        }
+        self.persist_active_session();
+    }
+
+    pub fn create_new_side_chat_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur_draft = self.aux_ui.side_chat_input.read(cx).value().to_string();
+        self.sync_active_side_chat_to_store(Some(cur_draft));
+        let next_idx = self.preferences.side_chat_threads.len() + 1;
+        let id = desktop_state::new_id();
+        let title = if self.language == Language::Chinese {
+            format!("问答 {next_idx}")
+        } else {
+            format!("Side {next_idx}")
+        };
+        self.preferences
+            .side_chat_threads
+            .push(desktop_state::SideChatThread {
+                id: id.clone(),
+                title,
+                parent_session_id: Some(self.session.id.clone()),
+                messages: Vec::new(),
+                draft: String::new(),
+                updated_at: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0),
+            });
+        self.aux_ui.active_side_chat_id = Some(id);
+        self.aux_ui.side_chat_messages.clear();
+        self.aux_ui.side_chat_error = None;
+        self.aux_ui
+            .side_chat_input
+            .update(cx, |i, cx| i.clean(window, cx));
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub fn select_side_chat_tab(
+        &mut self,
+        tab_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.aux_ui.active_side_chat_id.as_deref() == Some(tab_id.as_str()) {
+            return;
+        }
+        let cur_draft = self.aux_ui.side_chat_input.read(cx).value().to_string();
+        self.sync_active_side_chat_to_store(Some(cur_draft));
+        if let Some(target) = self
+            .preferences
+            .side_chat_threads
+            .iter()
+            .find(|t| t.id == tab_id)
+            .cloned()
+        {
+            self.aux_ui.active_side_chat_id = Some(target.id);
+            self.aux_ui.side_chat_messages = target.messages;
+            self.aux_ui.side_chat_error = None;
+            let next_draft = target.draft;
+            self.aux_ui
+                .side_chat_input
+                .update(cx, |i, cx| i.set_value(next_draft, window, cx));
+            cx.notify();
+        }
+    }
+
+    pub fn close_side_chat_tab(
+        &mut self,
+        tab_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.preferences
+            .side_chat_threads
+            .retain(|t| t.id != tab_id);
+        if self.preferences.side_chat_threads.is_empty() {
+            self.aux_ui.side_chat_messages.clear();
+            self.aux_ui.active_side_chat_id = None;
+            self.ensure_side_chat_threads_ready();
+            self.aux_ui
+                .side_chat_input
+                .update(cx, |i, cx| i.clean(window, cx));
+        } else if self.aux_ui.active_side_chat_id.as_deref() == Some(tab_id.as_str()) {
+            if let Some(last) = self.preferences.side_chat_threads.last().cloned() {
+                self.aux_ui.active_side_chat_id = Some(last.id);
+                self.aux_ui.side_chat_messages = last.messages;
+                let next_draft = last.draft;
+                self.aux_ui
+                    .side_chat_input
+                    .update(cx, |i, cx| i.set_value(next_draft, window, cx));
+            }
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
 
     pub fn toggle_side_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.aux_ui.side_chat_open = !self.aux_ui.side_chat_open;
         if self.aux_ui.side_chat_open {
+            self.ensure_side_chat_threads_ready();
+            if let Some(aid) = self.aux_ui.active_side_chat_id.as_ref() {
+                if let Some(tab) = self
+                    .preferences
+                    .side_chat_threads
+                    .iter()
+                    .find(|t| &t.id == aid)
+                    .cloned()
+                {
+                    self.aux_ui.side_chat_messages = tab.messages;
+                    if !tab.draft.is_empty() {
+                        self.aux_ui
+                            .side_chat_input
+                            .update(cx, |i, cx| i.set_value(tab.draft, window, cx));
+                    }
+                }
+            }
             let input_focus = self.aux_ui.side_chat_input.read(cx).focus_handle(cx);
             input_focus.focus(window, cx);
+        } else {
+            let cur_draft = self.aux_ui.side_chat_input.read(cx).value().to_string();
+            self.sync_active_side_chat_to_store(Some(cur_draft));
         }
         cx.notify();
     }
@@ -1949,6 +2516,7 @@ impl PiDesktopApp {
         self.aux_ui.side_chat_busy = false;
         self.aux_ui.side_chat_error = None;
         self.aux_ui.side_chat_messages.clear();
+        self.sync_active_side_chat_to_store(Some(String::new()));
         cx.notify();
     }
 
@@ -2053,6 +2621,7 @@ impl PiDesktopApp {
         if self.aux_ui.side_chat_busy {
             return;
         }
+        self.ensure_side_chat_threads_ready();
         let question = self
             .aux_ui
             .side_chat_input
@@ -2063,6 +2632,7 @@ impl PiDesktopApp {
         if question.is_empty() {
             return;
         }
+        let origin_tab_id = self.aux_ui.active_side_chat_id.clone();
         self.aux_ui
             .side_chat_input
             .update(cx, |i, cx| i.clean(window, cx));
@@ -2070,6 +2640,7 @@ impl PiDesktopApp {
         self.aux_ui
             .side_chat_messages
             .push(cnx_runtime::Message::user(question));
+        self.sync_active_side_chat_to_store(Some(String::new()));
         self.aux_ui.side_chat_busy = true;
 
         let (model, extra_headers) = self.resolve_oneshot_model_config(None, 0.2);
@@ -2081,24 +2652,122 @@ impl PiDesktopApp {
         )));
         req_messages.extend(self.aux_ui.side_chat_messages.iter().cloned());
 
+        let streaming_msg = cnx_runtime::Message::assistant("");
+        let streaming_msg_id = streaming_msg.id.clone();
+        self.aux_ui.side_chat_messages.push(streaming_msg.clone());
+        self.sync_active_side_chat_to_store(None);
+
         let client = cnx_runtime::LlmClient::new().with_extra_headers(extra_headers);
+        let live_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let live_buf_writer = std::sync::Arc::clone(&live_buf);
         let worker = self.runtime.spawn(async move {
             let (tx, mut rx) = tokio::sync::mpsc::channel(128);
-            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let drain = tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    if let cnx_runtime::AgentEvent::TextDelta(chunk) = ev {
+                        if let Ok(mut g) = live_buf_writer.lock() {
+                            g.push_str(&chunk);
+                        }
+                    }
+                }
+            });
             let res = client.stream_chat(&model, &req_messages, None, tx).await;
             let _ = drain.await;
             res
         });
 
         self.aux_ui.side_chat_task = Some(cx.spawn(async move |this, cx| {
+            let mut last_rendered_len = 0usize;
+            while !worker.is_finished() {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(60))
+                    .await;
+                let snapshot = live_buf.lock().ok().map(|g| g.clone()).unwrap_or_default();
+                if snapshot.len() > last_rendered_len {
+                    last_rendered_len = snapshot.len();
+                    let mid = streaming_msg_id.clone();
+                    let tid_opt = origin_tab_id.clone();
+                    let _ = this.update(cx, |this, cx| {
+                        if this.aux_ui.active_side_chat_id == tid_opt {
+                            if let Some(m) = this
+                                .aux_ui
+                                .side_chat_messages
+                                .iter_mut()
+                                .rev()
+                                .find(|m| m.id == mid)
+                            {
+                                m.content = snapshot.clone();
+                            }
+                        }
+                        if let Some(ref tid) = tid_opt {
+                            if let Some(tab) = this
+                                .preferences
+                                .side_chat_threads
+                                .iter_mut()
+                                .find(|t| &t.id == tid)
+                            {
+                                if let Some(m) = tab.messages.iter_mut().rev().find(|m| m.id == mid)
+                                {
+                                    m.content = snapshot;
+                                }
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.aux_ui.side_chat_busy = false;
                 this.aux_ui.side_chat_task = None;
                 match res {
-                    Ok(Ok(reply)) => this.aux_ui.side_chat_messages.push(reply),
-                    Ok(Err(err)) => this.aux_ui.side_chat_error = Some(err.to_string()),
-                    Err(err) => this.aux_ui.side_chat_error = Some(err.to_string()),
+                    Ok(Ok(reply)) => {
+                        if this.aux_ui.active_side_chat_id == origin_tab_id {
+                            if let Some(m) = this
+                                .aux_ui
+                                .side_chat_messages
+                                .iter_mut()
+                                .rev()
+                                .find(|m| m.id == streaming_msg_id)
+                            {
+                                m.content = reply.content;
+                            } else {
+                                this.aux_ui.side_chat_messages.push(reply);
+                            }
+                            this.sync_active_side_chat_to_store(None);
+                        } else if let Some(ref tid) = origin_tab_id {
+                            if let Some(tab) = this
+                                .preferences
+                                .side_chat_threads
+                                .iter_mut()
+                                .find(|t| &t.id == tid)
+                            {
+                                if let Some(m) = tab
+                                    .messages
+                                    .iter_mut()
+                                    .rev()
+                                    .find(|m| m.id == streaming_msg_id)
+                                {
+                                    m.content = reply.content;
+                                } else {
+                                    tab.messages.push(reply);
+                                }
+                            }
+                            this.persist_active_session();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.aux_ui
+                            .side_chat_messages
+                            .retain(|m| m.id != streaming_msg_id || !m.content.is_empty());
+                        this.aux_ui.side_chat_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.aux_ui
+                            .side_chat_messages
+                            .retain(|m| m.id != streaming_msg_id || !m.content.is_empty());
+                        this.aux_ui.side_chat_error = Some(err.to_string());
+                    }
                 }
                 cx.notify();
             });

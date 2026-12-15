@@ -284,10 +284,14 @@ impl PiDesktopApp {
             .collect();
         for server in enabled_mcp_servers {
             let mgr = mcp_manager.clone();
+            let cached = preferences.mcp_cached_tools.get(&server.id).cloned();
             runtime.spawn(async move {
-                let _ = mgr.connect_server(server).await;
+                let _ = mgr.boot_server_smart(server, cached).await;
             });
         }
+        cnx_runtime::set_browser_site_download_policies(
+            preferences.browser_site_download_policies.clone(),
+        );
         let browser_canvas = cdp_canvas::PureGpuiBrowserController::new(
             preferences
                 .browser_download_dir
@@ -351,10 +355,11 @@ impl PiDesktopApp {
             activity_unread: 0,
             activity_drawer_open: false,
             activity_filter: 0,
+            activity_status_filter: 0,
         };
         let gh = state_init::init_github_state();
         let git_tools = state_init::init_git_tools_state(t, window, cx);
-        let dev_tools = state_init::init_dev_tools_state(window, cx);
+        let dev_tools = state_init::init_dev_tools_state(&preferences, window, cx);
         let agentconfig =
             state_init::init_agentconfig_state(saved.agentconfig_configurations, window, cx);
         let codex_import = state_init::init_codex_import_state();
@@ -375,7 +380,7 @@ impl PiDesktopApp {
             saved.lifecycle_hooks,
         );
         let ws_ops = state_init::init_workspace_ops_state(t, &workspace_dir, window, cx);
-        let dev_preview = state_init::init_dev_preview_state();
+        let dev_preview = state_init::init_dev_preview_state(cx);
         let codex_eco = state_init::init_codex_ecosystem_state(t, &preferences, window, cx);
         let aux_ui = state_init::init_aux_ui_state(
             t,
@@ -524,6 +529,8 @@ impl PiDesktopApp {
                 keep_awake: Arc::new(cnx_runtime::KeepAwakeController::new()),
                 remote_gateway: Arc::new(cnx_runtime::RemoteControlGateway::default()),
                 remote_cmd_poller: None,
+                last_user_activity_at: std::time::Instant::now(),
+                dismissed_cu_perm_wizard: false,
             },
             ws_index: ui_state::WorkspaceIndexState {
                 workspace_files: Vec::new(),

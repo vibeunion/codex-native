@@ -195,6 +195,15 @@ impl PiDesktopApp {
                 .into_any_element();
         }
 
+        let local_sec_findings = if let Some(ref sel) = self.review.selected {
+            if !self.review.diff.trim().is_empty() {
+                review::audit_diff_security_impact(&[(sel.clone(), self.review.diff.clone())])
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         let content = self.review_diff_content(&files, state, colors, cx);
         let git_footer = self.review_git_footer(colors, cx);
         div()
@@ -206,6 +215,73 @@ impl PiDesktopApp {
             .bg(rgb(colors.root_bg))
             .child(header)
             .child(tabs_bar)
+            .when(!local_sec_findings.is_empty(), |col| {
+                let first = &local_sec_findings[0];
+                let cnt = local_sec_findings.len();
+                let findings_for_ai = local_sec_findings.clone();
+                col.child(
+                    div()
+                        .id("local-diff-security-banner")
+                        .mx_3()
+                        .mt_2()
+                        .px_3()
+                        .py_1p5()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgba(colors.card_border))
+                        .bg(rgba(colors.destructive_surface))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(rgb(colors.workflow_error))
+                                .child(if self.language == Language::Chinese {
+                                    format!(
+                                        "🛡 安全提示 ({cnt})：`{}`:L{} — {}",
+                                        first.file, first.line, first.title_zh
+                                    )
+                                } else {
+                                    format!(
+                                        "🛡 Security ({cnt}): `{}`:L{} — {}",
+                                        first.file, first.line, first.title_en
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new("local-diff-sec-fix-ai")
+                                .secondary()
+                                .xsmall()
+                                .child(self.tr("AI 修复隐患", "Fix with AI"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let bullets: Vec<String> = findings_for_ai
+                                        .iter()
+                                        .take(12)
+                                        .map(|f| {
+                                            format!(
+                                                "- [{} {}] `{}`:L{} — {}",
+                                                f.severity.label_en(),
+                                                f.rule_id,
+                                                f.file,
+                                                f.line,
+                                                f.title_en
+                                            )
+                                        })
+                                        .collect();
+                                    let prompt = format!(
+                                        "Audit and remediate these security findings in the active workspace diff:\n{}",
+                                        bullets.join("\n")
+                                    );
+                                    this.prefill_composer_draft(prompt, window, cx);
+                                })),
+                        ),
+                )
+            })
             .child(content)
             .child(div().px_3().pb_3().child(git_footer))
             .into_any_element()

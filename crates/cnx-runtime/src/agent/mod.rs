@@ -465,6 +465,9 @@ impl PiAgent {
                     };
                     pipeline.run_prepare_history(&mut ctx).await?;
                 }
+                // Drain any steers submitted right before or during async auto-compaction so they
+                // reach the very next model request verbatim (Codex 0.177.0 #66531).
+                self.drain_steers(messages, &event_tx);
                 let call_client = if let Some(schema) = &self.output_schema {
                     self.client.clone().with_output_schema(Some(schema.clone()))
                 } else {

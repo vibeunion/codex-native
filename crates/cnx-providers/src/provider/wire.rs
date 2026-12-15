@@ -138,6 +138,19 @@ impl WireStreamDecoder for GeminiStream {
     }
 }
 
+pub fn endpoint_supports_openai_service_tier(api_base: Option<&str>, model_id: &str) -> bool {
+    let base_lc = api_base.unwrap_or("").to_ascii_lowercase();
+    let model_lc = model_id.to_ascii_lowercase();
+    let non_tier_host = base_lc.contains("amazonaws.com")
+        || base_lc.contains("aiplatform.googleapis.com")
+        || base_lc.contains("generativelanguage.googleapis.com")
+        || base_lc.contains("vertexai")
+        || base_lc.contains("api.anthropic.com")
+        || model_lc.starts_with("anthropic.")
+        || model_lc.contains("bedrock");
+    !non_tier_host
+}
+
 pub struct OpenAiChatWireProvider;
 pub struct OpenAiResponsesWireProvider;
 pub struct AnthropicWireProvider;
@@ -171,7 +184,9 @@ impl WireProvider for OpenAiChatWireProvider {
             ctx.tools.clone(),
             ctx.reasoning_effort,
         )?;
-        if let Some(tier) = ctx.service_tier {
+        if let Some(tier) = ctx.service_tier.filter(|_| {
+            endpoint_supports_openai_service_tier(ctx.config.api_base.as_deref(), &ctx.config.model)
+        }) {
             req["service_tier"] = json!(tier);
         }
         if let Some(schema) = ctx.output_schema {
@@ -221,7 +236,9 @@ impl WireProvider for OpenAiResponsesWireProvider {
         if let Some(cache_key) = ctx.prompt_cache_key {
             req["prompt_cache_key"] = json!(cache_key);
         }
-        if let Some(tier) = ctx.service_tier {
+        if let Some(tier) = ctx.service_tier.filter(|_| {
+            endpoint_supports_openai_service_tier(ctx.config.api_base.as_deref(), &ctx.config.model)
+        }) {
             req["service_tier"] = json!(tier);
         }
         if let Some(schema) = ctx.output_schema {
@@ -458,5 +475,23 @@ mod tests {
             .build_headers(&gem_ctx)
             .unwrap()
             .contains_key("x-goog-api-key"));
+
+        let bedrock_cfg = ModelConfig {
+            provider: "openai-compatible".into(),
+            model: "anthropic.claude-sonnet-4-20250514-v1:0".into(),
+            api_base: Some("https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1".into()),
+            api_key: Some("ak-test".into()),
+            ..Default::default()
+        };
+        let bedrock_p = resolve_wire_provider(&bedrock_cfg);
+        let mut bedrock_ctx = ctx_for(&bedrock_cfg, &msgs, None);
+        bedrock_ctx.service_tier = Some("ultrafast");
+        let bedrock_body = bedrock_p.build_body(&bedrock_ctx).unwrap();
+        assert!(bedrock_body.get("service_tier").is_none());
+
+        let mut ultra_ctx = ctx_for(&resp_cfg, &msgs, None);
+        ultra_ctx.service_tier = Some("ultrafast");
+        let ultra_body = resp_p.build_body(&ultra_ctx).unwrap();
+        assert_eq!(ultra_body["service_tier"], "ultrafast");
     }
 }

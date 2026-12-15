@@ -1341,11 +1341,91 @@ impl PiDesktopApp {
     pub(crate) fn toggle_thread_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.aux_ui.thread_find_open = !self.aux_ui.thread_find_open;
         if self.aux_ui.thread_find_open {
+            // Unpin tail auto-scroll so active streaming responses never yank viewport away (Codex 26.1123).
+            self.scroll_ui.scroll_pinned = false;
+            self.scroll_ui
+                .transcript_list
+                .set_follow_mode(gpui::FollowMode::Normal);
             self.aux_ui.thread_find_cursor = 0;
             let focus = self.aux_ui.thread_find_input.focus_handle(cx);
             window.focus(&focus, cx);
+            let matches = self.thread_find_matching_ids_for_active(cx);
+            if let Some(first_id) = matches.first().cloned() {
+                self.scroll_to_message_id(&first_id, cx);
+            }
         }
         cx.notify();
+    }
+
+    pub(crate) fn handle_numbered_nav_shortcut(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mods = event.keystroke.modifiers;
+        if !(mods.platform || mods.control) || mods.alt || mods.shift {
+            return false;
+        }
+        let digit: usize = match event.keystroke.key.as_str() {
+            "1" => 1,
+            "2" => 2,
+            "3" => 3,
+            "4" => 4,
+            "5" => 5,
+            "6" => 6,
+            "7" => 7,
+            "8" => 8,
+            "9" => 9,
+            _ => return false,
+        };
+        match self.preferences.nav_number_shortcut_target {
+            desktop_state::NavNumberShortcutTarget::Disabled => false,
+            desktop_state::NavNumberShortcutTarget::Threads => {
+                let mut candidates: Vec<(String, i64)> = self
+                    .session_history
+                    .values()
+                    .filter(|s| !s.archived)
+                    .map(|s| (s.id.clone(), s.updated_at))
+                    .collect();
+                if !candidates.iter().any(|(id, _)| id == &self.session.id)
+                    && !self.session.archived
+                {
+                    candidates.push((self.session.id.clone(), self.session.updated_at));
+                }
+                candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                let Some((target_sid, _)) = candidates.get(digit - 1).cloned() else {
+                    return false;
+                };
+                self.settings_ui.show_settings = false;
+                self.sidebar.selected_nav = "chat";
+                if target_sid != self.session.id {
+                    self.activate_conversation(&target_sid, window, cx);
+                } else {
+                    cx.notify();
+                }
+                true
+            }
+            desktop_state::NavNumberShortcutTarget::RightPanelTabs => {
+                let tab = match digit {
+                    1 => RightPanelTab::Summary,
+                    2 => RightPanelTab::Diff,
+                    3 => RightPanelTab::Files,
+                    4 => RightPanelTab::Search,
+                    5 => RightPanelTab::Preview,
+                    6 => RightPanelTab::GitHub,
+                    7 => RightPanelTab::Worktrees,
+                    8 => RightPanelTab::Checkpoints,
+                    9 => RightPanelTab::Problems,
+                    _ => return false,
+                };
+                self.review_ui.review_visible = true;
+                self.overlay_ui.right_panel_tab = tab;
+                self.notify_review(cx);
+                cx.notify();
+                true
+            }
+        }
     }
 
     pub(crate) fn close_thread_find(&mut self, cx: &mut Context<Self>) {

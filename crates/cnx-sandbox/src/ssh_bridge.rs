@@ -549,6 +549,68 @@ async fn run_direct_remote_raw_stdout(
     Ok(out.stdout)
 }
 
+/// Sanitize a remote relative path into a safe single file name inside a local destination folder,
+/// picking a non-colliding `stem (N).ext` path if the file already exists.
+pub fn resolve_unique_download_dest(dest_dir: &Path, remote_rel_path: &str) -> PathBuf {
+    let raw_name = Path::new(remote_rel_path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("download.bin");
+    let clean_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c == '\0' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let base_name = if clean_name.trim_matches('.').is_empty() {
+        "download.bin".to_string()
+    } else {
+        clean_name
+    };
+    let initial = dest_dir.join(&base_name);
+    if !initial.exists() {
+        return initial;
+    }
+    let p = Path::new(&base_name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("download");
+    let ext = p.extension().and_then(|s| s.to_str());
+    for idx in 1..1000 {
+        let candidate_name = match ext {
+            Some(e) if !e.is_empty() => format!("{stem} ({idx}).{e}"),
+            _ => format!("{stem} ({idx})"),
+        };
+        let candidate = dest_dir.join(candidate_name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest_dir.join(format!("{stem}-copy"))
+}
+
+/// Downloads a file from an SSH or DockerExec project workspace directly into `dest_dir`
+/// (typically `~/Downloads`), returning the written local path.
+pub async fn download_direct_remote_file(
+    cfg: &DirectRemoteConfig,
+    rel_path: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf> {
+    let norm = normalize_remote_workspace_path(&cfg.remote_workdir, rel_path)?;
+    let cmd = format!("cat -- {}", shell_single_quote(&norm));
+    let bytes = run_direct_remote_raw_stdout(cfg, &cmd, None, 120, 64 * 1024 * 1024).await?;
+    tokio::fs::create_dir_all(dest_dir)
+        .await
+        .with_context(|| format!("Failed creating download folder {}", dest_dir.display()))?;
+    let target = resolve_unique_download_dest(dest_dir, &norm);
+    tokio::fs::write(&target, &bytes)
+        .await
+        .with_context(|| format!("Failed writing downloaded copy to {}", target.display()))?;
+    Ok(target)
+}
+
 async fn run_direct_remote_shell_with_input(
     cfg: &DirectRemoteConfig,
     remote_cmd: &str,

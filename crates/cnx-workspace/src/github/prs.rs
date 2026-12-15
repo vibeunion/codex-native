@@ -17,6 +17,8 @@ pub struct GhPrSummary {
     pub url: String,
     pub review_decision: String,
     pub checks_summary: String,
+    #[serde(default)]
+    pub labels: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +131,22 @@ pub fn parse_gh_pr_list_json(raw: &str) -> Result<Vec<GhPrSummary>> {
             _ => "no checks".into(),
         };
 
+        let labels: Vec<String> = item
+            .get("labels")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| {
+                        l.as_str()
+                            .or_else(|| l.get("name").and_then(|n| n.as_str()))
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         out.push(GhPrSummary {
             number,
             title,
@@ -140,6 +158,7 @@ pub fn parse_gh_pr_list_json(raw: &str) -> Result<Vec<GhPrSummary>> {
             url,
             review_decision,
             checks_summary,
+            labels,
         });
     }
     Ok(out)
@@ -221,7 +240,7 @@ pub fn list_open_prs(
             "--limit",
             "25",
             "--json",
-            "number,title,author,headRefName,baseRefName,state,isDraft,url,reviewDecision,statusCheckRollup",
+            "number,title,author,headRefName,baseRefName,state,isDraft,url,reviewDecision,statusCheckRollup,labels",
         ],
         proxy,
     )?;
@@ -440,6 +459,58 @@ pub fn post_pr_review_comment(
     run_gh(
         workspace,
         &["pr", "comment", &pr_str, "--body", body],
+        proxy,
+    )
+}
+
+pub fn post_pr_inline_line_comment(
+    workspace: &Path,
+    pr_number: u64,
+    path: &str,
+    line: usize,
+    body: &str,
+    proxy: &cnx_providers::ProxyConfig,
+) -> Result<String> {
+    let trimmed = body.trim();
+    anyhow::ensure!(
+        !trimmed.is_empty(),
+        "Inline PR comment body cannot be empty"
+    );
+    let clean_path = path.trim();
+    if !clean_path.is_empty() && line > 0 {
+        let draft = DraftPrReviewComment {
+            path: clean_path.to_string(),
+            line,
+            body: trimmed.to_string(),
+        };
+        if let Ok(res) = submit_pr_review(
+            workspace,
+            pr_number,
+            PrReviewEvent::Comment,
+            "",
+            &[draft],
+            proxy,
+        ) {
+            return Ok(res);
+        }
+        let fallback = format!("**`{clean_path}:{line}`**\n\n{trimmed}");
+        return post_pr_review_comment(workspace, pr_number, &fallback, proxy);
+    }
+    post_pr_review_comment(workspace, pr_number, trimmed, proxy)
+}
+
+pub fn remove_pr_label(
+    workspace: &Path,
+    pr_number: u64,
+    label: &str,
+    proxy: &cnx_providers::ProxyConfig,
+) -> Result<String> {
+    let clean = label.trim();
+    anyhow::ensure!(!clean.is_empty(), "Label name cannot be empty");
+    let num = pr_number.to_string();
+    run_gh(
+        workspace,
+        &["pr", "edit", &num, "--remove-label", clean],
         proxy,
     )
 }

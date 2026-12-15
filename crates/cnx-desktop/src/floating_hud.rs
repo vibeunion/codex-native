@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub struct HudSnapshot {
     pub tool_name: String,
     pub action: String,
+    pub target_detail: String,
     pub started_at: Instant,
     pub language: Language,
     pub dark: bool,
@@ -96,10 +97,20 @@ impl Render for FloatingHudView {
                     )
                     .child(
                         div()
+                            .max_w(px(330.))
+                            .truncate()
                             .text_size(px(13.))
                             .font_medium()
                             .text_color(rgb(c.text_primary))
-                            .child(format!("{tool_label} · {} ({elapsed}s)", snap.action)),
+                            .child(if snap.target_detail.trim().is_empty() {
+                                format!("{tool_label} · {} ({elapsed}s)", snap.action)
+                            } else {
+                                format!(
+                                    "{tool_label} · {} · {} ({elapsed}s)",
+                                    snap.action,
+                                    snap.target_detail.trim()
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -184,7 +195,7 @@ pub fn open_floating_hud(
     stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
     cx: &mut App,
 ) -> Task<anyhow::Result<WindowHandle<FloatingHudView>>> {
-    let hud_width = 450.0_f32;
+    let hud_width = 560.0_f32;
     let hud_height = 54.0_f32;
     let (origin_x, origin_y) = if let Some(display) = cx.primary_display() {
         let b = display.bounds();

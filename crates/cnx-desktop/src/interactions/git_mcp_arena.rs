@@ -1348,7 +1348,48 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn record_browser_url_history(&mut self, url: &str) {
+        let trimmed = url.trim();
+        if trimmed.is_empty()
+            || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+        {
+            return;
+        }
+        self.preferences
+            .browser_url_history
+            .retain(|u| !u.eq_ignore_ascii_case(trimmed));
+        self.preferences
+            .browser_url_history
+            .insert(0, trimmed.to_string());
+        self.preferences.browser_url_history.truncate(10);
+        self.persist_active_session();
+    }
+
     pub fn capture_cdp_preview_action(&mut self, cx: &mut Context<Self>) {
+        self.capture_cdp_preview_with_guard(false, cx);
+    }
+
+    pub fn confirm_browser_dirty_navigation_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.aux_ui.browser_dirty_nav_confirm.take() else {
+            return;
+        };
+        if pending == "__CLOSE__" {
+            self.force_close_browser_canvas_action(cx);
+        } else {
+            if let Some(ref dp) = self.dev_preview.inputs {
+                let target = pending.clone();
+                dp.preview_url_input
+                    .update(cx, |inp, cx| inp.set_value(target, window, cx));
+            }
+            self.capture_cdp_preview_with_guard(true, cx);
+        }
+    }
+
+    pub fn capture_cdp_preview_with_guard(&mut self, force_discard: bool, cx: &mut Context<Self>) {
         if self.dev_preview.preview_cdp_busy {
             return;
         }
@@ -1367,6 +1408,35 @@ impl PiDesktopApp {
                 .detected_url
                 .unwrap_or_else(|| "http://localhost:3000".into())
         };
+        let active_canvas_url = self.native_ui.browser_canvas.active_url();
+        let switching_url = !active_canvas_url.is_empty()
+            && !active_canvas_url.eq_ignore_ascii_case(&url)
+            && self.dev_preview.preview_snapshot_image.is_some();
+        if switching_url && !force_discard {
+            let pending_target = url.clone();
+            let check_worker = self
+                .runtime
+                .spawn(async move { cnx_runtime::check_live_cdp_preview_unsaved_changes().await });
+            cx.spawn(async move |this, cx| {
+                let dirty = check_worker.await.unwrap_or(false);
+                let _ = this.update(cx, |this, cx| {
+                    if dirty {
+                        this.aux_ui.browser_dirty_nav_confirm = Some(pending_target);
+                        cx.notify();
+                    } else {
+                        this.capture_cdp_preview_with_guard(true, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+        self.aux_ui.browser_dirty_nav_confirm = None;
+        self.record_browser_url_history(&url);
+        let _ = self.native_ui.browser_canvas.open_or_navigate(
+            &url,
+            self.overlay_ui.preview_mode != PreviewInteractionMode::Interact,
+        );
         let viewport = self.dev_preview.preview_viewport;
         let cdp_ep =
             Some(self.preferences.browser_cdp_url.trim().to_string()).filter(|s| !s.is_empty());

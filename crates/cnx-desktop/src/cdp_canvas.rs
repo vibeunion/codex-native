@@ -1,11 +1,11 @@
 //! Pure-Rust + GPUI CDP Browser Canvas Controller (Zero WebView).
 //!
 //! Replaces embedded WebViews with an in-panel pure-GPUI live CDP frame canvas:
-//! - Streams headless/debug Chrome frames via CDP into `gpui_kit::Image`
-//! - Forwards mouse clicks, wheel scroll, and keyboard input directly over CDP in `Interact` mode
+//! - Streams headless/debug Chrome frames via persistent CDP sessions into `gpui_kit::Image`
+//! - Forwards mouse clicks, right-clicks, hover, wheel scroll, and keyboard input over CDP in `Interact` mode
 //! - Inspects DOM bounding boxes and `window.__codexAnnotation` payloads in `Annotate` mode
 //! - Coordinates explicit `Take over` (人工接管) / `Return control` (交还控制) with agent browser tools
-//! - Remembers and applies a per-user browser download directory via `Browser.setDownloadBehavior`
+//! - Remembers per-site download permissions (`Allow` / `Ask` / `Block`) and download directory via `Browser.setDownloadBehavior`
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -53,6 +53,7 @@ pub struct PureGpuiBrowserController {
     open: AtomicBool,
     annotate_mode: AtomicBool,
     takeover_active: AtomicBool,
+    live_stream_active: AtomicBool,
     inner: Mutex<BrowserCanvasInner>,
 }
 
@@ -67,6 +68,7 @@ impl PureGpuiBrowserController {
             open: AtomicBool::new(false),
             annotate_mode: AtomicBool::new(true),
             takeover_active: AtomicBool::new(false),
+            live_stream_active: AtomicBool::new(false),
             inner: Mutex::new(BrowserCanvasInner {
                 active_url: String::new(),
                 viewport_size: (1280, 800),
@@ -86,6 +88,14 @@ impl PureGpuiBrowserController {
 
     pub fn is_takeover_active(&self) -> bool {
         self.takeover_active.load(Ordering::Acquire)
+    }
+
+    pub fn is_live_stream_active(&self) -> bool {
+        self.live_stream_active.load(Ordering::Acquire)
+    }
+
+    pub fn set_live_stream(&self, active: bool) {
+        self.live_stream_active.store(active, Ordering::Release);
     }
 
     pub fn active_url(&self) -> String {
@@ -118,6 +128,7 @@ impl PureGpuiBrowserController {
         anyhow::ensure!(!trimmed.is_empty(), "Preview URL cannot be empty");
         self.annotate_mode.store(annotate, Ordering::Release);
         self.open.store(true, Ordering::Release);
+        self.live_stream_active.store(true, Ordering::Release);
         if let Ok(mut g) = self.inner.lock() {
             g.active_url = trimmed.to_string();
             Self::push_bounded(
@@ -147,8 +158,9 @@ impl PureGpuiBrowserController {
         self.takeover_active.store(active, Ordering::Release);
         cnx_runtime::set_browser_user_takeover(active);
         if active {
-            // Taking over automatically switches canvas to live Interact mode for direct user input.
+            // Taking over automatically switches canvas to live Interact mode + live frame streaming.
             self.annotate_mode.store(false, Ordering::Release);
+            self.live_stream_active.store(true, Ordering::Release);
         }
         if let Ok(mut g) = self.inner.lock() {
             Self::push_bounded(
@@ -166,6 +178,7 @@ impl PureGpuiBrowserController {
 
     pub fn close(&self) {
         let was_open = self.open.swap(false, Ordering::AcqRel);
+        self.live_stream_active.store(false, Ordering::Release);
         if self.takeover_active.swap(false, Ordering::AcqRel) {
             cnx_runtime::set_browser_user_takeover(false);
         }
@@ -202,14 +215,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pure_gpui_browser_controller_tracks_navigation_takeover_and_downloads() {
+    fn pure_gpui_browser_controller_tracks_navigation_live_stream_takeover_and_downloads() {
         let ctrl = PureGpuiBrowserController::new(Some(PathBuf::from("/tmp/codex-dl")));
         assert!(!ctrl.is_open());
+        assert!(!ctrl.is_live_stream_active());
         assert_eq!(ctrl.download_dir(), Some(PathBuf::from("/tmp/codex-dl")));
 
         ctrl.open_or_navigate("localhost:3000/dashboard", true)
             .unwrap();
         assert!(ctrl.is_open());
+        assert!(ctrl.is_live_stream_active());
         assert!(ctrl.is_annotate());
         assert_eq!(ctrl.active_url(), "localhost:3000/dashboard");
 
@@ -217,11 +232,11 @@ mod tests {
         assert!(active);
         assert!(ctrl.is_takeover_active());
         assert!(cnx_runtime::is_browser_user_takeover());
-        // Takeover switches canvas into Interact mode automatically.
         assert!(!ctrl.is_annotate());
 
         ctrl.close();
         assert!(!ctrl.is_open());
+        assert!(!ctrl.is_live_stream_active());
         assert!(!ctrl.is_takeover_active());
         assert!(!cnx_runtime::is_browser_user_takeover());
 

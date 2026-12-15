@@ -210,17 +210,37 @@ impl PiDesktopApp {
                     for (part_idx, part) in parts.iter().enumerate() {
                         match part {
                             CachedMarkdownPart::Prose(prose) => {
-                                elements.push(
-                                    assistant_markdown(
-                                        font_size,
-                                        format!("assistant-{message_id}-{idx}-{part_idx}"),
-                                        prose.clone(),
-                                        c,
-                                        fade && idx == 0 && part_idx == 0,
-                                        cx,
-                                    )
-                                    .into_any_element(),
-                                );
+                                let math_chunks = math_render::split_prose_and_math(prose);
+                                for (m_idx, chunk) in math_chunks.into_iter().enumerate() {
+                                    match chunk {
+                                        math_render::ProseOrMathChunk::Prose(p_str) => {
+                                            elements.push(
+                                                assistant_markdown(
+                                                    font_size,
+                                                    format!(
+                                                        "assistant-{message_id}-{idx}-{part_idx}-{m_idx}"
+                                                    ),
+                                                    p_str,
+                                                    c,
+                                                    fade && idx == 0 && part_idx == 0 && m_idx == 0,
+                                                    cx,
+                                                )
+                                                .into_any_element(),
+                                            );
+                                        }
+                                        math_render::ProseOrMathChunk::DisplayMath { raw } => {
+                                            elements.push(self.render_display_math_block(
+                                                format!(
+                                                    "math-{message_id}-{idx}-{part_idx}-{m_idx}"
+                                                ),
+                                                &raw,
+                                                font_size,
+                                                c,
+                                                cx,
+                                            ));
+                                        }
+                                    }
+                                }
                             }
                             CachedMarkdownPart::CodeBlock {
                                 header_label,

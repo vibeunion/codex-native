@@ -91,29 +91,7 @@ impl PiDesktopApp {
         let content_width = self.composer_content_width(window);
 
         if self.sidebar.selected_nav == "history" {
-            return div()
-                .id("compact-history-list")
-                .v_flex()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_y_scroll()
-                .p_4()
-                .gap_2()
-                .child(heading(self.t().conversation_history))
-                .children(self.conversations.iter().map(|entry| {
-                    let id = entry.id.clone();
-                    action(
-                        format!("compact-task-{}", id),
-                        entry.title.clone(),
-                        Glyph::MessageSquare,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_conversation(&id, window, cx)
-                    }))
-                }))
-                .into_any_element();
+            return self.render_deep_history_workbench(window, c, cx);
         }
         let empty = !self
             .session

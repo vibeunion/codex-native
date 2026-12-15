@@ -322,7 +322,13 @@ pub fn register_model_context_windows(entries: &[(String, usize)]) {
 
 pub fn model_pricing(model_id: &str) -> ModelPricing {
     let lower = model_id.trim().to_ascii_lowercase();
-    let mut pricing = if lower.contains("gpt-5") || lower.contains("codex") {
+    let mut pricing = if lower.contains("gpt-6") {
+        ModelPricing {
+            context_window: 400_000,
+            input_per_1m: 1.75,
+            output_per_1m: 7.00,
+        }
+    } else if lower.contains("gpt-5") || lower.contains("codex") {
         ModelPricing {
             context_window: 400_000,
             input_per_1m: 1.50,

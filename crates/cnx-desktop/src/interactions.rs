@@ -896,7 +896,7 @@ impl PiDesktopApp {
     }
 
     pub fn delete_conversation(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_session_executing(id) {
+        if self.is_session_executing(id) || self.block_delete_if_fork_parent(id, cx) {
             return;
         }
         let removed_hist = self.session_history.remove(id);

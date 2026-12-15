@@ -526,13 +526,14 @@ impl PiDesktopApp {
             }
         }
         let mut used_direct_remote = false;
+        let eff_direct_remote = self.effective_direct_remote().clone();
         if !used_daemon_remote
-            && self.preferences.direct_remote.enabled
-            && !self.preferences.direct_remote.target.trim().is_empty()
+            && eff_direct_remote.enabled
+            && !eff_direct_remote.target.trim().is_empty()
         {
             cnx_runtime::ssh_bridge::register_direct_remote_tools(
                 &mut agent.tools,
-                self.preferences.direct_remote.clone(),
+                eff_direct_remote,
             );
             used_direct_remote = true;
         }

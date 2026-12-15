@@ -318,30 +318,150 @@ impl PiDesktopApp {
                     "Idle"
                 };
 
+                let status_tab = self.aux_ui.status_popover_tab;
+                let telem = self.aux_ui.last_provider_telemetry.as_ref();
+                let rate_req_summary = telem
+                    .and_then(|t| match (t.requests_remaining, t.requests_limit) {
+                        (Some(rem), Some(lim)) => Some(format!("{rem}/{lim} req")),
+                        (Some(rem), None) => Some(format!("{rem} req rem")),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "n/a".into());
+                let rate_tok_summary = telem
+                    .and_then(|t| match (t.tokens_remaining, t.tokens_limit) {
+                        (Some(rem), Some(lim)) => Some(format!("{rem}/{lim} tok")),
+                        (Some(rem), None) => Some(format!("{rem} tok rem")),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "n/a".into());
+                let tier_txt = if self.preferences.service_tier.trim().is_empty() {
+                    "auto"
+                } else {
+                    self.preferences.service_tier.trim()
+                };
+                let approved_session_cnt = self
+                    .session_always_approved_tools
+                    .get(&self.session.id)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                let global_rules_cnt = self
+                    .policy_hooks
+                    .approval_rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .count();
+                let project_rules_cnt = self
+                    .policy_hooks
+                    .project_approval_rules
+                    .iter()
+                    .filter(|r| r.enabled)
+                    .count();
+                let copy_summary = format!(
+                    "State: {run_state}\nModel: {model} ({effort:?}, tier={tier_txt})\nContext: {} / {} tok ({}%, est ${:.4})\nRate Limits: {rate_req_summary} · {rate_tok_summary}\nPolicy: {policy:?} · Sandbox: {:?} (network={}) · Git: {branch}\nApproved Session Tools: {approved_session_cnt} · Active Rules: {project_rules_cnt} project / {global_rules_cnt} global",
+                    usage.estimated_tokens,
+                    usage.context_window,
+                    usage.usage_pct,
+                    usage.estimated_cost_usd,
+                    sandbox.mode,
+                    sandbox.allow_network,
+                );
+
                 div()
                     .v_flex()
-                    .gap_1()
+                    .gap_1p5()
                     .text_size(self.ui_px(12.))
                     .text_color(colors.text)
-                    .child(format!(
-                        "{}: {run_state}  ·  {}: {model} ({effort:?})",
-                        if is_zh { "状态" } else { "State" },
-                        if is_zh { "模型" } else { "Model" },
-                    ))
-                    .child(format!(
-                        "{}: {:?}  ·  Sandbox: {:?}  ·  Git: {branch}",
-                        if is_zh { "策略" } else { "Policy" },
-                        policy,
-                        sandbox.mode,
-                    ))
-                    .child(format!(
-                        "{}: {} / {} tok ({}%)  ·  Est: ${:.4}",
-                        if is_zh { "上下文" } else { "Context" },
-                        usage.estimated_tokens,
-                        usage.context_window,
-                        usage.usage_pct,
-                        usage.estimated_cost_usd,
-                    ))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("status-tab-usage")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(status_tab == 0)
+                                            .child(if is_zh {
+                                                "用量与速率 (Usage)"
+                                            } else {
+                                                "Usage & Limits"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.aux_ui.status_popover_tab = 0;
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("status-tab-permissions")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(status_tab == 1)
+                                            .child(if is_zh {
+                                                "权限与沙箱 (Permissions)"
+                                            } else {
+                                                "Permissions & Sandbox"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.aux_ui.status_popover_tab = 1;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                Button::new("status-copy-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(if is_zh { "复制诊断" } else { "Copy" })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            copy_summary.clone(),
+                                        ));
+                                        this.status_message = this
+                                            .tr("已复制 /status 实时诊断信息", "Copied /status diagnostics")
+                                            .into();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(status_tab == 0, |col| {
+                        col.child(format!(
+                            "{}: {run_state}  ·  {}: {model} ({effort:?} · {tier_txt})",
+                            if is_zh { "状态" } else { "State" },
+                            if is_zh { "模型" } else { "Model" },
+                        ))
+                        .child(format!(
+                            "{}: {} / {} tok ({}%)  ·  Est: ${:.4}",
+                            if is_zh { "上下文" } else { "Context" },
+                            usage.estimated_tokens,
+                            usage.context_window,
+                            usage.usage_pct,
+                            usage.estimated_cost_usd,
+                        ))
+                        .child(format!(
+                            "{}: {rate_req_summary}  ·  {rate_tok_summary}  ·  Git: {branch}",
+                            if is_zh { "速率配额" } else { "Rate Limits" },
+                        ))
+                    })
+                    .when(status_tab == 1, |col| {
+                        col.child(format!(
+                            "{}: {:?}  ·  Sandbox: {:?} (Net: {})",
+                            if is_zh { "执行策略" } else { "Policy" },
+                            policy,
+                            sandbox.mode,
+                            if sandbox.allow_network { "allow" } else { "off" },
+                        ))
+                        .child(format!(
+                            "{}: {approved_session_cnt}  ·  {}: {project_rules_cnt} project / {global_rules_cnt} global",
+                            if is_zh { "本会话已授权工具" } else { "Session Approved" },
+                            if is_zh { "持久化规则" } else { "Saved Rules" },
+                        ))
+                    })
                     .into_any_element()
             }
             EphemeralSlashCard::Mcp => {

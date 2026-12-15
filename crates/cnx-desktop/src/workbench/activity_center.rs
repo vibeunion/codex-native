@@ -1,6 +1,53 @@
 use super::*;
 use cnx_runtime::ToolApprovalDecision;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ActivityDayBucket {
+    Today,
+    Yesterday,
+    ThisWeek,
+    Earlier,
+}
+
+impl ActivityDayBucket {
+    pub(crate) const ALL: [Self; 4] = [Self::Today, Self::Yesterday, Self::ThisWeek, Self::Earlier];
+
+    pub(crate) fn label_zh_en(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Today => ("今天", "Today"),
+            Self::Yesterday => ("昨天", "Yesterday"),
+            Self::ThisWeek => ("最近 7 天", "This Week"),
+            Self::Earlier => ("更早", "Earlier"),
+        }
+    }
+}
+
+pub(crate) fn normalize_epoch_ms(raw: i64) -> i64 {
+    if raw > 0 && raw < 10_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
+}
+
+pub(crate) fn classify_activity_day_bucket(item_ts: i64, now_raw: i64) -> ActivityDayBucket {
+    const DAY_MS: i64 = 86_400_000;
+    let now_ms = normalize_epoch_ms(now_raw);
+    let ts_ms = normalize_epoch_ms(item_ts);
+    if ts_ms <= 0 || now_ms <= 0 {
+        return ActivityDayBucket::Earlier;
+    }
+    let now_day = now_ms.div_euclid(DAY_MS);
+    let item_day = ts_ms.div_euclid(DAY_MS);
+    let diff_days = (now_day - item_day).max(0);
+    match diff_days {
+        0 => ActivityDayBucket::Today,
+        1 => ActivityDayBucket::Yesterday,
+        2..=6 => ActivityDayBucket::ThisWeek,
+        _ => ActivityDayBucket::Earlier,
+    }
+}
+
 impl PiDesktopApp {
     pub(crate) fn pending_activity_badge_count(&self) -> usize {
         let pending_approvals = self
@@ -9,12 +56,15 @@ impl PiDesktopApp {
             .filter(|r| r.pending_approval.is_some() || r.pending_question.is_some())
             .count();
         let unread_threads = self.unread_completed_sessions.len();
-        let unread_inbox = self
-            .auto_state
-            .automation_inbox
-            .iter()
-            .filter(|i| !i.archived && i.unread)
-            .count();
+        let unread_inbox = if self.preferences.activity_hide_scheduled {
+            0
+        } else {
+            self.auto_state
+                .automation_inbox
+                .iter()
+                .filter(|i| !i.archived && i.unread)
+                .count()
+        };
         pending_approvals + unread_threads + unread_inbox
     }
 
@@ -24,6 +74,9 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_zh = self.language == Language::Chinese;
+        let status_filter = self.activity.activity_status_filter;
+        let hide_scheduled = self.preferences.activity_hide_scheduled;
+        let now_ms = normalize_epoch_ms(desktop_state::now() as i64);
 
         let mut approval_session_ids: Vec<String> = self
             .active_runs
@@ -33,6 +86,14 @@ impl PiDesktopApp {
             .collect();
         approval_session_ids.sort();
 
+        let mut running_session_ids: Vec<String> = self
+            .active_runs
+            .iter()
+            .filter(|(_, run)| run.pending_approval.is_none() && run.pending_question.is_none())
+            .map(|(sid, _)| sid.clone())
+            .collect();
+        running_session_ids.sort();
+
         let mut unread_sids: Vec<String> = self.unread_completed_sessions.iter().cloned().collect();
         unread_sids.sort_by(|a, b| {
             let ua = self.session_ref(a).map(|s| s.updated_at).unwrap_or(0);
@@ -40,26 +101,82 @@ impl PiDesktopApp {
             ub.cmp(&ua)
         });
 
-        let inbox_items: Vec<_> = self
-            .auto_state
-            .automation_inbox
-            .iter()
-            .filter(|i| !i.archived)
-            .take(20)
-            .cloned()
-            .collect();
-        let unread_inbox_count = inbox_items.iter().filter(|i| i.unread).count();
+        let all_inbox_items: Vec<_> = if hide_scheduled {
+            Vec::new()
+        } else {
+            self.auto_state
+                .automation_inbox
+                .iter()
+                .filter(|i| !i.archived)
+                .take(30)
+                .cloned()
+                .collect()
+        };
+        let unread_inbox_count = all_inbox_items.iter().filter(|i| i.unread).count();
 
-        let recent_events: Vec<_> = self
+        let all_recent_events: Vec<_> = self
             .activity
             .activity_events
             .iter()
             .rev()
-            .take(20)
+            .take(30)
             .cloned()
             .collect();
 
-        let total_attention = approval_session_ids.len() + unread_sids.len() + unread_inbox_count;
+        let failed_count = all_inbox_items
+            .iter()
+            .filter(|i| {
+                let st = i.status.to_ascii_lowercase();
+                st.contains("fail") || st.contains("err")
+            })
+            .count()
+            + all_recent_events
+                .iter()
+                .filter(|e| matches!(e.kind, crate::ActivityEventKind::Error))
+                .count();
+
+        // Apply status filter (0=All, 1=Needs Approval, 2=Running, 3=Unread, 4=Failed)
+        let show_approvals = matches!(status_filter, 0 | 1);
+        let show_running = matches!(status_filter, 0 | 2);
+        let show_unread_threads = matches!(status_filter, 0 | 3);
+
+        let inbox_items: Vec<_> = all_inbox_items
+            .into_iter()
+            .filter(|item| match status_filter {
+                0 => true,
+                3 => item.unread,
+                4 => {
+                    let st = item.status.to_ascii_lowercase();
+                    st.contains("fail") || st.contains("err")
+                }
+                _ => false,
+            })
+            .collect();
+
+        let recent_events: Vec<_> = all_recent_events
+            .into_iter()
+            .filter(|ev| match status_filter {
+                0 => true,
+                4 => matches!(ev.kind, crate::ActivityEventKind::Error),
+                _ => false,
+            })
+            .collect();
+
+        let visible_approvals = if show_approvals {
+            approval_session_ids.len()
+        } else {
+            0
+        };
+        let visible_running = if show_running {
+            running_session_ids.len()
+        } else {
+            0
+        };
+        let visible_unread = if show_unread_threads {
+            unread_sids.len()
+        } else {
+            0
+        };
 
         let section_header = |title: String, count: usize, accent: u32| {
             div()
@@ -88,6 +205,421 @@ impl PiDesktopApp {
                 })
         };
 
+        // Build chronological day-grouped timeline cards (`Today` / `Yesterday` / `This Week` / `Earlier`)
+        let mut bucket_cards: [Vec<(i64, AnyElement)>; 4] =
+            [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let bucket_index = |b: ActivityDayBucket| -> usize {
+            match b {
+                ActivityDayBucket::Today => 0,
+                ActivityDayBucket::Yesterday => 1,
+                ActivityDayBucket::ThisWeek => 2,
+                ActivityDayBucket::Earlier => 3,
+            }
+        };
+
+        if show_running {
+            for sid in &running_session_ids {
+                if let Some(run) = self.active_runs.get(sid) {
+                    let sess = self.session_ref(sid);
+                    let ts = sess
+                        .map(|s| normalize_epoch_ms(s.updated_at))
+                        .unwrap_or(now_ms);
+                    let title = sess
+                        .map(|s| s.title.clone())
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| self.tr("运行中线程", "Running thread").into());
+                    let ws_path = self.session_workspace_dir(sid);
+                    let project_name = ws_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_else(|| self.tr("独立会话", "Standalone"))
+                        .to_string();
+                    let open_sid = sid.clone();
+                    let card = div()
+                        .p_3()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(c.accent_green))
+                        .bg(rgb(c.card_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(div().size(px(7.)).rounded_full().bg(rgb(c.accent_green)))
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(6.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(project_name),
+                                )
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .font_medium()
+                                        .text_size(self.ui_text(13.))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .truncate()
+                                        .child(run.status_message.clone()),
+                                ),
+                        )
+                        .child(
+                            Button::new(format!("act-run-open-{sid}"))
+                                .secondary()
+                                .xsmall()
+                                .child(self.tr("进入线程", "Open"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.sidebar.selected_nav = "chat";
+                                    this.activate_conversation(&open_sid, window, cx);
+                                })),
+                        )
+                        .into_any_element();
+                    let b = classify_activity_day_bucket(ts, now_ms);
+                    bucket_cards[bucket_index(b)].push((ts, card));
+                }
+            }
+        }
+
+        if show_unread_threads {
+            for sid in &unread_sids {
+                if let Some(sess) = self.session_ref(sid) {
+                    let ts = normalize_epoch_ms(sess.updated_at);
+                    let title = if sess.title.trim().is_empty() {
+                        self.tr("未命名会话", "Untitled thread").to_string()
+                    } else {
+                        sess.title.clone()
+                    };
+                    let ws_path = self.session_workspace_dir(sid);
+                    let project_name = ws_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or_else(|| self.tr("独立会话", "Standalone"))
+                        .to_string();
+                    let last_excerpt = sess
+                        .messages
+                        .iter()
+                        .rev()
+                        .find(|m| {
+                            m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty()
+                        })
+                        .map(|m| {
+                            m.content
+                                .lines()
+                                .find(|l| !l.trim().is_empty())
+                                .unwrap_or("")
+                                .chars()
+                                .take(120)
+                                .collect::<String>()
+                        })
+                        .unwrap_or_default();
+                    let open_sid = sid.clone();
+                    let read_sid = sid.clone();
+                    let card = div()
+                        .p_3()
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgb(c.link))
+                        .bg(rgb(c.card_bg))
+                        .v_flex()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .min_w_0()
+                                        .child(div().size(px(7.)).rounded_full().bg(rgb(c.link)))
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded(px(6.))
+                                                .bg(rgba(c.card_user_bg))
+                                                .text_size(px(11.))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(project_name),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .font_medium()
+                                                .text_size(self.ui_text(13.))
+                                                .child(title),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .child(
+                                            Button::new(format!("act-unread-open-{sid}"))
+                                                .primary()
+                                                .xsmall()
+                                                .child(self.tr("查看线程", "View"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.sidebar.selected_nav = "chat";
+                                                        this.activate_conversation(
+                                                            &open_sid, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new(format!("act-unread-dismiss-{sid}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("标为已读", "Mark read"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.unread_completed_sessions
+                                                        .remove(&read_sid);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
+                        .when(!last_excerpt.is_empty(), |card| {
+                            card.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .truncate()
+                                    .child(last_excerpt),
+                            )
+                        })
+                        .into_any_element();
+                    let b = classify_activity_day_bucket(ts, now_ms);
+                    bucket_cards[bucket_index(b)].push((ts, card));
+                }
+            }
+        }
+
+        for item in &inbox_items {
+            let ts = normalize_epoch_ms(item.created_at as i64);
+            let open_id = item.id.clone();
+            let apply_id = item.id.clone();
+            let archive_id = item.id.clone();
+            let has_wt = item.worktree_path.is_some();
+            let summary = item.summary.clone();
+            let card = div()
+                .p_3()
+                .rounded(px(12.))
+                .border_1()
+                .border_color(if item.unread {
+                    rgb(c.link)
+                } else {
+                    rgba(c.card_border)
+                })
+                .bg(rgb(c.card_bg))
+                .v_flex()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .font_medium()
+                                        .text_size(self.ui_text(13.))
+                                        .truncate()
+                                        .child(item.automation_name.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(6.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(11.))
+                                        .child(item.status.clone()),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .gap_1()
+                                .child(
+                                    Button::new(format!("act-inbox-open-{}", item.id))
+                                        .secondary()
+                                        .xsmall()
+                                        .child(self.tr("查看线程", "Open"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_inbox_item(&open_id, window, cx);
+                                        })),
+                                )
+                                .when(has_wt, |r| {
+                                    r.child(
+                                        Button::new(format!("act-inbox-apply-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("应用变更", "Apply"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.apply_inbox_worktree(&apply_id, cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new(format!("act-inbox-arch-{}", item.id))
+                                        .ghost()
+                                        .xsmall()
+                                        .child(self.tr("归档", "Archive"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.archive_inbox_item(&archive_id, cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .when(!summary.trim().is_empty(), |card| {
+                    card.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .truncate()
+                            .child(summary),
+                    )
+                })
+                .into_any_element();
+            let b = classify_activity_day_bucket(ts, now_ms);
+            bucket_cards[bucket_index(b)].push((ts, card));
+        }
+
+        for ev in &recent_events {
+            let ts = normalize_epoch_ms(ev.timestamp_ms);
+            let badge_color = match ev.kind {
+                crate::ActivityEventKind::Error => c.workflow_error,
+                crate::ActivityEventKind::Warning => c.workflow_active,
+                crate::ActivityEventKind::Success => c.accent_green,
+                crate::ActivityEventKind::Info => c.link,
+            };
+            let ev_sid = ev.session_id.clone();
+            let ev_detail = ev.detail.clone();
+            let card = div()
+                .px_3()
+                .py_2()
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgba(c.card_border))
+                .bg(rgb(c.card_bg))
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .flex_shrink_0()
+                                .bg(rgb(badge_color)),
+                        )
+                        .child(
+                            div()
+                                .font_medium()
+                                .text_size(px(12.))
+                                .flex_shrink_0()
+                                .child(ev.title.clone()),
+                        )
+                        .when(!ev_detail.trim().is_empty(), |r| {
+                            r.child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .truncate()
+                                    .child(ev_detail),
+                            )
+                        }),
+                )
+                .when_some(ev_sid, |row, sid| {
+                    row.child(
+                        Button::new(format!("act-ev-open-{}", ev.id))
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("跳转", "Open"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.sidebar.selected_nav = "chat";
+                                this.activate_conversation(&sid, window, cx);
+                            })),
+                    )
+                })
+                .into_any_element();
+            let b = classify_activity_day_bucket(ts, now_ms);
+            bucket_cards[bucket_index(b)].push((ts, card));
+        }
+
+        for bucket in &mut bucket_cards {
+            bucket.sort_by_key(|a| std::cmp::Reverse(a.0));
+        }
+
+        let total_timeline_items: usize = bucket_cards.iter().map(Vec::len).sum();
+        let nothing_visible = visible_approvals == 0
+            && visible_running == 0
+            && visible_unread == 0
+            && total_timeline_items == 0;
+
+        let filter_specs: [(u8, String); 5] = [
+            (0, self.tr("全部", "All").into()),
+            (
+                1,
+                format!(
+                    "{} ({})",
+                    self.tr("待审批", "Approvals"),
+                    approval_session_ids.len()
+                ),
+            ),
+            (
+                2,
+                format!(
+                    "{} ({})",
+                    self.tr("运行中", "Running"),
+                    running_session_ids.len()
+                ),
+            ),
+            (
+                3,
+                format!(
+                    "{} ({})",
+                    self.tr("未读", "Unread"),
+                    unread_sids.len() + unread_inbox_count
+                ),
+            ),
+            (4, format!("{} ({failed_count})", self.tr("失败", "Failed"))),
+        ];
+
         div()
             .id("activity-center-scroll")
             .flex_1()
@@ -99,87 +631,146 @@ impl PiDesktopApp {
             .gap_5()
             .child(
                 div()
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
+                    .v_flex()
                     .gap_3()
                     .child(
                         div()
-                            .v_flex()
-                            .gap(px(2.))
-                            .child(heading(self.tr("待办与动态", "Activity")))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .text_color(rgba(c.foreground_subtle))
-                                    .child(self.tr(
-                                        "跨项目汇总待审批命令、后台已完成未读会话与自动化收件箱结果。",
-                                        "Cross-project inbox for pending approvals, unread completed threads, and automation results.",
-                                    )),
+                                    .v_flex()
+                                    .gap(px(2.))
+                                    .child(heading(self.tr("待办与动态", "Activity")))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(self.tr(
+                                                "按最新活跃日期分组汇总待审批命令、运行中线程、未读结果与自动化收件箱。",
+                                                "Grouped by day of latest update across approvals, running threads, unread runs, and automations.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .when(!self.activity.activity_events.is_empty(), |row| {
+                                        row.child(
+                                            Button::new("activity-clear-events")
+                                                .ghost()
+                                                .small()
+                                                .child(self.tr("清空动态", "Clear Events"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.activity.activity_events.clear();
+                                                    this.activity.activity_unread = 0;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .when(!unread_sids.is_empty() || unread_inbox_count > 0, |row| {
+                                        row.child(
+                                            Button::new("activity-mark-all-read")
+                                                .secondary()
+                                                .small()
+                                                .child(self.tr("全部标为已读", "Mark All Read"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.unread_completed_sessions.clear();
+                                                    this.activity.activity_unread = 0;
+                                                    this.mark_all_inbox_read(cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new("activity-back-to-chat")
+                                            .ghost()
+                                            .small()
+                                            .icon(Glyph::X)
+                                            .tooltip(self.tr("返回会话", "Back to thread"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.sidebar.selected_nav = "chat";
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
                         div()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .when(!unread_sids.is_empty() || unread_inbox_count > 0, |row| {
-                                row.child(
-                                    Button::new("activity-mark-all-read")
-                                        .secondary()
-                                        .small()
-                                        .child(self.tr("全部标为已读", "Mark All Read"))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.unread_completed_sessions.clear();
-                                            this.activity.activity_unread = 0;
-                                            this.mark_all_inbox_read(cx);
-                                            cx.notify();
-                                        })),
-                                )
-                            })
                             .child(
-                                Button::new("activity-back-to-chat")
+                                div().h_flex().flex_wrap().items_center().gap_1().children(
+                                    filter_specs.into_iter().map(|(code, lbl)| {
+                                        Button::new(("act-status-filter", code as usize))
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(status_filter == code)
+                                            .child(lbl)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.activity.activity_status_filter = code;
+                                                cx.notify();
+                                            }))
+                                    }),
+                                ),
+                            )
+                            .child(
+                                Button::new("activity-toggle-hide-scheduled")
                                     .ghost()
-                                    .small()
-                                    .icon(Glyph::X)
-                                    .tooltip(self.tr("返回会话", "Back to thread"))
+                                    .xsmall()
+                                    .selected(hide_scheduled)
+                                    .child(if hide_scheduled {
+                                        self.tr("已隐藏定时任务", "Scheduled Hidden")
+                                    } else {
+                                        self.tr("隐藏定时任务", "Hide Scheduled")
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sidebar.selected_nav = "chat";
+                                        this.preferences.activity_hide_scheduled =
+                                            !this.preferences.activity_hide_scheduled;
+                                        this.persist_active_session();
                                         cx.notify();
                                     })),
                             ),
                     ),
             )
-            .when(
-                total_attention == 0 && inbox_items.is_empty() && recent_events.is_empty(),
-                |view| {
-                    view.child(
-                        div()
-                            .min_h(px(220.))
-                            .rounded(px(14.))
-                            .border_1()
-                            .border_color(rgba(c.card_border))
-                            .bg(rgb(c.card_bg))
-                            .v_flex()
-                            .items_center()
-                            .justify_center()
-                            .gap_2()
-                            .child(
-                                Icon::new(Glyph::Check)
-                                    .size(px(22.))
-                                    .text_color(rgb(c.accent_green)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(self.ui_text(13.5))
-                                    .font_medium()
-                                    .child(self.tr("当前没有待处理的审批或未读结果", "All caught up — no pending approvals or unread runs")),
-                            ),
-                    )
-                },
-            )
-            // 1. Pending Approvals & Questions
-            .when(!approval_session_ids.is_empty(), |view| {
+            .child(self.render_activity_command_center_strip(c, cx))
+            .when(nothing_visible, |view| {
+                view.child(
+                    div()
+                        .min_h(px(220.))
+                        .rounded(px(14.))
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .bg(rgb(c.card_bg))
+                        .v_flex()
+                        .items_center()
+                        .justify_center()
+                        .gap_2()
+                        .child(
+                            Icon::new(Glyph::Check)
+                                .size(px(22.))
+                                .text_color(rgb(c.accent_green)),
+                        )
+                        .child(
+                            div()
+                                .text_size(self.ui_text(13.5))
+                                .font_medium()
+                                .child(self.tr(
+                                    "当前筛选条件下没有待处理的审批或动态",
+                                    "All caught up — no matching items in this filter",
+                                )),
+                        ),
+                )
+            })
+            // 1. Urgent Pending Approvals & Questions
+            .when(show_approvals && !approval_session_ids.is_empty(), |view| {
                 view.child(
                     div()
                         .v_flex()
@@ -204,7 +795,8 @@ impl PiDesktopApp {
                                 .to_string();
 
                             if let Some(ref pending) = run.pending_approval {
-                                let preview = approval_card::format_approval_preview(&pending.call);
+                                let preview =
+                                    approval_card::format_approval_preview(&pending.call);
                                 let risk = cnx_runtime::assess_tool_approval_risk(
                                     &pending.call,
                                     &pending.approval_key,
@@ -246,7 +838,9 @@ impl PiDesktopApp {
                                                                 .rounded(px(6.))
                                                                 .bg(rgba(c.card_user_bg))
                                                                 .text_size(px(11.))
-                                                                .text_color(rgba(c.foreground_subtle))
+                                                                .text_color(rgba(
+                                                                    c.foreground_subtle,
+                                                                ))
                                                                 .child(project_name),
                                                         )
                                                         .child(
@@ -261,7 +855,10 @@ impl PiDesktopApp {
                                                                 .px(px(6.))
                                                                 .py(px(1.))
                                                                 .rounded(px(6.))
-                                                                .bg(rgba((c.workflow_active << 8) | 0x22))
+                                                                .bg(rgba(
+                                                                    (c.workflow_active << 8)
+                                                                        | 0x22,
+                                                                ))
                                                                 .text_size(px(10.5))
                                                                 .text_color(rgb(c.workflow_active))
                                                                 .child(format!(
@@ -276,34 +873,43 @@ impl PiDesktopApp {
                                                         .items_center()
                                                         .gap_1()
                                                         .child(
-                                                            Button::new(format!("act-allow-once-{sid}"))
-                                                                .primary()
-                                                                .xsmall()
-                                                                .child(self.tr("允许一次", "Allow once"))
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.resolve_tool_approval(
-                                                                            &sid_once,
-                                                                            ToolApprovalDecision::AllowOnce,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
+                                                            Button::new(format!(
+                                                                "act-allow-once-{sid}"
+                                                            ))
+                                                            .primary()
+                                                            .xsmall()
+                                                            .child(
+                                                                self.tr("允许一次", "Allow once"),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.resolve_tool_approval(
+                                                                        &sid_once,
+                                                                        ToolApprovalDecision::AllowOnce,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                         )
                                                         .child(
-                                                            Button::new(format!("act-allow-sess-{sid}"))
-                                                                .secondary()
-                                                                .xsmall()
-                                                                .child(self.tr("本会话允许", "Allow session"))
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, _, cx| {
-                                                                        this.resolve_tool_approval(
-                                                                            &sid_sess,
-                                                                            ToolApprovalDecision::AllowForSession,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                )),
+                                                            Button::new(format!(
+                                                                "act-allow-sess-{sid}"
+                                                            ))
+                                                            .secondary()
+                                                            .xsmall()
+                                                            .child(self.tr(
+                                                                "本会话允许",
+                                                                "Allow session",
+                                                            ))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.resolve_tool_approval(
+                                                                        &sid_sess,
+                                                                        ToolApprovalDecision::AllowForSession,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                         )
                                                         .child(
                                                             Button::new(format!("act-deny-{sid}"))
@@ -323,18 +929,21 @@ impl PiDesktopApp {
                                                                 )),
                                                         )
                                                         .child(
-                                                            Button::new(format!("act-open-appr-{sid}"))
-                                                                .ghost()
-                                                                .xsmall()
-                                                                .child(self.tr("打开线程", "Open"))
-                                                                .on_click(cx.listener(
-                                                                    move |this, _, window, cx| {
-                                                                        this.sidebar.selected_nav = "chat";
-                                                                        this.activate_conversation(
-                                                                            &sid_open, window, cx,
-                                                                        );
-                                                                    },
-                                                                )),
+                                                            Button::new(format!(
+                                                                "act-open-appr-{sid}"
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .child(self.tr("打开线程", "Open"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.sidebar.selected_nav =
+                                                                        "chat";
+                                                                    this.activate_conversation(
+                                                                        &sid_open, window, cx,
+                                                                    );
+                                                                },
+                                                            )),
                                                         ),
                                                 ),
                                         )
@@ -403,7 +1012,9 @@ impl PiDesktopApp {
                                                         .child(if is_zh {
                                                             format!("等待回答 ({q_count} 个问题)")
                                                         } else {
-                                                            format!("Awaiting input ({q_count} question(s))")
+                                                            format!(
+                                                                "Awaiting input ({q_count} question(s))"
+                                                            )
                                                         }),
                                                 ),
                                         )
@@ -412,12 +1023,14 @@ impl PiDesktopApp {
                                                 .primary()
                                                 .xsmall()
                                                 .child(self.tr("前往回答", "Answer in Thread"))
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.sidebar.selected_nav = "chat";
-                                                    this.activate_conversation(
-                                                        &sid_open, window, cx,
-                                                    );
-                                                })),
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.sidebar.selected_nav = "chat";
+                                                        this.activate_conversation(
+                                                            &sid_open, window, cx,
+                                                        );
+                                                    },
+                                                )),
                                         ),
                                 )
                             } else {
@@ -426,347 +1039,52 @@ impl PiDesktopApp {
                         })),
                 )
             })
-            // 2. Unread Completed Background Threads
-            .when(!unread_sids.is_empty(), |view| {
-                view.child(
-                    div()
-                        .v_flex()
-                        .gap_3()
-                        .child(section_header(
-                            self.tr("刚完成未读线程", "Unread Completed Threads").into(),
-                            unread_sids.len(),
-                            c.link,
-                        ))
-                        .children(unread_sids.into_iter().filter_map(|sid| {
-                            let sess = self.session_ref(&sid)?;
-                            let title = if sess.title.trim().is_empty() {
-                                self.tr("未命名会话", "Untitled thread").to_string()
-                            } else {
-                                sess.title.clone()
-                            };
-                            let ws_path = self.session_workspace_dir(&sid);
-                            let project_name = ws_path
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or_else(|| self.tr("独立会话", "Standalone"))
-                                .to_string();
-                            let last_excerpt = sess
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())
-                                .map(|m| {
-                                    m.content
-                                        .lines()
-                                        .find(|l| !l.trim().is_empty())
-                                        .unwrap_or("")
-                                        .chars()
-                                        .take(120)
-                                        .collect::<String>()
-                                })
-                                .unwrap_or_default();
-                            let open_sid = sid.clone();
-                            let read_sid = sid.clone();
-                            Some(
-                                div()
-                                    .p_3()
-                                    .rounded(px(12.))
-                                    .border_1()
-                                    .border_color(rgb(c.link))
-                                    .bg(rgb(c.card_bg))
-                                    .v_flex()
-                                    .gap(px(4.))
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .size(px(7.))
-                                                            .rounded_full()
-                                                            .bg(rgb(c.link)),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .px(px(6.))
-                                                            .py(px(1.))
-                                                            .rounded(px(6.))
-                                                            .bg(rgba(c.card_user_bg))
-                                                            .text_size(px(11.))
-                                                            .text_color(rgba(c.foreground_subtle))
-                                                            .child(project_name),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .font_medium()
-                                                            .text_size(self.ui_text(13.))
-                                                            .child(title),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .h_flex()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        Button::new(format!("act-unread-open-{sid}"))
-                                                            .primary()
-                                                            .xsmall()
-                                                            .child(self.tr("查看线程", "View"))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.sidebar.selected_nav = "chat";
-                                                                    this.activate_conversation(
-                                                                        &open_sid, window, cx,
-                                                                    );
-                                                                },
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        Button::new(format!("act-unread-dismiss-{sid}"))
-                                                            .ghost()
-                                                            .xsmall()
-                                                            .child(self.tr("标为已读", "Mark read"))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.unread_completed_sessions
-                                                                        .remove(&read_sid);
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    ),
-                                            ),
-                                    )
-                                    .when(!last_excerpt.is_empty(), |card| {
-                                        card.child(
-                                            div()
-                                                .text_size(px(12.))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .truncate()
-                                                .child(last_excerpt),
-                                        )
-                                    }),
-                            )
-                        })),
-                )
-            })
-            // 3. Automation Inbox & Recent Events
-            .when(!inbox_items.is_empty() || !recent_events.is_empty(), |view| {
-                view.child(
-                    div()
-                        .v_flex()
-                        .gap_3()
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(section_header(
-                                    self.tr("自动化产出与系统动态", "Automation Inbox & Events")
-                                        .into(),
-                                    unread_inbox_count,
-                                    c.accent_green,
-                                ))
-                                .when(!recent_events.is_empty(), |row| {
-                                    row.child(
-                                        Button::new("activity-clear-events")
-                                            .ghost()
-                                            .xsmall()
-                                            .child(self.tr("清空动态", "Clear Events"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.activity.activity_events.clear();
-                                                this.activity.activity_unread = 0;
-                                                cx.notify();
-                                            })),
-                                    )
-                                }),
-                        )
-                        .children(inbox_items.into_iter().map(|item| {
-                            let open_id = item.id.clone();
-                            let apply_id = item.id.clone();
-                            let archive_id = item.id.clone();
-                            let has_wt = item.worktree_path.is_some();
-                            div()
-                                .p_3()
-                                .rounded(px(12.))
-                                .border_1()
-                                .border_color(if item.unread {
-                                    rgb(c.link)
-                                } else {
-                                    rgba(c.card_border)
-                                })
-                                .bg(rgb(c.card_bg))
-                                .v_flex()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .min_w_0()
-                                                .child(
-                                                    div()
-                                                        .font_medium()
-                                                        .text_size(self.ui_text(13.))
-                                                        .truncate()
-                                                        .child(item.automation_name.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px(px(6.))
-                                                        .py(px(1.))
-                                                        .rounded(px(6.))
-                                                        .bg(rgba(c.card_user_bg))
-                                                        .text_size(px(11.))
-                                                        .child(item.status.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .gap_1()
-                                                .child(
-                                                    Button::new(format!(
-                                                        "act-inbox-open-{}",
-                                                        item.id
-                                                    ))
-                                                    .secondary()
-                                                    .xsmall()
-                                                    .child(self.tr("查看线程", "Open"))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.open_inbox_item(
-                                                                &open_id, window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                )
-                                                .when(has_wt, |r| {
-                                                    r.child(
-                                                        Button::new(format!(
-                                                            "act-inbox-apply-{}",
-                                                            item.id
-                                                        ))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .child(self.tr("应用变更", "Apply"))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.apply_inbox_worktree(
-                                                                    &apply_id, cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    )
-                                                })
-                                                .child(
-                                                    Button::new(format!(
-                                                        "act-inbox-arch-{}",
-                                                        item.id
-                                                    ))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .child(self.tr("归档", "Archive"))
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.archive_inbox_item(
-                                                                &archive_id, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                                ),
-                                        ),
-                                )
-                                .when(!item.summary.trim().is_empty(), |card| {
-                                    card.child(
-                                        div()
-                                            .text_size(px(12.))
-                                            .text_color(rgba(c.foreground_subtle))
-                                            .truncate()
-                                            .child(item.summary),
-                                    )
-                                })
-                        }))
-                        .children(recent_events.into_iter().map(|ev| {
-                            let badge_color = match ev.kind {
-                                crate::ActivityEventKind::Error => c.workflow_error,
-                                crate::ActivityEventKind::Warning => c.workflow_active,
-                                crate::ActivityEventKind::Success => c.accent_green,
-                                crate::ActivityEventKind::Info => c.link,
-                            };
-                            let ev_sid = ev.session_id.clone();
-                            div()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(10.))
-                                .border_1()
-                                .border_color(rgba(c.card_border))
-                                .bg(rgb(c.card_bg))
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .child(
-                                            div()
-                                                .size(px(7.))
-                                                .rounded_full()
-                                                .flex_shrink_0()
-                                                .bg(rgb(badge_color)),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_medium()
-                                                .text_size(px(12.))
-                                                .flex_shrink_0()
-                                                .child(ev.title),
-                                        )
-                                        .when(!ev.detail.trim().is_empty(), |r| {
-                                            r.child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(rgba(c.foreground_subtle))
-                                                    .truncate()
-                                                    .child(ev.detail),
-                                            )
-                                        }),
-                                )
-                                .when_some(ev_sid, |row, sid| {
-                                    row.child(
-                                        Button::new(format!("act-ev-open-{}", ev.id))
-                                            .ghost()
-                                            .xsmall()
-                                            .child(self.tr("跳转", "Open"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.sidebar.selected_nav = "chat";
-                                                this.activate_conversation(&sid, window, cx);
-                                            })),
-                                    )
-                                })
-                        })),
-                )
-            })
+            // 2. Date-grouped Activity Timeline (`Today` / `Yesterday` / `This Week` / `Earlier`)
+            .children(
+                ActivityDayBucket::ALL
+                    .into_iter()
+                    .zip(bucket_cards)
+                    .filter(|(_, items)| !items.is_empty())
+                    .map(|(bucket, items)| {
+                        let (zh, en) = bucket.label_zh_en();
+                        let count = items.len();
+                        div()
+                            .v_flex()
+                            .gap_2p5()
+                            .child(section_header(
+                                (if is_zh { zh } else { en }).into(),
+                                count,
+                                c.link,
+                            ))
+                            .children(items.into_iter().map(|(_, el)| el))
+                    }),
+            )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_activity_day_bucket, ActivityDayBucket};
+
+    #[test]
+    fn classify_activity_day_bucket_groups_by_calendar_day() {
+        let now_ms = 1_765_800_000_000_i64;
+        assert_eq!(
+            classify_activity_day_bucket(now_ms - 1_000, now_ms),
+            ActivityDayBucket::Today
+        );
+        assert_eq!(
+            classify_activity_day_bucket(now_ms - 86_400_000, now_ms),
+            ActivityDayBucket::Yesterday
+        );
+        assert_eq!(
+            classify_activity_day_bucket(now_ms - 3 * 86_400_000, now_ms),
+            ActivityDayBucket::ThisWeek
+        );
+        assert_eq!(
+            classify_activity_day_bucket(now_ms - 12 * 86_400_000, now_ms),
+            ActivityDayBucket::Earlier
+        );
     }
 }

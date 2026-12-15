@@ -14,6 +14,7 @@ mod github_actions;
 mod github_panel;
 mod github_prs;
 mod github_tools;
+mod panel_insights;
 mod preview_search;
 mod queue;
 mod review_diff;

@@ -270,6 +270,8 @@ pub struct RemotePendingApprovalView {
     pub risk_level: String,
     pub risk_label: String,
     pub risk_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_image_data_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

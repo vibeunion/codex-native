@@ -159,10 +159,14 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
         ReasoningEffort::XHigh,
     ];
 
-    // OpenAI GPT-5 / Codex family
+    // OpenAI GPT-6 / GPT-5 / Codex family
     if contains_any(
         &id,
         &[
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6",
             "gpt-5.4",
             "gpt-5.3-codex",
             "gpt-5.2-codex",

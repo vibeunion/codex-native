@@ -136,6 +136,11 @@ pub(crate) struct GitHubState {
     pub(crate) gitlab_mrs: Vec<github::GhPrSummary>,
     pub(crate) code_review_selected_pr: Option<u64>,
     pub(crate) code_review_right_tab: u8,
+    pub(crate) cr_inline_comment_target: Option<(String, usize)>,
+    pub(crate) cr_inline_comment_input: Option<Entity<InputState>>,
+    pub(crate) cr_label_filter_input: Option<Entity<InputState>>,
+    pub(crate) cr_label_popover_open: bool,
+    pub(crate) cr_show_collapsed_tests: bool,
 }
 
 pub(crate) struct GitToolsState {
@@ -635,7 +640,17 @@ pub(crate) struct PolicyHooksState {
     pub(crate) inputs: Option<PolicyHooksInputs>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OpenFileTab {
+    pub(crate) rel_path: String,
+    pub(crate) pinned: bool,
+    pub(crate) unsaved_buffer: Option<String>,
+    pub(crate) cursor_line: Option<usize>,
+}
+
 pub(crate) struct WorkspaceOpsState {
+    pub(crate) open_file_tabs: Vec<OpenFileTab>,
+    pub(crate) file_tabs_scroll: ScrollHandle,
     pub(crate) worktree_entries: Vec<cnx_runtime::worktree::WorktreeEntry>,
     pub(crate) worktree_health: Vec<cnx_runtime::worktree::WorktreeHealth>,
     pub(crate) worktree_loading: bool,
@@ -668,6 +683,7 @@ pub(crate) struct WorkspaceOpsState {
     pub(crate) preview_edit_input: Entity<TextareaState>,
     pub(crate) preview_save_notice: String,
     pub(crate) file_preview_pdf: Option<cnx_runtime::PdfPreview>,
+    pub(crate) pdf_find_input: Entity<InputState>,
     pub(crate) file_preview_generation: u64,
     pub(crate) file_tree_show_dotfiles: bool,
     pub(crate) file_tree_filter_input: Entity<InputState>,
@@ -727,6 +743,9 @@ pub(crate) struct DevPreviewState {
     pub(crate) preview_canvas_bounds: Arc<std::sync::Mutex<Option<gpui::Bounds<Pixels>>>>,
     pub(crate) preview_cdp_busy: bool,
     pub(crate) preview_live_auto_refresh: bool,
+    pub(crate) preview_canvas_expanded: bool,
+    pub(crate) preview_canvas_focus: Option<FocusHandle>,
+    pub(crate) preview_last_hover_at: Option<std::time::Instant>,
     pub(crate) agent_proc_expanded_id: Option<String>,
     pub(crate) agent_proc_show_exited: bool,
     pub(crate) inputs: Option<DevPreviewInputs>,
@@ -771,6 +790,13 @@ pub(crate) struct CodexEcosystemState {
     pub(crate) cli_handoff_notice: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct BlockedActionNotice {
+    pub(crate) tool_name: String,
+    pub(crate) action_preview: String,
+    pub(crate) reason: String,
+}
+
 pub(crate) struct AuxUiState {
     pub(crate) subagent_name_input: Entity<InputState>,
     pub(crate) subagent_desc_input: Entity<InputState>,
@@ -792,6 +818,18 @@ pub(crate) struct AuxUiState {
     pub(crate) side_chat_busy: bool,
     pub(crate) side_chat_error: Option<String>,
     pub(crate) side_chat_task: Option<Task<()>>,
+    pub(crate) active_side_chat_id: Option<String>,
+    pub(crate) dismissed_interrupted_sessions: HashSet<String>,
+    pub(crate) last_blocked_action: Option<BlockedActionNotice>,
+    pub(crate) worktree_checkout_warning: Option<String>,
+    pub(crate) open_file_disk_stamp: Option<(String, u64, u128)>,
+    pub(crate) browser_dirty_nav_confirm: Option<String>,
+    pub(crate) status_popover_tab: u8,
+    pub(crate) vim_pending_count: Option<usize>,
+    pub(crate) vim_pending_d: bool,
+    pub(crate) composer_redo_stack: Vec<String>,
+    pub(crate) history_workbench_filter: u8,
+    pub(crate) browser_dom_audit_summary: Option<String>,
     pub(crate) split_session_id: Option<String>,
     pub(crate) split_thread_list: gpui::ListState,
     pub(crate) split_thread_sig: std::cell::Cell<(u64, usize)>,

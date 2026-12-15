@@ -1003,6 +1003,11 @@ impl PiDesktopApp {
                     .file_tree_rename_input
                     .update(cx, |i, cx| i.set_value("", window, cx));
                 *self.caches.file_tree_cache.borrow_mut() = None;
+                for tab in &mut self.ws_ops.open_file_tabs {
+                    if tab.rel_path == old_rel {
+                        tab.rel_path = new_clone.clone();
+                    }
+                }
                 self.ws_ops.selected_preview_file = Some(new_clone.clone());
                 self.ws_ops.file_tree_notice = if self.language == Language::Chinese {
                     format!("已重命名为 {new_clone}")
@@ -1026,6 +1031,12 @@ impl PiDesktopApp {
         match crate::file_browser::delete_workspace_entry(&ws, &rel) {
             Ok(()) => {
                 *self.caches.file_tree_cache.borrow_mut() = None;
+                self.ws_ops.open_file_tabs.retain(|t| t.rel_path != rel);
+                let next_tab = self
+                    .ws_ops
+                    .open_file_tabs
+                    .last()
+                    .map(|t| t.rel_path.clone());
                 self.ws_ops.selected_preview_file = None;
                 self.ws_ops.preview_file_content.clear();
                 self.ws_ops.file_tree_notice = if self.language == Language::Chinese {
@@ -1033,6 +1044,10 @@ impl PiDesktopApp {
                 } else {
                     format!("Deleted {rel}")
                 };
+                if let Some(next_rel) = next_tab {
+                    self.open_file_preview(next_rel, cx);
+                    return;
+                }
             }
             Err(err) => {
                 self.ws_ops.file_tree_notice = format!("{err:#}");
@@ -1104,6 +1119,114 @@ impl PiDesktopApp {
         .detach();
     }
 
+    pub(crate) fn stash_current_open_file_tab_state(&mut self, cx: &Context<Self>) {
+        let Some(cur_rel) = self.ws_ops.selected_preview_file.clone() else {
+            return;
+        };
+        let dirty_buf = if self.ws_ops.preview_edit_mode {
+            let edited = self.ws_ops.preview_edit_input.read(cx).value().to_string();
+            (edited != self.ws_ops.preview_file_content).then_some(edited)
+        } else {
+            None
+        };
+        let cur_line = self.ws_ops.preview_line_start;
+        if let Some(tab) = self
+            .ws_ops
+            .open_file_tabs
+            .iter_mut()
+            .find(|t| t.rel_path == cur_rel)
+        {
+            if dirty_buf.is_some() {
+                tab.unsaved_buffer = dirty_buf;
+            }
+            if cur_line.is_some() {
+                tab.cursor_line = cur_line;
+            }
+        }
+    }
+
+    pub(crate) fn ensure_open_file_tab(&mut self, rel_path: &str, target_line: Option<usize>) {
+        if let Some(tab) = self
+            .ws_ops
+            .open_file_tabs
+            .iter_mut()
+            .find(|t| t.rel_path == rel_path)
+        {
+            if target_line.is_some() {
+                tab.cursor_line = target_line;
+            }
+            return;
+        }
+        if self.ws_ops.open_file_tabs.len() >= 16 {
+            if let Some(evict_idx) = self
+                .ws_ops
+                .open_file_tabs
+                .iter()
+                .position(|t| !t.pinned && t.unsaved_buffer.is_none())
+            {
+                self.ws_ops.open_file_tabs.remove(evict_idx);
+            }
+        }
+        self.ws_ops
+            .open_file_tabs
+            .push(crate::app_state::OpenFileTab {
+                rel_path: rel_path.to_string(),
+                pinned: false,
+                unsaved_buffer: None,
+                cursor_line: target_line,
+            });
+    }
+
+    pub(crate) fn close_open_file_tab_action(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let Some(pos) = self
+            .ws_ops
+            .open_file_tabs
+            .iter()
+            .position(|t| t.rel_path == rel_path)
+        else {
+            return;
+        };
+        self.ws_ops.open_file_tabs.remove(pos);
+        if self.ws_ops.selected_preview_file.as_deref() == Some(rel_path.as_str()) {
+            if let Some(next_tab) = self
+                .ws_ops
+                .open_file_tabs
+                .get(pos.min(self.ws_ops.open_file_tabs.len().saturating_sub(1)))
+                .cloned()
+            {
+                self.ws_ops.selected_preview_file = None;
+                self.open_file_preview_with_line(next_tab.rel_path, next_tab.cursor_line, cx);
+            } else {
+                self.ws_ops.selected_preview_file = None;
+                self.ws_ops.preview_file_content.clear();
+                self.ws_ops.preview_edit_mode = false;
+                self.notify_review(cx);
+                cx.notify();
+            }
+        } else {
+            self.notify_review(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_pin_open_file_tab_action(
+        &mut self,
+        rel_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self
+            .ws_ops
+            .open_file_tabs
+            .iter_mut()
+            .find(|t| t.rel_path == rel_path)
+        {
+            tab.pinned = !tab.pinned;
+        }
+        self.ws_ops.open_file_tabs.sort_by_key(|t| !t.pinned);
+        self.notify_review(cx);
+        cx.notify();
+    }
+
     pub fn open_file_preview(&mut self, rel_path: String, cx: &mut Context<Self>) {
         self.open_file_preview_with_line(rel_path, None, cx);
     }
@@ -1114,6 +1237,10 @@ impl PiDesktopApp {
         target_line: Option<usize>,
         cx: &mut Context<Self>,
     ) {
+        if self.ws_ops.selected_preview_file.as_deref() != Some(rel_path.as_str()) {
+            self.stash_current_open_file_tab_state(cx);
+        }
+        self.ensure_open_file_tab(&rel_path, target_line);
         let ws = self.active_workspace_dir();
         self.ws_ops.file_preview_generation = self.ws_ops.file_preview_generation.wrapping_add(1);
         let generation = self.ws_ops.file_preview_generation;
@@ -1122,7 +1249,7 @@ impl PiDesktopApp {
         self.dev_tools.sqlite_query_error.clear();
         self.dev_tools.file_preview_tabular = None;
         *self.caches.tabular_filter_cache.borrow_mut() = None;
-        self.dev_tools.file_tabular_raw_mode = false;
+        self.dev_tools.file_tabular_raw_mode = self.preferences.preferred_tabular_raw_mode;
         self.dev_tools.file_preview_image = None;
         self.dev_tools.file_preview_image_meta = None;
         self.dev_tools.file_preview_image_bytes = None;
@@ -1130,7 +1257,7 @@ impl PiDesktopApp {
         self.git_tools.git_ignore_source_jump = None;
         self.dev_tools.file_test_last_result = None;
         self.dev_tools.file_preview_markdown = None;
-        self.dev_tools.file_markdown_raw_mode = false;
+        self.dev_tools.file_markdown_raw_mode = self.preferences.preferred_markdown_raw_mode;
         self.dev_tools.file_preview_json = None;
         self.dev_tools.file_local_diff = None;
         self.dev_tools.file_binary_inspect = None;

@@ -207,11 +207,14 @@ pub use tools::ask_user::{
     UserQuestionItem, UserQuestionOption, UserQuestionRequest, UserQuestionResponse,
 };
 pub use tools::browser::{
-    capture_cdp_preview, chrome_debug_launch_command, inspect_cdp_element_at, interact_cdp_preview,
-    is_browser_user_takeover, launch_chrome_with_debugging, probe_chrome_cdp,
-    remembered_browser_download_dir, set_browser_user_takeover,
-    set_remembered_browser_download_dir, CdpDomHit, CdpInteractionKind, CdpPreviewCapture,
-    ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
+    audit_live_cdp_dom_health, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
+    chrome_debug_launch_command, close_live_cdp_preview, extract_browser_site_origin,
+    inspect_cdp_element_at, interact_cdp_preview, is_browser_user_takeover,
+    launch_chrome_with_debugging, probe_chrome_cdp, remembered_browser_download_dir,
+    set_browser_site_download_policies, set_browser_user_takeover,
+    set_remembered_browser_download_dir, set_single_browser_site_download_policy,
+    site_download_policy_for_url, BrowserSiteDownloadPolicy, CdpDomHit, CdpInteractionKind,
+    CdpPreviewCapture, ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
 };
 pub use tools::image_gen::GenerateImageTool;
 pub use tools::image_utils::render_visual_pins_overlay;

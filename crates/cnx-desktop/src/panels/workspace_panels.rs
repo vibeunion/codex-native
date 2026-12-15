@@ -90,8 +90,9 @@ impl PiDesktopApp {
                     .or_else(|| spec.dockerfile.clone())
                     .unwrap_or_else(|| "devcontainer.json".into());
                 let dc_busy = self.ws_ops.devcontainer_busy;
-                let attached = self.preferences.direct_remote.enabled
-                    && self.preferences.direct_remote.mode == cnx_runtime::DirectRemoteMode::DockerExec;
+                let eff_remote = self.effective_direct_remote();
+                let attached = eff_remote.enabled
+                    && eff_remote.mode == cnx_runtime::DirectRemoteMode::DockerExec;
                 col.child(
                     div()
                         .p_2()
@@ -354,6 +355,7 @@ impl PiDesktopApp {
                                 size_mb
                             )),
                     )
+                    .child(self.render_worktree_lineage_row(entry, colors, cx))
                     .child(
                         div()
                             .h_flex()
@@ -659,6 +661,9 @@ impl PiDesktopApp {
                     }),
                 ),
             )
+            .when_some(self.render_problems_hotspot_triage_bar(colors, cx), |col, bar| {
+                col.child(bar)
+            })
             .when(!self.ws_ops.problems_notice.is_empty(), |col| {
                 col.child(
                     div()

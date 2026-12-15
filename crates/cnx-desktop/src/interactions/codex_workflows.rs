@@ -533,41 +533,342 @@ impl PiDesktopApp {
             self.persist_active_session();
         }
 
+        let need_repo_labels = host == CodeReviewHost::GitHub && self.gh.gh_labels.is_empty();
         let worker = self.runtime.spawn(async move {
-            tokio::task::spawn_blocking(move || -> anyhow::Result<PrDiffAndComments> {
-                match host {
-                    CodeReviewHost::GitHub => {
-                        let raw_diff = github::fetch_pr_diff(&ws, pr_number, &proxy)?;
-                        let files = github::split_unified_diff_by_file(&raw_diff);
-                        let comments = github::fetch_pr_review_comments(&ws, pr_number, &proxy)
-                            .unwrap_or_default();
-                        Ok((files, comments))
+            tokio::task::spawn_blocking(
+                move || -> anyhow::Result<(PrDiffAndComments, Option<Vec<github::GhRepoLabel>>)> {
+                    match host {
+                        CodeReviewHost::GitHub => {
+                            let raw_diff = github::fetch_pr_diff(&ws, pr_number, &proxy)?;
+                            let files = github::split_unified_diff_by_file(&raw_diff);
+                            let comments = github::fetch_pr_review_comments(&ws, pr_number, &proxy)
+                                .unwrap_or_default();
+                            let repo_labels = need_repo_labels
+                                .then(|| github::list_repo_labels(&ws, &proxy).ok())
+                                .flatten();
+                            Ok(((files, comments), repo_labels))
+                        }
+                        CodeReviewHost::GitLab => {
+                            let raw_diff = github::fetch_gitlab_mr_diff(&ws, pr_number, &proxy)?;
+                            let files = github::split_unified_diff_by_file(&raw_diff);
+                            let notes = github::fetch_gitlab_mr_notes(&ws, pr_number, &proxy)
+                                .unwrap_or_default();
+                            Ok(((files, notes), None))
+                        }
                     }
-                    CodeReviewHost::GitLab => {
-                        let raw_diff = github::fetch_gitlab_mr_diff(&ws, pr_number, &proxy)?;
-                        let files = github::split_unified_diff_by_file(&raw_diff);
-                        let notes = github::fetch_gitlab_mr_notes(&ws, pr_number, &proxy)
-                            .unwrap_or_default();
-                        Ok((files, notes))
-                    }
-                }
-            })
+                },
+            )
             .await
         });
 
         cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Ok((files, comments)))) = worker.await {
+            match worker.await {
+                Ok(Ok(Ok(((files, comments), repo_labels)))) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.gh.gh_error.clear();
+                        if let Some(lbls) = repo_labels {
+                            this.gh.gh_labels = lbls;
+                        }
+                        let keep_prev = this
+                            .gh
+                            .active_pr_diff_selected
+                            .as_ref()
+                            .filter(|_| this.gh.active_pr_diff_number == Some(pr_number))
+                            .filter(|prev| files.iter().any(|(p, _)| p == *prev))
+                            .cloned();
+                        this.gh.active_pr_diff_number = Some(pr_number);
+                        this.gh.active_pr_diff_selected =
+                            keep_prev.or_else(|| files.first().map(|(p, _)| p.clone()));
+                        this.gh.active_pr_diff_files = files;
+                        this.gh
+                            .gh_selected_pr_comments
+                            .retain(|(n, _)| *n != pr_number);
+                        this.gh.gh_selected_pr_comments.push((pr_number, comments));
+                        cx.notify();
+                    });
+                }
+                Ok(Ok(Err(err))) => {
+                    let _ = this.update(cx, |this, cx| {
+                        // Preserve any previously loaded diff snapshot on refresh failure (Codex 26.1123).
+                        this.gh.gh_error = if this.gh.active_pr_diff_number == Some(pr_number)
+                            && !this.gh.active_pr_diff_files.is_empty()
+                        {
+                            if this.language == Language::Chinese {
+                                format!("刷新 Diff 失败（已保留上一版变更快照）：{err}")
+                            } else {
+                                format!("Diff refresh failed (kept previous diff): {err}")
+                            }
+                        } else {
+                            err.to_string()
+                        };
+                        cx.notify();
+                    });
+                }
+                _ => {}
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn pr_comment_draft_key(
+        host: CodeReviewHost,
+        ws_key: &str,
+        pr_num: u64,
+        path: &str,
+        line: usize,
+    ) -> String {
+        let h = match host {
+            CodeReviewHost::GitHub => "gh",
+            CodeReviewHost::GitLab => "gl",
+        };
+        format!("{h}:{}:{pr_num}:{}:{line}", ws_key.trim(), path.trim())
+    }
+
+    pub(crate) fn open_cr_inline_line_comment_action(
+        &mut self,
+        pr_num: u64,
+        path: String,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gh.cr_inline_comment_target.as_ref() == Some(&(path.clone(), line)) {
+            self.sync_cr_inline_comment_draft_action(pr_num, cx);
+            self.gh.cr_inline_comment_target = None;
+            cx.notify();
+            return;
+        }
+        self.sync_cr_inline_comment_draft_action(pr_num, cx);
+        let ws_key = self.workspace_dir.to_string_lossy().into_owned();
+        let key =
+            Self::pr_comment_draft_key(self.gh.code_review_host, &ws_key, pr_num, &path, line);
+        let saved = self
+            .preferences
+            .pr_comment_drafts
+            .get(&key)
+            .cloned()
+            .unwrap_or_default();
+        let input = match self.gh.cr_inline_comment_input.clone() {
+            Some(inp) => inp,
+            None => {
+                let created = cx.new(|cx| {
+                    InputState::new(window, cx).placeholder(
+                        "输入行内评审评论（自动保存草稿，支持 ```suggestion 建议块）...",
+                    )
+                });
+                self.gh.cr_inline_comment_input = Some(created.clone());
+                created
+            }
+        };
+        input.update(cx, |inp, cx| {
+            inp.set_value(saved, window, cx);
+            inp.focus(window, cx);
+        });
+        self.gh.cr_inline_comment_target = Some((path, line));
+        cx.notify();
+    }
+
+    pub(crate) fn sync_cr_inline_comment_draft_action(
+        &mut self,
+        pr_num: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((ref path, line)) = self.gh.cr_inline_comment_target else {
+            return;
+        };
+        let Some(ref input) = self.gh.cr_inline_comment_input else {
+            return;
+        };
+        let body = input.read(cx).value().trim().to_string();
+        let ws_key = self.workspace_dir.to_string_lossy().into_owned();
+        let key = Self::pr_comment_draft_key(self.gh.code_review_host, &ws_key, pr_num, path, line);
+        if body.is_empty() {
+            if self.preferences.pr_comment_drafts.remove(&key).is_some() {
+                self.persist_active_session();
+            }
+        } else {
+            self.preferences.pr_comment_drafts.insert(key, body);
+            self.persist_active_session();
+        }
+    }
+
+    pub(crate) fn submit_cr_inline_line_comment_action(
+        &mut self,
+        pr_num: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, line)) = self.gh.cr_inline_comment_target.clone() else {
+            return;
+        };
+        let Some(input) = self.gh.cr_inline_comment_input.clone() else {
+            return;
+        };
+        let body = input.read(cx).value().trim().to_string();
+        if body.is_empty() {
+            return;
+        }
+        let host = self.gh.code_review_host;
+        let ws = self.active_workspace_dir();
+        let ws_key = self.workspace_dir.to_string_lossy().into_owned();
+        let draft_key = Self::pr_comment_draft_key(host, &ws_key, pr_num, &path, line);
+        let proxy = self.preferences.proxy.clone();
+        let path_bg = path.clone();
+        let body_bg = body.clone();
+        let win = window.window_handle();
+        let worker = self.runtime.spawn_blocking(move || match host {
+            CodeReviewHost::GitHub => {
+                github::post_pr_inline_line_comment(&ws, pr_num, &path_bg, line, &body_bg, &proxy)
+            }
+            CodeReviewHost::GitLab => {
+                let note = format!("**`{path_bg}:{line}`**\n\n{body_bg}");
+                github::submit_gitlab_mr_note(&ws, pr_num, &note, &proxy)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    this.gh.active_pr_diff_number = Some(pr_number);
-                    this.gh.active_pr_diff_selected = files.first().map(|(p, _)| p.clone());
-                    this.gh.active_pr_diff_files = files;
-                    this.gh
-                        .gh_selected_pr_comments
-                        .retain(|(n, _)| *n != pr_number);
-                    this.gh.gh_selected_pr_comments.push((pr_number, comments));
+                    match res {
+                        Ok(Ok(_)) => {
+                            this.preferences.pr_comment_drafts.remove(&draft_key);
+                            this.persist_active_session();
+                            input.update(cx, |inp, cx| inp.clean(window, cx));
+                            this.gh.cr_inline_comment_target = None;
+                            this.status_message = if this.language == Language::Chinese {
+                                format!("已提交行内评论 ({path}:{line})")
+                            } else {
+                                format!("Posted inline comment on {path}:{line}")
+                            };
+                            this.select_code_review_pr_action(pr_num, cx);
+                        }
+                        Ok(Err(err)) => {
+                            this.gh.gh_error = format!("Comment failed: {err:#}");
+                        }
+                        Err(err) => {
+                            this.gh.gh_error = format!("Task error: {err}");
+                        }
+                    }
                     cx.notify();
                 });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn toggle_cr_label_popover_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.gh.cr_label_popover_open = !self.gh.cr_label_popover_open;
+        if self.gh.cr_label_popover_open {
+            let input = match self.gh.cr_label_filter_input.clone() {
+                Some(inp) => inp,
+                None => {
+                    let created = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("搜索或输入新标签名 / Filter or add label...")
+                    });
+                    self.gh.cr_label_filter_input = Some(created.clone());
+                    created
+                }
+            };
+            input.update(cx, |inp, cx| inp.focus(window, cx));
+            if self.gh.code_review_host == CodeReviewHost::GitHub && self.gh.gh_labels.is_empty() {
+                let ws = self.active_workspace_dir();
+                let proxy = self.preferences.proxy.clone();
+                let worker = self
+                    .runtime
+                    .spawn_blocking(move || github::list_repo_labels(&ws, &proxy));
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Ok(lbls)) = worker.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.gh.gh_labels = lbls;
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
             }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_cr_pr_label_action(
+        &mut self,
+        pr_num: u64,
+        label: String,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = label.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let host = self.gh.code_review_host;
+        let has_label = {
+            let list = match host {
+                CodeReviewHost::GitHub => &self.gh.gh_prs,
+                CodeReviewHost::GitLab => &self.gh.gitlab_mrs,
+            };
+            list.iter()
+                .find(|p| p.number == pr_num)
+                .or_else(|| {
+                    self.gh
+                        .gh_review_requested_prs
+                        .iter()
+                        .find(|p| p.number == pr_num)
+                })
+                .is_some_and(|p| p.labels.iter().any(|l| l.eq_ignore_ascii_case(&clean)))
+        };
+        let add = !has_label;
+        for list in [
+            &mut self.gh.gh_prs,
+            &mut self.gh.gh_review_requested_prs,
+            &mut self.gh.gitlab_mrs,
+        ] {
+            if let Some(pr) = list.iter_mut().find(|p| p.number == pr_num) {
+                if add {
+                    if !pr.labels.iter().any(|l| l.eq_ignore_ascii_case(&clean)) {
+                        pr.labels.push(clean.clone());
+                    }
+                } else {
+                    pr.labels.retain(|l| !l.eq_ignore_ascii_case(&clean));
+                }
+            }
+        }
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        let lbl_bg = clean.clone();
+        let worker = self.runtime.spawn_blocking(move || match host {
+            CodeReviewHost::GitHub => {
+                if add {
+                    github::edit_pr_metadata(&ws, pr_num, &[lbl_bg], &[], &[], &proxy)
+                } else {
+                    github::remove_pr_label(&ws, pr_num, &lbl_bg, &proxy)
+                }
+            }
+            CodeReviewHost::GitLab => {
+                github::toggle_gitlab_mr_label(&ws, pr_num, &lbl_bg, add, &proxy)
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(_)) => {
+                        this.status_message = if add {
+                            format!("Added label `{clean}` to #{pr_num}")
+                        } else {
+                            format!("Removed label `{clean}` from #{pr_num}")
+                        };
+                    }
+                    Ok(Err(err)) => this.gh.gh_error = format!("Label update failed: {err:#}"),
+                    Err(err) => this.gh.gh_error = format!("Task error: {err}"),
+                }
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();
@@ -790,6 +1091,150 @@ impl PiDesktopApp {
             format!("Remembered browser download directory: {dl_str}")
         };
         cx.notify();
+    }
+
+    pub(crate) fn current_preview_target_url(&self, cx: &Context<Self>) -> String {
+        let from_input = self
+            .dev_preview
+            .inputs
+            .as_ref()
+            .map(|d| d.preview_url_input.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        if !from_input.is_empty() {
+            return from_input;
+        }
+        let from_canvas = self.native_ui.browser_canvas.active_url();
+        if !from_canvas.trim().is_empty() {
+            return from_canvas;
+        }
+        self.dev_preview
+            .dev_server
+            .snapshot()
+            .detected_url
+            .unwrap_or_else(|| "http://127.0.0.1:3000".into())
+    }
+
+    pub(crate) fn cycle_browser_site_download_policy_action(&mut self, cx: &mut Context<Self>) {
+        let url = self.current_preview_target_url(cx);
+        let Some(origin) = cnx_runtime::extract_browser_site_origin(&url) else {
+            return;
+        };
+        let current = self
+            .preferences
+            .browser_site_download_policies
+            .get(&origin)
+            .copied()
+            .unwrap_or(cnx_runtime::BrowserSiteDownloadPolicy::Ask);
+        let next = current.next();
+        if next == cnx_runtime::BrowserSiteDownloadPolicy::Ask {
+            self.preferences
+                .browser_site_download_policies
+                .remove(&origin);
+        } else {
+            self.preferences
+                .browser_site_download_policies
+                .insert(origin.clone(), next);
+        }
+        let _ = cnx_runtime::set_single_browser_site_download_policy(&origin, next);
+        self.persist_active_session();
+        let (zh, en) = next.label_zh_en();
+        self.dev_preview.dev_server_notice = if self.language == Language::Chinese {
+            format!("站点 `{origin}` 下载策略已设为：{zh}")
+        } else {
+            format!("Site `{origin}` download policy: {en}")
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn capture_cdp_preview_silent_action(&mut self, cx: &mut Context<Self>) {
+        if self.dev_preview.preview_cdp_busy {
+            return;
+        }
+        let url = self.current_preview_target_url(cx);
+        let viewport = self.dev_preview.preview_viewport;
+        let cdp_ep =
+            Some(self.preferences.browser_cdp_url.trim().to_string()).filter(|s| !s.is_empty());
+        self.dev_preview.preview_cdp_busy = true;
+        let worker = self.runtime.spawn(async move {
+            cnx_runtime::capture_cdp_preview(&url, viewport, cdp_ep.as_deref()).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.dev_preview.preview_cdp_busy = false;
+                if let Ok(Ok(cap)) = res {
+                    this.dev_preview.preview_snapshot_image =
+                        Self::decode_preview_image("cdp-live-stream.png", cap.png_bytes.clone());
+                    this.dev_preview.preview_snapshot_bytes = Some(cap.png_bytes);
+                    this.dev_preview.preview_console_errors = cap.console_errors;
+                    this.dev_preview.preview_failed_requests = cap.failed_requests;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn handle_browser_canvas_key_down(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.overlay_ui.preview_mode != PreviewInteractionMode::Interact {
+            return;
+        }
+        let ks = &event.keystroke;
+        if ks.modifiers.platform || ks.modifiers.control {
+            return;
+        }
+        let action = match ks.key.as_str() {
+            "enter" => cnx_runtime::CdpInteractionKind::KeyPress {
+                key: "Enter".into(),
+            },
+            "backspace" => cnx_runtime::CdpInteractionKind::KeyPress {
+                key: "Backspace".into(),
+            },
+            "tab" => cnx_runtime::CdpInteractionKind::KeyPress { key: "Tab".into() },
+            "escape" => cnx_runtime::CdpInteractionKind::KeyPress {
+                key: "Escape".into(),
+            },
+            "up" => cnx_runtime::CdpInteractionKind::KeyPress {
+                key: "ArrowUp".into(),
+            },
+            "down" => cnx_runtime::CdpInteractionKind::KeyPress {
+                key: "ArrowDown".into(),
+            },
+            "left" => cnx_runtime::CdpInteractionKind::KeyPress {
+                key: "ArrowLeft".into(),
+            },
+            "right" => cnx_runtime::CdpInteractionKind::KeyPress {
+                key: "ArrowRight".into(),
+            },
+            "space" => cnx_runtime::CdpInteractionKind::TypeText {
+                text: " ".into(),
+                submit: false,
+            },
+            _ => {
+                if let Some(ref ch) = ks.key_char {
+                    if !ch.is_empty() {
+                        cnx_runtime::CdpInteractionKind::TypeText {
+                            text: ch.clone(),
+                            submit: false,
+                        }
+                    } else {
+                        return;
+                    }
+                } else if ks.key.chars().count() == 1 {
+                    cnx_runtime::CdpInteractionKind::TypeText {
+                        text: ks.key.clone(),
+                        submit: false,
+                    }
+                } else {
+                    return;
+                }
+            }
+        };
+        self.preview_cdp_interact_action(action, cx);
     }
 
     // ========================================================================

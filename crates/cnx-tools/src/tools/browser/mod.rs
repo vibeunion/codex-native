@@ -17,12 +17,85 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub use cdp::{capture_cdp_preview, inspect_cdp_element_at, interact_cdp_preview};
+pub use cdp::{
+    audit_live_cdp_dom_health, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
+    close_live_cdp_preview, inspect_cdp_element_at, interact_cdp_preview,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserSiteDownloadPolicy {
+    Allow,
+    #[default]
+    Ask,
+    Block,
+}
+
+impl BrowserSiteDownloadPolicy {
+    pub const ALL: [Self; 3] = [Self::Allow, Self::Ask, Self::Block];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Ask => Self::Allow,
+            Self::Allow => Self::Block,
+            Self::Block => Self::Ask,
+        }
+    }
+
+    pub const fn label_zh_en(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Allow => ("允许此站点下载", "Allow site downloads"),
+            Self::Ask => ("默认询问", "Ask / Default"),
+            Self::Block => ("拦截此站点下载", "Block site downloads"),
+        }
+    }
+
+    pub const fn cdp_behavior(self, has_download_dir: bool) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Ask => {
+                if has_download_dir {
+                    "allow"
+                } else {
+                    "default"
+                }
+            }
+            Self::Block => "deny",
+        }
+    }
+}
+
+pub fn extract_browser_site_origin(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() || trimmed == "about:blank" {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = url::Url::parse(&candidate).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    if let Some(port) = parsed.port() {
+        Some(format!("{host}:{port}"))
+    } else {
+        Some(host)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CdpInteractionKind {
     Click {
+        x_norm: f32,
+        y_norm: f32,
+    },
+    RightClick {
+        x_norm: f32,
+        y_norm: f32,
+    },
+    MouseMove {
         x_norm: f32,
         y_norm: f32,
     },
@@ -104,6 +177,9 @@ static BROWSER_USER_TAKEOVER: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static BROWSER_DOWNLOAD_DIR: std::sync::OnceLock<std::sync::Mutex<Option<PathBuf>>> =
     std::sync::OnceLock::new();
+static BROWSER_SITE_POLICIES: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, BrowserSiteDownloadPolicy>>,
+> = std::sync::OnceLock::new();
 
 pub fn set_browser_user_takeover(active: bool) {
     BROWSER_USER_TAKEOVER.store(active, std::sync::atomic::Ordering::SeqCst);
@@ -125,6 +201,44 @@ pub fn remembered_browser_download_dir() -> Option<PathBuf> {
         .get()
         .and_then(|c| c.lock().ok())
         .and_then(|g| g.clone())
+}
+
+pub fn set_browser_site_download_policies(
+    policies: std::collections::HashMap<String, BrowserSiteDownloadPolicy>,
+) {
+    let cell = BROWSER_SITE_POLICIES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cell.lock() {
+        *guard = policies;
+    }
+}
+
+pub fn set_single_browser_site_download_policy(
+    raw_url_or_origin: &str,
+    policy: BrowserSiteDownloadPolicy,
+) -> Option<String> {
+    let origin = extract_browser_site_origin(raw_url_or_origin)?;
+    let cell = BROWSER_SITE_POLICIES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    if let Ok(mut guard) = cell.lock() {
+        if policy == BrowserSiteDownloadPolicy::Ask {
+            guard.remove(&origin);
+        } else {
+            guard.insert(origin.clone(), policy);
+        }
+    }
+    Some(origin)
+}
+
+pub fn site_download_policy_for_url(raw_url: &str) -> BrowserSiteDownloadPolicy {
+    let Some(origin) = extract_browser_site_origin(raw_url) else {
+        return BrowserSiteDownloadPolicy::Ask;
+    };
+    BROWSER_SITE_POLICIES
+        .get()
+        .and_then(|c| c.lock().ok())
+        .and_then(|g| g.get(&origin).copied())
+        .unwrap_or(BrowserSiteDownloadPolicy::Ask)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

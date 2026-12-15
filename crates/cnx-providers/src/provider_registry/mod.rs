@@ -116,6 +116,9 @@ pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
         base_url: "https://api.openai.com/v1",
         wire_api: WireApi::Responses,
         default_models: &[
+            ("GPT-6.3 Astra", "gpt-6.3-astra"),
+            ("GPT-6.2 Sol", "gpt-6.2-sol"),
+            ("GPT-6.2 Astra", "gpt-6.2-astra"),
             ("GPT-5.4", "gpt-5.4"),
             ("GPT-5.3 Codex", "gpt-5.3-codex"),
             ("GPT-4o", "gpt-4o"),
@@ -329,6 +332,9 @@ pub fn default_models_for_provider(
 ) -> &'static [(&'static str, &'static str)] {
     match provider {
         AuthProvider::ChatGpt => &[
+            ("GPT-6.3 Astra", "gpt-6.3-astra"),
+            ("GPT-6.2 Sol", "gpt-6.2-sol"),
+            ("GPT-6.2 Astra", "gpt-6.2-astra"),
             ("GPT-5.4", "gpt-5.4"),
             ("GPT-5.3 Codex", "gpt-5.3-codex"),
             ("GPT-5.2 Codex", "gpt-5.2-codex"),

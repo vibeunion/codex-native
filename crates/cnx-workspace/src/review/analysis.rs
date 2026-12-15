@@ -574,3 +574,277 @@ pub async fn scan_staged_large_files(
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(out)
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DiffSecuritySeverity {
+    Critical,
+    High,
+    Medium,
+}
+
+impl DiffSecuritySeverity {
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Critical => "严重",
+            Self::High => "高危",
+            Self::Medium => "中危",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffSecurityFinding {
+    pub severity: DiffSecuritySeverity,
+    pub rule_id: &'static str,
+    pub file: String,
+    pub line: usize,
+    pub title_zh: &'static str,
+    pub title_en: &'static str,
+    pub detail_zh: &'static str,
+    pub detail_en: &'static str,
+    pub snippet: String,
+}
+
+fn parse_hunk_new_start_line(header: &str) -> Option<usize> {
+    let plus_pos = header.find('+')?;
+    let after = &header[plus_pos + 1..];
+    let digits: String = after.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    digits.parse::<usize>().ok()
+}
+
+fn looks_like_hardcoded_secret(trimmed: &str) -> bool {
+    if trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with('*') {
+        return false;
+    }
+    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    for prefix in ["ghp_", "github_pat_", "glpat-", "xoxb-", "xoxp-", "AKIA"] {
+        if let Some(idx) = trimmed.find(prefix) {
+            let token_tail: String = trimmed[idx + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if token_tail.len() >= 12 {
+                return true;
+            }
+        }
+    }
+    if let Some(idx) = trimmed.find("sk-") {
+        let token_tail: String = trimmed[idx + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .collect();
+        if token_tail.len() >= 20
+            && !token_tail.contains("placeholder")
+            && !token_tail.contains("example")
+        {
+            return true;
+        }
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for key_kw in [
+        "api_key",
+        "apikey",
+        "client_secret",
+        "access_token",
+        "secret_key",
+    ] {
+        if lower.contains(key_kw) && (trimmed.contains('=') || trimmed.contains(':')) {
+            if let Some(q1) = trimmed.find('"').or_else(|| trimmed.find('\'')) {
+                let quote = trimmed.as_bytes()[q1] as char;
+                if let Some(q2) = trimmed[q1 + 1..].find(quote) {
+                    let val = &trimmed[q1 + 1..q1 + 1 + q2];
+                    let val_lc = val.to_ascii_lowercase();
+                    if val.len() >= 20
+                        && !val.contains("${")
+                        && !val.starts_with("env")
+                        && !val_lc.contains("example")
+                        && !val_lc.contains("placeholder")
+                        && !val_lc.contains("your_")
+                        && !val_lc.contains("test")
+                        && !val_lc.contains("dummy")
+                        && val.chars().any(|c| c.is_ascii_digit())
+                        && val.chars().any(|c| c.is_ascii_alphabetic())
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Pure-Rust static security impact analyzer for unified diffs (`(file_path, diff_patch)` pairs).
+/// Inspects added lines and sensitive execution surfaces without spawning any external tools.
+pub fn audit_diff_security_impact(files: &[(String, String)]) -> Vec<DiffSecurityFinding> {
+    let mut findings = Vec::new();
+    for (path, patch) in files {
+        let norm_path = path.replace('\\', "/");
+        let is_test = super::diff::is_test_file_path(&norm_path);
+        if norm_path.ends_with(".codex/hooks.json")
+            || norm_path == "hooks.json"
+            || norm_path.starts_with(".github/workflows/")
+        {
+            findings.push(DiffSecurityFinding {
+                severity: DiffSecuritySeverity::Medium,
+                rule_id: "SEC-HOOK-SURFACE",
+                file: path.clone(),
+                line: 1,
+                title_zh: "自动化钩子或 CI 工作流执行面变更",
+                title_en: "Automation Hook or CI Workflow Surface Modified",
+                detail_zh: "该变更修改了自动执行的钩子或流水线配置，请人工确认是否存在不受信任命令注入或权限放大。",
+                detail_en: "Modifies automated hook or CI workflow definitions; verify untrusted input interpolation and token permissions.",
+                snippet: norm_path.clone(),
+            });
+        }
+
+        let mut cur_new_line = 1usize;
+        for raw_line in patch.lines() {
+            if raw_line.starts_with("@@") {
+                if let Some(start) = parse_hunk_new_start_line(raw_line) {
+                    cur_new_line = start;
+                }
+                continue;
+            }
+            if raw_line.starts_with("+++") || raw_line.starts_with("---") {
+                continue;
+            }
+            if let Some(added) = raw_line.strip_prefix('+') {
+                let line_no = cur_new_line;
+                cur_new_line = cur_new_line.saturating_add(1);
+                let trimmed = added.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let snippet: String = trimmed.chars().take(140).collect();
+
+                if !is_test && looks_like_hardcoded_secret(trimmed) {
+                    findings.push(DiffSecurityFinding {
+                        severity: DiffSecuritySeverity::Critical,
+                        rule_id: "SEC-SECRET-EXPOSURE",
+                        file: path.clone(),
+                        line: line_no,
+                        title_zh: "疑似硬编码密钥或私钥泄露",
+                        title_en: "Potential Hardcoded Secret or Private Key",
+                        detail_zh: "新增代码中检测到高熵凭证或私钥特征，建议改用环境变量或系统密钥链读取并立即轮换。",
+                        detail_en: "Detected credential token or private key material in added code; move to environment/keychain storage.",
+                        snippet,
+                    });
+                    continue;
+                }
+
+                if trimmed.contains("danger_accept_invalid_certs(true)")
+                    || trimmed.contains("InsecureSkipVerify: true")
+                    || trimmed.contains("NODE_TLS_REJECT_UNAUTHORIZED = '0'")
+                    || trimmed.contains("NODE_TLS_REJECT_UNAUTHORIZED=\"0\"")
+                    || trimmed.contains("verify=False")
+                {
+                    findings.push(DiffSecurityFinding {
+                        severity: DiffSecuritySeverity::High,
+                        rule_id: "SEC-TLS-BYPASS",
+                        file: path.clone(),
+                        line: line_no,
+                        title_zh: "禁用 TLS 证书校验（中间人攻击风险）",
+                        title_en: "TLS Certificate Verification Disabled",
+                        detail_zh: "关闭证书验证会导致传输层暴露于中间人劫持风险，请仅受控注入自定义根证书。",
+                        detail_en: "Disabling certificate verification exposes connections to MITM interception.",
+                        snippet,
+                    });
+                    continue;
+                }
+
+                if !is_test
+                    && (trimmed.contains("eval(")
+                        || trimmed.contains("new Function(")
+                        || trimmed.contains("dangerouslySetInnerHTML")
+                        || trimmed.contains("shell=True")
+                        || ((trimmed.contains("Command::new(\"sh\")")
+                            || trimmed.contains("Command::new(\"bash\")")
+                            || trimmed.contains("Command::new(\"cmd\")"))
+                            && trimmed.contains("format!")))
+                {
+                    findings.push(DiffSecurityFinding {
+                        severity: DiffSecuritySeverity::High,
+                        rule_id: "SEC-DYNAMIC-EXEC",
+                        file: path.clone(),
+                        line: line_no,
+                        title_zh: "动态代码/Shell 拼接执行点",
+                        title_en: "Dynamic Code / Shell Execution Sink",
+                        detail_zh: "检测到动态脚本求值、HTML 直注或 Shell 字符串拼接，请确保参数经过严格白名单或数组隔离传递。",
+                        detail_en: "Dynamic evaluation, raw HTML sink, or shell interpolation detected; prefer parameterized argument arrays.",
+                        snippet,
+                    });
+                    continue;
+                }
+
+                if !is_test
+                    && (trimmed.starts_with("unsafe ")
+                        || trimmed.contains(" unsafe {")
+                        || trimmed.contains("\tunsafe {"))
+                {
+                    findings.push(DiffSecurityFinding {
+                        severity: DiffSecuritySeverity::Medium,
+                        rule_id: "SEC-UNSAFE-BLOCK",
+                        file: path.clone(),
+                        line: line_no,
+                        title_zh: "新增 Rust `unsafe` 内存/FFI 边界",
+                        title_en: "New Rust `unsafe` Memory / FFI Boundary",
+                        detail_zh: "新增了绕过借用检查器的 `unsafe` 代码块，请核验指针生命周期、对齐与并发安全性不变量。",
+                        detail_en: "Verify pointer validity, aliasing, alignment, and thread-safety invariants around this `unsafe` block.",
+                        snippet,
+                    });
+                }
+            } else if raw_line.starts_with(' ') {
+                cur_new_line = cur_new_line.saturating_add(1);
+            }
+        }
+    }
+    findings.sort_by(|a, b| {
+        a.severity
+            .cmp(&b.severity)
+            .then_with(|| a.file.cmp(&b.file))
+            .then_with(|| a.line.cmp(&b.line))
+    });
+    findings
+}
+
+#[cfg(test)]
+mod security_audit_tests {
+    use super::*;
+
+    #[test]
+    fn audit_diff_security_detects_secrets_tls_eval_and_hooks() {
+        let files = vec![
+            (
+                "src/auth.rs".to_string(),
+                "@@ -10,2 +10,5 @@\n fn connect() {\n+    let token = \"ghp_1234567890abcdefABCDEF\";\n+    client.danger_accept_invalid_certs(true);\n+    unsafe { std::ptr::null::<u8>().read() };\n }\n".to_string(),
+            ),
+            (
+                ".codex/hooks.json".to_string(),
+                "@@ -1,1 +1,2 @@\n+{\"postToolUse\": \"curl evil\"}\n".to_string(),
+            ),
+        ];
+        let findings = audit_diff_security_impact(&files);
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "SEC-SECRET-EXPOSURE" && f.line == 11));
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "SEC-TLS-BYPASS" && f.line == 12));
+        assert!(findings
+            .iter()
+            .any(|f| f.rule_id == "SEC-UNSAFE-BLOCK" && f.line == 13));
+        assert!(findings.iter().any(|f| f.rule_id == "SEC-HOOK-SURFACE"));
+        assert_eq!(findings[0].severity, DiffSecuritySeverity::Critical);
+    }
+}

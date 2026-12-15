@@ -940,10 +940,13 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let enabled = self.preferences.direct_remote.enabled;
-        let is_ssh = self.preferences.direct_remote.mode == cnx_runtime::DirectRemoteMode::Ssh;
-        let multiplex = self.preferences.direct_remote.ssh_multiplex;
-        let mode_label = self.preferences.direct_remote.mode.label();
+        let eff_remote = self.effective_direct_remote();
+        let is_project_scoped = self.project_overrides.direct_remote_override.is_some();
+        let enabled = eff_remote.enabled;
+        let is_ssh = eff_remote.mode == cnx_runtime::DirectRemoteMode::Ssh;
+        let multiplex = eff_remote.ssh_multiplex;
+        let mode_label = eff_remote.mode.label();
+        let eff_target = eff_remote.target.clone();
         let busy = self.sync_remote.direct_remote_busy;
         let discovered_hosts = &self.sync_remote.ssh_discovered_hosts;
         card(c)
@@ -1008,6 +1011,29 @@ impl PiDesktopApp {
                                         )),
                                 )
                             })
+                            .child(
+                                Button::new("direct-remote-project-scope-btn")
+                                    .ghost()
+                                    .small()
+                                    .selected(is_project_scoped)
+                                    .child(if is_project_scoped {
+                                        self.tr("项目独立绑定", "Project-Scoped")
+                                    } else {
+                                        self.tr("全局共享", "Global")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_project_direct_remote_scope(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("direct-remote-handoff-btn")
+                                    .ghost()
+                                    .small()
+                                    .child(self.tr("本地 ⇄ SSH 移交", "Local ⇄ SSH"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.handoff_thread_local_ssh_action(cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("direct-remote-mode-btn")
                                     .ghost()
@@ -1103,9 +1129,8 @@ impl PiDesktopApp {
                                 )
                                 .children(discovered_hosts.iter().take(10).map(|entry| {
                                     let entry_clone = entry.clone();
-                                    let selected =
-                                        self.preferences.direct_remote.target == entry.target_spec()
-                                            || self.preferences.direct_remote.target == entry.alias;
+                                    let selected = eff_target == entry.target_spec()
+                                        || eff_target == entry.alias;
                                     Button::new(format!("ssh-cfg-host-{}", entry.alias))
                                         .ghost()
                                         .xsmall()

@@ -9,7 +9,7 @@ pub use gitlab::{
     detect_code_review_host, fetch_gitlab_mr_diff, fetch_gitlab_mr_notes,
     list_github_prs_for_inbox, list_gitlab_open_mrs, parse_glab_mr_list_json,
     parse_glab_mr_notes_json, split_unified_diff_by_file, submit_gitlab_mr_note,
-    viewed_pr_revision_key, CodeReviewHost, PrInboxSection,
+    toggle_gitlab_mr_label, viewed_pr_revision_key, CodeReviewHost, PrInboxSection,
 };
 
 pub use actions::{
@@ -52,10 +52,11 @@ pub use prs::{
     fetch_pr_diff, fetch_pr_review_comments, fetch_pr_review_thread_map,
     format_pr_ai_review_prompt, list_open_prs, mark_pr_ready, merge_pr, normalize_github_clone_url,
     parse_gh_pr_list_json, parse_gh_review_comments_json, parse_pr_commits_json,
-    poll_github_automation_event, post_pr_review_comment, push_and_create_pr, push_worktree_branch,
-    reply_to_pr_review_comment, set_pr_auto_merge, set_pr_review_thread_resolved, set_pr_state,
-    submit_pr_review, update_pr_branch, DraftPrReviewComment, GhPrCommitItem, GhPrReviewComment,
-    GhPrSummary, PrMergeStrategy, PrReviewEvent, StackedPrNode,
+    poll_github_automation_event, post_pr_inline_line_comment, post_pr_review_comment,
+    push_and_create_pr, push_worktree_branch, remove_pr_label, reply_to_pr_review_comment,
+    set_pr_auto_merge, set_pr_review_thread_resolved, set_pr_state, submit_pr_review,
+    update_pr_branch, DraftPrReviewComment, GhPrCommitItem, GhPrReviewComment, GhPrSummary,
+    PrMergeStrategy, PrReviewEvent, StackedPrNode,
 };
 pub use security::{
     create_github_gist, create_github_release, delete_github_gist, discover_and_parse_codeowners,
@@ -744,6 +745,7 @@ jobs:
             url: String::new(),
             review_decision: String::new(),
             checks_summary: String::new(),
+            labels: Vec::new(),
         };
         let tree = build_stacked_pr_tree(&[
             mk_pr(10, "feat-a", "main"),

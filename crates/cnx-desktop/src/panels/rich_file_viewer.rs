@@ -586,6 +586,7 @@ impl PiDesktopApp {
                             }),
                     ),
             )
+            .child(self.render_tabular_column_stats_strip(tab, cx))
             .child(
                 div()
                     .id("tabular-grid-scroll")

@@ -329,6 +329,7 @@ pub(crate) struct ActivityState {
     pub(crate) activity_unread: usize,
     pub(crate) activity_drawer_open: bool,
     pub(crate) activity_filter: u8,
+    pub(crate) activity_status_filter: u8,
 }
 
 #[derive(Default)]
@@ -442,6 +443,8 @@ pub(crate) struct NativePlatformState {
     pub(crate) keep_awake: Arc<cnx_runtime::KeepAwakeController>,
     pub(crate) remote_gateway: Arc<cnx_runtime::RemoteControlGateway>,
     pub(crate) remote_cmd_poller: Option<Task<()>>,
+    pub(crate) last_user_activity_at: std::time::Instant,
+    pub(crate) dismissed_cu_perm_wizard: bool,
 }
 
 pub(crate) struct WorkspaceIndexState {

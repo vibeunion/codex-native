@@ -1,7 +1,7 @@
 use super::protocol::*;
 use super::tools::{
     sanitize_mcp_tool_name, DeferredMcpToolEntry, McpDeferredStats, McpGetPromptTool,
-    McpReadResourceTool, McpSearchToolsTool, McpToolProxy,
+    McpLazyToolProxy, McpReadResourceTool, McpSearchToolsTool, McpToolProxy,
 };
 use super::transport::{McpClientHandle, McpHttpClient, McpSseClient, McpStdioClient};
 use anyhow::{Context, Result};
@@ -26,6 +26,7 @@ struct McpServerEntry {
 #[derive(Default)]
 pub struct McpManager {
     servers: RwLock<HashMap<String, McpServerEntry>>,
+    lazy_locks: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     next_generation: std::sync::atomic::AtomicU64,
     elicitation_tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<McpElicitationRequest>>>,
     sampling_tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<McpSamplingRequest>>>,
@@ -317,6 +318,126 @@ impl McpManager {
         Ok(tools)
     }
 
+    /// Registers cached tool schemas immediately with zero child process startup.
+    /// On the first tool invocation, `McpLazyToolProxy` automatically connects the underlying server.
+    pub fn register_lazy_cached_server(
+        self: &Arc<Self>,
+        config: McpServerConfig,
+        cached_tools: Vec<McpToolDescriptor>,
+    ) {
+        let my_gen = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let weak_mgr = Arc::downgrade(self);
+        let proxies: Vec<Arc<dyn Tool>> = cached_tools
+            .iter()
+            .filter(|desc| {
+                let allowed_by_whitelist = config.enabled_tools.is_empty()
+                    || config.enabled_tools.iter().any(|e| e == &desc.name);
+                let blocked = config.disabled_tools.iter().any(|d| d == &desc.name);
+                allowed_by_whitelist && !blocked
+            })
+            .cloned()
+            .map(|desc| {
+                Arc::new(McpLazyToolProxy::new(
+                    config.clone(),
+                    desc,
+                    weak_mgr.clone(),
+                )) as Arc<dyn Tool>
+            })
+            .collect();
+        let mut tool_approvals = HashMap::new();
+        for (raw_tool, mode) in &config.tool_approval_modes {
+            let exposed = sanitize_mcp_tool_name(&config.id, raw_tool);
+            tool_approvals.insert(exposed, *mode);
+        }
+        let count = cached_tools.len();
+        let mut guard = self.servers.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            config.id,
+            McpServerEntry {
+                server_name: config.name,
+                status: McpServerStatus::Connected {
+                    tool_count: count,
+                    tools: cached_tools,
+                    resources: Vec::new(),
+                    prompts: Vec::new(),
+                },
+                client: None,
+                proxies,
+                default_approval: config.default_tools_approval_mode,
+                tool_approvals,
+                enabled_tools: config.enabled_tools,
+                disabled_tools: config.disabled_tools,
+                generation: my_gen,
+            },
+        );
+    }
+
+    /// Smart startup helper: uses zero-process lazy registration for Stdio servers with cached schemas,
+    /// or connects eagerly and returns freshly discovered tool descriptors to persist in cache.
+    pub async fn boot_server_smart(
+        self: &Arc<Self>,
+        config: McpServerConfig,
+        cached: Option<Vec<McpToolDescriptor>>,
+    ) -> Result<Option<Vec<McpToolDescriptor>>> {
+        if matches!(config.transport, McpTransport::Stdio) {
+            if let Some(tools) = cached.filter(|t| !t.is_empty()) {
+                self.register_lazy_cached_server(config, tools);
+                return Ok(None);
+            }
+        }
+        let fresh = self.connect_server(config).await?;
+        Ok(Some(fresh))
+    }
+
+    pub async fn ensure_connected_and_call(
+        &self,
+        config: &McpServerConfig,
+        remote_tool_name: &str,
+        arguments: Value,
+    ) -> Result<ToolExecutionOutput> {
+        let existing_live = {
+            let guard = self.servers.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&config.id).and_then(|entry| match &entry.client {
+                Some(McpClientHandle::Stdio(c)) if c.is_child_exited() => None,
+                Some(handle) => Some(handle.clone()),
+                None => None,
+            })
+        };
+        if let Some(client) = existing_live {
+            return client.call_tool(remote_tool_name, arguments).await;
+        }
+        let lock = {
+            let mut map = self.lazy_locks.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(config.id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+        let recheck = {
+            let guard = self.servers.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(&config.id).and_then(|entry| match &entry.client {
+                Some(McpClientHandle::Stdio(c)) if c.is_child_exited() => None,
+                Some(handle) => Some(handle.clone()),
+                None => None,
+            })
+        };
+        let client = if let Some(c) = recheck {
+            c
+        } else {
+            let _ = self.connect_server(config.clone()).await?;
+            self.find_client(&config.id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "MCP server '{}' failed to materialize live handle",
+                    config.id
+                )
+            })?
+        };
+        client.call_tool(remote_tool_name, arguments).await
+    }
+
     pub async fn refresh_server_catalog(&self, server_id: &str) -> Result<usize> {
         let (client, server_name, enabled_tools, disabled_tools) = {
             let guard = self.servers.read().unwrap_or_else(|e| e.into_inner());
@@ -485,6 +606,19 @@ impl McpManager {
         out
     }
 
+    pub fn connected_tool_catalogs(&self) -> HashMap<String, Vec<McpToolDescriptor>> {
+        let guard = self.servers.read().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::new();
+        for (id, entry) in guard.iter() {
+            if let McpServerStatus::Connected { tools, .. } = &entry.status {
+                if !tools.is_empty() {
+                    out.insert(id.clone(), tools.clone());
+                }
+            }
+        }
+        out
+    }
+
     pub fn deferred_stats_preview(&self, deferred_threshold: Option<usize>) -> McpDeferredStats {
         let guard = self.servers.read().unwrap_or_else(|e| e.into_inner());
         let mut total_mcp_tools = 0usize;
@@ -613,5 +747,48 @@ impl McpManager {
                 estimated_tokens_saved: 0,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod lazy_startup_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn register_lazy_cached_server_exposes_tool_schemas_without_spawning_process() {
+        let mgr = Arc::new(McpManager::new());
+        let cfg = McpServerConfig {
+            id: "github".into(),
+            name: "GitHub MCP".into(),
+            enabled: true,
+            transport: McpTransport::Stdio,
+            command: "/nonexistent/mcp-binary-never-spawned".into(),
+            disabled_tools: vec!["blocked_tool".into()],
+            ..Default::default()
+        };
+        let cached = vec![
+            McpToolDescriptor {
+                name: "list_prs".into(),
+                description: "List pull requests".into(),
+                input_schema: json!({"type": "object", "properties": {"repo": {"type": "string"}}}),
+            },
+            McpToolDescriptor {
+                name: "blocked_tool".into(),
+                description: "Should be filtered out".into(),
+                input_schema: json!({"type": "object"}),
+            },
+        ];
+        mgr.register_lazy_cached_server(cfg, cached);
+        let mut reg = ToolRegistry::new();
+        mgr.register_tools_into(&mut reg);
+        let exposed = reg
+            .get("mcp__github__list_prs")
+            .expect("lazy proxy registered");
+        assert!(exposed.description().contains("GitHub MCP"));
+        assert!(reg.get("mcp__github__blocked_tool").is_none());
+        let summaries = mgr.server_summaries();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].2, 1);
     }
 }

@@ -207,6 +207,38 @@ impl PiDesktopApp {
             ))
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(setting_row(
+                self.tr(
+                    "数字导航快捷键 (⌘1–9 / Ctrl+1–9)",
+                    "Numbered Navigation Shortcuts (⌘1–9 / Ctrl+1–9)",
+                ),
+                self.tr(
+                    "选择按下修饰键加数字 1–9 时快速切换最近会话线程、右侧工作面板标签页，或禁用。",
+                    "Choose whether ⌘1–9 / Ctrl+1–9 switches recent threads, right-panel tabs, or is disabled.",
+                ),
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(desktop_state::NavNumberShortcutTarget::ALL.into_iter().map(|target| {
+                        let (zh, en) = target.label_zh_en();
+                        let active = self.preferences.nav_number_shortcut_target == target;
+                        Button::new(format!("settings-nav-num-{target:?}"))
+                            .ghost()
+                            .small()
+                            .selected(active)
+                            .child(if self.language == Language::Chinese { zh } else { en })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preferences.nav_number_shortcut_target = target;
+                                this.persist_active_session();
+                                cx.notify();
+                            }))
+                    }))
+                    .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
                 self.tr("工作区上下文", "Workspace context"),
                 self.tr(
                     "自动发现根目录 AGENTS.md / CLAUDE.md 指令与 .zcodeignore 搜索忽略规则。",
@@ -971,7 +1003,7 @@ impl PiDesktopApp {
                 .settings_expanded_cards
                 .contains("advanced-sync");
         let remote_active = self.preferences.remote_control.enabled
-            || self.preferences.direct_remote.enabled
+            || self.effective_direct_remote().enabled
             || self
                 .preferences
                 .installed_plugins
@@ -1546,15 +1578,40 @@ impl PiDesktopApp {
                             ),
                     )
                     .child(
-                        SettingsSwitch::new(
-                            "update-auto-toggle",
-                            auto_check,
-                            self.preferences.reduced_motion,
-                            self.tr("自动检查更新", "Auto check updates").into(),
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_auto_check_updates(cx);
-                            }),
-                        ),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(12.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(self.tr("空闲时自动更新", "Update when idle")),
+                                    )
+                                    .child(SettingsSwitch::new(
+                                        "update-idle-toggle",
+                                        self.preferences.update_app_when_idle,
+                                        self.preferences.reduced_motion,
+                                        self.tr("空闲时自动安装更新", "Update app when idle").into(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_update_app_when_idle(cx);
+                                        }),
+                                    )),
+                            )
+                            .child(SettingsSwitch::new(
+                                "update-auto-toggle",
+                                auto_check,
+                                self.preferences.reduced_motion,
+                                self.tr("自动检查更新", "Auto check updates").into(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.toggle_auto_check_updates(cx);
+                                }),
+                            )),
                     ),
             )
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))

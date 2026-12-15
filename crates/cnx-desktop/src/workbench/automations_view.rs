@@ -367,6 +367,7 @@ impl PiDesktopApp {
                         "Run scheduled or Git-triggered background tasks in Local or isolated Worktree environments; results arrive in Inbox & Activity.",
                     )),
             )
+            .child(self.render_automations_engineering_hub(c, cx))
             .when(!self.auto_state.automation_gh_notice.is_empty(), |view| {
                 view.child(
                     div()
