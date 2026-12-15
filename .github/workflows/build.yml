@@ -33,7 +33,7 @@ env:
 jobs:
   test:
     name: Test & Lint (macOS)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -89,7 +89,7 @@ jobs:
   build-macos:
     name: Build macOS Binary (arm64)
     needs: test
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
