@@ -2530,23 +2530,47 @@ impl PiDesktopApp {
         .detach();
     }
 
+    fn launch_or_reveal_pwsh_msi(path: &std::path::Path) -> anyhow::Result<bool> {
+        #[cfg(target_os = "windows")]
+        {
+            let mut cmd = std::process::Command::new("msiexec.exe");
+            cnx_protocol::process::hide_std_console_window(&mut cmd);
+            cmd.arg("/i").arg(path);
+            if cmd.spawn().is_ok() {
+                return Ok(true);
+            }
+        }
+        open_external::reveal_path_in_file_manager(path)?;
+        Ok(false)
+    }
+
     pub fn download_pwsh_installer_action(&mut self, cx: &mut Context<Self>) {
         if self.native_ui.pwsh_downloading {
             return;
         }
         if let Some(ref existing) = self.native_ui.pwsh_downloaded_path {
             if existing.is_file() {
-                if let Err(err) = open_external::reveal_path_in_file_manager(existing) {
-                    self.status_message = err.to_string();
-                } else {
-                    self.status_message = if self.language == Language::Chinese {
-                        format!(
-                            "已在文件管理器中定位安装包：{}（双击即可完成升级）",
-                            existing.display()
-                        )
-                    } else {
-                        format!("Revealed installer in file manager: {}", existing.display())
-                    };
+                match Self::launch_or_reveal_pwsh_msi(existing) {
+                    Ok(true) => {
+                        self.status_message = if self.language == Language::Chinese {
+                            format!("已拉起 PowerShell 安装向导：{}", existing.display())
+                        } else {
+                            format!("Launched PowerShell installer: {}", existing.display())
+                        };
+                    }
+                    Ok(false) => {
+                        self.status_message = if self.language == Language::Chinese {
+                            format!(
+                                "已在文件管理器中定位安装包：{}（双击即可完成升级）",
+                                existing.display()
+                            )
+                        } else {
+                            format!("Revealed installer in file manager: {}", existing.display())
+                        };
+                    }
+                    Err(err) => {
+                        self.status_message = err.to_string();
+                    }
                 }
                 cx.notify();
                 return;
@@ -2587,8 +2611,22 @@ impl PiDesktopApp {
                 match res {
                     Ok(Ok(outcome)) => {
                         let path = outcome.installer_path;
-                        let _ = open_external::reveal_path_in_file_manager(&path);
-                        let msg = if is_zh {
+                        let launched = Self::launch_or_reveal_pwsh_msi(&path).unwrap_or(false);
+                        let msg = if launched {
+                            if is_zh {
+                                format!(
+                                    "PowerShell {} 安装包已加速下载并校验通过（{}），已自动拉起安装向导",
+                                    outcome.version,
+                                    path.display()
+                                )
+                            } else {
+                                format!(
+                                    "PowerShell {} verified & installer launched ({})",
+                                    outcome.version,
+                                    path.display()
+                                )
+                            }
+                        } else if is_zh {
                             format!(
                                 "PowerShell {} 安装包已加速下载并校验通过（{}），已在文件管理器中打开，双击完成安装",
                                 outcome.version,
@@ -2610,10 +2648,10 @@ impl PiDesktopApp {
                         this.native_ui.pwsh_download_error = Some(err_str.clone());
                         let msg = if is_zh {
                             format!(
-                                "{err_str}（也可点击“镜像直链”使用浏览器通过 gh-proxy 直接下载）"
+                                "{err_str}（请直接点击“gh-proxy 直链下载 (.msi)”通过浏览器下载）"
                             )
                         } else {
-                            format!("{err_str} (or click Mirror Link to download in browser)")
+                            format!("{err_str} (or click gh-proxy Direct .msi to download in browser)")
                         };
                         if this.settings_ui.show_settings {
                             this.settings_ui.settings_error = msg.clone();

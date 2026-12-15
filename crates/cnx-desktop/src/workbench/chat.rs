@@ -1,5 +1,32 @@
 use super::*;
 
+pub(super) fn awaiting_llm_first_token(
+    is_executing: bool,
+    messages: &[Message],
+    has_pending_interaction: bool,
+) -> bool {
+    if !is_executing || has_pending_interaction {
+        return false;
+    }
+    let Some(last) = messages
+        .iter()
+        .rev()
+        .find(|m| m.role != cnx_runtime::Role::System)
+    else {
+        return false;
+    };
+    match last.role {
+        cnx_runtime::Role::User | cnx_runtime::Role::Tool => true,
+        cnx_runtime::Role::Assistant => {
+            last.content.is_empty()
+                && last.reasoning.as_deref().unwrap_or("").is_empty()
+                && last.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && last.tool_result.is_none()
+        }
+        cnx_runtime::Role::System => false,
+    }
+}
+
 fn collapse_whitespace_prefix(text: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -1382,6 +1409,9 @@ impl PiDesktopApp {
                         this.notify_transcript(cx);
                     }))
                     .child(list_el)
+                    .when_some(self.pending_llm_thinking_indicator(content_width, c, cx), |el, row| {
+                        el.child(row)
+                    })
             })
             .children(self.pending_recovery_banner(content_width, c, cx))
             .children(self.powershell_upgrade_notice(content_width, false, c, cx))
@@ -1635,9 +1665,152 @@ impl PiDesktopApp {
     }
 }
 
+impl PiDesktopApp {
+    fn pending_llm_thinking_indicator(
+        &self,
+        content_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_run = self.active_runs.get(&self.session.id)?;
+        if active_run.stopped {
+            return None;
+        }
+        let has_pending_interaction =
+            active_run.pending_approval.is_some() || active_run.pending_question.is_some();
+        if !awaiting_llm_first_token(
+            self.is_executing,
+            &self.session.messages,
+            has_pending_interaction,
+        ) {
+            return None;
+        }
+        self.arm_reasoning_roll_wake(
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+            cx,
+        );
+        let elapsed_ms = active_run.llm_step_started_at.elapsed().as_millis() as u64;
+        let is_zh = self.language == Language::Chinese;
+        let duration = format_reasoning_duration(Some(elapsed_ms), is_zh);
+        let thought = self.tr("正在思考", "Thinking");
+        let raw_status = active_run.status_message.trim();
+        let stage_hint =
+            if !raw_status.is_empty() && raw_status != "正在执行" && raw_status != "Working" {
+                Some(raw_status.to_string())
+            } else if elapsed_ms >= 3000 {
+                Some(
+                    self.tr("等待模型首包响应…", "Waiting for model stream…")
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+        let muted = rgba(c.foreground_subtlest);
+        let text_size = self.ui_text(14.);
+        Some(
+            div()
+                .id("pending-llm-first-token-row")
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .pb(px(12.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(conversation_composer_width(content_width))
+                        .min_w_0()
+                        .px(transcript_turn_padding(content_width))
+                        .h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(text_size)
+                        .child(
+                            Icon::new(Glyph::Brain)
+                                .size(px(16.))
+                                .flex_shrink_0()
+                                .text_color(gpui::Hsla::from(rgb(c.workflow_active))),
+                        )
+                        .child(if self.preferences.reduced_motion {
+                            medium_label(thought.into(), gradient_text_strong(c))
+                        } else {
+                            sweeping_medium_label(
+                                "pending-llm-thinking-sweep".into(),
+                                thought.into(),
+                                gradient_text_strong(c),
+                            )
+                        })
+                        .child(div().flex_shrink_0().text_color(muted).child("·"))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .text_color(muted)
+                                .child(duration),
+                        )
+                        .when_some(stage_hint, |row, hint| {
+                            row.child(div().flex_shrink_0().text_color(muted).child("·"))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(self.ui_text(12.5))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(hint),
+                                )
+                        }),
+                )
+                .into_any_element(),
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::collapse_whitespace_prefix;
+    use super::{awaiting_llm_first_token, collapse_whitespace_prefix};
+    use cnx_runtime::Message;
+
+    #[test]
+    fn awaiting_llm_first_token_detects_pre_delta_and_post_tool_waits() {
+        assert!(!awaiting_llm_first_token(
+            false,
+            &[Message::user("hi")],
+            false
+        ));
+        assert!(!awaiting_llm_first_token(
+            true,
+            &[Message::user("hi")],
+            true
+        ));
+        assert!(awaiting_llm_first_token(
+            true,
+            &[Message::user("hi")],
+            false
+        ));
+
+        let tool_done = Message::tool_result("tc1", "bash", "ok", false);
+        assert!(awaiting_llm_first_token(
+            true,
+            &[Message::user("hi"), tool_done],
+            false
+        ));
+
+        let mut thinking_started = Message::assistant("");
+        thinking_started.reasoning = Some("step 1".into());
+        assert!(!awaiting_llm_first_token(
+            true,
+            &[Message::user("hi"), thinking_started],
+            false
+        ));
+
+        let text_started = Message::assistant("Hello");
+        assert!(!awaiting_llm_first_token(
+            true,
+            &[Message::user("hi"), text_started],
+            false
+        ));
+    }
 
     #[test]
     fn collapse_whitespace_prefix_handles_unicode_and_early_stop() {

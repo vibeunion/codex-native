@@ -197,6 +197,8 @@ pub struct Preferences {
     pub preferred_open_target: Option<String>,
     #[serde(default = "default_max_managed_worktrees")]
     pub max_managed_worktrees: usize,
+    #[serde(default)]
+    pub dismissed_powershell_banner: bool,
 }
 
 const fn default_max_managed_worktrees() -> usize {
@@ -448,6 +450,7 @@ impl Default for Preferences {
             remote_control: cnx_runtime::RemoteControlConfig::default(),
             preferred_open_target: None,
             max_managed_worktrees: default_max_managed_worktrees(),
+            dismissed_powershell_banner: false,
         }
     }
 }

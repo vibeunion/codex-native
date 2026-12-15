@@ -334,52 +334,38 @@ impl PiDesktopApp {
                             .items_center()
                             .justify_end()
                             .gap(px(8.))
-                            .when(self.native_ui.powershell_info.needs_upgrade_notice(), |controls| {
-                                let upgrade_cmd = self.native_ui.powershell_info.upgrade_command();
-                                controls.child(SettingsCommand::new(
-                                    "settings-copy-pwsh-upgrade",
-                                    settings_secondary_button(
-                                        "settings-copy-pwsh-upgrade",
-                                        self.tr("复制命令", "Copy cmd"),
-                                        Glyph::Copy,
-                                        self.ui_text(14.),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            upgrade_cmd.to_string(),
-                                        ));
-                                        window.push_notification(
-                                            Notification::new()
-                                                .id::<SettingsPowerShellCopyNotice>()
-                                                .message(this.tr(
-                                                    "已复制 PowerShell 升级命令",
-                                                    "PowerShell upgrade command copied",
-                                                )),
-                                            cx,
-                                        );
-                                    })),
-                                    CommandKind::Neutral,
-                                    c,
-                                    self.preferences.reduced_motion,
-                                ))
-                            })
+                            .child(SettingsCommand::new(
+                                "settings-open-pwsh-download",
+                                settings_secondary_button(
+                                    "settings-open-pwsh-download",
+                                    self.tr("gh-proxy 直链下载 (.msi)", "gh-proxy Direct (.msi)"),
+                                    Glyph::Download,
+                                    self.ui_text(14.),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_pwsh_mirror_download_url(cx);
+                                })),
+                                CommandKind::Neutral,
+                                c,
+                                self.preferences.reduced_motion,
+                            ))
                             .child(SettingsCommand::new(
                                 "settings-download-pwsh-pkg",
                                 settings_secondary_button(
                                     "settings-download-pwsh-pkg",
                                     if self.native_ui.pwsh_downloading {
-                                        self.tr("加速下载中…", "Downloading…")
+                                        self.tr("下载中…", "Downloading…")
                                     } else if self
                                         .native_ui
                                         .pwsh_downloaded_path
                                         .as_ref()
                                         .is_some_and(|p| p.is_file())
                                     {
-                                        self.tr("打开安装包", "Show Installer")
+                                        self.tr("启动安装", "Run Installer")
                                     } else {
-                                        self.tr("加速下载 PowerShell 7", "Download (Mirror)")
+                                        self.tr("应用内下载", "In-App Download")
                                     },
-                                    Glyph::Download,
+                                    Glyph::ExternalLink,
                                     self.ui_text(14.),
                                 )
                                 .disabled(self.native_ui.pwsh_downloading)
@@ -390,21 +376,45 @@ impl PiDesktopApp {
                                 c,
                                 self.preferences.reduced_motion,
                             ))
-                            .child(SettingsCommand::new(
-                                "settings-open-pwsh-download",
-                                settings_secondary_button(
-                                    "settings-open-pwsh-download",
-                                    self.tr("镜像直链", "Mirror Link"),
-                                    Glyph::ExternalLink,
-                                    self.ui_text(14.),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_pwsh_mirror_download_url(cx);
-                                })),
-                                CommandKind::Neutral,
-                                c,
-                                self.preferences.reduced_motion,
-                            ))
+                            .when(self.native_ui.powershell_info.needs_upgrade_notice(), |controls| {
+                                let fallback_cmd = self.native_ui.powershell_info.upgrade_command();
+                                controls.child(SettingsCommand::new(
+                                    "settings-copy-pwsh-upgrade",
+                                    settings_secondary_button(
+                                        "settings-copy-pwsh-upgrade",
+                                        self.tr("复制命令", "Copy cmd"),
+                                        Glyph::Copy,
+                                        self.ui_text(14.),
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let use_domestic = this.language == Language::Chinese
+                                            || !this.preferences.proxy.gh_clone_proxy.trim().is_empty()
+                                            || this.preferences.proxy.enable_builtin_gh_mirrors;
+                                        let cmd = if use_domestic {
+                                            installer::windows_tools::pwsh_domestic_install_command(
+                                                installer::windows_tools::PWSH_FALLBACK_MSI_VERSION,
+                                                installer::windows_tools::current_pwsh_windows_arch_slug(),
+                                                &this.preferences.proxy,
+                                            )
+                                        } else {
+                                            fallback_cmd.to_string()
+                                        };
+                                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
+                                        window.push_notification(
+                                            Notification::new()
+                                                .id::<SettingsPowerShellCopyNotice>()
+                                                .message(this.tr(
+                                                    "已复制 gh-proxy 镜像一键安装命令",
+                                                    "PowerShell upgrade command copied",
+                                                )),
+                                            cx,
+                                        );
+                                    })),
+                                    CommandKind::Neutral,
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))
+                            })
                             .into_any_element(),
                         false,
                         c,
@@ -414,8 +424,8 @@ impl PiDesktopApp {
             .child(setting_row(
                 self.tr("OS 级执行沙箱", "OS Execution Sandbox"),
                 self.tr(
-                    "通过 macOS Seatbelt / Linux Bubblewrap 限制 shell 命令的文件写入边界。",
-                    "Enforce OS-level write boundaries (macOS Seatbelt / Linux Bubblewrap) on shell commands.",
+                    "通过 macOS Seatbelt、Linux Bubblewrap/Landlock 或 Windows 受限令牌 + Job Object 限制 shell 命令权限与边界。",
+                    "Enforce OS-level process & write boundaries (macOS Seatbelt / Linux bwrap & Landlock / Windows Restricted Token + JobObject).",
                 ),
                 div()
                     .h_flex()
@@ -495,8 +505,8 @@ impl PiDesktopApp {
             .child(setting_row(
                 self.tr("沙箱执行后端", "Sandbox Backend"),
                 self.tr(
-                    "选择本地 OS 隔离（Seatbelt/bwrap/Landlock）或零守护进程一次性容器（docker/podman run --rm）。",
-                    "Choose local OS enforcement or daemonless ephemeral container isolation (docker/podman --rm).",
+                    "选择本地 OS 隔离（Seatbelt / bwrap / Landlock / Windows 受限进程）或一次性容器（docker/podman run --rm）。",
+                    "Choose local OS enforcement (Seatbelt / bwrap / Landlock / Windows Restricted Process) or ephemeral container (docker/podman --rm).",
                 ),
                 div()
                     .h_flex()

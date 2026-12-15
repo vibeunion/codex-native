@@ -290,6 +290,7 @@ impl PiDesktopApp {
         }
         let native_webview = native_webview::NativeWebViewController::new();
         let headless_test = crate::headless_platform::is_headless_requested();
+        let show_pwsh_banner = !preferences.dismissed_powershell_banner;
         let native_tray = native_tray::NativeTrayController::new();
         if preferences.native_tray_enabled && !headless_test {
             let _ = native_tray.start();
@@ -472,7 +473,7 @@ impl PiDesktopApp {
                 native_tray,
                 native_helper_poller: None,
                 show_onboard_banner: true,
-                show_powershell_upgrade_banner: true,
+                show_powershell_upgrade_banner: show_pwsh_banner,
                 show_quick_actions: true,
                 powershell_info: installer::windows_tools::PowerShellInfo::not_detected(),
                 pwsh_downloading: false,

@@ -38,6 +38,7 @@ pub(crate) struct ActiveRun {
     pub automation_source: Option<(String, String)>,
     pub live_tool_outputs: HashMap<String, String>,
     pub reasoning_started_at: HashMap<String, std::time::Instant>,
+    pub llm_step_started_at: std::time::Instant,
     pub started_at: std::time::Instant,
     pub call_input_tokens: u64,
     pub call_cached_input_tokens: u64,
@@ -298,11 +299,16 @@ impl PiDesktopApp {
                 (!t.is_empty()).then(|| std::path::PathBuf::from(t))
             })
             .collect();
+        let plan_mode = self.plan_mode_sessions.contains(&self.session.id);
+        let effective_profile = self.effective_policy_profile_for_session(&self.session.id);
+        let mode = resolve_effective_sandbox_mode(
+            plan_mode,
+            self.project_overrides.sandbox_mode,
+            self.preferences.sandbox_mode,
+            effective_profile,
+        );
         cnx_runtime::SandboxConfig {
-            mode: self
-                .project_overrides
-                .sandbox_mode
-                .unwrap_or(self.preferences.sandbox_mode),
+            mode,
             allow_network: self.preferences.sandbox_allow_network,
             backend: self.preferences.sandbox_backend,
             container_image: (!img.is_empty()).then(|| img.to_string()),
@@ -536,6 +542,7 @@ impl PiDesktopApp {
                 automation_source: None,
                 live_tool_outputs: HashMap::new(),
                 reasoning_started_at: HashMap::new(),
+                llm_step_started_at: std::time::Instant::now(),
                 started_at: std::time::Instant::now(),
                 call_input_tokens: 0,
                 call_cached_input_tokens: 0,
@@ -888,6 +895,7 @@ impl PiDesktopApp {
                 automation_source: None,
                 live_tool_outputs: HashMap::new(),
                 reasoning_started_at: HashMap::new(),
+                llm_step_started_at: std::time::Instant::now(),
                 started_at: std::time::Instant::now(),
                 call_input_tokens: 0,
                 call_cached_input_tokens: 0,
@@ -1243,6 +1251,26 @@ impl PiDesktopApp {
     }
 }
 
+pub(super) fn resolve_effective_sandbox_mode(
+    plan_mode: bool,
+    project_override: Option<cnx_runtime::SandboxMode>,
+    preferences_mode: cnx_runtime::SandboxMode,
+    effective_profile: cnx_runtime::PolicyProfile,
+) -> cnx_runtime::SandboxMode {
+    if plan_mode {
+        return cnx_runtime::SandboxMode::ReadOnly;
+    }
+    if let Some(mode) = project_override {
+        return mode;
+    }
+    if effective_profile == cnx_runtime::PolicyProfile::PiUnrestricted
+        && preferences_mode == cnx_runtime::SandboxMode::WorkspaceWrite
+    {
+        return cnx_runtime::SandboxMode::FullAccess;
+    }
+    preferences_mode
+}
+
 pub(super) fn resolve_effective_policy_profile(
     project_override: Option<cnx_runtime::PolicyProfile>,
     preferences_profile: cnx_runtime::PolicyProfile,
@@ -1496,6 +1524,52 @@ mod tests {
         std::os::unix::fs::symlink(&destination, &link).unwrap();
         assert!(super::write_artifact_file(&link, "replacement").is_err());
         assert_eq!(std::fs::read_to_string(destination).unwrap(), "original");
+    }
+
+    #[test]
+    fn effective_sandbox_mode_aligns_yolo_plan_and_project_overrides() {
+        use cnx_runtime::{PolicyProfile, SandboxMode};
+
+        // YOLO mode upgrades default WorkspaceWrite to FullAccess (matching Codex Full Access),
+        // eliminating false sandbox degradation banners when running unrestricted.
+        assert_eq!(
+            super::resolve_effective_sandbox_mode(
+                false,
+                None,
+                SandboxMode::WorkspaceWrite,
+                PolicyProfile::PiUnrestricted,
+            ),
+            SandboxMode::FullAccess
+        );
+        // Explicit global ReadOnly or project override is still respected even in YOLO mode.
+        assert_eq!(
+            super::resolve_effective_sandbox_mode(
+                false,
+                None,
+                SandboxMode::ReadOnly,
+                PolicyProfile::PiUnrestricted,
+            ),
+            SandboxMode::ReadOnly
+        );
+        assert_eq!(
+            super::resolve_effective_sandbox_mode(
+                false,
+                Some(SandboxMode::WorkspaceWrite),
+                SandboxMode::WorkspaceWrite,
+                PolicyProfile::PiUnrestricted,
+            ),
+            SandboxMode::WorkspaceWrite
+        );
+        // Plan mode always forces ReadOnly.
+        assert_eq!(
+            super::resolve_effective_sandbox_mode(
+                true,
+                Some(SandboxMode::FullAccess),
+                SandboxMode::FullAccess,
+                PolicyProfile::PiUnrestricted,
+            ),
+            SandboxMode::ReadOnly
+        );
     }
 
     #[test]

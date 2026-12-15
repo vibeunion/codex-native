@@ -11,6 +11,20 @@ const MAX_TOOL_CALLS: usize = 128;
 const MAX_TOOL_IDENTITY_BYTES: usize = 1024;
 const MAX_TOOL_ARGUMENT_BYTES: usize = 1024 * 1024;
 
+#[derive(Clone, Debug)]
+enum ThinkTagState {
+    DetectingStart(String),
+    InsideThink(String),
+    StripPostThinkNewlines,
+    Passthrough,
+}
+
+impl Default for ThinkTagState {
+    fn default() -> Self {
+        Self::DetectingStart(String::new())
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ResponseStream {
     line: Vec<u8>,
@@ -23,6 +37,7 @@ pub(super) struct ResponseStream {
     terminal_reason: bool,
     text: String,
     reasoning: String,
+    think_state: ThinkTagState,
     total_tokens: Option<u64>,
     tools: BTreeMap<usize, PendingToolCall>,
     events: Vec<AgentEvent>,
@@ -160,6 +175,7 @@ impl ResponseStream {
 
     fn accept_event(&mut self, data: &str) -> Result<()> {
         if data.trim() == "[DONE]" {
+            self.flush_pending_think_buffer();
             self.done = true;
             return Ok(());
         }
@@ -207,21 +223,26 @@ impl ResponseStream {
             self.accept_delta(delta)?;
         }
         validate_finish_reason(first.finish_reason.as_deref())?;
-        self.terminal_reason |= first.finish_reason.is_some();
+        if first.finish_reason.is_some() {
+            self.flush_pending_think_buffer();
+            self.terminal_reason = true;
+        }
         Ok(())
     }
 
     fn accept_delta(&mut self, delta: ProviderDelta) -> Result<()> {
         if let Some(thought) = delta.reasoning_content.or(delta.reasoning) {
             if !thought.is_empty() {
+                if matches!(&self.think_state, ThinkTagState::DetectingStart(b) if b.is_empty()) {
+                    self.think_state = ThinkTagState::Passthrough;
+                }
                 self.reasoning.push_str(&thought);
                 self.events.push(AgentEvent::Thought(thought));
             }
         }
         if let Some(text) = delta.content {
             if !text.is_empty() {
-                self.text.push_str(&text);
-                self.events.push(AgentEvent::TextDelta(text));
+                self.push_content_chunk(&text);
             }
         }
         for call in delta.tool_calls.unwrap_or_default() {
@@ -233,6 +254,106 @@ impl ResponseStream {
         Ok(())
     }
 
+    fn push_content_chunk(&mut self, chunk: &str) {
+        if chunk.is_empty() {
+            return;
+        }
+        match &mut self.think_state {
+            ThinkTagState::Passthrough => {
+                self.text.push_str(chunk);
+                self.events.push(AgentEvent::TextDelta(chunk.to_string()));
+            }
+            ThinkTagState::StripPostThinkNewlines => {
+                let trimmed = chunk.trim_start_matches(['\r', '\n']);
+                if !trimmed.is_empty() {
+                    self.think_state = ThinkTagState::Passthrough;
+                    self.text.push_str(trimmed);
+                    self.events.push(AgentEvent::TextDelta(trimmed.to_string()));
+                }
+            }
+            ThinkTagState::DetectingStart(buf) => {
+                buf.push_str(chunk);
+                let trimmed_start = buf.trim_start_matches([' ', '\t', '\r', '\n']);
+                if trimmed_start.is_empty() {
+                    if buf.len() > 16 {
+                        let flushed = std::mem::take(buf);
+                        self.think_state = ThinkTagState::Passthrough;
+                        self.text.push_str(&flushed);
+                        self.events.push(AgentEvent::TextDelta(flushed));
+                    }
+                } else if let Some(after_open) = trimmed_start.strip_prefix("<think>") {
+                    let rest = after_open
+                        .strip_prefix("\r\n")
+                        .or_else(|| after_open.strip_prefix('\n'))
+                        .unwrap_or(after_open)
+                        .to_string();
+                    self.think_state = ThinkTagState::InsideThink(String::new());
+                    if !rest.is_empty() {
+                        self.push_inside_think(&rest);
+                    }
+                } else if !"<think>".starts_with(trimmed_start) {
+                    let flushed = std::mem::take(buf);
+                    self.think_state = ThinkTagState::Passthrough;
+                    self.text.push_str(&flushed);
+                    self.events.push(AgentEvent::TextDelta(flushed));
+                }
+            }
+            ThinkTagState::InsideThink(_) => {
+                self.push_inside_think(chunk);
+            }
+        }
+    }
+
+    fn push_inside_think(&mut self, incoming: &str) {
+        let ThinkTagState::InsideThink(tail) = &mut self.think_state else {
+            return;
+        };
+        tail.push_str(incoming);
+        if let Some(close_idx) = tail.find("</think>") {
+            let thought_part = tail[..close_idx].to_string();
+            let after_close = tail[close_idx + "</think>".len()..].to_string();
+            if !thought_part.is_empty() {
+                self.reasoning.push_str(&thought_part);
+                self.events.push(AgentEvent::Thought(thought_part));
+            }
+            self.think_state = ThinkTagState::StripPostThinkNewlines;
+            if !after_close.is_empty() {
+                self.push_content_chunk(&after_close);
+            }
+            return;
+        }
+        let max_keep = "</think>".len().min(tail.len());
+        let mut keep = 0usize;
+        for k in (1..=max_keep).rev() {
+            let idx = tail.len() - k;
+            if tail.is_char_boundary(idx) && "</think>".starts_with(&tail[idx..]) {
+                keep = k;
+                break;
+            }
+        }
+        let emit_end = tail.len() - keep;
+        if emit_end > 0 {
+            let thought_chunk = tail[..emit_end].to_string();
+            tail.drain(..emit_end);
+            self.reasoning.push_str(&thought_chunk);
+            self.events.push(AgentEvent::Thought(thought_chunk));
+        }
+    }
+
+    fn flush_pending_think_buffer(&mut self) {
+        match std::mem::replace(&mut self.think_state, ThinkTagState::Passthrough) {
+            ThinkTagState::DetectingStart(buf) if !buf.is_empty() => {
+                self.text.push_str(&buf);
+                self.events.push(AgentEvent::TextDelta(buf));
+            }
+            ThinkTagState::InsideThink(tail) if !tail.is_empty() => {
+                self.reasoning.push_str(&tail);
+                self.events.push(AgentEvent::Thought(tail));
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn is_done(&self) -> bool {
         self.done
     }
@@ -241,7 +362,8 @@ impl ResponseStream {
         std::mem::take(&mut self.events)
     }
 
-    pub(super) fn finish(self) -> Result<(Message, Option<u64>)> {
+    pub(super) fn finish(mut self) -> Result<(Message, Option<u64>)> {
+        self.flush_pending_think_buffer();
         if !self.received_choice {
             bail!("Provider ended without an assistant choice");
         }

@@ -890,6 +890,9 @@ where
     });
     if let Some(effort) = spec.reasoning_effort.as_api_str() {
         turn_params["effort"] = json!(effort);
+        turn_params["summary"] = json!("auto");
+    } else if crate::builtin_model_capabilities(&spec.model_config.model).supports_reasoning() {
+        turn_params["summary"] = json!("auto");
     }
     write_json_line(
         &mut writer,
@@ -1152,6 +1155,44 @@ where
                                         asst.reasoning = Some(std::mem::take(&mut pending_reasoning));
                                     }
                                     messages.push(asst);
+                                }
+                            }
+                            "reasoning" => {
+                                if pending_reasoning.is_empty() {
+                                    let mut parts = Vec::new();
+                                    for field in ["summary", "content"] {
+                                        if let Some(arr) = item.get(field).and_then(Value::as_array) {
+                                            for entry in arr {
+                                                if let Some(s) = entry
+                                                    .as_str()
+                                                    .or_else(|| entry.get("text").and_then(Value::as_str))
+                                                    .map(str::trim)
+                                                    .filter(|s| !s.is_empty())
+                                                {
+                                                    parts.push(s.to_string());
+                                                }
+                                            }
+                                        }
+                                        if !parts.is_empty() {
+                                            break;
+                                        }
+                                    }
+                                    if parts.is_empty() {
+                                        if let Some(s) = item
+                                            .get("text")
+                                            .and_then(Value::as_str)
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                        {
+                                            parts.push(s.to_string());
+                                        }
+                                    }
+                                    let fallback = parts.join("\n");
+                                    if !fallback.is_empty() {
+                                        emitted_side_effects = true;
+                                        pending_reasoning.push_str(&fallback);
+                                        let _ = event_tx.send(AgentEvent::Thought(fallback)).await;
+                                    }
                                 }
                             }
                             "contextCompaction" => {

@@ -501,7 +501,7 @@ if (-not (Test-Path $UninstallKey)) {
 }
 
 Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "$AppName ($AppTagline)"
-Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.4.6"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.4.9"
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "$AppName Team"
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$TargetExe,0"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir

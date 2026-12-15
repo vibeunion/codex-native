@@ -137,6 +137,11 @@ pub(super) fn responses_request_body(
     if let Some(effort) = reasoning_effort.as_api_str() {
         body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
         body["include"] = json!(["reasoning.encrypted_content"]);
+    } else if crate::model_capabilities::builtin_model_capabilities(&config.model)
+        .supports_reasoning()
+    {
+        body["reasoning"] = json!({ "summary": "auto" });
+        body["include"] = json!(["reasoning.encrypted_content"]);
     }
     let mut mapped: Vec<Value> = if let Some(Value::Array(raw_tools)) = tools {
         raw_tools
@@ -377,9 +382,18 @@ impl ResponsesStream {
             "response.output_item.done" => {
                 if let Some(item) = val.get("item") {
                     let item_type = item.get("type").and_then(Value::as_str);
-                    if item_type == Some("reasoning") && item.get("encrypted_content").is_some() {
+                    if item_type == Some("reasoning") {
                         self.received_output = true;
-                        self.encrypted_reasoning.push(item.clone());
+                        if item.get("encrypted_content").is_some() {
+                            self.encrypted_reasoning.push(item.clone());
+                        }
+                        if self.reasoning.is_empty() {
+                            let fallback_summary = extract_reasoning_item_summary(item);
+                            if !fallback_summary.is_empty() {
+                                self.reasoning.push_str(&fallback_summary);
+                                self.events.push(AgentEvent::Thought(fallback_summary));
+                            }
+                        }
                     } else if item_type == Some("function_call") {
                         self.received_output = true;
                         let item_id = item.get("id").and_then(Value::as_str).unwrap_or_default();
@@ -511,4 +525,26 @@ impl ResponsesStream {
         message.tool_calls = (!calls.is_empty()).then_some(calls);
         Ok((message, self.total_tokens))
     }
+}
+
+fn extract_reasoning_item_summary(item: &Value) -> String {
+    let mut parts = Vec::new();
+    for field in ["summary", "content"] {
+        if let Some(arr) = item.get(field).and_then(Value::as_array) {
+            for entry in arr {
+                if let Some(s) = entry
+                    .as_str()
+                    .or_else(|| entry.get("text").and_then(Value::as_str))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    parts.push(s.to_string());
+                }
+            }
+        }
+        if !parts.is_empty() {
+            break;
+        }
+    }
+    parts.join("\n")
 }

@@ -11,7 +11,10 @@ pub const DEFAULT_GH_PROXY_MIRRORS: &[&str] = &[
     "https://gh-proxy.com/",
     "https://ghfast.top/",
     "https://ghproxy.net/",
+    "https://gh.llkk.cc/",
 ];
+
+const DEFAULT_HTTP_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 /// Built-in Hugging Face mirror bases used when `huggingface.co` is unreachable.
 pub const DEFAULT_HF_MIRRORS: &[&str] = &["https://hf-mirror.com"];
@@ -468,7 +471,7 @@ impl ProxyConfig {
                 .connect_timeout(Duration::from_secs(norm_connect))
                 .pool_idle_timeout(Duration::from_secs(90))
                 .tcp_keepalive(Duration::from_secs(30))
-                .user_agent("codex-native/0.2"),
+                .user_agent(DEFAULT_HTTP_USER_AGENT),
         );
         let builder = apply_proxy_settings(
             builder,
@@ -586,7 +589,7 @@ pub async fn fetch_public_url_guarded(
                 .redirect(reqwest::redirect::Policy::none())
                 .timeout(Duration::from_secs(norm_timeout))
                 .connect_timeout(Duration::from_secs(norm_connect))
-                .user_agent("codex-native/0.2"),
+                .user_agent(DEFAULT_HTTP_USER_AGENT),
         );
         builder = apply_proxy_settings(builder, &http_proxy, &https_proxy, &all_proxy, &no_proxy)?;
 

@@ -3,7 +3,7 @@
 ;   iscc /DAppVersion=0.4.6 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.4.6"
+  #define AppVersion "0.4.9"
 #endif
 
 #ifndef SourceDir
@@ -48,7 +48,7 @@ UninstallDisplayIcon={app}\AppIcon.ico
 UninstallDisplayName={#AppName} (AI Coding Assistant)
 Compression=lzma2/max
 SolidCompression=yes
-CloseApplications=yes
+CloseApplications=force
 RestartApplications=no
 ChangesEnvironment=yes
 OutputDir={#OutputDir}
