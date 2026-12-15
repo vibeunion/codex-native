@@ -45,13 +45,26 @@ fn spawn_reaped_detached(mut cmd: Command) -> std::io::Result<()> {
 
 pub(crate) fn launch_in_default_browser(target: &OsStr) -> Result<()> {
     #[cfg(target_os = "macos")]
-    const OPENER: &str = "open";
+    let cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(target);
+        c
+    };
     #[cfg(target_os = "windows")]
-    const OPENER: &str = "explorer.exe";
+    let cmd = {
+        // Use Win32 `url.dll,FileProtocolHandler` instead of `explorer.exe` so nested
+        // `https://gh-proxy.com/https://github.com/...` URLs are passed verbatim without path mangling.
+        let mut c = std::process::Command::new("rundll32.exe");
+        cnx_protocol::process::hide_std_console_window(&mut c);
+        c.arg("url.dll,FileProtocolHandler").arg(target);
+        c
+    };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    const OPENER: &str = "xdg-open";
-    let mut cmd = std::process::Command::new(OPENER);
-    cmd.arg(target);
+    let cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target);
+        c
+    };
     spawn_reaped_detached(cmd).context("无法启动默认浏览器")?;
     Ok(())
 }

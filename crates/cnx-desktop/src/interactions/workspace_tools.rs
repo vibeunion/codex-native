@@ -250,20 +250,36 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub fn open_downloaded_update(&mut self, _cx: &mut Context<Self>) {
+    pub fn open_downloaded_update(&mut self, cx: &mut Context<Self>) {
         let Some(path) = self.sync_remote.update_downloaded_path.clone() else {
             return;
         };
         #[cfg(target_os = "macos")]
         {
+            let _ = cx;
             let _ = std::process::Command::new("open").arg(&path).spawn();
         }
         #[cfg(target_os = "windows")]
         {
+            let is_exe = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            if is_exe {
+                self.persist_active_session();
+                let mut cmd = std::process::Command::new(&path);
+                cnx_protocol::process::hide_std_console_window(&mut cmd);
+                cmd.arg("/CLOSEAPPLICATIONS");
+                if cmd.spawn().is_ok() {
+                    cx.quit();
+                    return;
+                }
+            }
             let _ = std::process::Command::new("explorer").arg(&path).spawn();
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
+            let _ = cx;
             let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
         }
     }

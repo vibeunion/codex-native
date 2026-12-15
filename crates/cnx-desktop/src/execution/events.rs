@@ -85,9 +85,8 @@ impl PiDesktopApp {
                 }
                 if let Some(id) = msg_id {
                     if let Some(run) = self.active_runs.get_mut(session_id) {
-                        run.reasoning_started_at
-                            .entry(id)
-                            .or_insert_with(std::time::Instant::now);
+                        let step_started = run.llm_step_started_at;
+                        run.reasoning_started_at.entry(id).or_insert(step_started);
                     }
                 }
             }
@@ -171,6 +170,7 @@ impl PiDesktopApp {
             } => {
                 if let Some(run) = self.active_runs.get_mut(session_id) {
                     run.live_tool_outputs.remove(&id);
+                    run.llm_step_started_at = std::time::Instant::now();
                 }
                 if self.session.id == session_id
                     && self

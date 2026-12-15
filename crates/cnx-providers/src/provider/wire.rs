@@ -1,6 +1,15 @@
 use anyhow::Result;
-use reqwest::header::HeaderMap;
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, CACHE_CONTROL};
 use serde_json::{json, Value};
+
+fn apply_sse_stream_headers(headers: &mut HeaderMap) {
+    headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+}
 
 use cnx_protocol::types::{AgentEvent, Message, ModelConfig, ReasoningEffort};
 
@@ -150,6 +159,7 @@ impl WireProvider for OpenAiChatWireProvider {
 
     fn build_headers(&self, ctx: &ChatRequestContext<'_>) -> Result<HeaderMap> {
         let mut headers = request_headers(ctx.config.api_key.as_deref())?;
+        apply_sse_stream_headers(&mut headers);
         append_extra_headers(&mut headers, ctx.extra_headers)?;
         Ok(headers)
     }
@@ -192,6 +202,7 @@ impl WireProvider for OpenAiResponsesWireProvider {
 
     fn build_headers(&self, ctx: &ChatRequestContext<'_>) -> Result<HeaderMap> {
         let mut headers = request_headers(ctx.config.api_key.as_deref())?;
+        apply_sse_stream_headers(&mut headers);
         append_extra_headers(&mut headers, ctx.extra_headers)?;
         Ok(headers)
     }
@@ -245,6 +256,7 @@ impl WireProvider for AnthropicWireProvider {
             ctx.config.api_key.as_deref(),
             ctx.prompt_cache_retention.is_some(),
         )?;
+        apply_sse_stream_headers(&mut headers);
         append_extra_headers(&mut headers, ctx.extra_headers)?;
         Ok(headers)
     }
@@ -275,6 +287,7 @@ impl WireProvider for GeminiWireProvider {
 
     fn build_headers(&self, ctx: &ChatRequestContext<'_>) -> Result<HeaderMap> {
         let mut headers = gemini_headers(ctx.config.api_key.as_deref())?;
+        apply_sse_stream_headers(&mut headers);
         append_extra_headers(&mut headers, ctx.extra_headers)?;
         Ok(headers)
     }

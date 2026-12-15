@@ -227,14 +227,14 @@ impl PowerShellInfo {
 
     pub fn cli_upgrade_hint(&self) -> Option<String> {
         let message = self.banner_message(Language::Chinese)?;
-        let mirror_url = pwsh_browser_mirror_msi_url(
-            PWSH_FALLBACK_MSI_VERSION,
-            current_pwsh_windows_arch_slug(),
-            &cnx_runtime::ProxyConfig::default(),
-        );
+        let arch = current_pwsh_windows_arch_slug();
+        let default_proxy = cnx_runtime::ProxyConfig::default();
+        let mirror_url =
+            pwsh_browser_mirror_msi_url(PWSH_FALLBACK_MSI_VERSION, arch, &default_proxy);
+        let mirror_cmd =
+            pwsh_domestic_install_command(PWSH_FALLBACK_MSI_VERSION, arch, &default_proxy);
         Some(format!(
-            "{message}\n  · 安装/升级命令: {}\n  · 国内镜像直链:  {mirror_url}\n  · 官方下载页:    {PWSH_DOWNLOAD_URL}",
-            self.upgrade_command(),
+            "{message}\n  · 国内镜像直链 (.msi): {mirror_url}\n  · PowerShell 一键安装: {mirror_cmd}"
         ))
     }
 }
@@ -242,6 +242,8 @@ impl PowerShellInfo {
 pub const PWSH_FALLBACK_MSI_VERSION: &str = "7.6.11";
 pub const PWSH_FALLBACK_WIN_X64_SHA256: &str =
     "630c66f5d33cc658b30a3d1df597da9a02324a8704f4a912d20a99a09ab9db87";
+pub const PWSH_FALLBACK_WIN_ARM64_SHA256: &str =
+    "acb5b9c62d4ee060a62421e6fb1e862707a34ae1e850f989691f0fc3477aa72b";
 pub const PWSH_FALLBACK_WIN_X86_SHA256: &str =
     "adcc6560d7367c7c09880d1e41856859785edffcf3f9f5cd39985bfda74401d6";
 
@@ -388,6 +390,41 @@ pub fn pwsh_browser_mirror_msi_url(
     raw_msi
 }
 
+/// Build mirror-only candidate URLs excluding raw `github.com` so mainland China
+/// downloads never stall or report errors against unreachable `github.com` endpoints.
+pub fn build_pwsh_domestic_only_candidates(
+    raw_url: &str,
+    proxy: &cnx_runtime::ProxyConfig,
+) -> Vec<String> {
+    let trimmed = raw_url.trim();
+    let all = build_pwsh_mirror_candidates(trimmed, proxy, true);
+    let mirrors_only: Vec<String> = all
+        .iter()
+        .filter(|u| u.as_str() != trimmed)
+        .cloned()
+        .collect();
+    if mirrors_only.is_empty() {
+        all
+    } else {
+        mirrors_only
+    }
+}
+
+/// Returns a one-line PowerShell 5.1+ command that downloads the architecture-matched
+/// PowerShell 7 `.msi` package directly via `gh-proxy` and launches `msiexec.exe`.
+pub fn pwsh_domestic_install_command(
+    version: &str,
+    arch: &str,
+    proxy: &cnx_runtime::ProxyConfig,
+) -> String {
+    let ver = clean_pwsh_version_tag(version);
+    let filename = pwsh_msi_filename(ver, arch);
+    let url = pwsh_browser_mirror_msi_url(ver, arch, proxy);
+    format!(
+        "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; $u='{url}'; $f=\"$env:TEMP\\{filename}\"; Invoke-WebRequest -UseBasicParsing -Uri $u -OutFile $f; Start-Process msiexec.exe -ArgumentList '/i', $f"
+    )
+}
+
 /// Extract the latest PowerShell 7.6 LTS version from `tools/metadata.json`
 /// (`LTSReleaseTag` string or array), clamped so a stale mirror cannot downgrade
 /// below `PWSH_FALLBACK_MSI_VERSION`.
@@ -496,6 +533,7 @@ fn fallback_pinned_pwsh_sha256(version: &str, arch: &str) -> Option<String> {
     }
     match pwsh_windows_arch_slug(arch) {
         "x64" => Some(PWSH_FALLBACK_WIN_X64_SHA256.to_string()),
+        "arm64" => Some(PWSH_FALLBACK_WIN_ARM64_SHA256.to_string()),
         "x86" => Some(PWSH_FALLBACK_WIN_X86_SHA256.to_string()),
         _ => None,
     }
@@ -602,20 +640,22 @@ pub async fn download_pwsh_msi_with_mirrors(
     let mut effective_proxy = proxy.clone();
     effective_proxy.enable_builtin_gh_mirrors = true;
 
-    let version = resolve_latest_pwsh_msi_version(&effective_proxy, prefer_domestic_mirror).await;
-    let filename = pwsh_msi_filename(&version, arch);
-    let raw_msi_url = pwsh_msi_github_url(&version, arch);
-    let expected_sha = fetch_pwsh_expected_sha256(
-        &version,
-        &filename,
-        arch,
-        &effective_proxy,
-        prefer_domestic_mirror,
-    )
-    .await;
+    let (version, filename, raw_msi_url, expected_sha, candidates) = if prefer_domestic_mirror {
+        let ver = PWSH_FALLBACK_MSI_VERSION.to_string();
+        let fname = pwsh_msi_filename(&ver, arch);
+        let raw_url = pwsh_msi_github_url(&ver, arch);
+        let sha = fallback_pinned_pwsh_sha256(&ver, arch);
+        let cands = build_pwsh_domestic_only_candidates(&raw_url, &effective_proxy);
+        (ver, fname, raw_url, sha, cands)
+    } else {
+        let ver = resolve_latest_pwsh_msi_version(&effective_proxy, false).await;
+        let fname = pwsh_msi_filename(&ver, arch);
+        let raw_url = pwsh_msi_github_url(&ver, arch);
+        let sha = fetch_pwsh_expected_sha256(&ver, &fname, arch, &effective_proxy, false).await;
+        let cands = build_pwsh_mirror_candidates(&raw_url, &effective_proxy, false);
+        (ver, fname, raw_url, sha, cands)
+    };
 
-    let candidates =
-        build_pwsh_mirror_candidates(&raw_msi_url, &effective_proxy, prefer_domestic_mirror);
     download_pwsh_msi_from_candidates(
         dest_dir,
         &version,
@@ -1122,6 +1162,21 @@ mod tests {
             domestic_cands.last().map(String::as_str),
             Some(raw_asset.as_str())
         );
+
+        let domestic_only = build_pwsh_domestic_only_candidates(&raw_asset, &default_proxy);
+        assert!(!domestic_only.is_empty());
+        assert!(domestic_only.iter().all(|u| u != &raw_asset));
+        assert!(domestic_only[0].starts_with(first_builtin));
+
+        assert_eq!(
+            fallback_pinned_pwsh_sha256("7.6.11", "aarch64").as_deref(),
+            Some(PWSH_FALLBACK_WIN_ARM64_SHA256)
+        );
+
+        let ps_cmd = pwsh_domestic_install_command("7.6.11", "x86_64", &default_proxy);
+        assert!(ps_cmd.contains(first_builtin));
+        assert!(ps_cmd.contains(&fname_x64));
+        assert!(ps_cmd.contains("msiexec.exe"));
 
         let legacy = PowerShellInfo::classify(None, Some(SemVer::new(5, 1, 22621)));
         let cli_hint = legacy.cli_upgrade_hint().unwrap();

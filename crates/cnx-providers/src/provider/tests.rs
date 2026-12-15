@@ -610,3 +610,114 @@ fn cross_endpoint_suffixes_normalize_and_assistant_reasoning_content_roundtrips(
     assert_eq!(encoded["reasoning_content"], "analyzing workspace");
     assert_eq!(encoded["tool_calls"][0]["function"]["name"], "write_file");
 }
+
+#[test]
+fn default_effort_enables_auto_reasoning_summary_and_extracts_completed_item_fallback() {
+    let reasoning_cfg = ModelConfig {
+        provider: "openai-responses".into(),
+        model: "gpt-5.4".into(),
+        ..Default::default()
+    };
+    let body_default = super::responses::responses_request_body(
+        &reasoning_cfg,
+        &[Message::user("analyze")],
+        None,
+        ReasoningEffort::Default,
+        false,
+    )
+    .unwrap();
+    assert_eq!(body_default["reasoning"]["summary"], "auto");
+    assert!(body_default["reasoning"].get("effort").is_none());
+
+    let non_reasoning_cfg = ModelConfig {
+        provider: "openai-responses".into(),
+        model: "gpt-4o".into(),
+        ..Default::default()
+    };
+    let body_gpt4o = super::responses::responses_request_body(
+        &non_reasoning_cfg,
+        &[Message::user("hi")],
+        None,
+        ReasoningEffort::Default,
+        false,
+    )
+    .unwrap();
+    assert!(body_gpt4o.get("reasoning").is_none());
+
+    let mut stream = super::responses::ResponsesStream::default();
+    stream
+        .push(concat!(
+            "event: response.output_item.done\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Checked edge cases\"}]}}\n\n",
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Done.\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\"}\n\n"
+        ).as_bytes())
+        .unwrap();
+    let events = stream.take_events();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Thought(t) if t == "Checked edge cases")));
+    let (msg, _) = stream.finish().unwrap();
+    assert_eq!(msg.reasoning.as_deref(), Some("Checked edge cases"));
+    assert_eq!(msg.content, "Done.");
+}
+
+#[test]
+fn chat_stream_splits_inline_think_tags_across_arbitrary_chunks_and_sets_sse_headers() {
+    let mut chat = super::stream::ResponseStream::default();
+    for chunk in [
+        "data: {\"choices\":[{\"delta\":{\"content\":\"  <th\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ink>\\nstep 1\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\" + step 2</thi\"}}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"nk>\\n\\nFinal answer\"},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n",
+    ] {
+        chat.push(chunk.as_bytes()).unwrap();
+    }
+    let events = chat.take_events();
+    let thoughts: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Thought(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    let texts: String = events
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::TextDelta(t) => Some(t.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(thoughts, "step 1 + step 2");
+    assert_eq!(texts, "Final answer");
+    let (msg, _) = chat.finish().unwrap();
+    assert_eq!(msg.reasoning.as_deref(), Some("step 1 + step 2"));
+    assert_eq!(msg.content, "Final answer");
+
+    let cfg = ModelConfig {
+        api_key: Some("sk-test".into()),
+        ..Default::default()
+    };
+    let msgs = [Message::user("hi")];
+    let ctx = super::ChatRequestContext {
+        config: &cfg,
+        messages: &msgs,
+        tools: None,
+        reasoning_effort: ReasoningEffort::Default,
+        web_search_enabled: false,
+        prompt_cache_retention: None,
+        prompt_cache_key: None,
+        service_tier: None,
+        output_schema: None,
+        extra_headers: &[],
+    };
+    let hdrs = super::resolve_wire_provider(&cfg)
+        .build_headers(&ctx)
+        .unwrap();
+    assert_eq!(hdrs.get("accept").unwrap(), "text/event-stream");
+    assert_eq!(hdrs.get("cache-control").unwrap(), "no-cache");
+    assert_eq!(hdrs.get("x-accel-buffering").unwrap(), "no");
+}
