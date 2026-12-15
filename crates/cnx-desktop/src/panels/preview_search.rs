@@ -700,9 +700,9 @@ impl PiDesktopApp {
                             .child(vp.label())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.dev_preview.preview_viewport = vp;
-                                if this.native_ui.native_webview.is_open() {
+                                if this.native_ui.browser_canvas.is_open() {
                                     let (w, h) = vp.dimensions();
-                                    let _ = this.native_ui.native_webview.set_viewport(w, h);
+                                    let _ = this.native_ui.browser_canvas.set_viewport(w, h);
                                 }
                                 this.notify_review(cx);
                             }))
@@ -738,7 +738,7 @@ impl PiDesktopApp {
                                     } else {
                                         PreviewInteractionMode::Interact
                                     };
-                                let _ = this.native_ui.native_webview.set_annotate(
+                                let _ = this.native_ui.browser_canvas.set_annotate(
                                     this.overlay_ui.preview_mode == PreviewInteractionMode::Annotate,
                                 );
                                 this.notify_review(cx);
@@ -755,17 +755,40 @@ impl PiDesktopApp {
                             })),
                     )
                     .child(
-                        Button::new("ds-native-webview-btn")
+                        Button::new("ds-browser-canvas-btn")
                             .secondary()
                             .xsmall()
-                            .selected(self.native_ui.native_webview.is_open())
-                            .child(if self.native_ui.native_webview.is_open() {
-                                self.tr("关闭原生 WebView", "Close Native WebView")
+                            .selected(self.native_ui.browser_canvas.is_open())
+                            .child(if self.native_ui.browser_canvas.is_open() {
+                                self.tr("关闭纯 GPUI 画布", "Close GPUI Browser")
                             } else {
-                                self.tr("原生交互 WebView", "Native WebView")
+                                self.tr("纯 GPUI 浏览器画布", "Pure-GPUI Browser")
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_native_webview_action(cx);
+                                this.toggle_browser_canvas_action(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("ds-browser-takeover-btn")
+                            .secondary()
+                            .xsmall()
+                            .selected(self.native_ui.browser_canvas.is_takeover_active())
+                            .child(if self.native_ui.browser_canvas.is_takeover_active() {
+                                self.tr("交还控制 (Return control)", "Return control")
+                            } else {
+                                self.tr("人工接管 (Take over)", "Take over")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_browser_takeover_action(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("ds-browser-dl-dir-btn")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("下载目录", "Downloads"))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.choose_browser_download_dir_action(cx);
                             })),
                     ),
             )

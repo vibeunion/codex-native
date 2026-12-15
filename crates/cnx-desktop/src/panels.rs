@@ -22,8 +22,11 @@ mod review_git_footer;
 mod review_git_tools;
 mod review_toolbar;
 mod review_view;
+mod rich_file_viewer;
+mod summary_pane;
 mod workspace_panels;
 
+#[allow(unused_imports)]
 pub(crate) use crate::ui_primitives::command_drawer_height;
 #[cfg(test)]
 pub(crate) use crate::ui_primitives::review_uses_single_column;
@@ -1147,17 +1150,18 @@ mod layout_tests {
     use gpui_kit::px;
 
     #[test]
-    fn review_switches_to_a_single_column_below_1180() {
-        assert!(review_uses_single_column(px(1179.)));
-        assert!(!review_uses_single_column(px(1180.)));
+    fn review_switches_to_a_single_column_below_960() {
+        assert!(review_uses_single_column(px(959.)));
+        assert!(!review_uses_single_column(px(960.)));
+        assert!(!review_uses_single_column(px(1280.)));
         assert!(!review_uses_single_column(px(1440.)));
     }
 
     #[test]
-    fn command_drawer_is_thirty_percent_of_the_viewport_capped_at_210() {
-        assert_eq!(command_drawer_height(px(480.)), px(144.));
-        assert_eq!(command_drawer_height(px(760.)), px(210.));
-        assert_eq!(command_drawer_height(px(1200.)), px(210.));
+    fn command_drawer_scales_up_to_sixty_five_percent_with_240_default() {
+        assert_eq!(command_drawer_height(px(240.)), px(160.));
+        assert_eq!(command_drawer_height(px(480.)), px(240.));
+        assert_eq!(command_drawer_height(px(1200.)), px(240.));
     }
 
     #[test]

@@ -1129,6 +1129,71 @@ fn architecture_guardrails() {
         }
     }
 
+    // 20. Zero-WebView architectural guardrail: strictly forbid embedded WebViews / WebKit / WebView2 / wry
+    if root
+        .join("crates/cnx-desktop/src/native_webview.rs")
+        .exists()
+    {
+        failures.push(
+            "crates/cnx-desktop/src/native_webview.rs must not exist (Zero-WebView policy)".into(),
+        );
+    }
+    if !root.join("crates/cnx-desktop/src/cdp_canvas.rs").exists() {
+        failures.push(
+            "crates/cnx-desktop/src/cdp_canvas.rs pure-GPUI CDP browser canvas is missing".into(),
+        );
+    }
+    let mut all_crate_rs = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut all_crate_rs);
+    let forbidden_webview_tokens = [
+        "WKWebView",
+        "WebKit2",
+        "webkit2gtk",
+        "WebView2",
+        "CoreWebView2",
+        "System.Windows.Forms.WebBrowser",
+        "msedge --app",
+        "tauri_runtime_wry",
+        "native_webview",
+    ];
+    for rs_file in &all_crate_rs {
+        if rs_file.ends_with("crates/cnx-protocol/tests/architecture_guardrails.rs") {
+            continue;
+        }
+        let text = fs::read_to_string(rs_file).unwrap_or_default();
+        for tok in forbidden_webview_tokens {
+            if text.contains(tok) {
+                let rel = rs_file.strip_prefix(&root).unwrap_or(rs_file);
+                failures.push(format!(
+                    "{} contains forbidden WebView token `{tok}`",
+                    rel.display()
+                ));
+            }
+        }
+    }
+    if let Ok(entries) = fs::read_dir(root.join("crates")) {
+        for entry in entries.flatten() {
+            let cargo_toml = entry.path().join("Cargo.toml");
+            if let Ok(toml_src) = fs::read_to_string(&cargo_toml) {
+                for dep_tok in ["wry", "webkit2gtk", "webview2", "tauri", "cef"] {
+                    let has_dep = toml_src.lines().any(|line| {
+                        let t = line.trim_start();
+                        !t.starts_with('#')
+                            && (t.starts_with(&format!("{dep_tok} "))
+                                || t.starts_with(&format!("{dep_tok}=")))
+                    });
+                    if has_dep {
+                        let rel = cargo_toml.strip_prefix(&root).unwrap_or(&cargo_toml);
+                        failures.push(format!(
+                            "{} depends on forbidden WebView crate `{dep_tok}`",
+                            rel.display()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     println!("cnx-protocol SCCs: {proto_sccs}");
     println!("cnx-providers SCCs: {providers_sccs}");
     println!("cnx-sandbox SCCs: {sandbox_sccs}");

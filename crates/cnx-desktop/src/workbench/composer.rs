@@ -13,9 +13,6 @@ impl PiDesktopApp {
             .messages
             .iter()
             .any(|message| message.role != cnx_runtime::Role::System);
-        // Pi Desktop: draft composer is max-w-2xl; an existing conversation uses the
-        // same responsive content column as the timeline (896px wide, then 1152px
-        // once the 1280px status-panel breakpoint applies).
         let target_width = if empty {
             content_width.min(px(672.))
         } else {
@@ -234,14 +231,8 @@ impl PiDesktopApp {
                                         || q_low == "app"
                                         || q_low == "app:"
                                     {
-                                        dyn_hits.push((
-                                            (*tok).to_string(),
-                                            if is_zh {
-                                                (*dzh).to_string()
-                                            } else {
-                                                (*den).to_string()
-                                            },
-                                        ));
+                                        let desc = if is_zh { *dzh } else { *den };
+                                        dyn_hits.push(((*tok).to_string(), desc.to_string()));
                                     }
                                 }
                             }
@@ -350,7 +341,9 @@ impl PiDesktopApp {
         } else {
             draft_text.lines().count().max(1)
         };
-        let draft_meta_label = (draft_tok >= 200 || draft_lines >= 4)
+        // Inserting a side-chat reference must not change the composer toolbar.
+        let has_side_chat_reference = draft_text.contains("[Side-Chat Reference]");
+        let draft_meta_label = (!has_side_chat_reference && (draft_tok >= 200 || draft_lines >= 4))
             .then(|| format!("~{} · {}L", compact_token_count(draft_tok), draft_lines));
         let context_usage_width = if show_context_usage {
             px(43.)
@@ -387,23 +380,35 @@ impl PiDesktopApp {
             px(0.)
         };
         let trailing_extras_width =
-            reasoning_picker_width + context_usage_width + draft_meta_width + executing_extra_width;
+            reasoning_picker_width + context_usage_width + executing_extra_width;
+        let toolbar_available = (surface_width - px(26.)).max(px(0.));
+        let mode_label_width = shaped_text_width(
+            window,
+            mode_label,
+            self.ui_text(14.),
+            gpui::FontWeight::NORMAL,
+        );
+        let model_label_width = shaped_text_width(
+            window,
+            &model_label,
+            self.ui_text(14.),
+            gpui::FontWeight::NORMAL,
+        );
         let toolbar_fit = composer_toolbar::fit(
-            (surface_width - px(26.)).max(px(0.)),
-            shaped_text_width(
-                window,
-                mode_label,
-                self.ui_text(14.),
-                gpui::FontWeight::NORMAL,
-            ),
-            shaped_text_width(
-                window,
-                &model_label,
-                self.ui_text(14.),
-                gpui::FontWeight::NORMAL,
-            ),
+            toolbar_available,
+            mode_label_width,
+            model_label_width,
             trailing_extras_width,
         );
+        // The token/line readout is optional chrome: it may use leftover space,
+        // but must never collapse the mode or model controls.
+        let show_draft_meta = draft_meta_label.is_some()
+            && toolbar_fit.remaining_width(
+                toolbar_available,
+                mode_label_width,
+                trailing_extras_width,
+            ) >= draft_meta_width;
+        let draft_meta_label = draft_meta_label.filter(|_| show_draft_meta);
         let dock = composer_dock(empty)
             .children(self.approval_card(target_width, empty, c, cx))
             .children(self.composer_user_question_card(target_width, c, cx))

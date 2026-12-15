@@ -407,6 +407,6 @@ fn test_skills_registry_coverage() {
         .any(|s| s.category == cnx_runtime::SkillCategory::Financial));
 
     let appendix = registry.build_system_prompt_appendix();
-    assert!(appendix.contains("Office Table & Spreadsheet Analytics"));
+    assert!(appendix.contains("Office Excel & Table Analytics"));
     assert!(appendix.contains("Scientific Math"));
 }

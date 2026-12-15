@@ -1345,6 +1345,7 @@ impl PtyManager {
             .unwrap_or_else(|| fallback.to_path_buf())
     }
 
+    #[allow(dead_code)]
     pub fn rename_tab(&mut self, id: &str, new_title: &str) -> bool {
         let clean = new_title.trim();
         if clean.is_empty() {

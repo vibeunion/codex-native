@@ -81,6 +81,9 @@ impl PiDesktopApp {
                         content: content.to_string(),
                     });
                     self.artifact_visible = true;
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::Summary;
+                    self.overlay_ui.summary_section_filter = 3;
                     self.status_message = format!("已在侧边栏打开产物【{}】", title);
                     cx.notify();
                     return;
@@ -362,6 +365,10 @@ impl PiDesktopApp {
 
     pub fn trigger_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut prompt = self.input_state.read(cx).value().to_string();
+        if self.try_handle_ephemeral_slash_command(prompt.trim(), window, cx) {
+            return;
+        }
+        self.overlay_ui.composer_prediction = None;
         if prompt.trim().is_empty()
             && self.active_draft_images().is_empty()
             && self.active_draft_pasted_snippets().is_empty()
@@ -1374,7 +1381,7 @@ impl PiDesktopApp {
         }
 
         if crate::workbench::mentions::prompt_requests_browser_focus(&prompt)
-            && !self.native_ui.native_webview.is_open()
+            && !self.native_ui.browser_canvas.is_open()
         {
             let candidate_url = self
                 .dev_preview
@@ -1384,7 +1391,7 @@ impl PiDesktopApp {
                 .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
                 .or_else(|| self.dev_preview.dev_server.snapshot().detected_url);
             if let Some(url) = candidate_url {
-                let _ = self.native_ui.native_webview.open_or_navigate(&url, false);
+                let _ = self.native_ui.browser_canvas.open_or_navigate(&url, false);
             }
         }
 

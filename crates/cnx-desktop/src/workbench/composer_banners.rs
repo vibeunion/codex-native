@@ -133,6 +133,9 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Div {
         dock
+            .when_some(self.render_ephemeral_slash_popover(cx), |dock, card| {
+                dock.child(div().w(target_width).max_w_full().child(card))
+            })
             .when_some(
                 self.follow_up_queues
                     .get(&self.session.id)

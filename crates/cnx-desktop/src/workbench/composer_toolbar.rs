@@ -53,6 +53,26 @@ pub(super) fn fit(
     }
 }
 
+impl Fit {
+    /// Space left after the fitted controls, for optional metadata that must
+    /// never change the toolbar's compact state.
+    pub fn remaining_width(
+        &self,
+        available: Pixels,
+        mode_label_width: Pixels,
+        trailing_extras_width: Pixels,
+    ) -> Pixels {
+        let fixed =
+            ACTION_SIZE * 4. + CONTROL_GAP * 4. + GROUP_GAP + trailing_extras_width.max(px(0.));
+        let mode_width = if self.mode_compact {
+            ACTION_SIZE
+        } else {
+            mode_label_width.ceil() + MODE_CHROME_WIDTH
+        };
+        (available - fixed - mode_width - self.model_width).max(px(0.))
+    }
+}
+
 pub(super) fn container() -> Div {
     div().w_full().min_w_0().v_flex().gap(ROW_GAP)
 }
@@ -348,6 +368,15 @@ mod tests {
         // Expanding restores full labels without sticky state.
         assert!(!check(436.).mode_compact);
         assert!(!check(436.).model_compact);
+    }
+
+    #[test]
+    fn optional_metadata_uses_leftover_space_without_compacting_controls() {
+        let available = px(490.);
+        let fitted = fit(available, px(100.), px(100.), px(0.));
+        assert!(!fitted.mode_compact);
+        assert!(!fitted.model_compact);
+        assert_eq!(fitted.remaining_width(available, px(100.), px(0.)), px(54.));
     }
 
     #[test]

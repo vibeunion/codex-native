@@ -1,0 +1,514 @@
+//! Official Codex Desktop `26.1209` Composer Ergonomics:
+//! - Post-turn Composer Predictions ghost-text suggestion (`Tab` accepts into editable draft)
+//! - Draft lint / spellcheck helper (`preferences.draft_spellcheck_enabled`) with 1-click fix
+//! - Non-blocking ephemeral `/status` and `/mcp` popover cards above the composer (usable mid-turn)
+
+use super::*;
+use crate::ui_state::EphemeralSlashCard;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DraftLintHint {
+    pub message: String,
+    pub replacement: Option<String>,
+}
+
+pub(crate) fn inspect_draft_lint_hint(draft: &str, chinese: bool) -> Option<DraftLintHint> {
+    let trimmed = draft.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let common_typos: &[(&str, &str)] = &[
+        ("gti ", "git "),
+        ("crago ", "cargo "),
+        ("pyhton ", "python "),
+        ("npn ", "npm "),
+        ("dokcer ", "docker "),
+        ("kubcetl ", "kubectl "),
+    ];
+    for &(bad, good) in common_typos {
+        if let Some(rest) = trimmed.strip_prefix(bad) {
+            let fixed = format!("{good}{rest}");
+            let msg = if chinese {
+                format!(
+                    "拼写提示：检测到 `{}`，是否修正为 `{}`？",
+                    bad.trim(),
+                    good.trim()
+                )
+            } else {
+                format!("Typo check: `{}` -> `{}`?", bad.trim(), good.trim())
+            };
+            return Some(DraftLintHint {
+                message: msg,
+                replacement: Some(fixed),
+            });
+        }
+    }
+
+    let fence_count = draft.matches("```").count();
+    if fence_count % 2 == 1 {
+        let fixed = format!("{}\n```", draft.trim_end());
+        return Some(DraftLintHint {
+            message: if chinese {
+                "格式提示：存在未闭合的 ``` 代码块围栏".into()
+            } else {
+                "Draft lint: unclosed ``` fenced code block".into()
+            },
+            replacement: Some(fixed),
+        });
+    }
+
+    None
+}
+
+#[allow(dead_code)]
+pub(crate) fn synthesize_next_composer_prediction(
+    dirty_files: usize,
+    diag_count: usize,
+    last_assistant_text: &str,
+    chinese: bool,
+) -> Option<String> {
+    let lower = last_assistant_text.to_ascii_lowercase();
+    if diag_count > 0 {
+        return Some(if chinese {
+            "检查并修复当前工作区新增的编译/LSP 诊断告警".into()
+        } else {
+            "Fix the remaining compiler/LSP diagnostics in the workspace".into()
+        });
+    }
+    if dirty_files > 0
+        && (lower.contains("updated")
+            || lower.contains("implemented")
+            || last_assistant_text.contains("已修改")
+            || last_assistant_text.contains("已完成")
+            || last_assistant_text.contains("修复"))
+    {
+        return Some(if chinese {
+            "运行相关单元测试并审查当前 Git 变更边界情况".into()
+        } else {
+            "Run the relevant unit tests and review the Git diff for edge cases".into()
+        });
+    }
+    if dirty_files > 0 {
+        return Some(if chinese {
+            "总结当前工作区变更并拟定简洁的 Git 提交说明".into()
+        } else {
+            "Summarize the current changes and draft a concise commit message".into()
+        });
+    }
+    None
+}
+
+impl PiDesktopApp {
+    pub(crate) fn try_handle_ephemeral_slash_command(
+        &mut self,
+        raw_prompt: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let cmd = raw_prompt.trim();
+        let card = match cmd {
+            "/status" => Some(EphemeralSlashCard::Status),
+            "/mcp" => Some(EphemeralSlashCard::Mcp),
+            _ => None,
+        };
+        let Some(card) = card else {
+            return false;
+        };
+        self.overlay_ui.ephemeral_slash_card = if self.overlay_ui.ephemeral_slash_card == Some(card)
+        {
+            None
+        } else {
+            Some(card)
+        };
+        self.input_state
+            .update(cx, |input, cx| input.clean(window, cx));
+        self.draft_state.drafts.remove(&self.session.id);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn accept_composer_prediction(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.preferences.composer_predictions_enabled || self.is_executing {
+            return false;
+        }
+        if !self.input_state.read(cx).value().is_empty() {
+            return false;
+        }
+        let Some(pred) = self.overlay_ui.composer_prediction.take() else {
+            return false;
+        };
+        self.draft_state
+            .drafts
+            .insert(self.session.id.clone(), pred.clone());
+        self.input_state.update(cx, |input, cx| {
+            input.set_value(pred, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+        true
+    }
+
+    pub(super) fn render_composer_prediction_and_lint_bars(
+        &self,
+        draft: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let colors = self.colors(cx);
+        let is_zh = self.language == Language::Chinese;
+
+        // 1. Ghost-text prediction bar when draft is empty & turn is idle
+        if draft.is_empty() && !self.is_executing && self.preferences.composer_predictions_enabled {
+            if let Some(ref pred) = self.overlay_ui.composer_prediction {
+                let pred_text = pred.clone();
+                return Some(
+                    div()
+                        .id("composer-prediction-ghost-bar")
+                        .mx_2p5()
+                        .mb_1()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(8.))
+                        .bg(colors.surface)
+                        .border_1()
+                        .border_color(colors.border_subtle)
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .child(
+                                    Icon::new(Glyph::Sparkles)
+                                        .size(px(12.5))
+                                        .text_color(colors.link),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_size(self.ui_px(12.))
+                                        .italic()
+                                        .text_color(colors.text_muted)
+                                        .child(pred_text),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new("accept-composer-prediction")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(if is_zh { "Tab 采纳" } else { "Tab Accept" })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.accept_composer_prediction(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("dismiss-composer-prediction")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Glyph::X)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.overlay_ui.composer_prediction = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
+        }
+
+        // 2. Draft lint / spellcheck helper when draft is non-empty
+        if !draft.is_empty() && self.preferences.draft_spellcheck_enabled {
+            if let Some(hint) = inspect_draft_lint_hint(draft, is_zh) {
+                let replacement = hint.replacement.clone();
+                return Some(
+                    div()
+                        .id("composer-draft-lint-bar")
+                        .mx_2p5()
+                        .mb_1()
+                        .px_2p5()
+                        .py_1()
+                        .rounded(px(8.))
+                        .bg(colors.warning_surface)
+                        .border_1()
+                        .border_color(colors.warning_border)
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_size(self.ui_px(11.5))
+                                .text_color(colors.warning_text)
+                                .child(hint.message),
+                        )
+                        .when_some(replacement, |row, fixed| {
+                            row.child(
+                                Button::new("apply-draft-lint-fix")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(if is_zh { "一键修正" } else { "Fix" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.prefill_composer_draft(fixed.clone(), window, cx);
+                                    })),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
+
+        None
+    }
+
+    pub(super) fn render_ephemeral_slash_popover(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let card = self.overlay_ui.ephemeral_slash_card?;
+        let colors = self.colors(cx);
+        let is_zh = self.language == Language::Chinese;
+
+        let body: AnyElement = match card {
+            EphemeralSlashCard::Status => {
+                let model = self.effective_model_id();
+                let effort = self.effective_reasoning_effort();
+                let policy = self.effective_policy_profile_for_session(&self.session.id);
+                let sandbox = self.effective_sandbox_config();
+                let usage =
+                    cnx_runtime::compact::estimate_context_usage(&self.session.messages, &model);
+                let branch = if self.review.active_branch.trim().is_empty() {
+                    self.session
+                        .git_branch
+                        .as_deref()
+                        .unwrap_or("detached")
+                        .to_string()
+                } else {
+                    self.review.active_branch.clone()
+                };
+                let run_state = if self.is_executing {
+                    if is_zh {
+                        "运行中（非阻塞实时状态）"
+                    } else {
+                        "Running (non-blocking live view)"
+                    }
+                } else if is_zh {
+                    "空闲就绪"
+                } else {
+                    "Idle"
+                };
+
+                div()
+                    .v_flex()
+                    .gap_1()
+                    .text_size(self.ui_px(12.))
+                    .text_color(colors.text)
+                    .child(format!(
+                        "{}: {run_state}  ·  {}: {model} ({effort:?})",
+                        if is_zh { "状态" } else { "State" },
+                        if is_zh { "模型" } else { "Model" },
+                    ))
+                    .child(format!(
+                        "{}: {:?}  ·  Sandbox: {:?}  ·  Git: {branch}",
+                        if is_zh { "策略" } else { "Policy" },
+                        policy,
+                        sandbox.mode,
+                    ))
+                    .child(format!(
+                        "{}: {} / {} tok ({}%)  ·  Est: ${:.4}",
+                        if is_zh { "上下文" } else { "Context" },
+                        usage.estimated_tokens,
+                        usage.context_window,
+                        usage.usage_pct,
+                        usage.estimated_cost_usd,
+                    ))
+                    .into_any_element()
+            }
+            EphemeralSlashCard::Mcp => {
+                let statuses = self.mcp_manager.server_summaries();
+                let configured = self.preferences.mcp_servers.len();
+                let connected_cnt = statuses.iter().filter(|(_, _, _, ok)| *ok).count();
+                div()
+                    .v_flex()
+                    .gap_1p5()
+                    .text_size(self.ui_px(12.))
+                    .child(
+                        div()
+                            .text_color(colors.text_muted)
+                            .child(if is_zh {
+                                format!("已配置 {configured} 个 MCP 服务，当前活跃连接 {connected_cnt} 个：")
+                            } else {
+                                format!("{configured} configured MCP servers ({connected_cnt} connected):")
+                            }),
+                    )
+                    .when(statuses.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_color(colors.text_muted)
+                                .child(if is_zh {
+                                    "暂无已连接的 MCP 服务，可在「设置 -> 能力与扩展」中添加。"
+                                } else {
+                                    "No connected MCP servers. Add servers in Settings -> Capabilities & MCP."
+                                }),
+                        )
+                    })
+                    .children(statuses.into_iter().take(6).map(|(id, name, tool_count, connected)| {
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(colors.surface)
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .text_color(colors.text)
+                                    .child(format!("{name} ({id})")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_px(11.))
+                                    .text_color(if connected {
+                                        colors.success_text
+                                    } else {
+                                        colors.warning_text
+                                    })
+                                    .child(format!(
+                                        "{} · {tool_count} tools",
+                                        if connected { "connected" } else { "disconnected" },
+                                    )),
+                            )
+                    }))
+                    .into_any_element()
+            }
+        };
+
+        let title = match card {
+            EphemeralSlashCard::Status => {
+                if is_zh {
+                    "实时会话状态 (/status)"
+                } else {
+                    "Live Session Status (/status)"
+                }
+            }
+            EphemeralSlashCard::Mcp => {
+                if is_zh {
+                    "MCP 服务实时健康度 (/mcp)"
+                } else {
+                    "Live MCP Server Health (/mcp)"
+                }
+            }
+        };
+
+        Some(
+            div()
+                .id("ephemeral-slash-popover")
+                .w_full()
+                .mb_2()
+                .p_3()
+                .rounded(px(12.))
+                .bg(colors.panel_surface)
+                .border_1()
+                .border_color(colors.border)
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .w_full()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1p5()
+                                .text_size(self.ui_px(12.5))
+                                .font_semibold()
+                                .text_color(colors.text)
+                                .child(Icon::new(Glyph::Activity).size(px(13.5)).text_color(colors.link))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_1()
+                                .when(card == EphemeralSlashCard::Mcp, |d| {
+                                    d.child(
+                                        Button::new("ephemeral-open-mcp-settings")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(if is_zh { "MCP 设置" } else { "MCP Settings" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.overlay_ui.ephemeral_slash_card = None;
+                                                this.settings_ui.show_settings = true;
+                                                this.settings_ui.settings_section =
+                                                    crate::ui_primitives::SettingsSection::AgentCapabilities;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("close-ephemeral-slash-card")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Glyph::X)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.overlay_ui.ephemeral_slash_card = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+                .child(body)
+                .into_any_element(),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn draft_lint_detects_command_typos_and_unclosed_fences() {
+        let typo = inspect_draft_lint_hint("crago test --workspace", false).unwrap();
+        assert_eq!(typo.replacement.as_deref(), Some("cargo test --workspace"));
+
+        let fence = inspect_draft_lint_hint("Check:\n```rust\nfn main() {}", false).unwrap();
+        assert!(fence.replacement.unwrap().ends_with("```"));
+        assert!(inspect_draft_lint_hint("```rust\nfn main() {}\n```", false).is_none());
+    }
+
+    #[::core::prelude::v1::test]
+    fn synthesizes_post_turn_composer_prediction_from_workspace_signals() {
+        let p1 = synthesize_next_composer_prediction(3, 0, "I have updated src/lib.rs.", false);
+        assert!(p1.unwrap().contains("unit tests"));
+        let p2 = synthesize_next_composer_prediction(0, 2, "Done", true);
+        assert!(p2.unwrap().contains("诊断"));
+    }
+}

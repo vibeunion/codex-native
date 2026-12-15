@@ -180,6 +180,24 @@ impl PiDesktopApp {
                                                 })),
                                         )
                                     })
+                                    .when(file_browser::is_html_or_svg_path(&rel_file), |r| {
+                                        r.child(
+                                            Button::new("html-svg-mode-toggle-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(!self.dev_tools.html_svg_raw_mode)
+                                                .child(if self.dev_tools.html_svg_raw_mode {
+                                                    self.tr("原生预览", "Preview")
+                                                } else {
+                                                    self.tr("源码", "Source")
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.dev_tools.html_svg_raw_mode =
+                                                        !this.dev_tools.html_svg_raw_mode;
+                                                    this.notify_review(cx);
+                                                })),
+                                        )
+                                    })
                                     .when_some(self.dev_tools.file_preview_json.as_ref(), |r, jinfo| {
                                         r.child(
                                             div()
@@ -854,6 +872,11 @@ impl PiDesktopApp {
                             .child(self.tr("正在计算 Hex 与 SHA-256…", "Computing Hex & SHA-256…"))
                             .into_any_element()
                     }
+                } else if let Some(rich_el) = (!self.ws_ops.preview_edit_mode)
+                    .then(|| self.render_rich_file_viewer_if_applicable(&rel_file, cx))
+                    .flatten()
+                {
+                    rich_el
                 } else if let Some(pdf) = &self.ws_ops.file_preview_pdf {
                     let page_text = pdf
                         .page_count

@@ -131,6 +131,82 @@ impl PiDesktopApp {
             ))
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(setting_row(
+                self.tr(
+                    "输入框下一步预测 (Composer Predictions)",
+                    "Composer Predictions",
+                ),
+                self.tr(
+                    "回合结束后基于工作区变更与诊断自动生成灰字下一步提示，按 Tab 填入可编辑草稿。",
+                    "Suggest next follow-up prompt after a turn; press Tab to accept into editable draft.",
+                ),
+                SettingsSwitch::new(
+                    "composer-predictions-enabled",
+                    self.preferences.composer_predictions_enabled,
+                    self.preferences.reduced_motion,
+                    self.tr("输入框下一步预测", "Composer Predictions").into(),
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.preferences.composer_predictions_enabled = *checked;
+                        if !*checked {
+                            this.overlay_ui.composer_prediction = None;
+                        }
+                        this.persist_active_session();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr(
+                    "输入草稿拼写与围栏检查 (Draft Lint & Spellcheck)",
+                    "Draft Lint & Spellcheck",
+                ),
+                self.tr(
+                    "实时检查输入草稿中的常见命令拼写笔误与未闭合 Markdown 代码围栏。",
+                    "Check composer draft for common CLI typos and unclosed Markdown code fences.",
+                ),
+                SettingsSwitch::new(
+                    "draft-spellcheck-enabled",
+                    self.preferences.draft_spellcheck_enabled,
+                    self.preferences.reduced_motion,
+                    self.tr("输入草稿拼写检查", "Draft spellcheck").into(),
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.preferences.draft_spellcheck_enabled = *checked;
+                        this.persist_active_session();
+                        cx.notify();
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
+                self.tr(
+                    "固定 Code Review 至左侧导航栏",
+                    "Pin Code Review to Left Sidebar",
+                ),
+                self.tr(
+                    "在左侧主导航显示独立 Code Review 评审工作台（支持 GitHub PR / GitLab MR 收件箱）。",
+                    "Show the dedicated Code Review workbench in the primary left navigation bar.",
+                ),
+                SettingsSwitch::new(
+                    "pin-code-review-nav",
+                    self.is_code_review_nav_pinned(),
+                    self.preferences.reduced_motion,
+                    self.tr("固定代码评审", "Pin Code Review").into(),
+                    cx.listener(|this, _, _, cx| {
+                        this.toggle_pin_code_review_nav(cx);
+                    }),
+                )
+                .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
                 self.tr("工作区上下文", "Workspace context"),
                 self.tr(
                     "自动发现根目录 AGENTS.md / CLAUDE.md 指令与 .zcodeignore 搜索忽略规则。",

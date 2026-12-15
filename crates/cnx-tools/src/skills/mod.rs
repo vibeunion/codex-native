@@ -185,36 +185,41 @@ impl SkillRegistry {
         // 1. Office Table & Spreadsheet Analytics
         reg.register(Skill {
             id: "office-table-analytics".to_string(),
-            name: "办公表格与数据分析 (Table & Spreadsheet)".to_string(),
-            name_en: "Office Table & Spreadsheet Analytics".to_string(),
+            name: "办公表格与 Excel 生成 (Excel & Table Analytics)".to_string(),
+            name_en: "Office Excel (.xlsx) & Table Analytics".to_string(),
             category: SkillCategory::Office,
             icon: "📊".to_string(),
-            description: "纯 Rust 高性能 CSV/TSV 表格处理、条件过滤、多列统计、Markdown 表格互转及数据提取。".to_string(),
-            description_en: "Pure Rust high-performance CSV/TSV processing, multi-column filtering, statistics, and bidirectional Markdown table conversion.".to_string(),
+            description: "纯 Rust 零依赖生成多工作表 Excel (.xlsx，含冻结首行、自动筛选、自适应列宽与前导零保护)、XLSX 读取与 CSV/TSV 统计分析。".to_string(),
+            description_en: "Zero-dependency native Excel (.xlsx) multi-sheet generation (frozen header, AutoFilter, auto-width, leading-zero protection), XLSX reading, and CSV/TSV analytics.".to_string(),
             system_prompt_snippet: "\
-### Skill: 办公表格与数据分析 (Office Table & Spreadsheet Analytics)\n\
-- 当用户需要处理数据表、CSV/TSV 文件或计算指标时，优先调用 `office` 工具。\n\
-- 支持操作：`csv_query` (过滤/排序/投影)、`table_stats` (计算列总和/均值/中位数)、`csv_to_md` (转格式化Markdown)、`md_to_csv` (转CSV)。\n\
-- 遇到复杂报表时，先进行统计聚合，再通过格式化表格清晰呈现。".to_string(),
+### Skill: 办公表格与 Excel 生成 (Office Excel & Table Analytics)\n\
+- **默认生成 Excel (.xlsx)**：当用户要求生成 Excel 表格、导出 `.xlsx` 或保存多工作表账单/BOM 清单时，**默认直接调用 `office` 工具的 `xlsx_write` 动作**（传入 `.xlsx` 的 `file_path`，以及多表 `sheets`、Markdown 表格/CSV `content`、`source_path` 或 `report`，原生支持多 Sheet、首行冻结、自动筛选、自适应列宽及前导零/长编号防科学计数法保护）；无需安装 Python / `openpyxl` / `pandas`，严禁先在 `bash` 中盲试第三方脚本。\n\
+- **读取与分析**：调用 `xlsx_read` 直接读取工作区中的 `.xlsx` 工作簿（支持按 `sheet` 名称或序号读取），调用 `csv_query`、`table_stats`、`csv_to_md`、`md_to_csv` 高效处理与统计表格数据。".to_string(),
             system_prompt_snippet_en: "\
-### Skill: Office Table & Spreadsheet Analytics\n\
-- Prefer the `office` tool whenever the user needs to process spreadsheets, CSV/TSV files, or table metrics.\n\
-- Supported actions: `csv_query` (filter/sort/project), `table_stats` (sum/mean/median), `csv_to_md` (formatted Markdown table), and `md_to_csv` (convert to CSV).\n\
-- For complex datasets, compute aggregate statistics first and then present a cleanly formatted table.".to_string(),
+### Skill: Office Excel (.xlsx) & Table Analytics\n\
+- **Default Excel (.xlsx) generation**: Whenever the user asks to generate or export an Excel (`.xlsx`) workbook, **directly call the built-in `office` tool with `action: \"xlsx_write\"`** (`file_path` ending in `.xlsx` plus `sheets`, Markdown/CSV `content`, `source_path`, or `report`, natively supporting multi-sheet tabs, frozen headers, AutoFilter, CJK auto-width, and leading-zero/long-ID precision protection). Do NOT probe `bash` for `openpyxl` or `pandas` first.\n\
+- **Reading & analytics**: Call `xlsx_read` to inspect `.xlsx` workbooks by sheet name or index, and use `csv_query`, `table_stats`, `csv_to_md`, and `md_to_csv` for fast table querying and statistics.".to_string(),
             cli_examples: vec![
+                CliExample {
+                    title: "生成标准多工作表 Excel (.xlsx)".to_string(),
+                    title_en: "Generate Formatted Multi-Sheet Excel (.xlsx)".to_string(),
+                    command: "office-cli xlsx write --file bom.csv --out bom.xlsx --sheet \"BOM清单\"".to_string(),
+                    description: "零外部依赖生成带首行冻结、自动筛选、自适应列宽及长料号防吞零保护的 .xlsx 工作簿。".to_string(),
+                    description_en: "Generates a .xlsx workbook with frozen headers, AutoFilter, auto-fit widths, and leading-zero protection.".to_string(),
+                },
+                CliExample {
+                    title: "读取 Excel (.xlsx) 指定工作表".to_string(),
+                    title_en: "Read Worksheet from Excel (.xlsx)".to_string(),
+                    command: "office-cli xlsx read --file metrics.xlsx --sheet 1".to_string(),
+                    description: "纯 Rust 解析多工作表 .xlsx 并输出对齐的 Markdown 预览表格。".to_string(),
+                    description_en: "Extracts worksheet headers and rows from .xlsx into an aligned Markdown table.".to_string(),
+                },
                 CliExample {
                     title: "CSV 聚合与列统计".to_string(),
                     title_en: "CSV Aggregation & Column Stats".to_string(),
                     command: "office-cli table stats --file sales.csv --col revenue".to_string(),
                     description: "高速计算指定列的总和、平均值、中位数和数值极差。".to_string(),
                     description_en: "Fast computation of sum, mean, median, and min/max range for a target column.".to_string(),
-                },
-                CliExample {
-                    title: "CSV 转美化 Markdown 表格".to_string(),
-                    title_en: "CSV to Aligned Markdown Table".to_string(),
-                    command: "office-cli table to-md --file data.csv".to_string(),
-                    description: "自动计算中英文字符宽度对齐并输出 GitHub 兼容的 Markdown 表格。".to_string(),
-                    description_en: "Automatically aligns CJK and ASCII column widths into a GitHub-compatible Markdown table.".to_string(),
                 },
                 CliExample {
                     title: "条件过滤与字段截取".to_string(),
@@ -231,21 +236,30 @@ impl SkillRegistry {
         // 2. Office Document & Report Generator
         reg.register(Skill {
             id: "office-doc-report".to_string(),
-            name: "公文报告与文档提取 (Document & Report)".to_string(),
-            name_en: "Office Document & Report Generator".to_string(),
+            name: "公文报告与 Word 文档生成 (Word & Report)".to_string(),
+            name_en: "Office Word (.docx) & Report Generator".to_string(),
             category: SkillCategory::Office,
             icon: "📑".to_string(),
-            description: "Word (.docx) 原生解包文本提取、文档字数统计、正式 Markdown 商务与技术报告自动生成。".to_string(),
-            description_en: "Native Word (.docx) decompression & text extraction, reading-time statistics, and executive Markdown report generation.".to_string(),
+            description: "纯 Rust 零依赖生成标准排版 Word (.docx) 文档（支持标题、段落、列表与带边框表格）、原生解包提取与字数统计。".to_string(),
+            description_en: "Zero-dependency native Word (.docx) generation (headings, lists, bordered tables), text extraction, statistics, and formal reports.".to_string(),
             system_prompt_snippet: "\
-### Skill: 公文报告与文档提取 (Office Document & Report)\n\
-- 可直接调用 `office` 工具的 `docx_read` 和 `docx_stats` 读取工作区中的 Word (.docx) 文档内容并分析结构。\n\
-- 调用 `report_gen` 时必须提供真实的 `report` 对象；工具只呈现输入数据，不生成未经支持的指标或结论。".to_string(),
+### Skill: 公文报告与 Word 文档生成 (Office Word & Report)\n\
+- **默认生成 Word (.docx)**：当用户要求生成 Word 版、导出 `.docx` 文档或将识别结果/表格/报告保存为 Word 时，**默认直接调用 `office` 工具的 `docx_write` 动作**（传入目标 `.docx` 的 `file_path`，以及 Markdown 格式的 `content`、`source_path` 或结构化 `report`，原生生成带多级标题、列表与实线边框表格的标准 `.docx`）；无需安装 Python / `python-docx` / `pandoc`，严禁先在 `bash` 中盲试第三方脚本或全盘搜索 `.docx`。\n\
+- **高阶公文与模板原位填充**：若当前会话已挂载可选的 `openxml-word` MCP 插件且用户要求在复杂既有 `.docx` 模板中原位填空、保留红头签章/页眉页脚或做修订脱敏，优先调用该插件；未安装时新建文档一律用 `office` 的 `docx_write` 直接交付。\n\
+- **读取与统计**：可直接调用 `office` 工具的 `docx_read` 和 `docx_stats` 读取工作区中的 Word (.docx) 文档内容并分析结构；调用 `report_gen` 时必须提供真实的 `report` 对象，不伪造未经支持的指标或结论。".to_string(),
             system_prompt_snippet_en: "\
-### Skill: Office Document & Report\n\
-- Use the `office` tool's `docx_read` and `docx_stats` actions to extract and analyze Word (.docx) documents in the workspace.\n\
-- Provide a grounded `report` object when calling `report_gen`; the tool renders supplied data without inventing unsupported metrics or conclusions.".to_string(),
+### Skill: Office Word (.docx) & Report\n\
+- **Default Word (.docx) generation**: Whenever the user asks to generate or export a Word (`.docx`) file from tables, OCR results, notes, or reports, **directly call the built-in `office` tool with `action: \"docx_write\"`** (`file_path` ending in `.docx` plus Markdown `content`, `source_path`, or `report`, natively rendering headings, lists, and bordered tables). Do NOT probe `bash` for `python-docx` / `pandoc` or search the workspace for `.docx` scripts first.\n\
+- **Advanced template editing**: If the optional `openxml-word` MCP plugin is active and the user specifically requests in-place filling of an existing complex `.docx` letterhead/template, comments/redlines, or ECMA-376 sanitization, prefer `openxml-word`; otherwise produce `.docx` deliverables directly with `office` `docx_write`.\n\
+- **Extraction & reports**: Use `docx_read` and `docx_stats` to inspect existing `.docx` files, and supply grounded `report` objects to `report_gen` without inventing unsupported metrics.".to_string(),
             cli_examples: vec![
+                CliExample {
+                    title: "Markdown 与表格直出 Word (.docx)".to_string(),
+                    title_en: "Generate Formatted Word (.docx) from Markdown".to_string(),
+                    command: "office-cli docx write --file result.md --out result.docx".to_string(),
+                    description: "零外部运行时依赖，直接将含标题、列表和 Markdown 表格的内容编译为带边框排版的标准 .docx 文档。".to_string(),
+                    description_en: "Compiles Markdown headings, lists, and tables directly into a bordered ECMA-376 Word .docx file with zero external dependencies.".to_string(),
+                },
                 CliExample {
                     title: "提取 Word (.docx) 纯文本".to_string(),
                     title_en: "Extract Plain Text from Word (.docx)".to_string(),
@@ -263,9 +277,9 @@ impl SkillRegistry {
                 CliExample {
                     title: "生成标准化商务分析报告".to_string(),
                     title_en: "Generate Standardized Business Report".to_string(),
-                    command: "office-cli report generate --file report.json --out report.md".to_string(),
-                    description: "根据 report.json 中提供的摘要、KPI 与明细数据生成 Markdown 报告。".to_string(),
-                    description_en: "Generates a structured Markdown report from the summary, KPIs, and details in report.json.".to_string(),
+                    command: "office-cli report generate --file report.json --out report.docx".to_string(),
+                    description: "根据 report.json 中提供的摘要、KPI 与明细数据直接生成 Markdown 或 Word (.docx) 报告。".to_string(),
+                    description_en: "Generates a structured Markdown or Word (.docx) report from the summary, KPIs, and details in report.json.".to_string(),
                 },
             ],
             source_path: None,
@@ -275,27 +289,41 @@ impl SkillRegistry {
         // 3. Slides & Presentation Generator
         reg.register(Skill {
             id: "office-slides".to_string(),
-            name: "演示文稿与幻灯片大纲 (Slides & Presentation)".to_string(),
-            name_en: "Slides & Presentation Generator".to_string(),
+            name: "演示文稿与 PowerPoint 生成 (PPTX & Slides)".to_string(),
+            name_en: "PowerPoint (.pptx) & Slides Generator".to_string(),
             category: SkillCategory::Office,
             icon: "📽️".to_string(),
-            description: "基于 Marp / Slidev 工业级标准，自动规划汇报框架并生成可直接放映的 Markdown 演示幻灯片。".to_string(),
-            description_en: "Generates production-ready Marp/Slidev presentation decks with agendas, speaker notes, and layouts.".to_string(),
+            description: "纯 Rust 零依赖生成 16:9 宽屏 PowerPoint (.pptx，含五套商务版式、自适应字号分页与演讲者备注)、PPTX 读取及 Marp 幻灯片生成。".to_string(),
+            description_en: "Zero-dependency 16:9 PowerPoint (.pptx) generation (5 layouts, adaptive font scaling, auto-pagination, speaker notes), PPTX reading, and Marp decks.".to_string(),
             system_prompt_snippet: "\
-### Skill: 演示文稿生成 (Slides & Presentation Generator)\n\
-- 调用 `office` 工具的 `slides_gen` 可依据汇报主题与页数生成结构严谨的 Marp 格式幻灯片源码。\n\
-- 每页幻灯片自带演讲者提示词 (`<!-- note: ... -->`) 与分栏布局。".to_string(),
+### Skill: 演示文稿与 PowerPoint 生成 (PowerPoint .pptx & Slides)\n\
+- **默认生成 PowerPoint (.pptx)**：当用户要求生成 PPT、导出 `.pptx` 演示文稿时，**默认直接调用 `office` 工具的 `pptx_write` 动作**（传入 `.pptx` 的 `file_path`，以及结构化 `slides_data`、Marp/Markdown `content`、`source_path`、`report` 或 `title`/`topic`，原生生成带封面、要点、双栏对比、数据表格与演讲者备注的 16:9 宽屏 `.pptx`，支持自适应字号与防溢框自动分页）；无需安装 Python / `python-pptx`，严禁先在 `bash` 中盲试脚本。\n\
+- **读取 PPTX 与生成 Marp 源码**：调用 `pptx_read` 可直接提取既有 `.pptx` 每页标题、正文、表格与备注；仅当用户明确索取 Markdown / Marp 幻灯片源码时调用 `slides_gen`。".to_string(),
             system_prompt_snippet_en: "\
-### Skill: Slides & Presentation Generator\n\
-- Call the `office` tool's `slides_gen` action to produce a well-structured Marp Markdown presentation deck from a topic and slide count.\n\
-- Each slide includes speaker notes (`<!-- note: ... -->`) and clean column layouts.".to_string(),
+### Skill: PowerPoint (.pptx) & Slides Generator\n\
+- **Default PowerPoint (.pptx) generation**: Whenever the user asks to create or export a PowerPoint (`.pptx`) presentation, **directly call the built-in `office` tool with `action: \"pptx_write\"`** (`file_path` ending in `.pptx` plus `slides_data`, Markdown/Marp `content`, `source_path`, `report`, or `title`/`topic`, natively rendering 16:9 widescreen cover, bullets, two-column, and table slides with adaptive font sizing, overflow pagination, and speaker notes). Do NOT probe `bash` for `python-pptx` first.\n\
+- **Reading PPTX & Marp source**: Call `pptx_read` to extract slide titles, text, tables, and speaker notes from `.pptx` files; call `slides_gen` when Markdown/Marp source text is explicitly requested.".to_string(),
             cli_examples: vec![
                 CliExample {
-                    title: "生成技术规划演示文稿".to_string(),
-                    title_en: "Generate Technical Roadmap Deck".to_string(),
+                    title: "Markdown / 大纲直出 16:9 PowerPoint (.pptx)".to_string(),
+                    title_en: "Generate 16:9 Widescreen PowerPoint (.pptx)".to_string(),
+                    command: "office-cli pptx write --file slides.md --out deck.pptx".to_string(),
+                    description: "零外部依赖将 Markdown / Marp 幻灯片（含双栏、表格和备注）编译为标准 16:9 .pptx 文件。".to_string(),
+                    description_en: "Compiles Markdown/Marp slides (including two-column layouts, tables, and notes) into a 16:9 .pptx deck.".to_string(),
+                },
+                CliExample {
+                    title: "提取 PowerPoint (.pptx) 内容与备注".to_string(),
+                    title_en: "Extract Slides, Tables & Notes from .pptx".to_string(),
+                    command: "office-cli pptx read --file roadmap.pptx".to_string(),
+                    description: "纯 Rust 按放映顺序提取 .pptx 各页标题、要点、表格与演讲者备注。".to_string(),
+                    description_en: "Extracts slide titles, bullets, tables, and speaker notes from .pptx in presentation order.".to_string(),
+                },
+                CliExample {
+                    title: "生成 Marp 演示文稿源码".to_string(),
+                    title_en: "Generate Marp Markdown Slide Deck".to_string(),
                     command: "office-cli slides generate --title \"AI 办公智能体架构落地\" --slides 6".to_string(),
-                    description: "生成包含封面、议程、方案剖析、量化成果及 Q&A 的完整 PPT 大纲。".to_string(),
-                    description_en: "Creates a complete deck outline covering title, agenda, architecture, metrics, and Q&A.".to_string(),
+                    description: "生成包含封面、议程、方案剖析、量化成果及 Q&A 的完整 Marp 幻灯片源码。".to_string(),
+                    description_en: "Creates a Marp Markdown slide deck outline covering title, agenda, architecture, and Q&A.".to_string(),
                 },
             ],
             source_path: None,

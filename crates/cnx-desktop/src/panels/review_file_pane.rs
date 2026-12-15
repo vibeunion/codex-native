@@ -100,14 +100,21 @@ impl PiDesktopApp {
                     ));
                 }
                 ReviewPanelState::Error => {
-                    content = content.child(self.review_status_surface(
-                        colors,
-                        self.review.error.clone().unwrap_or_else(|| {
-                            self.tr("无法读取变更", "Could not read changes")
-                                .to_string()
-                        }),
-                        true,
-                    ));
+                    content = content.child(
+                        div()
+                            .id("review-error-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(self.review_status_surface(
+                                colors,
+                                self.review.error.clone().unwrap_or_else(|| {
+                                    self.tr("无法读取变更", "Could not read changes")
+                                        .to_string()
+                                }),
+                                true,
+                            )),
+                    );
                 }
                 ReviewPanelState::Empty => {
                     let message = if self.review.files.is_empty() {

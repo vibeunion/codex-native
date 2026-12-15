@@ -60,12 +60,26 @@ fn collapse_whitespace_prefix(text: &str, max_chars: usize) -> String {
 
 impl PiDesktopApp {
     pub(crate) fn composer_content_width(&self, window: &Window) -> Pixels {
-        chat_content_width(
-            window.viewport_size().width,
-            self.sidebar.sidebar_visible,
-            self.review_ui.review_visible || self.workflow_pane_active(),
-            crate::ui_primitives::review_uses_single_column(window.viewport_size().width),
-        )
+        let viewport_w = window.viewport_size().width;
+        let narrow_pane = crate::ui_primitives::review_uses_single_column(viewport_w);
+        let mut width = viewport_w;
+        if sidebar_is_visible(self.sidebar.sidebar_visible, viewport_w) {
+            width -=
+                crate::ui_primitives::effective_sidebar_width_px(self.preferences.sidebar_width_px);
+        }
+        let side_pane_open = self.review_ui.review_visible
+            || self.workflow_pane_active()
+            || (self.artifact_visible && self.artifact_pane.is_some());
+        if side_pane_open && !narrow_pane {
+            width -= crate::ui_primitives::effective_right_panel_width(
+                viewport_w,
+                self.preferences.right_panel_width_px,
+            );
+        }
+        if self.aux_ui.side_chat_open {
+            width -= crate::ui_primitives::SIDE_CHAT_DRAWER_WIDTH;
+        }
+        split_pane_content_width(width, self.aux_ui.split_session_id.is_some(), narrow_pane)
     }
 
     pub(crate) fn chat(
@@ -81,6 +95,9 @@ impl PiDesktopApp {
                 .id("compact-history-list")
                 .v_flex()
                 .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
                 .overflow_y_scroll()
                 .p_4()
                 .gap_2()
@@ -137,6 +154,7 @@ impl PiDesktopApp {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
+                .h_full()
                 .overflow_y_scroll()
                 .track_scroll(&draft_scroll)
                 .children(self.goal_banner(c, cx))
@@ -191,6 +209,13 @@ impl PiDesktopApp {
                                     cx,
                                 ))
                                 .children(self.draft_onboard_banner(content_width, c, cx))
+                                .child(
+                                    div()
+                                        .mb_2p5()
+                                        .h_flex()
+                                        .justify_center()
+                                        .child(self.render_empty_state_target_selector(cx)),
+                                )
                                 .child(self.queue_view(content_width, c, cx))
                                 .child(
                                     self.sub_views
@@ -207,6 +232,12 @@ impl PiDesktopApp {
                                     &draft_scroll,
                                     window,
                                     cx,
+                                ))
+                                .child(div().mt_3().w_full().h_flex().justify_center().child(
+                                    self.render_context_aware_empty_cards(
+                                        content_width.min(px(672.)),
+                                        cx,
+                                    ),
                                 )),
                         )
                         .child(div().w_full().min_h(px(16.)).flex_1()),
@@ -288,6 +319,7 @@ impl PiDesktopApp {
             .flex_1()
             .min_w_0()
             .min_h_0()
+            .h_full()
             .children(self.goal_banner(c, cx))
             .when_some(self.aux_ui.active_arena.as_ref(), |col, arena| {
                 col.child(

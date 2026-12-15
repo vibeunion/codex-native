@@ -1,6 +1,7 @@
 use super::*;
 
 impl PiDesktopApp {
+    #[allow(dead_code)]
     pub(crate) fn rename_active_terminal_tab_action(
         &mut self,
         window: &mut Window,
@@ -1363,7 +1364,9 @@ impl PiDesktopApp {
                                         | desktop_state::AutomationTriggerKind::GitHubCiFailed
                                 )
                         });
+                    let skill_rec_active = this.native_ui.live_skill_recorder.is_recording();
                     let has_fast_work = !idle_for_watch
+                        || skill_rec_active
                         || cdp_active
                         || gist_push_due
                         || scheduled_auto_due
@@ -1382,6 +1385,7 @@ impl PiDesktopApp {
                         gist_push_due,
                         scheduled_auto_due,
                         has_fast_work,
+                        skill_rec_active,
                     ))
                 }) {
                     Ok(Some(s)) => s,
@@ -1400,6 +1404,7 @@ impl PiDesktopApp {
                     gist_push_due,
                     scheduled_auto_due,
                     has_fast_work,
+                    skill_rec_active,
                 ) = snap;
                 let check_shared = shared_elapsed >= 3;
                 if check_shared {
@@ -1552,6 +1557,7 @@ impl PiDesktopApp {
                 };
                 let ws_probe_hit = check_ws_probes && (!head_out.is_empty() || fp != 0);
                 let needs_update = ide_snap.is_some()
+                    || skill_rec_active
                     || !shared_sessions.is_empty()
                     || live_ws_changed
                     || codex_cfg_changed
@@ -1573,6 +1579,10 @@ impl PiDesktopApp {
                     .update_in(cx, |this, _window, cx| {
                         if this.persistence.storage_read_failed {
                             return;
+                        }
+                        this.ingest_agent_scheduled_followups(cx);
+                        if skill_rec_active {
+                            cx.notify();
                         }
                         if let Some(snap) = ide_snap {
                             let prev_ts =

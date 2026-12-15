@@ -1,4 +1,4 @@
-use cnx_runtime::tools::office::{DocxReader, TableData};
+use cnx_runtime::tools::office::{DocxReader, PptxReader, TableData, XlsxReader};
 use cnx_runtime::tools::standard_tools;
 use serde_json::{json, Value};
 use std::process::Command;
@@ -300,4 +300,321 @@ fn docx_entities_decode_once_and_stats_use_document_text() {
     let stats = DocxReader::compute_doc_stats(&text);
     assert_eq!(stats["characters_no_whitespace"], 37);
     assert_eq!(stats["words"], 8);
+}
+
+#[tokio::test]
+async fn office_tool_and_cli_docx_write_generate_valid_docx_from_markdown_csv_and_report() {
+    let workspace = tempdir().unwrap();
+    let office = standard_tools(workspace.path()).get("office").unwrap();
+
+    // 1. Direct Markdown -> .docx via OfficeTool
+    let md = "\
+# 电子元器件委托单识别结果
+
+委托方：**芯谷检测实验室**
+
+- 样品状态：封签完整
+- 检验标准：`GJB-548B_2026`
+
+| 序号 | 料号 | 封装 | 数量 | 备注 |
+| :---: | :--- | :--- | ---: | :--- |
+| 1 | LM358DR | SOIC-8 | 500 | 编带 & 防潮 |
+| 2 | NE555P | DIP-8 | 120 | <5% 抽检 |
+";
+    let res = office
+        .execute(json!({
+            "action": "docx_write",
+            "file_path": "exports/电子元器件委托单识别结果.docx",
+            "content": md
+        }))
+        .await
+        .unwrap();
+    assert!(res.contains("电子元器件委托单识别结果.docx"));
+
+    let generated_docx = workspace
+        .path()
+        .join("exports/电子元器件委托单识别结果.docx");
+    assert!(generated_docx.is_file());
+
+    let read_back = office
+        .execute(json!({
+            "action": "docx_read",
+            "file_path": "exports/电子元器件委托单识别结果.docx"
+        }))
+        .await
+        .unwrap();
+    assert!(read_back.contains("电子元器件委托单识别结果"));
+    assert!(read_back.contains("芯谷检测实验室"));
+    assert!(read_back.contains("GJB-548B_2026"));
+    assert!(read_back.contains("| 1 | LM358DR | SOIC-8 | 500 | 编带 & 防潮 |"));
+    assert!(read_back.contains("| 2 | NE555P | DIP-8 | 120 | <5% 抽检 |"));
+
+    // 2. CSV source_path -> .docx via OfficeTool
+    std::fs::write(
+        workspace.path().join("bom.csv"),
+        "part,qty,status\nSTM32H743,24,OK\nADS1256,12,Hold\n",
+    )
+    .unwrap();
+    office
+        .execute(json!({
+            "action": "docx_write",
+            "file_path": "bom_export.docx",
+            "source_path": "bom.csv",
+            "title": "BOM 核验清单"
+        }))
+        .await
+        .unwrap();
+    let bom_text =
+        DocxReader::extract_text_from_file(&workspace.path().join("bom_export.docx")).unwrap();
+    assert!(bom_text.contains("BOM 核验清单"));
+    assert!(bom_text.contains("| STM32H743 | 24 | OK |"));
+
+    // 3. Reject non-.docx target path and empty content
+    std::fs::write(workspace.path().join("keep.md"), "# Original").unwrap();
+    assert!(office
+        .execute(json!({
+            "action": "docx_write",
+            "file_path": "keep.md",
+            "content": "# Overwrite attempt"
+        }))
+        .await
+        .is_err());
+    assert_eq!(
+        std::fs::read_to_string(workspace.path().join("keep.md")).unwrap(),
+        "# Original"
+    );
+    assert!(office
+        .execute(json!({
+            "action": "docx_write",
+            "file_path": "empty.docx",
+            "content": "   \n  "
+        }))
+        .await
+        .is_err());
+
+    // 4. office-cli docx write & report gen --out *.docx
+    let md_in = workspace.path().join("notes.md");
+    let cli_docx = workspace.path().join("cli_out.docx");
+    std::fs::write(&md_in, "# CLI 导出测试\n\n1. 第一项\n2. 第二项\n").unwrap();
+    let cli_out = Command::new(env!("CARGO_BIN_EXE_office-cli"))
+        .args(["docx", "write", "--file"])
+        .arg(&md_in)
+        .arg("--out")
+        .arg(&cli_docx)
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_read = Command::new(env!("CARGO_BIN_EXE_office-cli"))
+        .args(["docx", "read", "--file"])
+        .arg(&cli_docx)
+        .output()
+        .unwrap();
+    assert!(cli_read.status.success());
+    let cli_read_str = String::from_utf8(cli_read.stdout).unwrap();
+    assert!(cli_read_str.contains("CLI 导出测试"));
+    assert!(cli_read_str.contains("1. 第一项"));
+
+    let report_json = workspace.path().join("report.json");
+    let report_docx = workspace.path().join("report.docx");
+    std::fs::write(
+        &report_json,
+        serde_json::to_string(&json!({
+            "title": "月度良率报告",
+            "author": "QA 团队",
+            "date": "2026-12-15",
+            "summary": "整体批次一次通过率稳定。",
+            "kpis": [["一次通过率", "99.4%"], ["复检批次", "2"]],
+            "table": {
+                "headers": ["产线", "良率"],
+                "rows": [["SMT-A", "99.6%"], ["SMT-B", "99.2%"]]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let rep_out = Command::new(env!("CARGO_BIN_EXE_office-cli"))
+        .args(["report", "gen", "--file"])
+        .arg(&report_json)
+        .arg("--out")
+        .arg(&report_docx)
+        .output()
+        .unwrap();
+    assert!(rep_out.status.success());
+    let rep_text = DocxReader::extract_text_from_file(&report_docx).unwrap();
+    assert!(rep_text.contains("月度良率报告"));
+    assert!(rep_text.contains("| SMT-A | 99.6% |"));
+}
+
+#[tokio::test]
+async fn office_tool_and_cli_xlsx_write_and_pptx_read_write_roundtrip_cleanly() {
+    let workspace = tempdir().unwrap();
+    let office = standard_tools(workspace.path()).get("office").unwrap();
+
+    // 1. Multi-sheet Markdown -> .xlsx via OfficeTool (preserving leading zeros & >11-digit codes)
+    let md_tables = "\
+## 检验主表
+
+| 委托单号 | 抽检编码 | 数量 | 合格 |
+| :--- | :--- | ---: | :--- |
+| 20261215000991 | 00412 | 500 | true |
+| 20261215000992 | 00087 | 120.5 | false |
+
+## 复检明细
+
+| 料号 | 缺陷说明 |
+| :--- | :--- |
+| TPS5430 | 管脚共面度 <0.08mm |
+";
+    office
+        .execute(json!({
+            "action": "xlsx_write",
+            "file_path": "exports/委托单台账.xlsx",
+            "content": md_tables
+        }))
+        .await
+        .unwrap();
+
+    let xlsx_path = workspace.path().join("exports/委托单台账.xlsx");
+    assert!(xlsx_path.is_file());
+    let sheet1 = XlsxReader::extract_preview_from_file(&xlsx_path, Some("检验主表"), 50).unwrap();
+    assert_eq!(sheet1.sheet_names, vec!["检验主表", "复检明细"]);
+    assert_eq!(
+        sheet1.rows[0],
+        vec!["20261215000991", "00412", "500", "TRUE"]
+    );
+    let sheet2_md = office
+        .execute(json!({
+            "action": "xlsx_read",
+            "file_path": "exports/委托单台账.xlsx",
+            "sheet": "复检明细"
+        }))
+        .await
+        .unwrap();
+    assert!(sheet2_md.contains("TPS5430"));
+
+    // Reject non-.xlsx target path
+    std::fs::write(workspace.path().join("raw.csv"), "a,b\n1,2\n").unwrap();
+    assert!(office
+        .execute(json!({
+            "action": "xlsx_write",
+            "file_path": "raw.csv",
+            "content": "a,b\n3,4\n"
+        }))
+        .await
+        .is_err());
+
+    // 2. PowerPoint .pptx write & read via OfficeTool
+    let marp_deck = "\
+---
+marp: true
+---
+
+# 芯谷检测自动化汇报
+
+### 办公三件套零依赖闭环
+
+<!-- note: 开场强调零外部依赖架构优势。 -->
+
+---
+
+## 关键交付对比
+
+### 改造前
+- 依赖外部 Python / 插件
+
+### 改造后
+- 纯 Rust 原生直出 docx/xlsx/pptx
+
+---
+
+## 产线良率对比
+
+| 产线 | 批次 | 良率 |
+| :--- | ---: | ---: |
+| Line-1 | 320 | 99.7% |
+";
+    office
+        .execute(json!({
+            "action": "pptx_write",
+            "file_path": "decks/年度汇报.pptx",
+            "content": marp_deck
+        }))
+        .await
+        .unwrap();
+
+    let pptx_path = workspace.path().join("decks/年度汇报.pptx");
+    assert!(pptx_path.is_file());
+    let pptx_summary = office
+        .execute(json!({
+            "action": "pptx_read",
+            "file_path": "decks/年度汇报.pptx"
+        }))
+        .await
+        .unwrap();
+    assert!(pptx_summary.contains("芯谷检测自动化汇报"));
+    assert!(pptx_summary.contains("开场强调零外部依赖架构优势"));
+    assert!(pptx_summary.contains("Line-1"));
+
+    // Reject non-.pptx target path
+    assert!(office
+        .execute(json!({
+            "action": "pptx_write",
+            "file_path": "raw.csv",
+            "title": "Bad Ext"
+        }))
+        .await
+        .is_err());
+
+    // 3. office-cli xlsx write/read & pptx write/read & slides gen --out *.pptx
+    let cli_csv = workspace.path().join("items.csv");
+    let cli_xlsx = workspace.path().join("items.xlsx");
+    std::fs::write(&cli_csv, "code,qty\n00981,42\n").unwrap();
+    let out_xlsx = Command::new(env!("CARGO_BIN_EXE_office-cli"))
+        .args(["xlsx", "write", "--file"])
+        .arg(&cli_csv)
+        .args(["--sheet", "库存", "--out"])
+        .arg(&cli_xlsx)
+        .output()
+        .unwrap();
+    assert!(
+        out_xlsx.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_xlsx.stderr)
+    );
+    let read_xlsx = Command::new(env!("CARGO_BIN_EXE_office-cli"))
+        .args(["xlsx", "read", "--file"])
+        .arg(&cli_xlsx)
+        .output()
+        .unwrap();
+    assert!(read_xlsx.status.success());
+    assert!(String::from_utf8(read_xlsx.stdout)
+        .unwrap()
+        .contains("00981"));
+
+    let cli_pptx = workspace.path().join("roadmap.pptx");
+    let out_pptx = Command::new(env!("CARGO_BIN_EXE_office-cli"))
+        .args([
+            "slides",
+            "gen",
+            "--title",
+            "工程路线图",
+            "--slides",
+            "4",
+            "--out",
+        ])
+        .arg(&cli_pptx)
+        .output()
+        .unwrap();
+    assert!(
+        out_pptx.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_pptx.stderr)
+    );
+    let parsed_pptx = PptxReader::extract_preview_from_file(&cli_pptx).unwrap();
+    assert_eq!(parsed_pptx.slide_count, 4);
+    assert_eq!(parsed_pptx.slides[0].title, "工程路线图");
 }

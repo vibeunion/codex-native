@@ -7,6 +7,7 @@ use std::fs;
 use std::time::Duration;
 struct CodexConfigImportNotice;
 mod automations_settings;
+mod codex_workflows;
 mod composer_workspace;
 mod ecosystem_review;
 mod gh_devops_actions;

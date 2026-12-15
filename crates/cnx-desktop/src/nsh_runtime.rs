@@ -104,6 +104,7 @@ impl NshSurfaceCache {
         }
     }
 
+    #[allow(dead_code)]
     pub fn sidebar_bundle(&self, id: &str) -> Option<&str> {
         self.sidebar_bundles.get(id).map(String::as_str)
     }

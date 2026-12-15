@@ -207,6 +207,9 @@ impl PiDesktopApp {
                                 });
                                 self.artifact_visible = true;
                                 self.artifact_view_mode = crate::ArtifactViewMode::Preview;
+                                self.review_ui.review_visible = true;
+                                self.overlay_ui.right_panel_tab = RightPanelTab::Summary;
+                                self.overlay_ui.summary_section_filter = 3;
                             }
                         }
                     }
@@ -879,6 +882,10 @@ impl PiDesktopApp {
         }
         if self.preferences.gist_sync.enabled && self.preferences.gist_sync.auto_sync {
             self.sync_remote.gist_sync_dirty_at = Some(desktop_state::now());
+        }
+        self.ingest_agent_scheduled_followups(cx);
+        if !was_stopped && existing_error.is_none() {
+            self.refresh_post_turn_composer_prediction(session_id);
         }
         self.sync_keep_awake_state();
         self.publish_remote_host_snapshot();

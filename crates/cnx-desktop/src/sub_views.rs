@@ -53,7 +53,11 @@ impl Render for TerminalDrawerView {
         } else {
             ThemeColors::light()
         };
-        let height = crate::panels::command_drawer_height(window.viewport_size().height);
+        let pref_h = self.app.read(cx).preferences.terminal_height_px;
+        let height = crate::ui_primitives::effective_terminal_drawer_height(
+            window.viewport_size().height,
+            pref_h,
+        );
         self.app.update(cx, |app, cx| {
             if app.dev_preview.agent_proc_expanded_id.is_some() {
                 app.ensure_dev_preview_inputs(window, cx);

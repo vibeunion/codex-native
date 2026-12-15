@@ -102,17 +102,20 @@ impl PiDesktopApp {
             .child(
                 div()
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(120.))
                             .child(Input::new(&self.review_ui.review_commit_input).h(px(30.))),
                     )
                     .child(
                         Button::new("review-ai-commit-btn")
                             .ghost()
                             .small()
+                            .flex_shrink_0()
                             .disabled(
                                 self.review_ui.ai_commit_busy || self.review_ui.review_action_busy,
                             )
@@ -129,6 +132,7 @@ impl PiDesktopApp {
                         Button::new("review-secret-scan-btn")
                             .ghost()
                             .small()
+                            .flex_shrink_0()
                             .disabled(self.git_tools.staged_secret_scan_busy)
                             .tooltip(self.tr(
                                 "扫描暂存区是否意外包含密钥或私钥",
@@ -143,6 +147,7 @@ impl PiDesktopApp {
                         Button::new("review-commit-btn")
                             .primary()
                             .small()
+                            .flex_shrink_0()
                             .disabled(self.review_ui.review_action_busy)
                             .child(self.tr("提交", "Commit"))
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -203,100 +208,107 @@ impl PiDesktopApp {
             .child(
                 div()
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.))
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(100.))
                             .child(Input::new(&self.review_ui.review_pr_title_input).h(px(28.))),
                     )
                     .child(
-                        Button::new("review-fetch-btn")
-                            .ghost()
-                            .small()
-                            .disabled(self.review_ui.review_action_busy)
-                            .tooltip("git fetch --prune")
-                            .child("Fetch")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.fetch_review_remote_action(cx);
-                            })),
+                        icon_button(
+                            "review-fetch-btn",
+                            "git fetch --prune",
+                            Glyph::CloudDownload,
+                        )
+                        .disabled(self.review_ui.review_action_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.fetch_review_remote_action(cx);
+                        })),
                     )
                     .child(
-                        Button::new("review-pull-btn")
-                            .ghost()
-                            .small()
-                            .disabled(self.review_ui.review_action_busy)
-                            .tooltip("git pull --rebase --autostash")
-                            .child("Pull")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pull_review_branch_action(cx);
-                            })),
+                        icon_button(
+                            "review-pull-btn",
+                            "git pull --rebase --autostash",
+                            Glyph::Download,
+                        )
+                        .disabled(self.review_ui.review_action_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pull_review_branch_action(cx);
+                        })),
                     )
                     .child(
-                        Button::new("review-push-btn")
-                            .ghost()
-                            .small()
-                            .disabled(self.review_ui.review_action_busy)
-                            .child("Push")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.push_review_changes(cx);
-                            })),
+                        icon_button(
+                            "review-push-btn",
+                            self.tr("推送分支", "Push"),
+                            Glyph::Upload,
+                        )
+                        .disabled(self.review_ui.review_action_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.push_review_changes(cx);
+                        })),
                     )
                     .child(
-                        Button::new("review-pr-btn")
-                            .ghost()
-                            .small()
-                            .disabled(self.review_ui.review_action_busy)
-                            .child("PR")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.create_review_pr(cx);
-                            })),
+                        icon_button(
+                            "review-pr-btn",
+                            self.tr("创建 PR", "Create PR"),
+                            Glyph::GitPullRequest,
+                        )
+                        .disabled(self.review_ui.review_action_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.create_review_pr(cx);
+                        })),
                     )
                     .child(
-                        Button::new("review-ai-findings-btn")
-                            .secondary()
-                            .small()
-                            .disabled(self.is_executing)
-                            .child(self.tr("AI 审查", "AI Review"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.run_structured_ai_review(cx);
-                            })),
+                        icon_button(
+                            "review-ai-findings-btn",
+                            self.tr("AI 审查", "AI Review"),
+                            Glyph::Sparkles,
+                        )
+                        .secondary()
+                        .disabled(self.is_executing)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.run_structured_ai_review(cx);
+                        })),
                     )
                     .child(
-                        Button::new("review-undo-soft-btn")
-                            .ghost()
-                            .small()
-                            .disabled(self.review_ui.review_action_busy)
-                            .tooltip("git reset --soft HEAD~1")
-                            .child(self.tr("撤销提交", "Undo Soft"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.undo_last_commit_soft_action(cx);
-                            })),
+                        icon_button(
+                            "review-undo-soft-btn",
+                            "git reset --soft HEAD~1",
+                            Glyph::Undo2,
+                        )
+                        .disabled(self.review_ui.review_action_busy)
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.undo_last_commit_soft_action(cx);
+                        })),
                     )
                     .child(
-                        Button::new("review-amend-btn")
-                            .ghost()
-                            .small()
-                            .disabled(self.review_ui.review_action_busy)
-                            .tooltip("git commit --amend")
-                            .child(self.tr("追加 Amend", "Amend"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.amend_last_commit_action(window, cx);
-                            })),
+                        icon_button(
+                            "review-amend-btn",
+                            "git commit --amend",
+                            Glyph::GitCommitHorizontal,
+                        )
+                        .disabled(self.review_ui.review_action_busy)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.amend_last_commit_action(window, cx);
+                        })),
                     )
                     .child(
-                        Button::new("review-advanced-git-toggle")
-                            .ghost()
-                            .small()
-                            .selected(self.review_ui.review_advanced_git_open)
-                            .child(if self.git_tools.git_bisect_state.active {
+                        icon_button(
+                            "review-advanced-git-toggle",
+                            if self.git_tools.git_bisect_state.active {
                                 self.tr("高级 Git (Bisect)", "Advanced Git (Bisect)")
                             } else {
                                 self.tr("高级 Git 工具", "Advanced Git")
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_review_advanced_git_action(window, cx);
-                            })),
+                            },
+                            Glyph::SlidersHorizontal,
+                        )
+                        .selected(self.review_ui.review_advanced_git_open)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_review_advanced_git_action(window, cx);
+                        })),
                     ),
             )
             .when(self.review_ui.review_advanced_git_open, |box_col| {

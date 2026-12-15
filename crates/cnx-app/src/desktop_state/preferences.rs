@@ -199,10 +199,46 @@ pub struct Preferences {
     pub max_managed_worktrees: usize,
     #[serde(default)]
     pub dismissed_powershell_banner: bool,
+    #[serde(default = "default_sidebar_width_px")]
+    pub sidebar_width_px: u16,
+    #[serde(default = "default_right_panel_width_px")]
+    pub right_panel_width_px: u16,
+    #[serde(default = "default_terminal_height_px")]
+    pub terminal_height_px: u16,
+    #[serde(default = "default_true")]
+    pub composer_predictions_enabled: bool,
+    #[serde(default = "default_true")]
+    pub draft_spellcheck_enabled: bool,
+    #[serde(default)]
+    pub browser_download_dir: Option<String>,
+    #[serde(default = "default_pinned_nav_items")]
+    pub pinned_nav_items: Vec<String>,
+    #[serde(default)]
+    pub pinned_prs: Vec<RecentReviewedPr>,
+    #[serde(default)]
+    pub viewed_pr_files: HashSet<String>,
+    #[serde(default)]
+    pub summary_comment_drafts: HashMap<String, String>,
 }
 
 const fn default_max_managed_worktrees() -> usize {
     15
+}
+
+const fn default_sidebar_width_px() -> u16 {
+    268
+}
+
+const fn default_right_panel_width_px() -> u16 {
+    420
+}
+
+const fn default_terminal_height_px() -> u16 {
+    240
+}
+
+fn default_pinned_nav_items() -> Vec<String> {
+    vec!["code_review".into()]
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -451,6 +487,16 @@ impl Default for Preferences {
             preferred_open_target: None,
             max_managed_worktrees: default_max_managed_worktrees(),
             dismissed_powershell_banner: false,
+            sidebar_width_px: default_sidebar_width_px(),
+            right_panel_width_px: default_right_panel_width_px(),
+            terminal_height_px: default_terminal_height_px(),
+            composer_predictions_enabled: true,
+            draft_spellcheck_enabled: true,
+            browser_download_dir: None,
+            pinned_nav_items: default_pinned_nav_items(),
+            pinned_prs: Vec::new(),
+            viewed_pr_files: HashSet::new(),
+            summary_comment_drafts: HashMap::new(),
         }
     }
 }

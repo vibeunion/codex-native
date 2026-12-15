@@ -11,9 +11,11 @@ pub mod fs;
 pub mod image_gen;
 pub mod image_utils;
 pub mod lsp;
+pub mod memory_tool;
 #[cfg(feature = "nsh-ui")]
 pub mod nsh_ui;
 pub mod office;
+pub mod schedule_followup;
 pub mod search;
 pub mod semantic_search;
 pub mod skill_read;
@@ -78,6 +80,8 @@ pub fn standard_tools_with_process_manager(
     registry.register(Arc::new(calc::CalcTool::new()));
     registry.register(Arc::new(office::OfficeTool::new(ws.clone())));
     registry.register(Arc::new(todo::TodoTool::new()));
+    registry.register(Arc::new(memory_tool::MemoryTool::new(ws.clone())));
+    registry.register(Arc::new(schedule_followup::ScheduleFollowupTool::new()));
     registry.register(Arc::new(browser::BrowserTool::new(ws.clone())));
     registry.register(Arc::new(desktop::DesktopTool::new(ws)));
     registry.register(Arc::new(lsp::LspDefinitionTool::new(Arc::clone(&lsp_mgr))));

@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::{
-    automation_ui, command_palette, floating_hud, installer, interactions, native_tray,
-    native_webview, panels, projects, settings, sub_views, voice_input, workbench,
+    automation_ui, cdp_canvas, command_palette, floating_hud, installer, interactions, native_tray,
+    panels, projects, settings, skill_capture, sub_views, voice_input, workbench,
     workflow_timeline, ActivityEvent, MessageFeedback, PastedSnippetChip, PendingMcpElicitation,
     PendingMcpSampling, PreviewInteractionMode, RightPanelTab, SidebarStatusFilter,
     ThreadViewFilter,
@@ -367,6 +367,19 @@ pub(crate) struct ScrollUiState {
     pub(crate) copy_reset: std::cell::RefCell<Option<Task<()>>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum SplitterDragKind {
+    Sidebar { start_x: f32, start_w: u16 },
+    RightPanel { start_x: f32, start_w: u16 },
+    Terminal { start_y: f32, start_h: u16 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EphemeralSlashCard {
+    Status,
+    Mcp,
+}
+
 pub(crate) struct OverlayUiState {
     pub(crate) palette_open: bool,
     pub(crate) palette_query: Entity<InputState>,
@@ -379,6 +392,13 @@ pub(crate) struct OverlayUiState {
     pub(crate) nav_forward_stack: Vec<String>,
     pub(crate) right_panel_tab: RightPanelTab,
     pub(crate) preview_mode: PreviewInteractionMode,
+    pub(crate) active_splitter_drag: Option<SplitterDragKind>,
+    pub(crate) ephemeral_slash_card: Option<EphemeralSlashCard>,
+    pub(crate) composer_prediction: Option<String>,
+    pub(crate) summary_section_filter: u8,
+    pub(crate) summary_draft_input: Entity<InputState>,
+    pub(crate) terminal_more_open: bool,
+    pub(crate) review_toolbar_more_open: bool,
 }
 
 pub(crate) struct TranscriptUiState {
@@ -393,7 +413,8 @@ pub(crate) struct NativePlatformState {
     pub(crate) voice_input: Arc<voice_input::VoiceInputController>,
     pub(crate) voice_status: voice_input::VoiceStatus,
     pub(crate) whisper_status: voice_input::WhisperBinaryStatus,
-    pub(crate) native_webview: Arc<native_webview::NativeWebViewController>,
+    pub(crate) browser_canvas: Arc<cdp_canvas::PureGpuiBrowserController>,
+    pub(crate) live_skill_recorder: Arc<skill_capture::LiveSkillRecorder>,
     pub(crate) native_tray: Arc<native_tray::NativeTrayController>,
     pub(crate) native_helper_poller: Option<Task<()>>,
     pub(crate) show_onboard_banner: bool,

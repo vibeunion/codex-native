@@ -315,6 +315,18 @@ impl BrowserBackend for CdpBrowserBackend {
         session.send_cdp("Page.enable", json!({})).await?;
         session.send_cdp("Runtime.enable", json!({})).await?;
         session.send_cdp("DOM.enable", json!({})).await?;
+        if let Some(dl_dir) = super::remembered_browser_download_dir() {
+            let _ = std::fs::create_dir_all(&dl_dir);
+            let _ = session
+                .send_cdp(
+                    "Browser.setDownloadBehavior",
+                    json!({
+                        "behavior": "allow",
+                        "downloadPath": dl_dir.to_string_lossy(),
+                    }),
+                )
+                .await;
+        }
 
         if let Some(url) = &options.url {
             navigate_session(&mut session, url, 15).await?;
@@ -1113,7 +1125,7 @@ pub async fn inspect_cdp_element_at(
         let script = format!(
             r#"(() => {{
                 const el = document.elementFromPoint({px_x}, {px_y});
-                if (!el) return {{ selector: '', tag: '', text: '', styles: '' }};
+                if (!el) return {{ selector: '', tag: '', text: '', styles: '', codex_annotation: null }};
                 const tag = (el.tagName || '').toLowerCase();
                 const idPart = el.id ? '#' + el.id : '';
                 const clsList = typeof el.className === 'string'
@@ -1127,6 +1139,22 @@ pub async fn inspect_cdp_element_at(
                 const rect = el.getBoundingClientRect();
                 const vw = Math.max(window.innerWidth || 1, 1);
                 const vh = Math.max(window.innerHeight || 1, 1);
+                let codexAnnotation = el.getAttribute('data-codex-annotation')
+                    || (el.closest && el.closest('[data-codex-annotation]') ? el.closest('[data-codex-annotation]').getAttribute('data-codex-annotation') : null);
+                try {{
+                    const hook = window.__codexAnnotation;
+                    if (!codexAnnotation && typeof hook === 'function') {{
+                        const res = hook(el);
+                        if (res !== undefined && res !== null) {{
+                            codexAnnotation = typeof res === 'string' ? res : JSON.stringify(res);
+                        }}
+                    }} else if (!codexAnnotation && hook && typeof hook === 'object') {{
+                        const mapped = hook[selector] || (el.id && hook['#' + el.id]) || hook.default || hook;
+                        codexAnnotation = typeof mapped === 'string' ? mapped : JSON.stringify(mapped);
+                    }} else if (!codexAnnotation && typeof hook === 'string') {{
+                        codexAnnotation = hook;
+                    }}
+                }} catch (_) {{}}
                 return {{
                     selector,
                     tag,
@@ -1135,7 +1163,8 @@ pub async fn inspect_cdp_element_at(
                     rect_x: rect.left / vw,
                     rect_y: rect.top / vh,
                     rect_w: rect.width / vw,
-                    rect_h: rect.height / vh
+                    rect_h: rect.height / vh,
+                    codex_annotation: codexAnnotation ? String(codexAnnotation).slice(0, 400) : null
                 }};
             }})()"#
         );

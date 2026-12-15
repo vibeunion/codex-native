@@ -46,6 +46,28 @@ impl PiDesktopApp {
         ))
     }
 
+    pub(crate) fn ui_px(&self, base: f32) -> Pixels {
+        self.ui_text(base)
+    }
+
+    pub(crate) fn active_theme_colors(&self, cx: &gpui::App) -> ThemeColors {
+        if Theme::global(cx).is_dark() {
+            ThemeColors::dark()
+        } else {
+            ThemeColors::light()
+        }
+    }
+
+    pub(crate) fn colors(&self, cx: &gpui::App) -> crate::theme::SemanticColors {
+        let is_dark = Theme::global(cx).is_dark();
+        let tc = if is_dark {
+            ThemeColors::dark()
+        } else {
+            ThemeColors::light()
+        };
+        tc.semantic(is_dark)
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let workspace_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         Self::for_workspace(workspace_dir, false, None, window, cx)

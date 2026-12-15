@@ -105,6 +105,28 @@ fn default_ephemeral_container_image(config: &SandboxConfig) -> String {
         .unwrap_or_else(|| DEFAULT_SANDBOX_IMAGE.into())
 }
 
+pub fn resolve_windows_sandbox_enforcement(
+    config: &SandboxConfig,
+    container_runtime: Option<&str>,
+) -> SandboxEnforcement {
+    if config.mode == SandboxMode::FullAccess {
+        return SandboxEnforcement::FullAccessDisabled;
+    }
+    if config.backend == SandboxBackend::EphemeralContainer {
+        if let Some(runtime) = container_runtime {
+            return SandboxEnforcement::EphemeralContainer {
+                runtime: runtime.to_string(),
+                image: default_ephemeral_container_image(config),
+            };
+        }
+        return SandboxEnforcement::UnrestrictedFallback {
+            reason: "Container backend requested, but neither docker nor podman is installed"
+                .into(),
+        };
+    }
+    SandboxEnforcement::WindowsRestrictedProcess
+}
+
 pub fn detect_sandbox_enforcement(config: SandboxConfig) -> SandboxEnforcement {
     if config.mode == SandboxMode::FullAccess {
         return SandboxEnforcement::FullAccessDisabled;
@@ -173,17 +195,7 @@ pub fn detect_sandbox_enforcement(config: SandboxConfig) -> SandboxEnforcement {
     }
     #[cfg(target_os = "windows")]
     {
-        if config.backend == SandboxBackend::Auto {
-            if let Some(runtime) = crate::container_runtime::detect_container_runtime() {
-                return SandboxEnforcement::EphemeralContainer {
-                    runtime: runtime.to_string(),
-                    image: default_ephemeral_container_image(&config),
-                };
-            }
-        }
-        return SandboxEnforcement::UnrestrictedFallback {
-            reason: "Windows OS process sandbox unavailable; use ephemeral container backend for isolation".into(),
-        };
+        return resolve_windows_sandbox_enforcement(&config, None);
     }
     #[allow(unreachable_code)]
     SandboxEnforcement::UnrestrictedFallback {
@@ -412,39 +424,9 @@ pub fn build_sandboxed_shell_command(
     build_sandboxed_shell_command_with_proxy(workspace_dir, command_str, config, None)
 }
 
-/// Formats a shell command string for Windows `cmd /S /C` passed via `raw_arg`.
-/// With `/S`, `cmd.exe` unconditionally strips the leading and trailing `"` and
-/// executes the inner command verbatim without MSVCRT `\"` escaping.
-pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
-    format!("\"{command_str}\"")
-}
-
-/// The raw command-line tail for `cmd.exe`. One raw argument keeps `/S` attached
-/// to `/C` and avoids MSVCRT quoting of the user command.
-///
-/// `python ls.py` becomes `/S /C "python ls.py"`. That command has no embedded
-/// quotes, so a non-zero exit (Python uses status 2 when the script is missing
-/// or calls `sys.exit(2)`) is the child process status, not a quoting failure.
-pub fn windows_cmd_invocation_tail(command_str: &str) -> String {
-    format!("/D /S /C {}", windows_cmd_raw_command_arg(command_str))
-}
-
-/// Append `cmd /D /S /C` + the user command as a single unescaped tail,
-/// suppressing console window popups and closing `stdin`.
 #[cfg(target_os = "windows")]
-pub fn apply_windows_cmd_invocation(cmd: &mut std::process::Command, command_str: &str) {
-    use std::os::windows::process::CommandExt as _;
-    cnx_protocol::process::hide_std_console_window(cmd);
-    cmd.stdin(std::process::Stdio::null());
-    cmd.raw_arg(windows_cmd_invocation_tail(command_str));
-}
-
-#[cfg(target_os = "windows")]
-pub fn build_windows_cmd_command(command_str: &str) -> Command {
-    let mut cmd = Command::new("cmd.exe");
-    apply_windows_cmd_invocation(cmd.as_std_mut(), command_str);
-    cmd
-}
+pub use crate::windows_sandbox::{apply_windows_cmd_invocation, build_windows_cmd_command};
+pub use crate::windows_sandbox::{windows_cmd_invocation_tail, windows_cmd_raw_command_arg};
 
 pub fn build_sandboxed_shell_command_with_proxy(
     workspace_dir: &Path,
@@ -592,21 +574,21 @@ pub fn build_sandboxed_shell_command_with_proxy(
 
     #[cfg(target_os = "windows")]
     {
-        let _ = proxy_port;
-        let mut cmd = build_windows_cmd_command(command_str);
-        cmd.current_dir(workspace_dir)
-            .env("PYTHONUTF8", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .env("PYTHONUNBUFFERED", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GCM_INTERACTIVE", "never")
-            .env("CODEX_SANDBOX_MODE", config.mode.as_str())
-            .env("CODEX_SANDBOX_ROOT", workspace_dir)
-            .env(
-                "CODEX_SANDBOX_NETWORK",
-                if config.allow_network { "1" } else { "0" },
-            );
-        return cmd;
+        let level = match config.mode {
+            SandboxMode::ReadOnly => crate::windows_sandbox::WindowsRestrictionLevel::ReadOnly,
+            SandboxMode::WorkspaceWrite => {
+                crate::windows_sandbox::WindowsRestrictionLevel::WorkspaceWrite
+            }
+            SandboxMode::FullAccess => crate::windows_sandbox::WindowsRestrictionLevel::FullAccess,
+        };
+        return crate::windows_sandbox::build_windows_restricted_command(
+            workspace_dir,
+            command_str,
+            level,
+            config.allow_network,
+            &config.writable_roots,
+            proxy_port,
+        );
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -877,6 +859,57 @@ mod tests {
         );
         assert!(ok_target.exists());
         assert!(!outside_target.exists());
+    }
+
+    #[test]
+    fn windows_sandbox_enforcement_uses_native_restricted_process_by_default() {
+        let auto_cfg = SandboxConfig {
+            mode: SandboxMode::WorkspaceWrite,
+            backend: SandboxBackend::Auto,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_windows_sandbox_enforcement(&auto_cfg, None),
+            SandboxEnforcement::WindowsRestrictedProcess
+        );
+
+        let native_ro = SandboxConfig {
+            mode: SandboxMode::ReadOnly,
+            backend: SandboxBackend::NativeOs,
+            allow_network: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_windows_sandbox_enforcement(&native_ro, None),
+            SandboxEnforcement::WindowsRestrictedProcess
+        );
+
+        let container_cfg = SandboxConfig {
+            mode: SandboxMode::WorkspaceWrite,
+            backend: SandboxBackend::EphemeralContainer,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_windows_sandbox_enforcement(&container_cfg, Some("docker")),
+            SandboxEnforcement::EphemeralContainer {
+                runtime: "docker".into(),
+                image: DEFAULT_SANDBOX_IMAGE.into(),
+            }
+        );
+        assert!(matches!(
+            resolve_windows_sandbox_enforcement(&container_cfg, None),
+            SandboxEnforcement::UnrestrictedFallback { .. }
+        ));
+
+        let full_cfg = SandboxConfig {
+            mode: SandboxMode::FullAccess,
+            backend: SandboxBackend::Auto,
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_windows_sandbox_enforcement(&full_cfg, None),
+            SandboxEnforcement::FullAccessDisabled
+        );
     }
 
     #[test]

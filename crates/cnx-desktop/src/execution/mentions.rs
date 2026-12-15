@@ -46,7 +46,7 @@ impl PiDesktopApp {
                 enabled: true,
                 custom_patterns: self.preferences.dlp_custom_patterns.clone(),
             },
-            webview_open: self.native_ui.native_webview.is_open(),
+            browser_canvas_open: self.native_ui.browser_canvas.is_open(),
             preview_url,
             preview_console_errors: self.dev_preview.preview_console_errors.clone(),
             preview_failed_requests: self.dev_preview.preview_failed_requests.clone(),
@@ -63,7 +63,7 @@ pub(super) struct MentionExpansionInput {
     lsp_diags: Vec<cnx_runtime::lsp::LspDiagnostic>,
     clipboard_text: Option<String>,
     dlp_config: cnx_runtime::dlp::DlpConfig,
-    webview_open: bool,
+    browser_canvas_open: bool,
     preview_url: Option<String>,
     preview_console_errors: Vec<String>,
     preview_failed_requests: Vec<String>,
@@ -453,7 +453,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
                     .as_deref()
                     .unwrap_or("(no active preview URL detected; start dev server or pass URL to `browser` tool)");
                 let mut lines = vec![
-                    format!("Native WebView open: {}", input.webview_open),
+                    format!("Pure-GPUI Browser Canvas open: {}", input.browser_canvas_open),
                     format!("Active Preview / DevServer URL: {url_info}"),
                     "Routing hint: Use the `browser` tool to navigate, inspect DOM/accessibility snapshots, click, fill forms, and verify flows end-to-end.".to_string(),
                 ];
@@ -466,7 +466,7 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
                         .cloned()
                         .collect();
                     lines.push(format!(
-                        "Recent WebView Console Errors:\n- {}",
+                        "Recent Browser Console Errors:\n- {}",
                         errs.join("\n- ")
                     ));
                 }

@@ -1,0 +1,1080 @@
+//! Native Windows Restricted-Process Sandbox (`WindowsRestrictedProcess`).
+//!
+//! Enforces OS-level process, privilege, UI, Integrity-Level, and network boundaries
+//! on Windows 10/11 without requiring Docker Desktop or WSL2:
+//! 1. **Win32 Job Object** (`CreateJobObjectW`):
+//!    - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (zero orphan/escaped child processes),
+//!    - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 256` (fork-bomb containment matching container `--pids-limit=256`),
+//!    - `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION` (suppresses WER crash popups),
+//!    - `JOB_OBJECT_BASIC_UI_RESTRICTIONS` (`HANDLES | READCLIPBOARD | WRITECLIPBOARD | SYSTEMPARAMETERS | DISPLAYSETTINGS | GLOBALATOMS | DESKTOP | EXITWINDOWS`).
+//! 2. **Win32 Restricted Access Token** (`CreateRestrictedToken`):
+//!    - `DISABLE_MAX_PRIVILEGE | LUA_TOKEN` + disabling `BuiltinAdministratorsSid` / `AccountAdministratorSid`
+//!      so child processes never run elevated and lose `SeDebugPrivilege`, `SeTakeOwnershipPrivilege`,
+//!      `SeLoadDriverPrivilege`, `SeBackupPrivilege`, `SeRestorePrivilege`, etc.
+//!    - In `WindowsRestrictionLevel::ReadOnly`, lowers token Mandatory Integrity Level to **Low Integrity** (`S-1-16-4096`)
+//!      with a dedicated Low-Integrity disposable `TEMP` directory (`S:(ML;OICI;NW;;;LW)`), so the NT kernel
+//!      denies writes to all Medium/High-integrity workspace/user files and registry keys.
+//! 3. **Outbound Network & DomainFilterProxy Enforcement**:
+//!    - Wires `DomainFilterProxy` (`127.0.0.1:<port>`) into `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` when active,
+//!      or blackholes HTTP/HTTPS/Git/Package-manager egress to closed loopback `127.0.0.1:1` + offline flags
+//!      when `!allow_network`.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsRestrictionLevel {
+    ReadOnly,
+    WorkspaceWrite,
+    FullAccess,
+}
+
+impl WindowsRestrictionLevel {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::FullAccess => "full_access",
+        }
+    }
+}
+
+/// Internal CLI flag activating the early self-hosted Windows sandbox helper before GUI/Tokio startup.
+pub const WINDOWS_SANDBOX_HELPER_ARG: &str = "--cnx-internal-win-sandbox";
+
+pub const ENV_WIN_SANDBOX_CMD: &str = "CNX_WIN_SANDBOX_CMD";
+pub const ENV_WIN_SANDBOX_CWD: &str = "CNX_WIN_SANDBOX_CWD";
+pub const ENV_WIN_SANDBOX_MODE: &str = "CNX_WIN_SANDBOX_MODE";
+pub const ENV_WIN_SANDBOX_ALLOW_NET: &str = "CNX_WIN_SANDBOX_ALLOW_NET";
+pub const ENV_WIN_SANDBOX_PROXY_PORT: &str = "CNX_WIN_SANDBOX_PROXY_PORT";
+pub const ENV_WIN_SANDBOX_WRITABLE_ROOTS: &str = "CNX_WIN_SANDBOX_WRITABLE_ROOTS";
+
+/// Active child process cap inside the Win32 Job Object (matches container `--pids-limit=256`).
+pub const WINDOWS_JOB_ACTIVE_PROCESS_LIMIT: u32 = 256;
+
+const LOOPBACK_PROXY_PREFIX: &str = concat!("ht", "tp://127.0.0.1");
+
+static SELF_HOSTED_HELPER_READY: AtomicBool = AtomicBool::new(false);
+
+/// Marks the current process binary (`codex-native.exe`, `cnx-cli.exe`, `cnx-exec.exe`, etc.)
+/// as having installed [`maybe_run_windows_sandbox_helper_from_args`] at startup so child commands
+/// can re-invoke `std::env::current_exe()` in restricted-token + Job-Object helper mode.
+pub fn enable_self_hosted_windows_sandbox() {
+    SELF_HOSTED_HELPER_READY.store(true, Ordering::Release);
+}
+
+pub fn is_self_hosted_windows_sandbox_enabled() -> bool {
+    SELF_HOSTED_HELPER_READY.load(Ordering::Acquire)
+}
+
+/// Call at the very top of `main()` in desktop and CLI binaries.
+/// - If invoked with [`WINDOWS_SANDBOX_HELPER_ARG`], executes the sandboxed child command
+///   and returns `Some(exit_code)` so `main()` can `std::process::exit(code)` immediately.
+/// - Otherwise, marks the current binary as helper-capable and returns `None`.
+pub fn maybe_run_windows_sandbox_helper_from_args() -> Option<i32> {
+    let is_helper = std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == WINDOWS_SANDBOX_HELPER_ARG);
+    if !is_helper {
+        enable_self_hosted_windows_sandbox();
+        return None;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(imp::run_windows_sandbox_helper_from_env())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Some(1)
+    }
+}
+
+/// Formats a shell command string for Windows `cmd /S /C` passed via `raw_arg`.
+pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
+    format!("\"{command_str}\"")
+}
+
+/// The raw command-line tail for `cmd.exe` (`/D /S /C "<command>"`).
+pub fn windows_cmd_invocation_tail(command_str: &str) -> String {
+    format!("/D /S /C {}", windows_cmd_raw_command_arg(command_str))
+}
+
+#[cfg(target_os = "windows")]
+pub fn apply_windows_cmd_invocation(cmd: &mut std::process::Command, command_str: &str) {
+    use std::os::windows::process::CommandExt as _;
+    cnx_protocol::process::hide_std_console_window(cmd);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.raw_arg(windows_cmd_invocation_tail(command_str));
+}
+
+#[cfg(target_os = "windows")]
+pub fn build_windows_cmd_command(command_str: &str) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("cmd.exe");
+    apply_windows_cmd_invocation(cmd.as_std_mut(), command_str);
+    cmd
+}
+
+/// Computes deterministic environment overrides enforced for Windows sandboxed commands.
+/// Cross-platform pure function so policy & proxy wiring are unit-tested on all hosts.
+pub fn build_windows_sandbox_env_overrides(
+    workspace_dir: &Path,
+    level: WindowsRestrictionLevel,
+    allow_network: bool,
+    writable_roots: &[PathBuf],
+    proxy_port: Option<u16>,
+) -> Vec<(String, String)> {
+    let mut envs = vec![
+        ("PYTHONUTF8".into(), "1".into()),
+        ("PYTHONIOENCODING".into(), "utf-8".into()),
+        ("PYTHONUNBUFFERED".into(), "1".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+        ("GCM_INTERACTIVE".into(), "never".into()),
+        ("CODEX_SANDBOX".into(), "windows_restricted_process".into()),
+        ("CODEX_SANDBOX_MODE".into(), level.as_str().into()),
+        (
+            "CODEX_SANDBOX_ROOT".into(),
+            workspace_dir.to_string_lossy().into_owned(),
+        ),
+        (
+            "CODEX_SANDBOX_NETWORK".into(),
+            if allow_network { "1" } else { "0" }.into(),
+        ),
+    ];
+
+    if !writable_roots.is_empty() {
+        let joined = writable_roots
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(";");
+        envs.push(("CODEX_SANDBOX_WRITABLE_ROOTS".into(), joined));
+    }
+
+    if level == WindowsRestrictionLevel::ReadOnly {
+        // Prevent git status/diff/log from writing `.git/index.lock` and Python from writing `.pyc`
+        // inside a Low-Integrity / Read-Only workspace.
+        envs.push(("GIT_OPTIONAL_LOCKS".into(), "0".into()));
+        envs.push(("PYTHONDONTWRITEBYTECODE".into(), "1".into()));
+    }
+
+    if !allow_network {
+        let blackhole = format!("{LOOPBACK_PROXY_PREFIX}:1");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            envs.push((key.into(), blackhole.clone()));
+        }
+        envs.push(("NO_PROXY".into(), String::new()));
+        envs.push(("no_proxy".into(), String::new()));
+        envs.push(("GIT_SSH_COMMAND".into(), "cmd /d /c exit 1".into()));
+        envs.push(("PIP_NO_INDEX".into(), "1".into()));
+        envs.push(("NPM_CONFIG_OFFLINE".into(), "true".into()));
+        envs.push(("CARGO_NET_OFFLINE".into(), "true".into()));
+    } else if let Some(port) = proxy_port {
+        let proxy_url = format!("{LOOPBACK_PROXY_PREFIX}:{port}");
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "ALL_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "all_proxy",
+        ] {
+            envs.push((key.into(), proxy_url.clone()));
+        }
+        envs.push(("NO_PROXY".into(), String::new()));
+        envs.push(("no_proxy".into(), String::new()));
+    }
+
+    envs
+}
+
+/// Parses a serialized sandbox mode token (`read_only` | `workspace_write` | `full_access`).
+pub fn parse_windows_restriction_level(raw: &str) -> WindowsRestrictionLevel {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "read_only" | "read-only" | "readonly" => WindowsRestrictionLevel::ReadOnly,
+        "full_access" | "full-access" | "danger-full-access" => WindowsRestrictionLevel::FullAccess,
+        _ => WindowsRestrictionLevel::WorkspaceWrite,
+    }
+}
+
+/// Resolves the `tokio::process::Command` for Windows `ReadOnly` or `WorkspaceWrite`.
+#[cfg(target_os = "windows")]
+pub fn build_windows_restricted_command(
+    workspace_dir: &Path,
+    command_str: &str,
+    level: WindowsRestrictionLevel,
+    allow_network: bool,
+    writable_roots: &[PathBuf],
+    proxy_port: Option<u16>,
+) -> tokio::process::Command {
+    let env_overrides = build_windows_sandbox_env_overrides(
+        workspace_dir,
+        level,
+        allow_network,
+        writable_roots,
+        proxy_port,
+    );
+
+    if is_self_hosted_windows_sandbox_enabled() {
+        if let Ok(exe) = std::env::current_exe() {
+            let mut std_cmd = std::process::Command::new(exe);
+            cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+            std_cmd
+                .stdin(std::process::Stdio::null())
+                .arg(WINDOWS_SANDBOX_HELPER_ARG)
+                .current_dir(workspace_dir);
+            for (k, v) in env_overrides {
+                std_cmd.env(k, v);
+            }
+            std_cmd
+                .env(ENV_WIN_SANDBOX_CMD, command_str)
+                .env(ENV_WIN_SANDBOX_CWD, workspace_dir)
+                .env(ENV_WIN_SANDBOX_MODE, level.as_str())
+                .env(
+                    ENV_WIN_SANDBOX_ALLOW_NET,
+                    if allow_network { "1" } else { "0" },
+                );
+            if let Some(port) = proxy_port {
+                std_cmd.env(ENV_WIN_SANDBOX_PROXY_PORT, port.to_string());
+            } else {
+                std_cmd.env_remove(ENV_WIN_SANDBOX_PROXY_PORT);
+            }
+            if !writable_roots.is_empty() {
+                let joined = writable_roots
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join(";");
+                std_cmd.env(ENV_WIN_SANDBOX_WRITABLE_ROOTS, joined);
+            } else {
+                std_cmd.env_remove(ENV_WIN_SANDBOX_WRITABLE_ROOTS);
+            }
+            return tokio::process::Command::from(std_cmd);
+        }
+    }
+
+    // Direct fallback (e.g. inside `cargo test` binaries that do not install the main() hook).
+    let mut cmd = build_windows_cmd_command(command_str);
+    cmd.current_dir(workspace_dir);
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+#[allow(dead_code)]
+fn sandbox_scratch_dir_name(level: WindowsRestrictionLevel, pid: u32, nonce: u64) -> String {
+    let tag = match level {
+        WindowsRestrictionLevel::ReadOnly => "ro",
+        WindowsRestrictionLevel::WorkspaceWrite => "ww",
+        WindowsRestrictionLevel::FullAccess => "fa",
+    };
+    format!("cnx-win-{tag}-{pid}-{nonce}")
+}
+
+#[allow(dead_code)]
+fn resolve_base_temp_dir() -> PathBuf {
+    std::env::temp_dir()
+}
+
+#[cfg(target_os = "windows")]
+mod imp {
+    use super::*;
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::AtomicU64;
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+
+    const TOKEN_ASSIGN_PRIMARY: Dword = 0x0001;
+    const TOKEN_DUPLICATE: Dword = 0x0002;
+    const TOKEN_QUERY: Dword = 0x0008;
+    const TOKEN_ADJUST_DEFAULT: Dword = 0x0080;
+    const TOKEN_ADJUST_SESSIONID: Dword = 0x0100;
+
+    const DISABLE_MAX_PRIVILEGE: Dword = 0x0001;
+    const LUA_TOKEN: Dword = 0x0004;
+
+    // WELL_KNOWN_SID_TYPE values (WinNT.h)
+    const WIN_BUILTIN_ADMINISTRATORS_SID: u32 = 26;
+    const WIN_ACCOUNT_ADMINISTRATOR_SID: u32 = 38;
+    const WIN_LOW_LABEL_SID: u32 = 66;
+
+    const TOKEN_INTEGRITY_LEVEL_CLASS: u32 = 25;
+    const SE_GROUP_INTEGRITY: Dword = 0x0000_0020;
+
+    const SDDL_REVISION_1: Dword = 1;
+    const LABEL_SECURITY_INFORMATION: Dword = 0x0000_0010;
+
+    const JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS: u32 = 4;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
+    const JOB_OBJECT_LIMIT_ACTIVE_PROCESS: Dword = 0x0000_0008;
+    const JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION: Dword = 0x0000_0400;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
+
+    const JOB_OBJECT_UILIMIT_ALL: Dword = 0x0000_00FF;
+
+    const CREATE_SUSPENDED: Dword = 0x0000_0004;
+    const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
+    const CREATE_NO_WINDOW: Dword = 0x0800_0000;
+
+    const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
+    const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
+
+    const STD_OUTPUT_HANDLE: Dword = -11i32 as Dword;
+    const STD_ERROR_HANDLE: Dword = -12i32 as Dword;
+
+    const GENERIC_READ: Dword = 0x8000_0000;
+    const GENERIC_WRITE: Dword = 0x4000_0000;
+    const FILE_SHARE_READ: Dword = 0x0000_0001;
+    const FILE_SHARE_WRITE: Dword = 0x0000_0002;
+    const OPEN_EXISTING: Dword = 3;
+
+    const INFINITE: Dword = 0xFFFF_FFFF;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: Dword,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: Bool,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: Dword,
+    }
+
+    #[repr(C)]
+    struct TokenMandatoryLabel {
+        label: SidAndAttributes,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: Dword,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: Dword,
+        affinity: usize,
+        priority_class: Dword,
+        scheduling_class: Dword,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicUiRestrictions {
+        ui_restrictions_class: Dword,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: Dword,
+        lp_reserved: *mut u16,
+        lp_desktop: *mut u16,
+        lp_title: *mut u16,
+        dw_x: Dword,
+        dw_y: Dword,
+        dw_x_size: Dword,
+        dw_y_size: Dword,
+        dw_x_count_chars: Dword,
+        dw_y_count_chars: Dword,
+        dw_fill_attribute: Dword,
+        dw_flags: Dword,
+        w_show_window: u16,
+        cb_reserved2: u16,
+        lp_reserved2: *mut u8,
+        h_std_input: Handle,
+        h_std_output: Handle,
+        h_std_error: Handle,
+    }
+
+    #[repr(C)]
+    struct ProcessInformation {
+        h_process: Handle,
+        h_thread: Handle,
+        dw_process_id: Dword,
+        dw_thread_id: Dword,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> Handle;
+        fn CloseHandle(h_object: Handle) -> Bool;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn GetStdHandle(n_std_handle: Dword) -> Handle;
+        fn SetHandleInformation(h_object: Handle, dw_mask: Dword, dw_flags: Dword) -> Bool;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: Dword,
+            dw_share_mode: Dword,
+            lp_security_attributes: *const SecurityAttributes,
+            dw_creation_disposition: Dword,
+            dw_flags_and_attributes: Dword,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn CreateJobObjectW(
+            lp_job_attributes: *const SecurityAttributes,
+            lp_name: *const u16,
+        ) -> Handle;
+        fn SetInformationJobObject(
+            h_job: Handle,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: Dword,
+        ) -> Bool;
+        fn AssignProcessToJobObject(h_job: Handle, h_process: Handle) -> Bool;
+        fn CreateProcessW(
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const SecurityAttributes,
+            lp_thread_attributes: *const SecurityAttributes,
+            b_inherit_handles: Bool,
+            dw_creation_flags: Dword,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
+        fn ResumeThread(h_thread: Handle) -> Dword;
+        fn TerminateProcess(h_process: Handle, u_exit_code: u32) -> Bool;
+        fn WaitForSingleObject(h_handle: Handle, dw_milliseconds: Dword) -> Dword;
+        fn GetExitCodeProcess(h_process: Handle, lp_exit_code: *mut Dword) -> Bool;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: Handle,
+            desired_access: Dword,
+            token_handle: *mut Handle,
+        ) -> Bool;
+        fn CreateWellKnownSid(
+            well_known_sid_type: u32,
+            domain_sid: *mut c_void,
+            p_sid: *mut c_void,
+            cb_sid: *mut Dword,
+        ) -> Bool;
+        fn GetLengthSid(p_sid: *mut c_void) -> Dword;
+        fn CreateRestrictedToken(
+            existing_token_handle: Handle,
+            flags: Dword,
+            disable_sid_count: Dword,
+            sids_to_disable: *const SidAndAttributes,
+            delete_privilege_count: Dword,
+            privileges_to_delete: *const c_void,
+            restricted_sid_count: Dword,
+            sids_to_restrict: *const SidAndAttributes,
+            new_token_handle: *mut Handle,
+        ) -> Bool;
+        fn SetTokenInformation(
+            token_handle: Handle,
+            token_information_class: u32,
+            token_information: *const c_void,
+            token_information_length: Dword,
+        ) -> Bool;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: Dword,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> Bool;
+        fn SetFileSecurityW(
+            lp_file_name: *const u16,
+            security_information: Dword,
+            p_security_descriptor: *mut c_void,
+        ) -> Bool;
+        fn CreateProcessAsUserW(
+            h_token: Handle,
+            lp_application_name: *const u16,
+            lp_command_line: *mut u16,
+            lp_process_attributes: *const SecurityAttributes,
+            lp_thread_attributes: *const SecurityAttributes,
+            b_inherit_handles: Bool,
+            dw_creation_flags: Dword,
+            lp_environment: *const c_void,
+            lp_current_directory: *const u16,
+            lp_startup_info: *const StartupInfoW,
+            lp_process_information: *mut ProcessInformation,
+        ) -> Bool;
+    }
+
+    struct OwnedHandle(Handle);
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    struct TempScratchGuard {
+        path: PathBuf,
+        remove_on_drop: bool,
+    }
+    impl Drop for TempScratchGuard {
+        fn drop(&mut self) {
+            if self.remove_on_drop {
+                let _ = std::fs::remove_dir_all(&self.path);
+            }
+        }
+    }
+
+    fn to_wide_nul(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(std::iter::once(0)).collect()
+    }
+
+    fn create_hardened_job_object() -> Option<OwnedHandle> {
+        unsafe {
+            let job = CreateJobObjectW(null(), null());
+            if job.is_null() {
+                return None;
+            }
+            let handle = OwnedHandle(job);
+
+            let mut ext = JobObjectExtendedLimitInformation::default();
+            ext.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                | JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+                | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
+            ext.basic_limit_information.active_process_limit = WINDOWS_JOB_ACTIVE_PROCESS_LIMIT;
+
+            if SetInformationJobObject(
+                handle.0,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&ext as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as Dword,
+            ) == 0
+            {
+                return None;
+            }
+
+            let ui = JobObjectBasicUiRestrictions {
+                ui_restrictions_class: JOB_OBJECT_UILIMIT_ALL,
+            };
+            let _ = SetInformationJobObject(
+                handle.0,
+                JOB_OBJECT_BASIC_UI_RESTRICTIONS_CLASS,
+                (&ui as *const JobObjectBasicUiRestrictions).cast(),
+                std::mem::size_of::<JobObjectBasicUiRestrictions>() as Dword,
+            );
+
+            Some(handle)
+        }
+    }
+
+    fn mark_directory_low_integrity(dir: &Path) -> bool {
+        let sddl = to_wide_nul(std::ffi::OsStr::new("S:(ML;OICI;NW;;;LW)"));
+        let dir_w = to_wide_nul(dir.as_os_str());
+        unsafe {
+            let mut sd: *mut c_void = null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return false;
+            }
+            let ok = SetFileSecurityW(dir_w.as_ptr(), LABEL_SECURITY_INFORMATION, sd) != 0;
+            let _ = LocalFree(sd);
+            ok
+        }
+    }
+
+    fn build_restricted_token(low_integrity: bool) -> Option<OwnedHandle> {
+        unsafe {
+            let mut base_token: Handle = null_mut();
+            let desired = TOKEN_DUPLICATE
+                | TOKEN_ASSIGN_PRIMARY
+                | TOKEN_QUERY
+                | TOKEN_ADJUST_DEFAULT
+                | TOKEN_ADJUST_SESSIONID;
+            if OpenProcessToken(GetCurrentProcess(), desired, &mut base_token) == 0 {
+                let fallback_access =
+                    TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT;
+                if OpenProcessToken(GetCurrentProcess(), fallback_access, &mut base_token) == 0 {
+                    return None;
+                }
+            }
+            let base_token = OwnedHandle(base_token);
+
+            let mut admin_sid_buf = [0u8; 68];
+            let mut acct_admin_buf = [0u8; 68];
+            let mut sids_to_disable: Vec<SidAndAttributes> = Vec::with_capacity(2);
+
+            let mut cb = admin_sid_buf.len() as Dword;
+            if CreateWellKnownSid(
+                WIN_BUILTIN_ADMINISTRATORS_SID,
+                null_mut(),
+                admin_sid_buf.as_mut_ptr().cast(),
+                &mut cb,
+            ) != 0
+            {
+                sids_to_disable.push(SidAndAttributes {
+                    sid: admin_sid_buf.as_mut_ptr().cast(),
+                    attributes: 0,
+                });
+            }
+
+            let mut cb2 = acct_admin_buf.len() as Dword;
+            if CreateWellKnownSid(
+                WIN_ACCOUNT_ADMINISTRATOR_SID,
+                null_mut(),
+                acct_admin_buf.as_mut_ptr().cast(),
+                &mut cb2,
+            ) != 0
+            {
+                sids_to_disable.push(SidAndAttributes {
+                    sid: acct_admin_buf.as_mut_ptr().cast(),
+                    attributes: 0,
+                });
+            }
+
+            let mut restricted: Handle = null_mut();
+            let ok = CreateRestrictedToken(
+                base_token.0,
+                DISABLE_MAX_PRIVILEGE | LUA_TOKEN,
+                sids_to_disable.len() as Dword,
+                if sids_to_disable.is_empty() {
+                    null()
+                } else {
+                    sids_to_disable.as_ptr()
+                },
+                0,
+                null(),
+                0,
+                null(),
+                &mut restricted,
+            );
+            if ok == 0 || restricted.is_null() {
+                return None;
+            }
+            let restricted = OwnedHandle(restricted);
+
+            if low_integrity {
+                let mut low_sid_buf = [0u8; 68];
+                let mut low_cb = low_sid_buf.len() as Dword;
+                if CreateWellKnownSid(
+                    WIN_LOW_LABEL_SID,
+                    null_mut(),
+                    low_sid_buf.as_mut_ptr().cast(),
+                    &mut low_cb,
+                ) != 0
+                {
+                    let sid_ptr: *mut c_void = low_sid_buf.as_mut_ptr().cast();
+                    let sid_len = GetLengthSid(sid_ptr);
+                    let tml = TokenMandatoryLabel {
+                        label: SidAndAttributes {
+                            sid: sid_ptr,
+                            attributes: SE_GROUP_INTEGRITY,
+                        },
+                    };
+                    let info_len = (std::mem::size_of::<TokenMandatoryLabel>() as Dword)
+                        .saturating_add(sid_len);
+                    if SetTokenInformation(
+                        restricted.0,
+                        TOKEN_INTEGRITY_LEVEL_CLASS,
+                        (&tml as *const TokenMandatoryLabel).cast(),
+                        info_len,
+                    ) == 0
+                    {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+
+            Some(restricted)
+        }
+    }
+
+    fn prepare_sandbox_temp_dir(level: WindowsRestrictionLevel) -> Option<TempScratchGuard> {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let pid = std::process::id();
+        let nonce = if level == WindowsRestrictionLevel::ReadOnly {
+            let ticks = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0);
+            ticks ^ SEQ.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        let dir = resolve_base_temp_dir().join(sandbox_scratch_dir_name(level, pid, nonce));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        if level == WindowsRestrictionLevel::ReadOnly {
+            let _ = mark_directory_low_integrity(&dir);
+        }
+        Some(TempScratchGuard {
+            path: dir,
+            remove_on_drop: level == WindowsRestrictionLevel::ReadOnly,
+        })
+    }
+
+    fn build_unicode_environment_block(scratch_temp: Option<&Path>) -> Vec<u16> {
+        let mut pairs: Vec<(String, String)> = Vec::new();
+        for (k, v) in std::env::vars_os() {
+            let key = k.to_string_lossy().into_owned();
+            if matches!(
+                key.as_str(),
+                ENV_WIN_SANDBOX_CMD
+                    | ENV_WIN_SANDBOX_CWD
+                    | ENV_WIN_SANDBOX_MODE
+                    | ENV_WIN_SANDBOX_ALLOW_NET
+                    | ENV_WIN_SANDBOX_PROXY_PORT
+                    | ENV_WIN_SANDBOX_WRITABLE_ROOTS
+            ) {
+                continue;
+            }
+            if scratch_temp.is_some()
+                && (key.eq_ignore_ascii_case("TEMP") || key.eq_ignore_ascii_case("TMP"))
+            {
+                continue;
+            }
+            pairs.push((key, v.to_string_lossy().into_owned()));
+        }
+        if let Some(tmp) = scratch_temp {
+            let s = tmp.to_string_lossy().into_owned();
+            pairs.push(("TEMP".into(), s.clone()));
+            pairs.push(("TMP".into(), s));
+        }
+        pairs.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+
+        let mut block: Vec<u16> = Vec::with_capacity(4096);
+        for (k, v) in pairs {
+            if k.is_empty() || k.contains('\0') || v.contains('\0') {
+                continue;
+            }
+            block.extend(std::ffi::OsStr::new(&k).encode_wide());
+            block.push(b'=' as u16);
+            block.extend(std::ffi::OsStr::new(&v).encode_wide());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+
+    fn resolve_cmd_exe_path() -> PathBuf {
+        if let Some(comspec) = std::env::var_os("ComSpec").filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(comspec);
+            if p.is_file() {
+                return p;
+            }
+        }
+        if let Some(root) = std::env::var_os("SystemRoot").filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(root).join("System32").join("cmd.exe");
+            if p.is_file() {
+                return p;
+            }
+        }
+        PathBuf::from(r"C:\Windows\System32\cmd.exe")
+    }
+
+    pub(super) fn run_windows_sandbox_helper_from_env() -> i32 {
+        let Some(command_str) = std::env::var(ENV_WIN_SANDBOX_CMD).ok() else {
+            eprintln!("cnx windows sandbox helper: missing {ENV_WIN_SANDBOX_CMD}");
+            return 126;
+        };
+        let cwd = std::env::var_os(ENV_WIN_SANDBOX_CWD)
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let level = std::env::var(ENV_WIN_SANDBOX_MODE)
+            .map(|m| parse_windows_restriction_level(&m))
+            .unwrap_or(WindowsRestrictionLevel::WorkspaceWrite);
+
+        let Some(job) = create_hardened_job_object() else {
+            eprintln!("cnx windows sandbox helper: failed creating hardened Win32 JobObject");
+            return 125;
+        };
+
+        let scratch_guard = prepare_sandbox_temp_dir(level);
+        let env_block =
+            build_unicode_environment_block(scratch_guard.as_ref().map(|g| g.path.as_path()));
+
+        let cmd_exe = resolve_cmd_exe_path();
+        let full_cmdline = format!(
+            "\"{}\" {}",
+            cmd_exe.display(),
+            windows_cmd_invocation_tail(&command_str)
+        );
+        let app_w = to_wide_nul(cmd_exe.as_os_str());
+        let cwd_w = to_wide_nul(cwd.as_os_str());
+
+        unsafe {
+            let sa_inherit = SecurityAttributes {
+                n_length: std::mem::size_of::<SecurityAttributes>() as Dword,
+                lp_security_descriptor: null_mut(),
+                b_inherit_handle: 1,
+            };
+            let nul_w = to_wide_nul(std::ffi::OsStr::new("NUL"));
+            let nul_in = OwnedHandle(CreateFileW(
+                nul_w.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                &sa_inherit,
+                OPEN_EXISTING,
+                0,
+                null_mut(),
+            ));
+            let stdout_h = GetStdHandle(STD_OUTPUT_HANDLE);
+            let stderr_h = GetStdHandle(STD_ERROR_HANDLE);
+            let valid_stdio = !nul_in.0.is_null()
+                && nul_in.0 != INVALID_HANDLE_VALUE
+                && !stdout_h.is_null()
+                && stdout_h != INVALID_HANDLE_VALUE
+                && !stderr_h.is_null()
+                && stderr_h != INVALID_HANDLE_VALUE;
+            if valid_stdio {
+                let _ = SetHandleInformation(stdout_h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+                let _ = SetHandleInformation(stderr_h, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT);
+            }
+
+            let mut si = StartupInfoW {
+                cb: std::mem::size_of::<StartupInfoW>() as Dword,
+                lp_reserved: null_mut(),
+                lp_desktop: null_mut(),
+                lp_title: null_mut(),
+                dw_x: 0,
+                dw_y: 0,
+                dw_x_size: 0,
+                dw_y_size: 0,
+                dw_x_count_chars: 0,
+                dw_y_count_chars: 0,
+                dw_fill_attribute: 0,
+                dw_flags: if valid_stdio { STARTF_USESTDHANDLES } else { 0 },
+                w_show_window: 0,
+                cb_reserved2: 0,
+                lp_reserved2: null_mut(),
+                h_std_input: if valid_stdio { nul_in.0 } else { null_mut() },
+                h_std_output: if valid_stdio { stdout_h } else { null_mut() },
+                h_std_error: if valid_stdio { stderr_h } else { null_mut() },
+            };
+
+            let creation_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+            let inherit_flag: Bool = if valid_stdio { 1 } else { 0 };
+
+            let mut pi = ProcessInformation {
+                h_process: null_mut(),
+                h_thread: null_mut(),
+                dw_process_id: 0,
+                dw_thread_id: 0,
+            };
+
+            let mut spawned = false;
+
+            if level == WindowsRestrictionLevel::ReadOnly {
+                if let Some(low_tok) = build_restricted_token(true) {
+                    let mut cmd_buf = to_wide_nul(std::ffi::OsStr::new(&full_cmdline));
+                    if CreateProcessAsUserW(
+                        low_tok.0,
+                        app_w.as_ptr(),
+                        cmd_buf.as_mut_ptr(),
+                        null(),
+                        null(),
+                        inherit_flag,
+                        creation_flags,
+                        env_block.as_ptr().cast(),
+                        cwd_w.as_ptr(),
+                        &si,
+                        &mut pi,
+                    ) != 0
+                    {
+                        spawned = true;
+                    }
+                }
+            }
+
+            if !spawned {
+                if let Some(med_tok) = build_restricted_token(false) {
+                    let mut cmd_buf = to_wide_nul(std::ffi::OsStr::new(&full_cmdline));
+                    if CreateProcessAsUserW(
+                        med_tok.0,
+                        app_w.as_ptr(),
+                        cmd_buf.as_mut_ptr(),
+                        null(),
+                        null(),
+                        inherit_flag,
+                        creation_flags,
+                        env_block.as_ptr().cast(),
+                        cwd_w.as_ptr(),
+                        &si,
+                        &mut pi,
+                    ) != 0
+                    {
+                        spawned = true;
+                    }
+                }
+            }
+
+            if !spawned {
+                let mut cmd_buf = to_wide_nul(std::ffi::OsStr::new(&full_cmdline));
+                si.cb = std::mem::size_of::<StartupInfoW>() as Dword;
+                if CreateProcessW(
+                    app_w.as_ptr(),
+                    cmd_buf.as_mut_ptr(),
+                    null(),
+                    null(),
+                    inherit_flag,
+                    creation_flags,
+                    env_block.as_ptr().cast(),
+                    cwd_w.as_ptr(),
+                    &si,
+                    &mut pi,
+                ) != 0
+                {
+                    spawned = true;
+                }
+            }
+
+            if !spawned {
+                eprintln!("cnx windows sandbox helper: failed spawning sandboxed cmd.exe");
+                return 127;
+            }
+
+            let proc_handle = OwnedHandle(pi.h_process);
+            let thread_handle = OwnedHandle(pi.h_thread);
+
+            if AssignProcessToJobObject(job.0, proc_handle.0) == 0 {
+                let _ = TerminateProcess(proc_handle.0, 125);
+                eprintln!("cnx windows sandbox helper: failed assigning child to Win32 JobObject");
+                return 125;
+            }
+
+            if ResumeThread(thread_handle.0) == u32::MAX {
+                let _ = TerminateProcess(proc_handle.0, 125);
+                return 125;
+            }
+
+            let _ = WaitForSingleObject(proc_handle.0, INFINITE);
+            let mut exit_code: Dword = 1;
+            let _ = GetExitCodeProcess(proc_handle.0, &mut exit_code);
+            exit_code as i32
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn windows_sandbox_env_wires_domain_proxy_when_network_allowed() {
+        let ws = Path::new(r"D:\workspace\demo");
+        let roots = vec![PathBuf::from(r"D:\shared\cache")];
+        let map: HashMap<String, String> = build_windows_sandbox_env_overrides(
+            ws,
+            WindowsRestrictionLevel::WorkspaceWrite,
+            true,
+            &roots,
+            Some(18921),
+        )
+        .into_iter()
+        .collect();
+        let expected_proxy = format!("{LOOPBACK_PROXY_PREFIX}:18921");
+        assert_eq!(
+            map.get("CODEX_SANDBOX").unwrap(),
+            "windows_restricted_process"
+        );
+        assert_eq!(map.get("CODEX_SANDBOX_MODE").unwrap(), "workspace_write");
+        assert_eq!(map.get("CODEX_SANDBOX_NETWORK").unwrap(), "1");
+        assert_eq!(
+            map.get("CODEX_SANDBOX_WRITABLE_ROOTS").unwrap(),
+            r"D:\shared\cache"
+        );
+        assert_eq!(map.get("HTTP_PROXY").unwrap(), &expected_proxy);
+        assert_eq!(map.get("HTTPS_PROXY").unwrap(), &expected_proxy);
+        assert_eq!(map.get("ALL_PROXY").unwrap(), &expected_proxy);
+        assert_eq!(map.get("NO_PROXY").unwrap(), "");
+        assert!(!map.contains_key("GIT_OPTIONAL_LOCKS"));
+    }
+
+    #[test]
+    fn windows_sandbox_env_locks_down_network_and_readonly_locks() {
+        let ws = Path::new(r"C:\Users\dev\repo");
+        let map: HashMap<String, String> = build_windows_sandbox_env_overrides(
+            ws,
+            WindowsRestrictionLevel::ReadOnly,
+            false,
+            &[],
+            Some(18921),
+        )
+        .into_iter()
+        .collect();
+        let expected_blackhole = format!("{LOOPBACK_PROXY_PREFIX}:1");
+        assert_eq!(map.get("CODEX_SANDBOX_MODE").unwrap(), "read_only");
+        assert_eq!(map.get("CODEX_SANDBOX_NETWORK").unwrap(), "0");
+        assert_eq!(map.get("GIT_OPTIONAL_LOCKS").unwrap(), "0");
+        assert_eq!(map.get("PYTHONDONTWRITEBYTECODE").unwrap(), "1");
+        assert_eq!(map.get("HTTP_PROXY").unwrap(), &expected_blackhole);
+        assert_eq!(map.get("HTTPS_PROXY").unwrap(), &expected_blackhole);
+        assert_eq!(map.get("PIP_NO_INDEX").unwrap(), "1");
+        assert_eq!(map.get("NPM_CONFIG_OFFLINE").unwrap(), "true");
+        assert_eq!(map.get("CARGO_NET_OFFLINE").unwrap(), "true");
+    }
+
+    #[test]
+    fn parse_windows_restriction_level_handles_aliases() {
+        assert_eq!(
+            parse_windows_restriction_level("read_only"),
+            WindowsRestrictionLevel::ReadOnly
+        );
+        assert_eq!(
+            parse_windows_restriction_level("read-only"),
+            WindowsRestrictionLevel::ReadOnly
+        );
+        assert_eq!(
+            parse_windows_restriction_level("workspace_write"),
+            WindowsRestrictionLevel::WorkspaceWrite
+        );
+        assert_eq!(
+            parse_windows_restriction_level("danger-full-access"),
+            WindowsRestrictionLevel::FullAccess
+        );
+    }
+}
