@@ -241,7 +241,7 @@ checksum = "3019c0b8d883a8a17df3129e417ef463c087807d245e8881a31d583dee1c0519"
 dependencies = [
  "cfg-if",
  "const-random",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "once_cell",
  "serde",
  "version_check",
@@ -434,7 +434,7 @@ dependencies = [
  "enumflags2",
  "futures-channel",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "serde",
  "serde_repr",
  "wayland-backend",
@@ -452,7 +452,7 @@ dependencies = [
  "bitflags 2.13.2",
  "futures-channel",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "pipewire",
  "serde",
  "serde_repr",
@@ -1249,7 +1249,7 @@ dependencies = [
  "global-hotkey",
  "gpui-kit",
  "libc",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-platform-gpui",
  "rand 0.10.5",
  "raw-window-handle",
@@ -1478,8 +1478,8 @@ dependencies = [
  "libc",
  "nsh-base",
  "nsh-bundler",
- "nsh-core",
- "nsh-engine",
+ "nsh-core 0.8.1",
+ "nsh-engine 0.9.0",
  "rand 0.10.5",
  "regex",
  "reqwest",
@@ -1632,7 +1632,7 @@ version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d66bb491e9fc48cb3fed9d57df886880a751d540d645ebc86b6d9d35b8fa8457"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "tiny-keccak",
 ]
 
@@ -1946,7 +1946,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -2930,14 +2930,14 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi 6.0.0",
+ "r-efi 7.2.0",
  "rand_core 0.10.1",
  "wasm-bindgen",
 ]
@@ -4880,7 +4880,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -5607,7 +5607,7 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
- "nsh-core",
+ "nsh-core 0.8.1",
  "regex",
  "ropey 1.6.1",
  "rustc-hash 2.1.4",
@@ -5630,7 +5630,7 @@ dependencies = [
  "dunce",
  "log",
  "nsh-base",
- "nsh-core",
+ "nsh-core 0.8.1",
  "oxc",
  "oxc_sourcemap",
  "serde_json",
@@ -5651,7 +5651,7 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
- "nsh-macros",
+ "nsh-macros 0.8.1",
  "ordered-float",
  "percent-encoding",
  "resvg 0.48.1",
@@ -5673,6 +5673,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-core"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f"
+dependencies = [
+ "cap-std",
+ "crc32fast",
+ "httpdate",
+ "imagesize",
+ "libc",
+ "log",
+ "nsh-macros 0.9.0",
+ "ordered-float",
+ "percent-encoding",
+ "rust-i18n",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "skrifa 0.44.0",
+ "taffy 0.16.1",
+ "tokio",
+ "unicode-linebreak",
+ "unicode-properties",
+ "url",
+ "windows-sys 0.61.2",
+ "wuff",
+]
+
+[[package]]
 name = "nsh-engine"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5682,10 +5712,33 @@ dependencies = [
  "env_filter",
  "libc",
  "log",
- "nsh-core",
- "nsh-js",
- "nsh-package",
- "nsh-updater",
+ "nsh-core 0.8.1",
+ "nsh-js 0.8.1",
+ "nsh-package 0.8.1",
+ "nsh-updater 0.8.1",
+ "objc2 0.6.5",
+ "objc2-io-surface",
+ "oxc_sourcemap",
+ "rustc-hash 2.1.4",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "nsh-engine"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "519774552341f7d9a400e0d23448dd8af9f888209a1e91c884a80f0550979aa7"
+dependencies = [
+ "crossbeam-channel",
+ "env_filter",
+ "libc",
+ "log",
+ "nsh-core 0.9.0",
+ "nsh-js 0.9.0",
+ "nsh-package 0.9.0",
+ "nsh-updater 0.9.0",
  "objc2 0.6.5",
  "objc2-io-surface",
  "oxc_sourcemap",
@@ -5702,16 +5755,44 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eb2ef31fd4486d86dc11a8e5ba44be427149fbb4a394be2f0428f3966bdbbc21"
 
 [[package]]
+name = "nsh-i18n"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3fdbf74676d25880061befe982ebc46a060e48c7777153113ba5d11fc68ff15e"
+
+[[package]]
 name = "nsh-js"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f3889aec286c72bd5cc7a1847244d44ca0e591c826e9dc619a18910ffc03b0f9"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "libc",
  "log",
- "nsh-core",
- "nsh-i18n",
+ "nsh-core 0.8.1",
+ "nsh-i18n 0.8.1",
+ "percent-encoding",
+ "quickjs-jit",
+ "quickjs-jit-stdlib",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "nsh-js"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9dd4509f324d23df7d96d5516fbf5f72fe4cd07f46f4deb0a1461ab8d6953cfb"
+dependencies = [
+ "getrandom 0.4.4",
+ "libc",
+ "log",
+ "nsh-core 0.9.0",
+ "nsh-i18n 0.9.0",
  "percent-encoding",
  "quickjs-jit",
  "quickjs-jit-stdlib",
@@ -5738,10 +5819,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-macros"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0c99d951535ff1554c865dc365a898223e0217af97f6b0449cc44a5aff9aaef"
+dependencies = [
+ "imagesize",
+ "proc-macro2",
+ "quote",
+ "skrifa 0.44.0",
+ "syn 2.0.119",
+ "wuff",
+]
+
+[[package]]
 name = "nsh-package"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aa4cb6fe8131f192125061b88a2e9954f3e93645d02e6d6d4614624d1461f4e"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "nsh-package"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8a7686827c80955f275229bb86dc5c94451d30369023d7fa104094325ccaf234"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -5770,8 +5880,8 @@ dependencies = [
  "image",
  "log",
  "nsh-base",
- "nsh-core",
- "nsh-engine",
+ "nsh-core 0.8.1",
+ "nsh-engine 0.8.1",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -5792,6 +5902,25 @@ name = "nsh-updater"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "79a049d30d04949cd59c69c7cf3cd8fe8f5192f0ef2bc56c832ab756a01db295"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "flate2",
+ "semver",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tar",
+ "thiserror 2.0.21",
+ "zip",
+ "zstd",
+]
+
+[[package]]
+name = "nsh-updater"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ebd8fbd07e2ff97a97015f0d066ad8246209da61aa3bfde547dc8a468c3b4b59"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -6469,7 +6598,7 @@ dependencies = [
  "endi",
  "futures-lite",
  "futures-util",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hkdf",
  "hmac 0.12.1",
  "md-5",
@@ -7495,7 +7624,7 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "lru-slab",
  "rand 0.10.5",
  "rand_pcg",
@@ -7541,9 +7670,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -7573,7 +7702,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7"
 dependencies = [
  "chacha20",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rand_core 0.10.1",
 ]
 
@@ -9769,7 +9898,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "js-sys",
  "serde_core",
  "sha1_smol",
@@ -11492,7 +11621,7 @@ dependencies = [
  "constant_time_eq",
  "crc32fast",
  "flate2",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "indexmap",
  "libc",
  "memchr",
