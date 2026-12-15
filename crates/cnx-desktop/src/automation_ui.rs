@@ -356,22 +356,29 @@ impl PiDesktopApp {
         let entity = cx.entity().clone();
         cx.defer(move |app| {
             let opened = crate::floating_hud::open_floating_hud(state, stop_tx, app);
-            entity.update(app, |this, cx| {
-                this.native_ui.floating_hud_opening = false;
-                if let Ok(handle) = opened {
-                    if this.is_executing
-                        && this.native_ui.active_automation_tool.is_some()
-                        && this.native_ui.floating_hud_window.is_none()
-                    {
-                        this.native_ui.floating_hud_window = Some(handle);
-                        cx.notify();
-                    } else {
-                        cx.defer(move |app| {
-                            let _ = handle.update(app, |_, window, _| window.remove_window());
-                        });
-                    }
-                }
-            });
+            app.spawn(async move |cx| {
+                let opened = opened.await;
+                cx.update(|cx| {
+                    entity.update(cx, |this, cx| {
+                        this.native_ui.floating_hud_opening = false;
+                        if let Ok(handle) = opened {
+                            if this.is_executing
+                                && this.native_ui.active_automation_tool.is_some()
+                                && this.native_ui.floating_hud_window.is_none()
+                            {
+                                this.native_ui.floating_hud_window = Some(handle);
+                                cx.notify();
+                            } else {
+                                cx.defer(move |app| {
+                                    let _ =
+                                        handle.update(app, |_, window, _| window.remove_window());
+                                });
+                            }
+                        }
+                    });
+                });
+            })
+            .detach();
         });
     }
 

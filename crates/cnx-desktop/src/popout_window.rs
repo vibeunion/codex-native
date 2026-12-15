@@ -708,9 +708,10 @@ pub fn open_popout_diff(workspace: PathBuf, language: Language, cx: &mut App) {
         is_resizable: true,
         ..Default::default()
     };
-    let _ = cx.open_window(options, |_, cx| {
+    cx.open_window(options, move |_, cx| {
         cx.new(|cx| PopoutWindowView::new_diff(workspace, language, cx))
-    });
+    })
+    .detach();
 }
 
 pub fn open_popout_thread(title: String, messages: Vec<Message>, language: Language, cx: &mut App) {
@@ -725,9 +726,10 @@ pub fn open_popout_thread(title: String, messages: Vec<Message>, language: Langu
         is_resizable: true,
         ..Default::default()
     };
-    let _ = cx.open_window(options, |_, cx| {
+    cx.open_window(options, move |_, cx| {
         cx.new(|_| PopoutWindowView::new_thread(title, messages, language))
-    });
+    })
+    .detach();
 }
 
 pub fn open_popout_thread_live(
@@ -750,13 +752,14 @@ pub fn open_popout_thread_live(
         is_resizable: true,
         ..Default::default()
     };
-    let _ = cx.open_window(options, |_, cx| {
+    cx.open_window(options, move |_, cx| {
         cx.new(|cx| {
             PopoutWindowView::new_thread_live(
                 app, session_id, title, messages, is_running, language, cx,
             )
         })
-    });
+    })
+    .detach();
 }
 
 pub struct QuickAskView {
@@ -1155,7 +1158,8 @@ pub fn open_quick_ask_window(
         is_resizable: true,
         ..Default::default()
     };
-    let _ = cx.open_window(options, |window, cx| {
+    cx.open_window(options, move |window, cx| {
         cx.new(|cx| QuickAskView::new(app, language, window, cx))
-    });
+    })
+    .detach();
 }
