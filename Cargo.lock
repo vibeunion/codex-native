@@ -1249,7 +1249,7 @@ dependencies = [
  "global-hotkey",
  "gpui-kit",
  "libc",
- "nsh-core",
+ "nsh-core 0.9.0",
  "nsh-platform-gpui",
  "rand 0.10.5",
  "raw-window-handle",
@@ -1478,7 +1478,7 @@ dependencies = [
  "libc",
  "nsh-base",
  "nsh-bundler",
- "nsh-core",
+ "nsh-core 0.9.0",
  "nsh-engine",
  "rand 0.10.5",
  "regex",
@@ -5608,7 +5608,7 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
- "nsh-core",
+ "nsh-core 0.8.1",
  "regex",
  "ropey 1.6.1",
  "rustc-hash 2.1.4",
@@ -5631,7 +5631,7 @@ dependencies = [
  "dunce",
  "log",
  "nsh-base",
- "nsh-core",
+ "nsh-core 0.8.1",
  "oxc",
  "oxc_sourcemap",
  "serde_json",
@@ -5652,7 +5652,7 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
- "nsh-macros",
+ "nsh-macros 0.8.1",
  "ordered-float",
  "percent-encoding",
  "resvg 0.48.1",
@@ -5674,6 +5674,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-core"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d347b52ef47ca3de1bbc95f616f3409116e7bc710b8ad2bd2f6865f7e12d599f"
+dependencies = [
+ "cap-std",
+ "crc32fast",
+ "httpdate",
+ "imagesize",
+ "libc",
+ "log",
+ "nsh-macros 0.9.0",
+ "ordered-float",
+ "percent-encoding",
+ "rust-i18n",
+ "rustc-hash 2.1.4",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "skrifa 0.44.0",
+ "taffy 0.16.1",
+ "tokio",
+ "unicode-linebreak",
+ "unicode-properties",
+ "url",
+ "windows-sys 0.61.2",
+ "wuff",
+]
+
+[[package]]
 name = "nsh-engine"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5683,7 +5713,7 @@ dependencies = [
  "env_filter",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-js",
  "nsh-package",
  "nsh-updater",
@@ -5711,7 +5741,7 @@ dependencies = [
  "getrandom 0.4.3",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-i18n",
  "percent-encoding",
  "quickjs-jit",
@@ -5729,6 +5759,20 @@ name = "nsh-macros"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17f709be388ca04b7ea856357b3ebbfb7f3970b655ed0793439a28be4b08553d"
+dependencies = [
+ "imagesize",
+ "proc-macro2",
+ "quote",
+ "skrifa 0.44.0",
+ "syn 2.0.119",
+ "wuff",
+]
+
+[[package]]
+name = "nsh-macros"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0c99d951535ff1554c865dc365a898223e0217af97f6b0449cc44a5aff9aaef"
 dependencies = [
  "imagesize",
  "proc-macro2",
@@ -5771,7 +5815,7 @@ dependencies = [
  "image",
  "log",
  "nsh-base",
- "nsh-core",
+ "nsh-core 0.8.1",
  "nsh-engine",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
