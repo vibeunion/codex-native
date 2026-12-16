@@ -431,6 +431,7 @@ pub(crate) struct SyncRemoteState {
     pub(crate) memory_editing_id: Option<String>,
     pub(crate) memory_scope_workspace: bool,
     pub(crate) memory_notice: String,
+    pub(crate) memory_consolidating: bool,
     pub(crate) remote_ctrl_notice: String,
     pub(crate) ssh_discovered_hosts: Vec<cnx_runtime::SshHostEntry>,
 }
@@ -897,4 +898,7 @@ pub(crate) struct AuxUiState {
     pub(crate) vim_normal_mode: bool,
     pub(crate) composer_undo_stack: Vec<String>,
     pub(crate) restoring_composer_undo: bool,
+    pub(crate) armed_goal_sessions: HashSet<String>,
+    pub(crate) persistent_goal_sessions: HashSet<String>,
+    pub(crate) model_picker_try_in_thread: bool,
 }

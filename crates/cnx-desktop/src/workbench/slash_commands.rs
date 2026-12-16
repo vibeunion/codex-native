@@ -25,9 +25,16 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "goal",
         aliases: &["target"],
-        usage: "/goal <objective|resume|clear>",
-        summary_zh: "设定、恢复或清除当前会话的持续目标",
-        summary_en: "Set, resume, or clear the active session goal",
+        usage: "/goal [objective|resume|clear]",
+        summary_zh: "设定、恢复或清除持续目标（单独运行 /goal 可进入目标预备态，下一条消息自动绑定为目标）",
+        summary_en: "Set, arm, resume, or clear the active session goal (run `/goal` alone to arm your next prompt)",
+    },
+    SlashCommandSpec {
+        name: "persistent",
+        aliases: &["persist"],
+        usage: "/persistent [on|off]",
+        summary_zh: "开启或关闭持续目标推进模式（Persistent Mode，在回合结束后自动驱动未完成目标的后续步骤）",
+        summary_en: "Toggle Persistent Mode for autonomous multi-turn goal follow-through",
     },
     SlashCommandSpec {
         name: "new",
@@ -53,9 +60,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "model",
         aliases: &[],
-        usage: "/model [list|<model-id>]",
-        summary_zh: "查看或切换当前模型",
-        summary_en: "Show or switch the active model",
+        usage: "/model [list|try <model-id>|reset|<model-id>]",
+        summary_zh: "查看或切换模型（使用 `try <id>` 仅在当前会话临时试用而不改动全局默认，`reset` 恢复默认）",
+        summary_en: "Show or switch model (`try <id>` overrides in this thread only without changing saved default; `reset` clears override)",
     },
     SlashCommandSpec {
         name: "review",
@@ -270,6 +277,20 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "打开本地参考资料库管理面板（支持 llms.txt 网页抓取、PDF/Office 导入与项目绑定）",
         summary_en: "Open Reference Docs settings (llms.txt crawling, PDF/Office import, workspace scoping)",
     },
+    SlashCommandSpec {
+        name: "memory",
+        aliases: &[],
+        usage: "/memory [list|distill|consolidate|export]",
+        summary_zh: "管理跨会话记忆：查看列表、启发式提炼（distill）、双阶段 LLM 语义归并去重（consolidate）或导出 MEMORY.md",
+        summary_en: "Manage cross-session memories: list, heuristic distill, 2-phase LLM consolidation, or export MEMORY.md",
+    },
+    SlashCommandSpec {
+        name: "statusline",
+        aliases: &[],
+        usage: "/statusline [default|mcp|compact|full|off]",
+        summary_zh: "即时切换输入框底部自定义状态栏（展示 MCP 连接、月度花费、推理档位与 Git/目标状态，无需重启）",
+        summary_en: "Customize the live footer statusline (MCP, monthly spend, tier, Git & goal status) without restarting",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,6 +340,9 @@ pub enum SlashCommand {
     OpenKeymap,
     ManageWiki { arg: Option<String> },
     OpenDocsSettings,
+    ManageMemory { action: Option<String> },
+    TogglePersistent { enabled: Option<bool> },
+    ConfigureStatusline { mode: Option<String> },
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -450,6 +474,16 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "keymap" | "shortcuts" | "keys" => Some(SlashCommand::OpenKeymap),
         "wiki" | "kb" => Some(SlashCommand::ManageWiki { arg: opt_rest }),
         "docs" => Some(SlashCommand::OpenDocsSettings),
+        "memory" => Some(SlashCommand::ManageMemory { action: opt_rest }),
+        "persistent" | "persist" => {
+            let enabled = match rest.to_ascii_lowercase().as_str() {
+                "on" | "1" | "true" | "enable" => Some(true),
+                "off" | "0" | "false" | "disable" => Some(false),
+                _ => None,
+            };
+            Some(SlashCommand::TogglePersistent { enabled })
+        }
+        "statusline" => Some(SlashCommand::ConfigureStatusline { mode: opt_rest }),
         _ => None,
     }
 }
@@ -739,6 +773,30 @@ mod tests {
         assert_eq!(
             parse_slash_command("/docs"),
             Some(SlashCommand::OpenDocsSettings)
+        );
+        assert_eq!(
+            parse_slash_command("/memory consolidate"),
+            Some(SlashCommand::ManageMemory {
+                action: Some("consolidate".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/persistent on"),
+            Some(SlashCommand::TogglePersistent {
+                enabled: Some(true)
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/statusline mcp"),
+            Some(SlashCommand::ConfigureStatusline {
+                mode: Some("mcp".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/model try gpt-6.3-astra"),
+            Some(SlashCommand::SwitchModel {
+                model: Some("try gpt-6.3-astra".into())
+            })
         );
     }
 

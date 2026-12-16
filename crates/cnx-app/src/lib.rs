@@ -13,6 +13,10 @@ pub enum ThemePreference {
 
 pub const DEFAULT_MODELS: &[(&str, &str)] = &[
     ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
+    ("GPT-6.3 Astra", "gpt-6.3-astra"),
+    ("GPT-6.1 Sol", "gpt-6.1-sol"),
+    ("GPT-6.1 Terra", "gpt-6.1-terra"),
+    ("GPT-5.4 Codex", "gpt-5.4"),
     ("GLM 5.2", "glm-5.2"),
     ("Kimi K3", "kimi-k3"),
     ("DeepSeek V4 Flash", "deepseek-v4-flash"),

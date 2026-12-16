@@ -1194,6 +1194,138 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn consolidate_session_memories_llm_action(
+        &mut self,
+        session_id: &str,
+        silent_background: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_remote.memory_consolidating {
+            return;
+        }
+        let Some(target_session) = self.session_ref(session_id).cloned() else {
+            return;
+        };
+        let ws_key = self.session_workspace_dir(session_id).display().to_string();
+        let target_cfg = self
+            .resolve_routed_model_target(&self.preferences.model_routing.summary_model)
+            .or_else(|| self.resolve_basic_model_config())
+            .filter(|(cfg, _)| {
+                !cfg.api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or("")
+                    .is_empty()
+            });
+        let Some((cfg, headers)) = target_cfg else {
+            if !silent_background {
+                self.distill_active_session_memories(cx);
+            }
+            return;
+        };
+        self.sync_remote.memory_consolidating = true;
+        if !silent_background {
+            let msg = self
+                .tr(
+                    "正在运行双阶段 LLM 语义记忆归并（Phase 1 提炼 + Phase 2 冲突合并）...",
+                    "Running 2-phase LLM semantic memory consolidation...",
+                )
+                .to_string();
+            self.sync_remote.memory_notice = msg.clone();
+            self.status_message = msg;
+            cx.notify();
+        }
+        let memories_root = cnx_runtime::default_consolidated_memories_root();
+        let store_path = cnx_runtime::default_memory_store_path();
+        let worker = self.runtime.spawn(async move {
+            let client = cnx_runtime::LlmClient::new().with_extra_headers(headers);
+            cnx_runtime::consolidate_session_memories_with_llm(
+                &client,
+                &cfg,
+                &target_session,
+                &ws_key,
+                &store_path,
+                &memories_root,
+            )
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.memory_consolidating = false;
+                match res {
+                    Ok(Ok((updated_memories, rep))) => {
+                        this.sync_remote.local_memories = updated_memories;
+                        let summary = if this.language == Language::Chinese {
+                            format!(
+                                "已完成双阶段记忆归并：新增/更新 {} 条，淘汰冲突旧记忆 {} 条（已写入 MEMORY.md 与 rollout_summaries/）",
+                                rep.added_or_updated, rep.superseded_removed
+                            )
+                        } else {
+                            format!(
+                                "2-phase memory consolidation complete: {} upserted, {} superseded (wrote MEMORY.md & rollout_summaries/)",
+                                rep.added_or_updated, rep.superseded_removed
+                            )
+                        };
+                        this.sync_remote.memory_notice = summary.clone();
+                        if !silent_background {
+                            this.status_message = summary;
+                        }
+                    }
+                    Ok(Err(err)) if !silent_background => {
+                        this.sync_remote.memory_notice = format!("LLM consolidate failed: {err:#}");
+                    }
+                    Err(err) if !silent_background => {
+                        this.sync_remote.memory_notice = format!("Consolidate task error: {err}");
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn set_thread_only_model_override(
+        &mut self,
+        model_id: &str,
+        provider_key: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = model_id.trim();
+        if clean.is_empty() {
+            return;
+        }
+        self.session.model = Some(clean.to_string());
+        if let Some(pk) = provider_key.filter(|k| !k.trim().is_empty()) {
+            self.session.model_provider = Some(pk);
+        }
+        self.persist_active_session();
+        self.status_message = if self.language == Language::Chinese {
+            format!("已设置仅本会话试用模型：{clean}（全局默认模型保持不变）")
+        } else {
+            format!("Trying `{clean}` in this thread only (saved default unchanged)")
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn clear_thread_only_model_override(&mut self, cx: &mut Context<Self>) {
+        self.session.model = None;
+        self.persist_active_session();
+        self.status_message = if self.language == Language::Chinese {
+            format!(
+                "已清除本会话临时模型覆盖，恢复默认 `{}`",
+                self.model_identifier
+            )
+        } else {
+            format!(
+                "Cleared thread model override; restored default `{}`",
+                self.model_identifier
+            )
+        };
+        cx.notify();
+    }
+
     pub(crate) fn export_workspace_memory_md_action(&mut self, cx: &mut Context<Self>) {
         let ws = self.active_workspace_dir();
         match cnx_runtime::export_workspace_memory_md(&ws, &self.sync_remote.local_memories) {

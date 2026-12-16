@@ -261,6 +261,8 @@ pub struct Preferences {
     pub voice_muted: bool,
     #[serde(default)]
     pub max_conversation_width_px: u16,
+    #[serde(default)]
+    pub statusline_mode: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,6 +421,7 @@ impl SidebarSortMode {
 #[serde(default)]
 pub struct BudgetConfig {
     pub daily_usd_limit: f64,
+    pub monthly_usd_limit: f64,
     pub session_usd_limit: f64,
     pub automation_usd_limit: f64,
     pub pause_automations_on_limit: bool,
@@ -431,6 +434,65 @@ pub struct ModelRoutingConfig {
     pub compact_model: String,
     pub summary_model: String,
     pub fallback_models: Vec<String>,
+}
+
+/// Evaluates 70% and 85% early spending warnings across session, daily, and monthly limits (`#66752, #66772, #66783`).
+pub fn check_budget_threshold_warning_localized(
+    budget: &BudgetConfig,
+    month_usd: f64,
+    today_usd: f64,
+    session_usd: f64,
+    session_cap_override: Option<f64>,
+    chinese: bool,
+) -> Option<String> {
+    let eff_session_cap = session_cap_override
+        .filter(|v| *v > 0.0)
+        .unwrap_or(budget.session_usd_limit);
+    let checks = [
+        (
+            if chinese { "本月" } else { "Monthly" },
+            month_usd,
+            budget.monthly_usd_limit,
+        ),
+        (
+            if chinese { "今日" } else { "Daily" },
+            today_usd,
+            budget.daily_usd_limit,
+        ),
+        (
+            if chinese { "本会话" } else { "Session" },
+            session_usd,
+            eff_session_cap,
+        ),
+    ];
+    for (scope_lbl, spent, cap) in checks {
+        if cap > 0.0 && spent < cap {
+            let ratio = spent / cap;
+            if ratio >= 0.85 {
+                let pct = (ratio * 100.0).round() as u32;
+                return Some(if chinese {
+                    format!("⚠ {scope_lbl}花费已达预算 {pct}% (${spent:.4} / ${cap:.2}，85% 预警)")
+                } else {
+                    format!(
+                        "⚠ {scope_lbl} spend at {pct}% of limit (${spent:.4} / ${cap:.2}, 85% alert)"
+                    )
+                });
+            }
+            if ratio >= 0.70 {
+                let pct = (ratio * 100.0).round() as u32;
+                return Some(if chinese {
+                    format!(
+                        "提示：{scope_lbl}花费已达预算 {pct}% (${spent:.4} / ${cap:.2}，70% 提醒)"
+                    )
+                } else {
+                    format!(
+                        "Notice: {scope_lbl} spend at {pct}% of limit (${spent:.4} / ${cap:.2}, 70% warning)"
+                    )
+                });
+            }
+        }
+    }
+    None
 }
 
 pub fn check_budget_status_localized(
@@ -666,6 +728,7 @@ impl Default for Preferences {
             otlp_endpoint_override: String::new(),
             voice_muted: false,
             max_conversation_width_px: 0,
+            statusline_mode: String::new(),
         }
     }
 }

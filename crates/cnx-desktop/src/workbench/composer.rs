@@ -319,6 +319,107 @@ impl PiDesktopApp {
             c,
             cx,
         );
-        dock.child(col.child(shell)).into_any_element()
+        let sl_mode = self.preferences.statusline_mode.trim();
+        let show_statusline = !sl_mode.is_empty() && !sl_mode.eq_ignore_ascii_case("off");
+        let mut col_with_shell = col.child(shell);
+        if show_statusline {
+            let mcp_list = self.mcp_manager.server_summaries();
+            let mcp_connected = mcp_list.iter().filter(|s| s.3).count();
+            let mcp_tools: usize = mcp_list.iter().filter(|s| s.3).map(|s| s.2).sum();
+            let today_str = desktop_state::today_utc_date();
+            let month_prefix = today_str.get(..7).unwrap_or(today_str.as_str());
+            let today_usd: f64 = self
+                .aux_ui
+                .usage_ledger
+                .iter()
+                .filter(|e| e.date == today_str)
+                .map(|e| e.cost_usd)
+                .sum();
+            let month_usd: f64 = self
+                .aux_ui
+                .usage_ledger
+                .iter()
+                .filter(|e| e.date.starts_with(month_prefix))
+                .map(|e| e.cost_usd)
+                .sum();
+            let warn_opt = desktop_state::check_budget_threshold_warning_localized(
+                &self.preferences.budget,
+                month_usd,
+                today_usd,
+                ctx_usage.estimated_cost_usd,
+                self.preferences.session_budget_usd,
+                is_zh,
+            );
+            let branch = if self.review.active_branch.trim().is_empty() {
+                "HEAD"
+            } else {
+                self.review.active_branch.as_str()
+            };
+            let armed = self.aux_ui.armed_goal_sessions.contains(&self.session.id);
+            let persistent = self
+                .aux_ui
+                .persistent_goal_sessions
+                .contains(&self.session.id);
+            let mut segs: Vec<String> = Vec::new();
+            segs.push(format!(
+                "MCP {mcp_connected}/{} ({mcp_tools} tools)",
+                mcp_list.len()
+            ));
+            if sl_mode != "mcp" {
+                segs.push(format!("Month ${month_usd:.3}"));
+            }
+            if sl_mode == "full" || sl_mode == "default" {
+                segs.push(format!("Git {branch}"));
+            }
+            if sl_mode == "full" {
+                segs.push(format!("Docs {}", self.sync_remote.cached_docs.len()));
+            }
+            if armed {
+                segs.push(self.tr("🎯 目标预备", "🎯 Goal Armed").to_string());
+            }
+            if persistent {
+                segs.push("🔄 Persistent".to_string());
+            }
+            if let Some(ref w) = warn_opt {
+                segs.push(w.clone());
+            }
+            let bar_color = if warn_opt.is_some() {
+                gpui::Hsla::from(rgb(c.workflow_active))
+            } else {
+                gpui::Hsla::from(rgba(c.foreground_subtlest))
+            };
+            col_with_shell = col_with_shell.child(
+                div()
+                    .id("composer-custom-statusline")
+                    .w_full()
+                    .px(px(10.))
+                    .pt(px(4.))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(self.ui_text(11.))
+                    .text_color(bar_color)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.overlay_ui.ephemeral_slash_card =
+                            if this.overlay_ui.ephemeral_slash_card
+                                == Some(crate::ui_state::EphemeralSlashCard::Status)
+                            {
+                                None
+                            } else {
+                                Some(crate::ui_state::EphemeralSlashCard::Status)
+                            };
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(segs.join("  ·  ")),
+                    ),
+            );
+        }
+        dock.child(col_with_shell).into_any_element()
     }
 }

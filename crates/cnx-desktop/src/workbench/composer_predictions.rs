@@ -452,13 +452,51 @@ impl PiDesktopApp {
                             format!("{} tok", self.preferences.rollout_token_budget)
                         };
                         let session_spend: f64 = usage.estimated_cost_usd;
-                        let total_spend: f64 =
-                            self.aux_ui.usage_ledger.iter().map(|e| e.cost_usd).sum();
+                        let today_str = desktop_state::today_utc_date();
+                        let month_prefix = today_str.get(..7).unwrap_or(today_str.as_str());
+                        let today_spend: f64 = self
+                            .aux_ui
+                            .usage_ledger
+                            .iter()
+                            .filter(|e| e.date == today_str)
+                            .map(|e| e.cost_usd)
+                            .sum();
+                        let month_spend: f64 = self
+                            .aux_ui
+                            .usage_ledger
+                            .iter()
+                            .filter(|e| e.date.starts_with(month_prefix))
+                            .map(|e| e.cost_usd)
+                            .sum();
+                        let warn_opt = desktop_state::check_budget_threshold_warning_localized(
+                            &self.preferences.budget,
+                            month_spend,
+                            today_spend,
+                            session_spend,
+                            self.preferences.session_budget_usd,
+                            is_zh,
+                        );
                         let sticky_prov = self
                             .session
                             .model_provider
                             .as_deref()
                             .unwrap_or("auto");
+                        let spend_line = match warn_opt {
+                            Some(ref w) => format!(
+                                "{}: {} / {} tok ({}%) · Rollout: {rollout_cap} · Spend: ${session_spend:.4} · Today ${today_spend:.4} · Month ${month_spend:.4} ({w})",
+                                if is_zh { "上下文与月度花费" } else { "Context & Spend" },
+                                usage.estimated_tokens,
+                                usage.context_window,
+                                usage.usage_pct,
+                            ),
+                            None => format!(
+                                "{}: {} / {} tok ({}%) · Rollout: {rollout_cap} · Spend: ${session_spend:.4} · Today ${today_spend:.4} · Month ${month_spend:.4}",
+                                if is_zh { "上下文与月度花费" } else { "Context & Spend" },
+                                usage.estimated_tokens,
+                                usage.context_window,
+                                usage.usage_pct,
+                            ),
+                        };
                         let rows = [
                             (
                                 "status-copy-model",
@@ -468,16 +506,7 @@ impl PiDesktopApp {
                                     if is_zh { "模型" } else { "Model" },
                                 ),
                             ),
-                            (
-                                "status-copy-ctx",
-                                format!(
-                                    "{}: {} / {} tok ({}%) · Rollout: {rollout_cap} · Spend: ${session_spend:.4} (Total ${total_spend:.4})",
-                                    if is_zh { "上下文与花费" } else { "Context & Spend" },
-                                    usage.estimated_tokens,
-                                    usage.context_window,
-                                    usage.usage_pct,
-                                ),
-                            ),
+                            ("status-copy-ctx", spend_line),
                             (
                                 "status-copy-rate",
                                 format!(

@@ -261,10 +261,16 @@ impl PiDesktopApp {
     }
 
     pub fn effective_model_id(&self) -> String {
-        self.project_overrides
+        self.session
             .model
             .clone()
             .filter(|m| !m.trim().is_empty())
+            .or_else(|| {
+                self.project_overrides
+                    .model
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+            })
             .unwrap_or_else(|| self.model_identifier.clone())
     }
 
@@ -352,7 +358,13 @@ impl PiDesktopApp {
         let creds = CredentialStore::new(CredentialStore::default_path());
         let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
         let preferred_model = self.effective_model_id();
-        let target = if self.project_overrides.model.is_some() {
+        let has_override = self
+            .session
+            .model
+            .as_deref()
+            .is_some_and(|m| !m.trim().is_empty())
+            || self.project_overrides.model.is_some();
+        let target = if has_override {
             self.provider_ui.provider_registry.resolve_target(
                 &preferred_model,
                 &creds,
@@ -480,11 +492,19 @@ impl PiDesktopApp {
         };
         let is_active = self.session.id == session_id;
         let today = desktop_state::today_utc_date();
+        let month_prefix = today.get(..7).unwrap_or(today.as_str());
         let today_usd: f64 = self
             .aux_ui
             .usage_ledger
             .iter()
             .filter(|e| e.date == today)
+            .map(|e| e.cost_usd)
+            .sum();
+        let month_usd: f64 = self
+            .aux_ui
+            .usage_ledger
+            .iter()
+            .filter(|e| e.date.starts_with(month_prefix))
             .map(|e| e.cost_usd)
             .sum();
         let session_stats = cnx_runtime::compact::estimate_context_usage(
@@ -509,9 +529,28 @@ impl PiDesktopApp {
             cx.notify();
             return;
         }
+        if let Some(warn_msg) = desktop_state::check_budget_threshold_warning_localized(
+            &self.preferences.budget,
+            month_usd,
+            today_usd,
+            session_stats.estimated_cost_usd,
+            self.preferences.session_budget_usd,
+            self.language == Language::Chinese,
+        ) {
+            self.policy_hooks.budget_notice = warn_msg;
+        }
         if is_active {
             self.run_error = None;
             self.run_stopped = false;
+        }
+        if self.aux_ui.armed_goal_sessions.remove(&session_id) {
+            let obj = prompt.trim().to_string();
+            if !obj.is_empty() {
+                self.task_states
+                    .entry(session_id.clone())
+                    .or_default()
+                    .set_goal(obj);
+            }
         }
         self.task_states
             .entry(session_id.clone())

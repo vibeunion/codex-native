@@ -611,6 +611,23 @@ impl PiDesktopApp {
             self.tr("已完成", "Completed").into()
         };
 
+        let is_persistent = self.aux_ui.persistent_goal_sessions.contains(session_id);
+        let declared_done = self
+            .session_ref(session_id)
+            .and_then(|s| {
+                s.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == cnx_runtime::Role::Assistant)
+                    .map(|m| m.content.as_str())
+            })
+            .is_some_and(|last_reply| {
+                let lower_reply = last_reply.to_ascii_lowercase();
+                lower_reply.contains("[goal_complete]")
+                    || lower_reply.contains("goal completed")
+                    || last_reply.contains("目标已完成")
+            });
+        let mut persistent_continue_objective: Option<String> = None;
         if let Some(state) = self.task_states.get_mut(session_id) {
             if let Some(goal) = &mut state.goal {
                 if was_stopped {
@@ -619,14 +636,87 @@ impl PiDesktopApp {
                     goal.status = "failed".into();
                 } else {
                     goal.iteration += 1;
-                    goal.status = "completed".into();
+                    if is_persistent && !declared_done && goal.iteration < 8 {
+                        goal.status = "running".into();
+                        persistent_continue_objective = Some(goal.objective.clone());
+                    } else {
+                        goal.status = "completed".into();
+                    }
                 }
+            }
+        }
+        if let Some(obj) = persistent_continue_objective {
+            let queue_empty = self
+                .follow_up_queues
+                .get(session_id)
+                .is_none_or(Vec::is_empty);
+            if queue_empty {
+                let cont_text = format!(
+                    "[Persistent Goal Mode] Active objective: {obj}\nVerify whether every part of the objective is genuinely complete and tested. If work remains, continue executing the next concrete step; if fully verified and complete, summarize briefly and include `[GOAL_COMPLETE]`."
+                );
+                self.follow_up_queues
+                    .entry(session_id.to_string())
+                    .or_default()
+                    .push(desktop_state::QueuedPromptItem {
+                        id: desktop_state::new_id(),
+                        text: cont_text,
+                        mode: desktop_state::QueuedPromptMode::AfterTurn,
+                        skills: Vec::new(),
+                        files: Vec::new(),
+                        images: Vec::new(),
+                    });
+            }
+        }
+
+        if !was_stopped && existing_error.is_none() {
+            let today = desktop_state::today_utc_date();
+            let month_prefix = today.get(..7).unwrap_or(today.as_str());
+            let today_usd: f64 = self
+                .aux_ui
+                .usage_ledger
+                .iter()
+                .filter(|e| e.date == today)
+                .map(|e| e.cost_usd)
+                .sum();
+            let month_usd: f64 = self
+                .aux_ui
+                .usage_ledger
+                .iter()
+                .filter(|e| e.date.starts_with(month_prefix))
+                .map(|e| e.cost_usd)
+                .sum();
+            let sess_usd = self
+                .session_ref(session_id)
+                .map(|s| {
+                    cnx_runtime::compact::estimate_context_usage(
+                        &s.messages,
+                        &self.effective_model_id(),
+                    )
+                    .estimated_cost_usd
+                })
+                .unwrap_or(0.0);
+            if let Some(warn_msg) = desktop_state::check_budget_threshold_warning_localized(
+                &self.preferences.budget,
+                month_usd,
+                today_usd,
+                sess_usd,
+                self.preferences.session_budget_usd,
+                self.language == Language::Chinese,
+            ) {
+                self.policy_hooks.budget_notice = warn_msg;
             }
         }
 
         if !was_stopped && existing_error.is_none() && self.preferences.generate_local_memories {
             let ws_key = self.session_workspace_dir(session_id).display().to_string();
+            let mut should_consolidate_llm = false;
             if let Some(target_session) = self.session_ref(session_id) {
+                let user_turns = target_session
+                    .messages
+                    .iter()
+                    .filter(|m| m.role == cnx_runtime::Role::User)
+                    .count();
+                should_consolidate_llm = user_turns >= 2 && user_turns % 2 == 0;
                 let incoming = cnx_runtime::distill_session_memories(target_session, &ws_key);
                 if !incoming.is_empty()
                     && cnx_runtime::merge_memories(&mut self.sync_remote.local_memories, incoming)
@@ -637,6 +727,9 @@ impl PiDesktopApp {
                         &self.sync_remote.local_memories,
                     );
                 }
+            }
+            if should_consolidate_llm {
+                self.consolidate_session_memories_llm_action(session_id, true, cx);
             }
         }
 

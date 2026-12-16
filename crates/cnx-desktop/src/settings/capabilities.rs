@@ -2153,6 +2153,23 @@ impl PiDesktopApp {
                                         })),
                                 )
                                 .child(
+                                    Button::new("mem-consolidate-llm")
+                                        .secondary()
+                                        .xsmall()
+                                        .disabled(self.sync_remote.memory_consolidating)
+                                        .child(if self.sync_remote.memory_consolidating {
+                                            self.tr("语义归并中...", "Consolidating...")
+                                        } else {
+                                            self.tr("LLM 语义归并", "LLM Consolidate")
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let sid = this.session.id.clone();
+                                            this.consolidate_session_memories_llm_action(
+                                                &sid, false, cx,
+                                            );
+                                        })),
+                                )
+                                .child(
                                     Button::new("mem-export-md")
                                         .outline()
                                         .xsmall()

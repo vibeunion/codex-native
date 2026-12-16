@@ -433,6 +433,7 @@ impl PiDesktopApp {
                                                 })
                                                 .when(tier_active, |row| {
                                                     let chip_label = match tier_mode {
+                                                        "ultrafast" => self.tr("⚡⚡ Ultrafast ×", "⚡⚡ Ultrafast ×"),
                                                         "priority" => self.tr("⚡ Fast ×", "⚡ Fast ×"),
                                                         _ => self.tr("Flex ×", "Flex ×"),
                                                     };
@@ -1190,6 +1191,15 @@ impl PiDesktopApp {
                                                                     move |mut menu, _, cx| {
                                                                         let snapshot = app.upgrade().map(|app| {
                                                                             let read = app.read(cx);
+                                                                            let is_zh = read.language == Language::Chinese;
+                                                                            let try_in_thread = read.aux_ui.model_picker_try_in_thread;
+                                                                            let thread_override = read
+                                                                                .session
+                                                                                .model
+                                                                                .as_deref()
+                                                                                .map(str::trim)
+                                                                                .filter(|m| !m.is_empty())
+                                                                                .map(str::to_string);
                                                                             let active_key = read
                                                                                 .provider_ui
                                                                                 .provider_registry
@@ -1210,7 +1220,7 @@ impl PiDesktopApp {
                                                                                     .map(|(_, id)| (*id).to_string())
                                                                                     .collect()
                                                                             };
-                                                                            let items: Vec<(String, String)> = enabled_models
+                                                                            let items: Vec<(String, String, String)> = enabled_models
                                                                                 .into_iter()
                                                                                 .map(|m| {
                                                                                     let src = read
@@ -1228,6 +1238,7 @@ impl PiDesktopApp {
                                                                                     };
                                                                                     (
                                                                                         m.key.clone(),
+                                                                                        m.model_id.clone(),
                                                                                         format!("{}{} · {src}", m.display_name, vision_mark),
                                                                                     )
                                                                                 })
@@ -1247,20 +1258,84 @@ impl PiDesktopApp {
                                                                                     (m.display_name.clone(), m.slug.clone(), has_vision)
                                                                                 })
                                                                                 .collect();
-                                                                            (active_key, read.model_identifier.clone(), items, catalog_models)
+                                                                            (
+                                                                                is_zh,
+                                                                                try_in_thread,
+                                                                                thread_override,
+                                                                                active_key,
+                                                                                read.model_identifier.clone(),
+                                                                                items,
+                                                                                catalog_models,
+                                                                            )
                                                                         });
-                                                                        if let Some((active_key, fallback_id, items, catalog_models)) = snapshot {
+                                                                        if let Some((
+                                                                            is_zh,
+                                                                            try_in_thread,
+                                                                            thread_override,
+                                                                            active_key,
+                                                                            fallback_id,
+                                                                            items,
+                                                                            catalog_models,
+                                                                        )) = snapshot
+                                                                        {
+                                                                            let toggle_app = app.clone();
+                                                                            let try_lbl = if is_zh {
+                                                                                "仅本会话试用 (Try in this thread)"
+                                                                            } else {
+                                                                                "Try in this thread (keep saved default)"
+                                                                            };
+                                                                            menu = menu.item(
+                                                                                PopupMenuItem::new(try_lbl)
+                                                                                    .checked(try_in_thread)
+                                                                                    .on_click(move |_, _, cx| {
+                                                                                        let _ = toggle_app.update(cx, |this, cx| {
+                                                                                            this.aux_ui.model_picker_try_in_thread = !this.aux_ui.model_picker_try_in_thread;
+                                                                                            cx.notify();
+                                                                                        });
+                                                                                    }),
+                                                                            );
+                                                                            if thread_override.is_some() {
+                                                                                let reset_app = app.clone();
+                                                                                let reset_lbl = if is_zh {
+                                                                                    format!("恢复全局默认模型 ({fallback_id})")
+                                                                                } else {
+                                                                                    format!("Reset to saved default ({fallback_id})")
+                                                                                };
+                                                                                menu = menu.item(
+                                                                                    PopupMenuItem::new(reset_lbl).on_click(
+                                                                                        move |_, _, cx| {
+                                                                                            let _ = reset_app.update(cx, |this, cx| {
+                                                                                                this.clear_thread_only_model_override(cx);
+                                                                                            });
+                                                                                        },
+                                                                                    ),
+                                                                                );
+                                                                            }
+                                                                            menu = menu.item(PopupMenuItem::separator());
+                                                                            let effective_id = thread_override
+                                                                                .as_deref()
+                                                                                .unwrap_or(fallback_id.as_str());
                                                                             if !items.is_empty() {
-                                                                                for (key, label) in items {
+                                                                                for (key, mid, label) in items {
                                                                                     let app = app.clone();
-                                                                                    let checked = active_key.as_deref() == Some(key.as_str());
+                                                                                    let checked = if thread_override.is_some() {
+                                                                                        effective_id.eq_ignore_ascii_case(&mid) || effective_id == key
+                                                                                    } else {
+                                                                                        active_key.as_deref() == Some(key.as_str())
+                                                                                    };
                                                                                     menu = menu.item(
                                                                                         PopupMenuItem::new(label)
                                                                                             .checked(checked)
                                                                                             .on_click(move |_, window, cx| {
                                                                                                 let key = key.clone();
+                                                                                                let mid = mid.clone();
                                                                                                 let _ = app.update(cx, |this, cx| {
-                                                                                                    this.select_managed_model(&key, window, cx);
+                                                                                                    if this.aux_ui.model_picker_try_in_thread {
+                                                                                                        this.set_thread_only_model_override(&mid, Some(key), cx);
+                                                                                                    } else {
+                                                                                                        this.session.model = None;
+                                                                                                        this.select_managed_model(&key, window, cx);
+                                                                                                    }
                                                                                                 });
                                                                                             }),
                                                                                     );
@@ -1274,15 +1349,20 @@ impl PiDesktopApp {
                                                                                         let vision_mark = if has_vision { " 👁" } else { "" };
                                                                                         menu = menu.item(
                                                                                             PopupMenuItem::new(format!("{name}{vision_mark} · Codex"))
-                                                                                                .checked(fallback_id == id)
+                                                                                                .checked(effective_id == id)
                                                                                                 .on_click(move |_, window, cx| {
                                                                                                     let _ = app.update(cx, |this, cx| {
-                                                                                                        this.select_codex_catalog_model(
-                                                                                                            &model,
-                                                                                                            &display,
-                                                                                                            window,
-                                                                                                            cx,
-                                                                                                        );
+                                                                                                        if this.aux_ui.model_picker_try_in_thread {
+                                                                                                            this.set_thread_only_model_override(&model, None, cx);
+                                                                                                        } else {
+                                                                                                            this.session.model = None;
+                                                                                                            this.select_codex_catalog_model(
+                                                                                                                &model,
+                                                                                                                &display,
+                                                                                                                window,
+                                                                                                                cx,
+                                                                                                            );
+                                                                                                        }
                                                                                                     });
                                                                                                 }),
                                                                                         );
@@ -1294,10 +1374,15 @@ impl PiDesktopApp {
                                                                                     let model = id.to_string();
                                                                                     menu = menu.item(
                                                                                         PopupMenuItem::new(*name)
-                                                                                            .checked(fallback_id == *id)
+                                                                                            .checked(effective_id == *id)
                                                                                             .on_click(move |_, window, cx| {
                                                                                                 let _ = app.update(cx, |this, cx| {
                                                                                                     if this.is_executing { return; }
+                                                                                                    if this.aux_ui.model_picker_try_in_thread {
+                                                                                                        this.set_thread_only_model_override(&model, None, cx);
+                                                                                                        return;
+                                                                                                    }
+                                                                                                    this.session.model = None;
                                                                                                     this.model_identifier = model.clone();
                                                                                                     this.preferences.model = model.clone();
                                                                                                     this.apply_reasoning_effort_for_model(&model);
@@ -1318,15 +1403,20 @@ impl PiDesktopApp {
                                                                                     let vision_mark = if has_vision { " 👁" } else { "" };
                                                                                     menu = menu.item(
                                                                                         PopupMenuItem::new(format!("{name}{vision_mark} (Codex)"))
-                                                                                            .checked(fallback_id == id)
+                                                                                            .checked(effective_id == id)
                                                                                             .on_click(move |_, window, cx| {
                                                                                                 let _ = app.update(cx, |this, cx| {
-                                                                                                    this.select_codex_catalog_model(
-                                                                                                        &model,
-                                                                                                        &display,
-                                                                                                        window,
-                                                                                                        cx,
-                                                                                                    );
+                                                                                                    if this.aux_ui.model_picker_try_in_thread {
+                                                                                                        this.set_thread_only_model_override(&model, None, cx);
+                                                                                                    } else {
+                                                                                                        this.session.model = None;
+                                                                                                        this.select_codex_catalog_model(
+                                                                                                            &model,
+                                                                                                            &display,
+                                                                                                            window,
+                                                                                                            cx,
+                                                                                                        );
+                                                                                                    }
                                                                                                 });
                                                                                             }),
                                                                                     );

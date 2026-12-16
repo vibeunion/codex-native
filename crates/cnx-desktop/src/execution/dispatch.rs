@@ -477,10 +477,7 @@ impl PiDesktopApp {
             cx.notify();
             return;
         }
-        if trimmed_prompt == "/memory" || trimmed_prompt == "/memory distill" {
-            self.distill_active_session_memories(cx);
-            return;
-        }
+
         if let Some(rest) = trimmed_prompt.strip_prefix("/mcp:") {
             let (cmd_part, args_part) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if let Some((srv_id, prompt_name)) = cmd_part.split_once(':') {
@@ -611,23 +608,61 @@ impl PiDesktopApp {
                                     .collect::<Vec<_>>()
                                     .join("\n")
                             };
+                            let eff = self.effective_model_id();
+                            let thread_note = self
+                                .session
+                                .model
+                                .as_deref()
+                                .filter(|m| !m.trim().is_empty())
+                                .map(|m| {
+                                    if self.language == Language::Chinese {
+                                        format!(
+                                            "（仅本会话试用：`{m}`，全局默认：`{}`）",
+                                            self.model_identifier
+                                        )
+                                    } else {
+                                        format!(
+                                            " (thread override: `{m}`, saved default: `{}`)",
+                                            self.model_identifier
+                                        )
+                                    }
+                                })
+                                .unwrap_or_default();
                             let msg = if self.language == Language::Chinese {
                                 format!(
-                                    "当前模型：`{}`\n\n已开启模型：\n{list}",
-                                    self.model_identifier
+                                    "当前生效模型：`{eff}`{thread_note}\n\n已开启模型：\n{list}\n\n提示：使用 `/model try <id>` 仅在当前会话试用，`/model reset` 恢复全局默认。"
                                 )
                             } else {
                                 format!(
-                                    "Current model: `{}`\n\nEnabled models:\n{list}",
-                                    self.model_identifier
+                                    "Effective model: `{eff}`{thread_note}\n\nEnabled models:\n{list}\n\nTip: Run `/model try <id>` to switch in this thread only, or `/model reset` to restore your saved default."
                                 )
                             };
                             self.session.messages.push(Message::assistant(msg));
                             self.persist_active_session();
                         }
-                        Some(query) => {
+                        Some(cmd_arg)
+                            if cmd_arg.eq_ignore_ascii_case("reset")
+                                || cmd_arg.eq_ignore_ascii_case("default")
+                                || cmd_arg.eq_ignore_ascii_case("clear") =>
+                        {
+                            self.clear_thread_only_model_override(cx);
+                        }
+                        Some(raw_query) => {
+                            let (is_thread_only, query) = if let Some(rest) = raw_query
+                                .strip_prefix("try ")
+                                .or_else(|| raw_query.strip_prefix("TRY "))
+                            {
+                                (true, rest.trim())
+                            } else if let Some(rest) = raw_query
+                                .strip_prefix("thread ")
+                                .or_else(|| raw_query.strip_prefix("THREAD "))
+                            {
+                                (true, rest.trim())
+                            } else {
+                                (false, raw_query)
+                            };
                             let q_lower = query.to_ascii_lowercase();
-                            let matched_key = self
+                            let matched_entry = self
                                 .provider_ui
                                 .provider_registry
                                 .enabled_models()
@@ -649,14 +684,32 @@ impl PiDesktopApp {
                                                     .contains(&q_lower)
                                         })
                                 })
-                                .map(|m| m.key.clone());
+                                .map(|m| (m.key.clone(), m.model_id.clone()));
 
-                            if let Some(key) = matched_key {
+                            if is_thread_only {
+                                if let Some((key, mid)) = matched_entry {
+                                    self.set_thread_only_model_override(&mid, Some(key), cx);
+                                } else {
+                                    let matched_id = MODELS
+                                        .iter()
+                                        .find(|(_, id)| id.eq_ignore_ascii_case(query))
+                                        .or_else(|| {
+                                            MODELS.iter().find(|(name, id)| {
+                                                name.to_ascii_lowercase().contains(&q_lower)
+                                                    || id.to_ascii_lowercase().contains(&q_lower)
+                                            })
+                                        })
+                                        .map(|(_, id)| (*id).to_string())
+                                        .unwrap_or_else(|| query.to_string());
+                                    self.set_thread_only_model_override(&matched_id, None, cx);
+                                }
+                            } else if let Some((key, _)) = matched_entry {
+                                self.session.model = None;
                                 self.select_managed_model(&key, window, cx);
                                 self.status_message = if self.language == Language::Chinese {
-                                    format!("已切换模型：{}", self.model_identifier)
+                                    format!("已切换默认模型：{}", self.model_identifier)
                                 } else {
-                                    format!("Switched model: {}", self.model_identifier)
+                                    format!("Switched default model: {}", self.model_identifier)
                                 };
                             } else {
                                 let matched_id = MODELS
@@ -670,6 +723,7 @@ impl PiDesktopApp {
                                     })
                                     .map(|(_, id)| (*id).to_string())
                                     .unwrap_or_else(|| query.to_string());
+                                self.session.model = None;
                                 self.model_identifier = matched_id.clone();
                                 self.preferences.model = matched_id.clone();
                                 self.apply_reasoning_effort_for_model(&matched_id);
@@ -681,9 +735,9 @@ impl PiDesktopApp {
                                     });
                                 self.persist_active_session();
                                 self.status_message = if self.language == Language::Chinese {
-                                    format!("已切换模型：{matched_id}")
+                                    format!("已切换默认模型：{matched_id}")
                                 } else {
-                                    format!("Switched model: {matched_id}")
+                                    format!("Switched default model: {matched_id}")
                                 };
                             }
                         }
@@ -883,6 +937,10 @@ impl PiDesktopApp {
                     return;
                 }
                 crate::workbench::SlashCommand::ClearGoal => {
+                    self.aux_ui.armed_goal_sessions.remove(&self.session.id);
+                    self.aux_ui
+                        .persistent_goal_sessions
+                        .remove(&self.session.id);
                     self.task_states
                         .entry(self.session.id.clone())
                         .or_default()
@@ -892,13 +950,19 @@ impl PiDesktopApp {
                     return;
                 }
                 crate::workbench::SlashCommand::EmptyGoal => {
-                    self.run_error = Some(
-                        self.tr(
-                            "请输入目标内容，例如: /goal 实现用户登录",
-                            "Please provide a goal objective, e.g.: /goal implement user login",
+                    self.run_error = None;
+                    self.aux_ui
+                        .armed_goal_sessions
+                        .insert(self.session.id.clone());
+                    let msg = self
+                        .tr(
+                            "🎯 目标预备态已开启：请直接发送下一条任务消息，将自动设为本会话持续目标（可配合 `/persistent` 开启多轮自动推进）。",
+                            "🎯 Goal mode armed: send your task next to bind it as the active session goal (pair with `/persistent` for autonomous follow-through).",
                         )
-                        .into(),
-                    );
+                        .to_string();
+                    self.status_message = msg.clone();
+                    self.session.messages.push(Message::assistant(msg));
+                    self.persist_active_session();
                     cx.notify();
                     return;
                 }
@@ -942,11 +1006,19 @@ impl PiDesktopApp {
                             self.preferences.model_routing.fallback_models.join(", ")
                         };
                     let today_str = desktop_state::today_utc_date();
+                    let month_prefix = today_str.get(..7).unwrap_or(today_str.as_str());
                     let today_usd: f64 = self
                         .aux_ui
                         .usage_ledger
                         .iter()
                         .filter(|e| e.date == today_str)
+                        .map(|e| e.cost_usd)
+                        .sum();
+                    let month_usd: f64 = self
+                        .aux_ui
+                        .usage_ledger
+                        .iter()
+                        .filter(|e| e.date.starts_with(month_prefix))
                         .map(|e| e.cost_usd)
                         .sum();
                     let session_usd: f64 = ctx_usage.estimated_cost_usd;
@@ -960,6 +1032,22 @@ impl PiDesktopApp {
                         })
                         .map(|v| format!("${v:.2}"))
                         .unwrap_or_else(|| "unlimited".into());
+                    let month_cap = if self.preferences.budget.monthly_usd_limit > 0.0 {
+                        format!("${:.2}", self.preferences.budget.monthly_usd_limit)
+                    } else {
+                        "unlimited".to_string()
+                    };
+                    let spend_warn_suffix =
+                        desktop_state::check_budget_threshold_warning_localized(
+                            &self.preferences.budget,
+                            month_usd,
+                            today_usd,
+                            session_usd,
+                            self.preferences.session_budget_usd,
+                            is_zh,
+                        )
+                        .map(|w| format!("\n- **Spending Alert**: {w}"))
+                        .unwrap_or_default();
                     let rate_limit_str = self
                         .aux_ui
                         .last_provider_telemetry
@@ -988,7 +1076,7 @@ impl PiDesktopApp {
                          #### 1. {sec1}\n\
                          - **Context Window**: `~{tot_tok} / {win_tok} tok` (`{pct}%`)\n\
                          - **Context Breakdown**: System `{sys_tok}` · Rules `{rules_tok}` · Skills `{sk_tok}` · Memories `{mem_tok}` · Docs/Wiki `{kb_tok}` · Tools `{tool_tok}` · MCP `{mcp_tok}` · IDE `{ide_tok}` · History `{hist_tok}`\n\
-                         - **Spend & Budget**: Session `${sess_usd:.4}` (cap `{budget_cap}`) · Today `${today_usd:.4}`\n\
+                         - **Spend & Budget**: Session `${sess_usd:.4}` (cap `{budget_cap}`) · Today `${today_usd:.4}` · Month (`{month_prefix}`) `${month_usd:.4}` (cap `{month_cap}`){spend_warn_suffix}\n\
                          - **Rate-Limit Telemetry**: `{rate_limit_str}`\n\n\
                          #### 2. {sec2}\n\
                          - **Active Model**: `{model_id}` · Reasoning `{eff:?}` · Service Tier `{tier_str}`\n\
@@ -1540,6 +1628,136 @@ impl PiDesktopApp {
                             self.refresh_cached_docs_async(cx);
                         }
                     }
+                    return;
+                }
+                crate::workbench::SlashCommand::ManageMemory { action } => {
+                    let is_zh = self.language == Language::Chinese;
+                    match action
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        Some("consolidate" | "merge" | "llm") => {
+                            let sid = self.session.id.clone();
+                            self.consolidate_session_memories_llm_action(&sid, false, cx);
+                        }
+                        Some("export") => {
+                            self.export_workspace_memory_md_action(cx);
+                            self.session
+                                .messages
+                                .push(Message::assistant(self.sync_remote.memory_notice.clone()));
+                            self.persist_active_session();
+                            cx.notify();
+                        }
+                        Some("list" | "status") => {
+                            let total = self.sync_remote.local_memories.len();
+                            let pinned = self
+                                .sync_remote
+                                .local_memories
+                                .iter()
+                                .filter(|m| m.pinned)
+                                .count();
+                            let preview: Vec<String> = self
+                                .sync_remote
+                                .local_memories
+                                .iter()
+                                .take(10)
+                                .map(|m| {
+                                    let pin = if m.pinned { "📌 " } else { "" };
+                                    format!("- {pin}**{}**: {}", m.title, m.content)
+                                })
+                                .collect();
+                            let body = if total == 0 {
+                                self.tr(
+                                    "当前暂无本地记忆。使用 `/memory distill` 快速提炼，或使用 `/memory consolidate` 运行双阶段 LLM 语义归并。",
+                                    "No local memories yet. Run `/memory distill` or `/memory consolidate` (2-phase LLM consolidation).",
+                                )
+                                .to_string()
+                            } else if is_zh {
+                                format!(
+                                    "### 🧠 跨会话本地记忆（共 {total} 条，置顶 {pinned} 条）\n{}\n\n可用命令：`/memory distill` · `/memory consolidate`（双阶段 LLM 归并写入 `MEMORY.md`）· `/memory export`",
+                                    preview.join("\n")
+                                )
+                            } else {
+                                format!(
+                                    "### 🧠 Local Memories ({total} total, {pinned} pinned)\n{}\n\nCommands: `/memory distill` · `/memory consolidate` (2-phase LLM consolidation to `MEMORY.md`) · `/memory export`",
+                                    preview.join("\n")
+                                )
+                            };
+                            self.session.messages.push(Message::assistant(body));
+                            self.persist_active_session();
+                            cx.notify();
+                        }
+                        _ => {
+                            self.distill_active_session_memories(cx);
+                            self.status_message = self.sync_remote.memory_notice.clone();
+                            cx.notify();
+                        }
+                    }
+                    return;
+                }
+                crate::workbench::SlashCommand::TogglePersistent { enabled } => {
+                    let sid = self.session.id.clone();
+                    let currently_on = self.aux_ui.persistent_goal_sessions.contains(&sid);
+                    let next = enabled.unwrap_or(!currently_on);
+                    if next {
+                        self.aux_ui.persistent_goal_sessions.insert(sid);
+                    } else {
+                        self.aux_ui.persistent_goal_sessions.remove(&sid);
+                    }
+                    let msg = if self.language == Language::Chinese {
+                        if next {
+                            "🔄 已开启 Persistent 持续推进模式：当会话存在活动 `/goal` 时，每轮结束后将自动检查进度并驱动下一轮（运行中随时按 `⌘↵`/`Alt+↵` 纠偏，或输入 `/persistent off` 关闭）。".to_string()
+                        } else {
+                            "已关闭本会话的 Persistent 持续推进模式。".to_string()
+                        }
+                    } else if next {
+                        "🔄 Persistent mode ON: active `/goal` objectives will automatically continue across turns until completed (steer anytime mid-turn, or run `/persistent off` to stop).".to_string()
+                    } else {
+                        "Persistent mode OFF for this thread.".to_string()
+                    };
+                    self.status_message = msg.clone();
+                    self.session.messages.push(Message::assistant(msg));
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::ConfigureStatusline { mode } => {
+                    let next = match mode
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_lowercase())
+                        .as_deref()
+                    {
+                        None | Some("") => match self.preferences.statusline_mode.as_str() {
+                            "off" => "default",
+                            "default" => "mcp",
+                            "mcp" => "full",
+                            "full" => "compact",
+                            _ => "off",
+                        },
+                        Some("default" | "on" | "1" | "true") => "default",
+                        Some("mcp") => "mcp",
+                        Some("compact" | "min") => "compact",
+                        Some("full" | "all") => "full",
+                        Some("off" | "0" | "false" | "hide" | "none") => "off",
+                        Some(other) => {
+                            self.run_error = Some(if self.language == Language::Chinese {
+                                format!("未知状态栏模式 `{other}`，可选：default / mcp / compact / full / off")
+                            } else {
+                                format!("Unknown `/statusline` mode `{other}`; choose default, mcp, compact, full, or off")
+                            });
+                            cx.notify();
+                            return;
+                        }
+                    };
+                    self.preferences.statusline_mode = next.to_string();
+                    self.persist_active_session();
+                    self.status_message = if self.language == Language::Chinese {
+                        format!("已切换底部状态栏模式 (/statusline)：{next}")
+                    } else {
+                        format!("Updated footer `/statusline` mode: {next}")
+                    };
+                    cx.notify();
                     return;
                 }
             }

@@ -84,6 +84,37 @@ impl PiDesktopApp {
         }
     }
     pub fn current_model(&self) -> String {
+        if let Some(thread_model) = self
+            .session
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            let base = self
+                .provider_ui
+                .provider_registry
+                .enabled_models()
+                .into_iter()
+                .find(|m| m.key == thread_model || m.model_id.eq_ignore_ascii_case(thread_model))
+                .map(|m| m.display_name.clone())
+                .or_else(|| {
+                    MODELS
+                        .iter()
+                        .find(|(_, id)| id.eq_ignore_ascii_case(thread_model))
+                        .map(|(name, _)| (*name).to_string())
+                })
+                .or_else(|| {
+                    self.codex_eco
+                        .codex_model_catalog
+                        .iter()
+                        .find(|m| m.slug.eq_ignore_ascii_case(thread_model))
+                        .map(|m| m.display_name.clone())
+                })
+                .unwrap_or_else(|| thread_model.to_string());
+            let suffix = self.tr(" · 本会话", " · Thread");
+            return format!("{base}{suffix}");
+        }
         if let Some(active) = self.provider_ui.provider_registry.active_model() {
             return active.display_name.clone();
         }

@@ -8,12 +8,34 @@ use cnx_harness::headless::{
 use cnx_runtime::auth::CredentialStore;
 use cnx_runtime::types::{AgentEvent, Message, Role};
 use cnx_runtime::{
-    connect_user_codex_mcp_servers, load_default_codex_approval_rules, parse_sandbox_and_policy,
-    resolve_runtime_target_with_profile, run_turn_with_failover, AgentAssembler, AgentAssemblySpec,
-    SandboxConfig, SandboxMode, SkillRegistry, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
+    connect_user_codex_mcp_servers, default_shared_sessions_dir, drain_scheduled_followups,
+    list_shared_sessions, load_default_codex_approval_rules, load_shared_session,
+    parse_sandbox_and_policy, resolve_runtime_target_with_profile, run_turn_with_failover,
+    save_shared_session, AgentAssembler, AgentAssemblySpec, SandboxConfig, SandboxMode, Session,
+    SkillRegistry, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
 };
 use serde_json::{json, Value};
 use std::time::Duration;
+
+fn resolve_prior_session(target: &str) -> Result<Session> {
+    let dir = default_shared_sessions_dir();
+    if target.eq_ignore_ascii_case("last") || target.trim().is_empty() {
+        let list = list_shared_sessions(&dir);
+        let latest = list
+            .first()
+            .context("No saved sessions found in shared session store to resume/fork")?;
+        return load_shared_session(&dir, &latest.id)
+            .with_context(|| format!("Failed loading latest session `{}`", latest.id));
+    }
+    if let Ok(exact) = load_shared_session(&dir, target) {
+        return Ok(exact);
+    }
+    let list = list_shared_sessions(&dir);
+    if let Some(prefix_hit) = list.iter().find(|s| s.id.starts_with(target)) {
+        return load_shared_session(&dir, &prefix_hit.id);
+    }
+    bail!("Saved session `{target}` not found in {}", dir.display())
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -23,16 +45,19 @@ async fn main() -> Result<()> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = parse_headless_args(raw_args)?;
 
-    let resolved_target = resolve_runtime_target_with_profile(
-        parsed.model.clone(),
-        parsed.api_base.clone(),
-        parsed.api_key.clone(),
-        parsed.profile.as_deref(),
-    );
-    let (sandbox_mode, policy) = parse_sandbox_and_policy(&parsed.sandbox);
-
+    let mut base_session: Option<Session> = None;
+    let mut is_fork = false;
     let (mut prompt, pr_comment_target) = match &parsed.command {
         HeadlessCommand::Exec { prompt } => (prompt.clone(), None),
+        HeadlessCommand::Resume { target, prompt } => {
+            base_session = Some(resolve_prior_session(target)?);
+            (prompt.clone(), None)
+        }
+        HeadlessCommand::Fork { target, prompt } => {
+            is_fork = true;
+            base_session = Some(resolve_prior_session(target)?);
+            (prompt.clone(), None)
+        }
         HeadlessCommand::Review {
             base,
             staged,
@@ -52,9 +77,8 @@ async fn main() -> Result<()> {
         }
     };
 
-    if parsed.read_stdin
-        || (!std::io::IsTerminal::is_terminal(&std::io::stdin()) && prompt.is_empty())
-    {
+    // Append piped stdin to explicit prompt when non-TTY (`#67523`).
+    if parsed.read_stdin || !std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         use std::io::Read;
         let mut stdin_buf = String::new();
         std::io::stdin()
@@ -68,13 +92,50 @@ async fn main() -> Result<()> {
                 prompt = format!("{prompt}\n\n{trimmed}");
             }
         }
-        if prompt.trim().is_empty() {
-            bail!("No prompt received on stdin");
-        }
+    }
+    if prompt.trim().is_empty() {
+        bail!("No task prompt provided (pass an explicit prompt or pipe input via stdin)");
     }
 
+    // Retain saved model & provider on resume/fork unless explicitly overridden (`#66960`).
+    let effective_model_arg = parsed.model.clone().or_else(|| {
+        base_session
+            .as_ref()
+            .and_then(|s| s.model.clone())
+            .filter(|m| !m.trim().is_empty())
+    });
+    let effective_base_arg = parsed.api_base.clone().or_else(|| {
+        base_session
+            .as_ref()
+            .and_then(|s| s.model_provider.clone())
+            .filter(|b| b.starts_with("http://") || b.starts_with("https://"))
+    });
+
+    let resolved_target = resolve_runtime_target_with_profile(
+        effective_model_arg,
+        effective_base_arg,
+        parsed.api_key.clone(),
+        parsed.profile.as_deref(),
+    );
+    let (sandbox_mode, policy) = parse_sandbox_and_policy(&parsed.sandbox);
+
     let mcp_manager = connect_user_codex_mcp_servers(Duration::from_secs(3)).await;
-    let exec_session_id = format!("exec-{}", cnx_runtime::audit_log::now_unix_secs());
+    let now_secs = cnx_runtime::audit_log::now_unix_secs();
+    let mut active_session = match base_session {
+        Some(prior) if is_fork => prior.fork(format!("exec-fork-{now_secs}"), prior.engine),
+        Some(prior) => prior,
+        None => {
+            let mut s = Session::new(format!("exec-{now_secs}"), "CLI Exec");
+            s.cwd = Some(parsed.cwd.to_string_lossy().into_owned());
+            s
+        }
+    };
+    active_session.model = Some(resolved_target.model_config.model.clone());
+    if active_session.model_provider.is_none() {
+        active_session.model_provider = resolved_target.model_config.api_base.clone();
+    }
+    let exec_session_id = active_session.id.clone();
+
     let (ws_trusted, risk_files) = cnx_runtime::is_cli_workspace_trusted(&parsed.cwd, parsed.trust);
     if !ws_trusted && !risk_files.is_empty() {
         eprintln!(
@@ -84,35 +145,38 @@ async fn main() -> Result<()> {
         );
     }
 
-    let mut spec = AgentAssemblySpec::new(&parsed.cwd, resolved_target.model_config.clone());
-    spec.apply_project_codex_defaults = ws_trusted;
-    spec.extra_headers = resolved_target.extra_headers.clone();
-    spec.prompt_cache_key = Some(exec_session_id.clone());
-    spec.max_iterations = Some(parsed.max_turns);
-    spec.policy_options.profile = policy;
-    spec.policy_options.workspace_trusted = ws_trusted;
-    spec.policy_options.approval_rules = load_default_codex_approval_rules();
-    spec.policy_options.audit_log_path =
-        (!parsed.ephemeral).then(cnx_runtime::default_audit_log_path);
-    spec.policy_options.audit_session_id = exec_session_id;
-    spec.policy_options.sandbox_config = SandboxConfig {
-        mode: sandbox_mode,
-        allow_network: sandbox_mode != SandboxMode::ReadOnly,
-        ..Default::default()
-    };
-    spec.skills = Some(SkillRegistry::with_workspace_skills(&parsed.cwd));
-    spec.mcp_manager = Some(mcp_manager);
-    spec.register_mcp_deferred_threshold = Some(Some(DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD));
-    if let Some(schema_path) = &parsed.output_schema {
-        let schema_raw = std::fs::read_to_string(schema_path)
-            .with_context(|| format!("Failed to read schema file {}", schema_path.display()))?;
-        let schema: Value =
-            serde_json::from_str(&schema_raw).context("Invalid JSON in --output-schema file")?;
-        spec.output_schema = Some(schema);
-    }
-    let agent = AgentAssembler::assemble(spec);
-    let failover_opts = resolved_target.failover_options_for_client(&agent.client);
-    let creds = CredentialStore::new(CredentialStore::default_path());
+    let build_agent =
+        |mcp_mgr: &std::sync::Arc<cnx_runtime::mcp::McpManager>| -> Result<cnx_runtime::PiAgent> {
+            let mut spec =
+                AgentAssemblySpec::new(&parsed.cwd, resolved_target.model_config.clone());
+            spec.apply_project_codex_defaults = ws_trusted;
+            spec.extra_headers = resolved_target.extra_headers.clone();
+            spec.prompt_cache_key = Some(exec_session_id.clone());
+            spec.max_iterations = Some(parsed.max_turns);
+            spec.policy_options.profile = policy;
+            spec.policy_options.workspace_trusted = ws_trusted;
+            spec.policy_options.approval_rules = load_default_codex_approval_rules();
+            spec.policy_options.audit_log_path =
+                (!parsed.ephemeral).then(cnx_runtime::default_audit_log_path);
+            spec.policy_options.audit_session_id = exec_session_id.clone();
+            spec.policy_options.sandbox_config = SandboxConfig {
+                mode: sandbox_mode,
+                allow_network: sandbox_mode != SandboxMode::ReadOnly,
+                ..Default::default()
+            };
+            spec.skills = Some(SkillRegistry::with_workspace_skills(&parsed.cwd));
+            spec.mcp_manager = Some(std::sync::Arc::clone(mcp_mgr));
+            spec.register_mcp_deferred_threshold = Some(Some(DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD));
+            if let Some(schema_path) = &parsed.output_schema {
+                let schema_raw = std::fs::read_to_string(schema_path).with_context(|| {
+                    format!("Failed to read schema file {}", schema_path.display())
+                })?;
+                let schema: Value = serde_json::from_str(&schema_raw)
+                    .context("Invalid JSON in --output-schema file")?;
+                spec.output_schema = Some(schema);
+            }
+            Ok(AgentAssembler::assemble(spec))
+        };
 
     let mut first_msg = Message::user(prompt);
     if !parsed.images.is_empty() {
@@ -122,24 +186,49 @@ async fn main() -> Result<()> {
         }
         first_msg.images = Some(attachments);
     }
-    let messages = vec![first_msg];
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
-    let emit_json = parsed.json;
+    let mut messages = std::mem::take(&mut active_session.messages);
+    messages.push(first_msg);
 
-    let printer = tokio::spawn(async move {
-        while let Some(ev) = rx.recv().await {
-            if emit_json {
-                if let Ok(line) = serde_json::to_string(&ev) {
-                    println!("{line}");
+    // Clear stale followups before starting and drain active goal follow-up turns (`#66928`).
+    let _ = drain_scheduled_followups();
+    let emit_json = parsed.json;
+    for _followup_round in 0..=4usize {
+        let agent = build_agent(&mcp_manager)?;
+        let failover_opts = resolved_target.failover_options_for_client(&agent.client);
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentEvent>(128);
+        let printer = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if emit_json {
+                    if let Ok(line) = serde_json::to_string(&ev) {
+                        println!("{line}");
+                    }
                 }
             }
-        }
-    });
+        });
+        let (outcome, next_messages) =
+            run_turn_with_failover(agent, messages, tx, creds, failover_opts).await;
+        let _ = printer.await;
+        outcome?;
+        messages = next_messages;
 
-    let (outcome, messages) =
-        run_turn_with_failover(agent, messages, tx, creds, failover_opts).await;
-    let _ = printer.await;
-    outcome?;
+        let followups = drain_scheduled_followups();
+        let immediate: Vec<String> = followups
+            .into_iter()
+            .filter(|f| f.delay_minutes == 0 && !f.prompt.trim().is_empty())
+            .map(|f| f.prompt)
+            .collect();
+        if immediate.is_empty() {
+            break;
+        }
+        messages.push(Message::user(immediate.join("\n\n")));
+    }
+
+    active_session.messages = messages.clone();
+    active_session.updated_at = (cnx_runtime::audit_log::now_unix_secs() as i64) * 1000;
+    if !parsed.ephemeral {
+        let _ = save_shared_session(&default_shared_sessions_dir(), &active_session);
+    }
 
     let final_text = messages
         .iter()
@@ -231,6 +320,7 @@ async fn main() -> Result<()> {
             "{}",
             json!({
                 "type": "final_response",
+                "session_id": exec_session_id,
                 "text": final_text,
             })
         );
