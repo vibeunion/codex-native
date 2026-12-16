@@ -1,9 +1,10 @@
 use anyhow::Result;
 use async_trait::async_trait;
 
+use crate::hooks::HookEvent;
 use crate::types::{AgentEvent, Message};
 
-use super::hooks::run_pre_compact_hooks;
+use super::hooks::run_compact_lifecycle_hooks;
 use super::{MiddlewareFlow, TurnContext, TurnMiddleware};
 
 pub struct CompactionMiddleware;
@@ -36,10 +37,13 @@ async fn run_history_compaction(ctx: &mut TurnContext<'_>) -> bool {
             &ctx.config.model_config.model,
             threshold_pct,
         ) {
-            run_pre_compact_hooks(
+            run_compact_lifecycle_hooks(
                 &ctx.config.effective_hooks,
+                HookEvent::PreCompact,
+                "auto",
                 ctx.config.workspace_dir,
                 ctx.config.mcp_manager.map(|m| m.as_ref()),
+                &ctx.state.hook_policy,
                 ctx.event_tx,
             )
             .await;
@@ -56,6 +60,16 @@ async fn run_history_compaction(ctx: &mut TurnContext<'_>) -> bool {
             .await;
             ctx.state.cached_history_tokens = Some(report.post_tokens);
             if report.post_tokens < report.pre_tokens {
+                run_compact_lifecycle_hooks(
+                    &ctx.config.effective_hooks,
+                    HookEvent::PostCompact,
+                    "auto",
+                    ctx.config.workspace_dir,
+                    ctx.config.mcp_manager.map(|m| m.as_ref()),
+                    &ctx.state.hook_policy,
+                    ctx.event_tx,
+                )
+                .await;
                 let _ = ctx.event_tx.try_send(AgentEvent::AutoCompacted {
                     pre_tokens: report.pre_tokens,
                     post_tokens: report.post_tokens,
@@ -109,10 +123,13 @@ impl TurnMiddleware for CompactionMiddleware {
     ) -> Result<MiddlewareFlow> {
         if !ctx.state.overflow_recovered && is_context_overflow_error(err) {
             ctx.state.overflow_recovered = true;
-            run_pre_compact_hooks(
+            run_compact_lifecycle_hooks(
                 &ctx.config.effective_hooks,
+                HookEvent::PreCompact,
+                "auto",
                 ctx.config.workspace_dir,
                 ctx.config.mcp_manager.map(|m| m.as_ref()),
+                &ctx.state.hook_policy,
                 ctx.event_tx,
             )
             .await;
@@ -128,6 +145,16 @@ impl TurnMiddleware for CompactionMiddleware {
             )
             .await;
             if report.post_tokens < report.pre_tokens {
+                run_compact_lifecycle_hooks(
+                    &ctx.config.effective_hooks,
+                    HookEvent::PostCompact,
+                    "auto",
+                    ctx.config.workspace_dir,
+                    ctx.config.mcp_manager.map(|m| m.as_ref()),
+                    &ctx.state.hook_policy,
+                    ctx.event_tx,
+                )
+                .await;
                 let _ = ctx.event_tx.try_send(AgentEvent::AutoCompacted {
                     pre_tokens: report.pre_tokens,
                     post_tokens: report.post_tokens,

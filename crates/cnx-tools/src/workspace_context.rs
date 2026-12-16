@@ -9,6 +9,10 @@ use std::path::{Path, PathBuf};
 
 const MAX_INSTRUCTION_FILE_BYTES: usize = 16 * 1024;
 const MAX_INSTRUCTION_TOTAL_BYTES: usize = 48 * 1024;
+/// Hard 5-minute safeguard for loading project instructions across slow/network mounts (`#66604`).
+pub const PROJECT_INSTRUCTIONS_LOAD_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(300);
+const MAX_CURSOR_RULE_FILES: usize = 256;
 const INSTRUCTION_CANDIDATES: &[&str] = &[
     "AGENTS.md",
     "AGENTS.override.md",
@@ -86,6 +90,8 @@ pub struct SubagentProfile {
     pub source: ProfileSource,
     pub system_prompt: String,
     pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub model: Option<String>,
     pub tools: Option<Vec<String>>,
     pub disallowed_tools: Option<Vec<String>>,
     pub skills: Option<Vec<String>>,
@@ -290,6 +296,21 @@ pub fn discover_instructions_for_paths(
     user_home: Option<&Path>,
     active_paths: &[PathBuf],
 ) -> Vec<WorkspaceInstruction> {
+    discover_instructions_for_paths_with_timeout(
+        workspace_dir,
+        user_home,
+        active_paths,
+        PROJECT_INSTRUCTIONS_LOAD_TIMEOUT,
+    )
+}
+
+pub fn discover_instructions_for_paths_with_timeout(
+    workspace_dir: &Path,
+    user_home: Option<&Path>,
+    active_paths: &[PathBuf],
+    timeout: std::time::Duration,
+) -> Vec<WorkspaceInstruction> {
+    let deadline = std::time::Instant::now() + timeout;
     let mut instructions = Vec::new();
     let mut seen_canon = std::collections::HashSet::new();
     let mut total_bytes = 0usize;
@@ -298,7 +319,9 @@ pub fn discover_instructions_for_paths(
         let codex_dir = home.join(".codex");
         if let Ok(codex_canon) = canonicalize_clean(&codex_dir) {
             for file_name in ["AGENTS.md", "AGENTS.override.md"] {
-                if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
+                if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES
+                    || std::time::Instant::now() >= deadline
+                {
                     break;
                 }
                 let candidate = codex_dir.join(file_name);
@@ -327,7 +350,7 @@ pub fn discover_instructions_for_paths(
     let ws_canon =
         canonicalize_clean(workspace_dir).unwrap_or_else(|_| workspace_dir.to_path_buf());
     for rel in INSTRUCTION_CANDIDATES {
-        if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
+        if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES || std::time::Instant::now() >= deadline {
             break;
         }
         let candidate = join_relative_components(workspace_dir, Path::new(rel));
@@ -418,7 +441,7 @@ pub fn discover_instructions_for_paths(
             .to_string_lossy()
             .replace('\\', "/");
         for fname in ["AGENTS.md", "AGENTS.override.md", "CLAUDE.md"] {
-            if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
+            if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES || std::time::Instant::now() >= deadline {
                 break;
             }
             let candidate = dir.join(fname);
@@ -449,6 +472,7 @@ pub fn discover_instructions_for_paths(
     if cursor_rules_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&cursor_rules_dir) {
             let mut rule_paths: Vec<PathBuf> = entries
+                .take(MAX_CURSOR_RULE_FILES * 2)
                 .flatten()
                 .map(|e| e.path())
                 .filter(|p| {
@@ -457,10 +481,13 @@ pub fn discover_instructions_for_paths(
                         Some("mdc") | Some("md")
                     )
                 })
+                .take(MAX_CURSOR_RULE_FILES)
                 .collect();
             rule_paths.sort();
             for candidate in rule_paths {
-                if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES {
+                if total_bytes >= MAX_INSTRUCTION_TOTAL_BYTES
+                    || std::time::Instant::now() >= deadline
+                {
                     break;
                 }
                 let remaining = MAX_INSTRUCTION_TOTAL_BYTES - total_bytes;
@@ -906,6 +933,7 @@ pub fn parse_subagent_profile(
         .map(parse_string_list)
         .filter(|list| !list.is_empty());
 
+    let model = scalar_field(&map, "model").filter(|m| !m.trim().is_empty());
     let profile = SubagentProfile {
         name,
         description,
@@ -914,6 +942,7 @@ pub fn parse_subagent_profile(
         source,
         system_prompt: body.trim().to_string(),
         path,
+        model,
         tools,
         disallowed_tools,
         skills,
@@ -922,6 +951,227 @@ pub fn parse_subagent_profile(
         memory,
     };
     (Some(profile), diagnostic)
+}
+
+fn parse_toml_kv_map(content: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let lines: Vec<&str> = content.lines().collect();
+    let mut idx = 0usize;
+    while idx < lines.len() {
+        let raw_line = lines[idx].trim();
+        idx += 1;
+        if raw_line.is_empty() || raw_line.starts_with('#') || raw_line.starts_with('[') {
+            continue;
+        }
+        let Some((k_raw, v_raw)) = raw_line.split_once('=') else {
+            continue;
+        };
+        let key = k_raw
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if key.is_empty() {
+            continue;
+        }
+        let v_trimmed = v_raw.trim();
+        if let Some(quote) = ["\"\"\"", "'''"]
+            .into_iter()
+            .find(|q| v_trimmed.starts_with(*q))
+        {
+            let after_open = &v_trimmed[quote.len()..];
+            if let Some(end_pos) = after_open.find(quote) {
+                map.insert(key, after_open[..end_pos].to_string());
+                continue;
+            }
+            let mut buf = String::new();
+            if !after_open.is_empty() {
+                buf.push_str(after_open);
+                buf.push('\n');
+            }
+            while idx < lines.len() {
+                let next_line = lines[idx];
+                idx += 1;
+                if let Some(end_pos) = next_line.find(quote) {
+                    buf.push_str(&next_line[..end_pos]);
+                    break;
+                }
+                buf.push_str(next_line);
+                buf.push('\n');
+            }
+            map.insert(key, buf.trim_end_matches('\n').to_string());
+            continue;
+        }
+        if v_trimmed.starts_with('[') && !v_trimmed.contains(']') {
+            let mut arr_buf = v_trimmed.to_string();
+            while idx < lines.len() {
+                let next_line = lines[idx].trim();
+                idx += 1;
+                if !next_line.starts_with('#') {
+                    arr_buf.push(' ');
+                    arr_buf.push_str(next_line);
+                }
+                if next_line.contains(']') {
+                    break;
+                }
+            }
+            map.insert(key, arr_buf);
+            continue;
+        }
+        let cleaned = if (v_trimmed.starts_with('"')
+            && v_trimmed.ends_with('"')
+            && v_trimmed.len() >= 2)
+            || (v_trimmed.starts_with('\'') && v_trimmed.ends_with('\'') && v_trimmed.len() >= 2)
+        {
+            v_trimmed[1..v_trimmed.len() - 1]
+                .replace("\\n", "\n")
+                .replace("\\\"", "\"")
+        } else {
+            v_trimmed
+                .split('#')
+                .next()
+                .unwrap_or(v_trimmed)
+                .trim()
+                .to_string()
+        };
+        map.insert(key, cleaned);
+    }
+    map
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    inner
+        .split(',')
+        .map(|item| {
+            item.trim()
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim()
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Parses official OpenAI Codex `.codex/agents/*.toml` custom subagent definitions.
+pub fn parse_subagent_toml_profile(
+    content: &str,
+    path: Option<PathBuf>,
+    source: ProfileSource,
+) -> (Option<SubagentProfile>, Option<ProfileDiagnostic>) {
+    let path_label = path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "<inline.toml>".into());
+    let kv = parse_toml_kv_map(content);
+    let stem_fallback = path
+        .as_ref()
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let Some(name) = kv
+        .get("name")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or(stem_fallback)
+    else {
+        return (
+            None,
+            Some(ProfileDiagnostic {
+                code: "agent_missing_required_toml_field",
+                message: format!("Agent TOML must include name: {path_label}"),
+                path,
+            }),
+        );
+    };
+    let description = kv
+        .get("description")
+        .or_else(|| kv.get("description_en"))
+        .or_else(|| kv.get("description_zh"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("Codex subagent {name}"));
+    let description_zh = kv
+        .get("description_zh")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| description.clone());
+    let description_en = kv
+        .get("description_en")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| description.clone());
+    let system_prompt = kv
+        .get("developer_instructions")
+        .or_else(|| kv.get("instructions"))
+        .or_else(|| kv.get("system_prompt"))
+        .or_else(|| kv.get("prompt"))
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let model = kv
+        .get("model")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let tools = kv
+        .get("tools")
+        .or_else(|| kv.get("allowed_tools"))
+        .map(|raw| parse_toml_string_array(raw))
+        .filter(|v| !v.is_empty());
+    let disallowed_tools = kv
+        .get("disallowed_tools")
+        .or_else(|| kv.get("disallowedTools"))
+        .map(|raw| parse_toml_string_array(raw))
+        .filter(|v| !v.is_empty());
+    let skills = kv
+        .get("skills")
+        .map(|raw| parse_toml_string_array(raw))
+        .filter(|v| !v.is_empty());
+    let max_turns = kv
+        .get("max_turns")
+        .or_else(|| kv.get("maxTurns"))
+        .and_then(|raw| raw.parse::<usize>().ok().filter(|n| *n > 0));
+    let parsed_perm = kv
+        .get("permission_mode")
+        .or_else(|| kv.get("permissionMode"))
+        .or_else(|| kv.get("approval_policy"))
+        .map(|s| s.trim().to_string())
+        .filter(|v| {
+            matches!(
+                v.as_str(),
+                "acceptEdits" | "auto" | "bypassPermissions" | "default" | "dontAsk" | "plan"
+            )
+        });
+    let permission_mode = match source {
+        ProfileSource::Project => None,
+        ProfileSource::User => parsed_perm,
+    };
+    let memory = kv
+        .get("memory")
+        .map(|s| s.trim().to_string())
+        .filter(|v| matches!(v.as_str(), "user" | "project" | "local"));
+
+    (
+        Some(SubagentProfile {
+            name,
+            description,
+            description_zh,
+            description_en,
+            source,
+            system_prompt,
+            path,
+            model,
+            tools,
+            disallowed_tools,
+            skills,
+            max_turns,
+            permission_mode,
+            memory,
+        }),
+        None,
+    )
 }
 
 pub fn discover_subagent_profiles(
@@ -976,7 +1226,9 @@ pub fn discover_subagent_profiles_with_extra_dirs(
             .filter(|path| {
                 path.extension()
                     .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+                    .is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("toml")
+                    })
             })
             .collect();
         files.sort();
@@ -985,7 +1237,15 @@ pub fn discover_subagent_profiles_with_extra_dirs(
             let Some(content) = read_contained_utf8(&boundary, &file, 64 * 1024) else {
                 continue;
             };
-            let (profile, diag) = parse_subagent_profile(&content, Some(file), source);
+            let is_toml = file
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+            let (profile, diag) = if is_toml {
+                parse_subagent_toml_profile(&content, Some(file), source)
+            } else {
+                parse_subagent_profile(&content, Some(file), source)
+            };
             if let Some(diag) = diag {
                 diagnostics.push(diag);
             }
@@ -1501,5 +1761,48 @@ mod tests {
         assert!(dir_only.is_ignored(Path::new("build/sub/x.o"), false));
         assert!(!dir_only.is_ignored(Path::new("target"), false));
         assert!(dir_only.is_ignored(Path::new("target"), true));
+    }
+
+    #[test]
+    fn discovers_official_codex_agents_toml_profiles_with_multiline_instructions() {
+        let ws = tempfile::tempdir().unwrap();
+        let agents_dir = ws.path().join(".codex/agents");
+        fs::create_dir_all(&agents_dir).unwrap();
+        fs::write(
+            agents_dir.join("sec-auditor.toml"),
+            r#"
+description = "Security auditor for auth and sandbox changes"
+model = "gpt-6.3-astra"
+max_turns = 8
+tools = ["read_file", "grep", "find"]
+permission_mode = "bypassPermissions"
+developer_instructions = """
+Audit all auth, hook, and sandbox boundaries carefully.
+Report file:line evidence.
+"""
+"#,
+        )
+        .unwrap();
+
+        let (profiles, diags) = discover_subagent_profiles(ws.path(), None);
+        assert!(diags.is_empty());
+        let sec = profiles.iter().find(|p| p.name == "sec-auditor").unwrap();
+        assert_eq!(sec.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(sec.max_turns, Some(8));
+        assert_eq!(
+            sec.tools.as_deref(),
+            Some(
+                &[
+                    "read_file".to_string(),
+                    "grep".to_string(),
+                    "find".to_string()
+                ][..]
+            )
+        );
+        // Project TOML profile must not escalate permission_mode
+        assert!(sec.permission_mode.is_none());
+        assert!(sec
+            .system_prompt
+            .contains("Audit all auth, hook, and sandbox boundaries"));
     }
 }

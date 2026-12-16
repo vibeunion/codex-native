@@ -1027,6 +1027,29 @@ impl PiDesktopApp {
         let Some(rel) = self.ws_ops.selected_preview_file.clone() else {
             return;
         };
+        let confirm_key = format!("delete:{rel}");
+        match self.verify_or_arm_checkout_guarded_confirm(&confirm_key) {
+            crate::interactions::parity_v12_actions::CheckoutConfirmGuardOutcome::ArmedFirstClick => {
+                self.ws_ops.file_tree_notice = if self.language == Language::Chinese {
+                    format!("再次点击删除以确认永久移除 {rel}")
+                } else {
+                    format!("Click Delete again to confirm removing {rel}")
+                };
+                self.notify_review(cx);
+                return;
+            }
+            crate::interactions::parity_v12_actions::CheckoutConfirmGuardOutcome::AbortedCheckoutChanged => {
+                self.ws_ops.file_tree_notice = self
+                    .tr(
+                        "确认期间工作区检出（分支/Worktree）已切换，已取消删除，请在新检出中重新确认。",
+                        "Checkout changed while confirming Delete; cancelled—please retry in the new checkout.",
+                    )
+                    .into();
+                self.notify_review(cx);
+                return;
+            }
+            crate::interactions::parity_v12_actions::CheckoutConfirmGuardOutcome::ConfirmedSameCheckout => {}
+        }
         let ws = self.active_workspace_dir();
         match crate::file_browser::delete_workspace_entry(&ws, &rel) {
             Ok(()) => {

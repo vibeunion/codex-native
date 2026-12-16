@@ -4,6 +4,7 @@ compile_error!("Enable at least one runtime feature: codex-harness or cnx-native
 pub mod audit_log;
 pub mod codex_rules;
 pub mod dlp;
+pub mod hook_trust;
 pub mod hooks;
 pub mod output_spool;
 pub mod runtime;
@@ -15,7 +16,16 @@ pub use codex_rules::{
     CodexPrefixRule, CodexRuleDecision,
 };
 pub use dlp::{DlpConfig, DlpRedactionReport};
-pub use hooks::{run_hooks_with_mcp, HookConfig, HookEvent, HookKind, HookRunOutcome};
+pub use hook_trust::{
+    apply_hook_updated_input, sha256_hex, spill_large_hook_context, HookExecutionPolicy,
+    HookSourceKind, HookTrustStatus, DEFAULT_HOOK_ADDITIONAL_CONTEXT_TOKEN_LIMIT,
+    MAX_CONCURRENT_ASYNC_HOOKS,
+};
+pub use hooks::{
+    compute_hook_trust_sha256, drain_completed_async_hook_outcomes, evaluate_hook_trust,
+    hook_trust_key, load_system_managed_hooks, run_hooks_with_mcp, run_hooks_with_policy,
+    HookConfig, HookEvent, HookKind, HookRunOutcome,
+};
 pub use output_spool::{
     spool_large_tool_output, spool_large_tool_output_in, SpooledOutput,
     DEFAULT_TOOL_OUTPUT_INLINE_LIMIT,

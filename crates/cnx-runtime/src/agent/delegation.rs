@@ -148,14 +148,26 @@ fn parse_review_spec(raw: Option<&Value>) -> Result<Option<ReviewSpec>> {
     }))
 }
 
-#[derive(Serialize, Deserialize)]
-struct PersistedSubagentRun {
-    worker_id: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedSubagentRun {
+    pub worker_id: String,
     #[serde(default)]
-    worktree_path: Option<String>,
+    pub label: String,
     #[serde(default)]
-    branch_name: Option<String>,
-    messages: Vec<Message>,
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub parent_session_id: String,
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    #[serde(default)]
+    pub branch_name: Option<String>,
+    pub messages: Vec<Message>,
 }
 
 fn sanitize_worker_id(raw: &str) -> Option<String> {
@@ -168,11 +180,36 @@ fn sanitize_worker_id(raw: &str) -> Option<String> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
-fn subagent_run_path(worker_id: &str) -> PathBuf {
+fn subagent_runs_dir() -> PathBuf {
     crate::default_managed_data_dir()
         .unwrap_or_else(std::env::temp_dir)
         .join("subagent_runs")
-        .join(format!("{worker_id}.json"))
+}
+
+fn subagent_run_path(worker_id: &str) -> PathBuf {
+    subagent_runs_dir().join(format!("{worker_id}.json"))
+}
+
+pub fn load_persisted_subagent_run(worker_id: &str) -> Option<PersistedSubagentRun> {
+    load_subagent_run(worker_id)
+}
+
+pub fn list_persisted_subagent_runs(limit: usize) -> Vec<PersistedSubagentRun> {
+    let dir = subagent_runs_dir();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut runs: Vec<PersistedSubagentRun> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
+        .filter_map(|e| {
+            let raw = std::fs::read_to_string(e.path()).ok()?;
+            serde_json::from_str::<PersistedSubagentRun>(&raw).ok()
+        })
+        .collect();
+    runs.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    runs.truncate(limit.max(1));
+    runs
 }
 
 fn load_subagent_run(worker_id: &str) -> Option<PersistedSubagentRun> {
@@ -284,6 +321,9 @@ async fn run_worker_wave(
                 .unwrap_or_else(|| parent.model_config.clone()),
             _ => parent.model_config.clone(),
         };
+        if let Some(profile_model) = profile.and_then(|p| p.model.as_deref()) {
+            child.model_config.model = profile_model.to_string();
+        }
         let worker_id = spec
             .resume_worker_id
             .clone()
@@ -403,10 +443,38 @@ async fn run_worker_wave(
                 "You are an autonomous implementation worker running inside your own isolated Git worktree. Edit only files relevant to your slice using apply_patch / edit_file / write_file, run focused tests with bash if helpful, never delegate further, and summarize the changes and verification status clearly."
             }
         };
-        let system_prompt = match profile.filter(|p| !p.system_prompt.is_empty()) {
+        let mut system_prompt = match profile.filter(|p| !p.system_prompt.is_empty()) {
             Some(p) => format!("{}\n\n{base_role_hint}", p.system_prompt),
             None => base_role_hint.to_string(),
         };
+        let sub_start_hooks = parent.effective_hooks();
+        if !sub_start_hooks.is_empty() {
+            let agent_type = profile
+                .map(|p| p.name.as_str())
+                .unwrap_or(spec.label.as_str());
+            let start_payload = serde_json::json!({
+                "hook_event_name": "SubagentStart",
+                "agent_id": worker_id,
+                "agent_type": agent_type,
+                "cwd": child.workspace_dir.display().to_string(),
+            })
+            .to_string();
+            let start_outcomes = crate::hooks::run_hooks_with_policy(
+                &sub_start_hooks,
+                crate::hooks::HookEvent::SubagentStart,
+                Some(agent_type),
+                &start_payload,
+                &parent.workspace_dir,
+                parent.mcp_manager.as_deref(),
+                &parent.hook_policy,
+            )
+            .await;
+            for out in start_outcomes {
+                if let Some(extra) = out.additional_context.filter(|s| !s.trim().is_empty()) {
+                    system_prompt.push_str(&format!("\n\n[SubagentStart Hook]:\n{extra}"));
+                }
+            }
+        }
         let updates_tx = updates_tx.clone();
         let (node_reg, mut node_cancel, mut node_steer_rx) = parent
             .workflow_controls
@@ -422,6 +490,9 @@ async fn run_worker_wave(
         let child_tool_approvals = child.tool_approvals.clone();
         let resumed_history = resumed_state.map(|s| s.messages);
         let worker_id_clone = worker_id.clone();
+        let worker_label_clone = spec.label.clone();
+        let worker_profile_clone = profile.map(|p| p.name.clone());
+        let parent_sess_id_clone = parent.audit_session_id.clone();
         let child_model_tag = child_model_name.clone();
         let worker_fut = async move {
             let _node_reg = node_reg;
@@ -433,6 +504,21 @@ async fn run_worker_wave(
                 }
                 _ => vec![Message::system(system_prompt), Message::user(prompt)],
             };
+            let init_run = PersistedSubagentRun {
+                worker_id: worker_id_clone.clone(),
+                label: worker_label_clone.clone(),
+                profile_name: worker_profile_clone.clone(),
+                model: child_model_tag.clone(),
+                status: "running".into(),
+                updated_at: cnx_protocol::unix_timestamp_now(),
+                parent_session_id: parent_sess_id_clone.clone(),
+                worktree_path: wt_info
+                    .as_ref()
+                    .map(|w| w.path.to_string_lossy().to_string()),
+                branch_name: wt_info.as_ref().map(|w| w.branch.clone()),
+                messages: child_messages.clone(),
+            };
+            let _ = tokio::task::spawn_blocking(move || save_subagent_run(&init_run)).await;
             let (child_tx, mut child_rx) = mpsc::channel(32);
             let mut node_interrupted = false;
             let run_result = if *node_cancel.borrow() {
@@ -519,6 +605,12 @@ async fn run_worker_wave(
                         }
                         let persist_run = PersistedSubagentRun {
                             worker_id: worker_id_clone.clone(),
+                            label: worker_label_clone.clone(),
+                            profile_name: worker_profile_clone.clone(),
+                            model: child_model_tag.clone(),
+                            status: "completed".into(),
+                            updated_at: cnx_protocol::unix_timestamp_now(),
+                            parent_session_id: parent_sess_id_clone.clone(),
                             worktree_path: Some(wt_path_str.clone()),
                             branch_name: Some(info.branch.clone()),
                             messages: child_messages,
@@ -542,6 +634,12 @@ async fn run_worker_wave(
                     } else {
                         let persist_run = PersistedSubagentRun {
                             worker_id: worker_id_clone.clone(),
+                            label: worker_label_clone.clone(),
+                            profile_name: worker_profile_clone.clone(),
+                            model: child_model_tag.clone(),
+                            status: "completed".into(),
+                            updated_at: cnx_protocol::unix_timestamp_now(),
+                            parent_session_id: parent_sess_id_clone.clone(),
                             worktree_path: None,
                             branch_name: None,
                             messages: child_messages,
@@ -564,7 +662,29 @@ async fn run_worker_wave(
                         })
                     }
                 }
-                Err(err) => Err(err),
+                Err(err) => {
+                    let fail_run = PersistedSubagentRun {
+                        worker_id: worker_id_clone.clone(),
+                        label: worker_label_clone,
+                        profile_name: worker_profile_clone,
+                        model: child_model_tag,
+                        status: if node_interrupted {
+                            "interrupted"
+                        } else {
+                            "failed"
+                        }
+                        .into(),
+                        updated_at: cnx_protocol::unix_timestamp_now(),
+                        parent_session_id: parent_sess_id_clone,
+                        worktree_path: wt_info
+                            .as_ref()
+                            .map(|w| w.path.to_string_lossy().to_string()),
+                        branch_name: wt_info.as_ref().map(|w| w.branch.clone()),
+                        messages: child_messages,
+                    };
+                    let _ = tokio::task::spawn_blocking(move || save_subagent_run(&fail_run)).await;
+                    Err(err)
+                }
             };
             (index, node_interrupted, outcome)
         };
@@ -588,7 +708,13 @@ async fn run_worker_wave(
                 children.clear();
                 snapshot.interrupt();
                 for (index, node) in snapshot.stages[0].nodes.iter().enumerate() {
-                    if node.status == Status::Interrupted {
+                    if node.status == Status::Completed && !reports[index].trim().is_empty() {
+                        // Preserve already-completed sibling child replies for the next turn (#62348).
+                        parent.push_steer(format!(
+                            "[Preserved Subagent Reply — {}]:\n{}",
+                            task_data[index].label, reports[index]
+                        ));
+                    } else if node.status == Status::Interrupted {
                         reports[index] = "Stopped by user; no final result was produced.".into();
                     }
                 }
@@ -1160,13 +1286,14 @@ pub async fn execute(
             "worker_count": task_data.len(),
         })
         .to_string();
-        let outcomes = crate::hooks::run_hooks_with_mcp(
+        let outcomes = crate::hooks::run_hooks_with_policy(
             &sub_hooks,
             crate::hooks::HookEvent::SubagentStop,
             None,
             &payload,
             &parent.workspace_dir,
             parent.mcp_manager.as_deref(),
+            &parent.hook_policy,
         )
         .await;
         for out in outcomes {

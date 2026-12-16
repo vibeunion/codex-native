@@ -280,18 +280,23 @@ impl PiAgent {
                     results.push(BatchItem::Blocked(bidx, tc, format!("Error: {:#}", err)));
                 }
                 ToolGateVerdict::Proceed => {
+                    let exec_args = tc.arguments.clone();
                     let tool = self.tools.get(&tc.name);
-                    jobs.push((bidx, tc, tool));
+                    jobs.push((bidx, tc, exec_args, tool));
+                }
+                ToolGateVerdict::RewriteArgs(exec_args) => {
+                    let tool = self.tools.get(&tc.name);
+                    jobs.push((bidx, tc, exec_args, tool));
                 }
             }
         }
 
         let mut futs = Vec::with_capacity(jobs.len());
-        for (bidx, tc, tool_opt) in jobs {
+        for (bidx, tc, exec_args, tool_opt) in jobs {
             futs.push(async move {
                 let t0 = std::time::Instant::now();
                 let res = match tool_opt {
-                    Some(tool) => tool.execute_rich(tc.arguments.clone()).await,
+                    Some(tool) => tool.execute_rich(exec_args).await,
                     None => Err(anyhow::anyhow!("Unknown tool: {}", tc.name)),
                 };
                 BatchItem::Executed(bidx, tc, t0.elapsed().as_millis() as u64, res)
@@ -355,11 +360,13 @@ impl PiAgent {
         images: Vec<crate::types::ImageAttachment>,
         is_error: bool,
     ) -> Result<MiddlewareFlow> {
+        let persisted_output = bound_mcp_history_output(&tc.name, &output, is_error);
+        bound_mcp_assistant_call_args_in_history(messages, &tc.id, &tc.name);
         let _ = event_tx
             .send(AgentEvent::ToolCallFinished {
                 id: tc.id.clone(),
                 name: tc.name.clone(),
-                output: output.clone(),
+                output: persisted_output.clone(),
                 is_error,
                 images: images.clone(),
             })
@@ -367,7 +374,7 @@ impl PiAgent {
         messages.push(Message::tool_result_with_images(
             tc.id.clone(),
             tc.name.clone(),
-            output.clone(),
+            persisted_output.clone(),
             images,
             is_error,
         ));
@@ -552,13 +559,22 @@ impl PiAgent {
                 error!("Tool {} blocked: {:?}", tc.name, err);
                 (format!("Error: {:#}", err), Vec::new(), true)
             }
-            ToolGateVerdict::Proceed => {
-                let output_res = if allow_delegation && tc.name == super::delegation::TOOL_NAME {
-                    super::delegation::execute(self, &tc, messages, event_tx)
+            ToolGateVerdict::Proceed | ToolGateVerdict::RewriteArgs(_) => {
+                let exec_tc = match verdict {
+                    ToolGateVerdict::RewriteArgs(rewritten) => ToolCall {
+                        id: tc.id.clone(),
+                        name: tc.name.clone(),
+                        arguments: rewritten,
+                    },
+                    _ => tc.clone(),
+                };
+                let output_res = if allow_delegation && exec_tc.name == super::delegation::TOOL_NAME
+                {
+                    super::delegation::execute(self, &exec_tc, messages, event_tx)
                         .await
                         .map(ToolExecutionOutput::text)
                 } else {
-                    self.execute_streaming_tool(&tc, event_tx).await
+                    self.execute_streaming_tool(&exec_tc, event_tx).await
                 };
                 let (mut output, mut images, mut is_error) = match output_res {
                     Ok(out) => (out.text, out.images, false),
@@ -569,7 +585,7 @@ impl PiAgent {
                 };
                 if is_error {
                     if let Some(retry_res) = self
-                        .maybe_retry_bash_outside_sandbox(&tc, &output, state, event_tx)
+                        .maybe_retry_bash_outside_sandbox(&exec_tc, &output, state, event_tx)
                         .await
                     {
                         match retry_res {
@@ -709,6 +725,71 @@ impl PiAgent {
     }
 }
 
+const MAX_MCP_HISTORY_ARGS_BYTES: usize = 16 * 1024;
+const MAX_MCP_HISTORY_OUTPUT_BYTES: usize = 32 * 1024;
+
+fn is_mcp_tool_name(name: &str) -> bool {
+    name.starts_with("mcp__")
+        || matches!(
+            name,
+            "mcp_read_resource" | "mcp_get_prompt" | "mcp_search_tools"
+        )
+}
+
+/// Bounds MCP tool outputs & errors stored in session/paginated history (`#66519`).
+pub(crate) fn bound_mcp_history_output(tool_name: &str, raw: &str, is_error: bool) -> String {
+    if !is_mcp_tool_name(tool_name) || raw.len() <= MAX_MCP_HISTORY_OUTPUT_BYTES {
+        return raw.to_string();
+    }
+    let mut cut = MAX_MCP_HISTORY_OUTPUT_BYTES;
+    while cut > 0 && !raw.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let kind = if is_error {
+        "MCP error output"
+    } else {
+        "MCP output"
+    };
+    format!(
+        "{}\n… [{kind} bounded to 32 KiB in persisted history (original {} bytes)]",
+        &raw[..cut],
+        raw.len()
+    )
+}
+
+/// Bounds oversized MCP tool call arguments on the latest assistant message in history (`#66519`).
+pub(crate) fn bound_mcp_assistant_call_args_in_history(
+    messages: &mut [Message],
+    call_id: &str,
+    tool_name: &str,
+) {
+    if !is_mcp_tool_name(tool_name) {
+        return;
+    }
+    for msg in messages.iter_mut().rev().take(4) {
+        let Some(calls) = msg.tool_calls.as_mut() else {
+            continue;
+        };
+        for call in calls.iter_mut() {
+            if call.id == call_id {
+                let serialized = call.arguments.to_string();
+                if serialized.len() > MAX_MCP_HISTORY_ARGS_BYTES {
+                    let mut cut = MAX_MCP_HISTORY_ARGS_BYTES.saturating_sub(256);
+                    while cut > 0 && !serialized.is_char_boundary(cut) {
+                        cut -= 1;
+                    }
+                    call.arguments = serde_json::json!({
+                        "_mcp_arguments_truncated": true,
+                        "_original_bytes": serialized.len(),
+                        "_preview": &serialized[..cut],
+                    });
+                }
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,5 +864,28 @@ mod tests {
         assert!(!PiAgent::output_indicates_sandbox_denial(
             "error[E0425]: cannot find value `foo` in this scope"
         ));
+    }
+
+    #[test]
+    fn bounds_oversized_mcp_tool_arguments_and_errors_in_history() {
+        let huge_err = format!("MCP Error: {}", "E".repeat(40_000));
+        let bounded = bound_mcp_history_output("mcp__db__query", &huge_err, true);
+        assert!(bounded.len() < 34_000);
+        assert!(bounded.contains("[MCP error output bounded"));
+
+        // Built-in tools are left untouched here (handled by output_spool).
+        assert_eq!(bound_mcp_history_output("bash", &huge_err, true), huge_err);
+
+        let mut assistant = Message::assistant("");
+        assistant.tool_calls = Some(vec![ToolCall {
+            id: "c1".into(),
+            name: "mcp__db__insert".into(),
+            arguments: json!({"payload": "A".repeat(30_000), "table": "logs"}),
+        }]);
+        let mut history = vec![assistant];
+        bound_mcp_assistant_call_args_in_history(&mut history, "c1", "mcp__db__insert");
+        let persisted_args = &history[0].tool_calls.as_ref().unwrap()[0].arguments;
+        assert!(persisted_args.to_string().len() <= MAX_MCP_HISTORY_ARGS_BYTES + 256);
+        assert_eq!(persisted_args["_mcp_arguments_truncated"], true);
     }
 }

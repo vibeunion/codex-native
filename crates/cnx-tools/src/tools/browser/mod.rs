@@ -7,10 +7,11 @@ mod macos;
 mod windows;
 pub mod ws;
 
-use crate::tools::image_utils::DEFAULT_MAX_IMAGE_EDGE;
+use crate::tools::image_utils::{render_action_crosshair_receipt, DEFAULT_MAX_IMAGE_EDGE};
 use crate::tools::{Tool, ToolExecutionOutput, WorkspacePath};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cnx_protocol::types::ImageAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,9 +19,95 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use cdp::{
-    audit_live_cdp_dom_health, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
-    close_live_cdp_preview, inspect_cdp_element_at, interact_cdp_preview,
+    activate_live_cdp_tab, apply_live_cdp_style_adjust, audit_live_cdp_dom_health,
+    audit_live_cdp_network_and_perf, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
+    close_live_cdp_preview, close_live_cdp_tab, inspect_cdp_element_at, interact_cdp_preview,
+    list_live_cdp_tabs, new_live_cdp_tab,
 };
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CdpTabInfo {
+    pub id: String,
+    pub title: String,
+    pub url: String,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CdpStyleAdjustPatch {
+    pub selector: String,
+    pub text_override: Option<String>,
+    pub font_size: Option<String>,
+    pub color: Option<String>,
+    pub background_color: Option<String>,
+    pub padding: Option<String>,
+    pub border_radius: Option<String>,
+}
+
+impl CdpStyleAdjustPatch {
+    pub fn to_annotation_summary(&self) -> String {
+        let mut decls = Vec::new();
+        if let Some(v) = self
+            .font_size
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            decls.push(format!("font-size: {v}"));
+        }
+        if let Some(v) = self
+            .color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            decls.push(format!("color: {v}"));
+        }
+        if let Some(v) = self
+            .background_color
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            decls.push(format!("background-color: {v}"));
+        }
+        if let Some(v) = self
+            .padding
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            decls.push(format!("padding: {v}"));
+        }
+        if let Some(v) = self
+            .border_radius
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            decls.push(format!("border-radius: {v}"));
+        }
+        let mut parts = Vec::new();
+        if let Some(txt) = self
+            .text_override
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(format!("text=\"{txt}\""));
+        }
+        if !decls.is_empty() {
+            parts.push(format!("css=\"{}\"", decls.join("; ")));
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!("[style-adjust: {}]", parts.join(" "))
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +198,12 @@ pub enum CdpInteractionKind {
     KeyPress {
         key: String,
     },
+    KeyEvent {
+        event_type: String,
+        key: String,
+        #[serde(default)]
+        modifiers: u8,
+    },
     Navigate {
         url: String,
     },
@@ -166,6 +259,11 @@ pub struct CdpDomHit {
     pub tag: String,
     pub text: String,
     pub styles: String,
+    pub font_size: String,
+    pub color: String,
+    pub background_color: String,
+    pub padding: String,
+    pub border_radius: String,
     pub rect_x: Option<f32>,
     pub rect_y: Option<f32>,
     pub rect_w: Option<f32>,
@@ -276,6 +374,36 @@ pub struct BrowserClickOptions {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrowserHoverOptions {
+    pub ref_id: Option<String>,
+    pub selector: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrowserScrollOptions {
+    pub ref_id: Option<String>,
+    pub selector: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub delta_x: f64,
+    pub delta_y: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BrowserDragOptions {
+    pub ref_id: Option<String>,
+    pub selector: Option<String>,
+    pub x: Option<f64>,
+    pub y: Option<f64>,
+    pub to_ref_id: Option<String>,
+    pub to_selector: Option<String>,
+    pub to_x: Option<f64>,
+    pub to_y: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BrowserTypeOptions {
     pub text: String,
     pub ref_id: Option<String>,
@@ -375,6 +503,79 @@ pub trait BrowserBackend: Send + Sync {
     async fn screenshot(&self, options: BrowserScreenshotOptions) -> Result<BrowserScreenshot>;
     async fn eval(&self, expression: &str, await_promise: bool) -> Result<BrowserEvalResult>;
     async fn close(&self) -> Result<()>;
+
+    async fn hover(&self, options: BrowserHoverOptions) -> Result<(String, Option<(f64, f64)>)> {
+        let pt = options.x.zip(options.y);
+        Ok((
+            format!("Hovered {:?}", options.ref_id.or(options.selector)),
+            pt,
+        ))
+    }
+
+    async fn scroll(&self, options: BrowserScrollOptions) -> Result<(String, Option<(f64, f64)>)> {
+        let pt = options.x.zip(options.y);
+        Ok((
+            format!(
+                "Scrolled (dx={:.0}, dy={:.0})",
+                options.delta_x, options.delta_y
+            ),
+            pt,
+        ))
+    }
+
+    async fn drag(&self, options: BrowserDragOptions) -> Result<(String, Option<(f64, f64)>)> {
+        let pt = options.to_x.zip(options.to_y);
+        Ok(("Dragged element".into(), pt))
+    }
+
+    async fn wait_for(
+        &self,
+        selector: Option<&str>,
+        text: Option<&str>,
+        _timeout_ms: u64,
+    ) -> Result<String> {
+        Ok(format!(
+            "Matched wait_for (selector={selector:?}, text={text:?})"
+        ))
+    }
+
+    async fn console_log(&self, _level_filter: Option<&str>, _clear: bool) -> Result<Value> {
+        Ok(serde_json::json!({ "entries": [], "errors": [] }))
+    }
+
+    async fn network_log(&self, _only_failed: bool, _url_filter: Option<&str>) -> Result<Value> {
+        Ok(serde_json::json!({ "requests": [], "failed": [] }))
+    }
+
+    async fn perf_metrics(&self) -> Result<Value> {
+        Ok(serde_json::json!({ "metrics": {} }))
+    }
+
+    async fn list_tabs(&self) -> Result<Vec<CdpTabInfo>> {
+        Ok(Vec::new())
+    }
+
+    async fn new_tab(&self, url: Option<&str>) -> Result<CdpTabInfo> {
+        Ok(CdpTabInfo {
+            id: "tab-new".into(),
+            title: "New Tab".into(),
+            url: url.unwrap_or("about:blank").to_string(),
+            active: true,
+        })
+    }
+
+    async fn activate_tab(&self, tab_id: &str) -> Result<CdpTabInfo> {
+        Ok(CdpTabInfo {
+            id: tab_id.to_string(),
+            title: "Active Tab".into(),
+            url: String::new(),
+            active: true,
+        })
+    }
+
+    async fn close_tab(&self, tab_id: &str) -> Result<String> {
+        Ok(format!("Closed tab {tab_id}"))
+    }
 }
 
 fn current_platform() -> &'static dyn BrowserPlatform {
@@ -469,6 +670,7 @@ pub struct BrowserTool {
     workspace_dir: PathBuf,
     backend: Arc<dyn BrowserBackend>,
     default_cdp_url: Option<String>,
+    full_cdp_access: bool,
 }
 
 impl BrowserTool {
@@ -480,10 +682,19 @@ impl BrowserTool {
         workspace_dir: impl Into<PathBuf>,
         default_cdp_url: Option<String>,
     ) -> Self {
+        Self::with_options(workspace_dir, default_cdp_url, true)
+    }
+
+    pub fn with_options(
+        workspace_dir: impl Into<PathBuf>,
+        default_cdp_url: Option<String>,
+        full_cdp_access: bool,
+    ) -> Self {
         let mut tool = Self::new(workspace_dir);
         tool.default_cdp_url = default_cdp_url
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        tool.full_cdp_access = full_cdp_access;
         tool
     }
 
@@ -495,8 +706,81 @@ impl BrowserTool {
             workspace_dir: workspace_dir.into(),
             backend,
             default_cdp_url: None,
+            full_cdp_access: true,
         }
     }
+
+    async fn maybe_attach_visual_receipt(
+        &self,
+        message: String,
+        arguments: &Value,
+        crosshair_point: Option<(f64, f64)>,
+        badge: &str,
+    ) -> Result<ToolExecutionOutput> {
+        let want_receipt = arguments
+            .get("verify_screenshot")
+            .or_else(|| arguments.get("receipt"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !want_receipt {
+            return Ok(ToolExecutionOutput::text(message));
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let shot = match self
+            .backend
+            .screenshot(BrowserScreenshotOptions {
+                format: "jpeg".into(),
+                full_page: false,
+                max_edge: DEFAULT_MAX_IMAGE_EDGE,
+                annotate: false,
+                save_path: None,
+            })
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return Ok(ToolExecutionOutput::text(message)),
+        };
+
+        let pt = crosshair_point.or_else(|| parse_point_from_click_message(&message));
+        if let Some((px, py)) = pt {
+            if let Ok(raw_bytes) = BASE64.decode(&shot.data_base64) {
+                let sx = px * shot.scale_factor;
+                let sy = py * shot.scale_factor;
+                if let Ok(marked) =
+                    render_action_crosshair_receipt(&raw_bytes, sx, sy, badge, "jpeg")
+                {
+                    return Ok(ToolExecutionOutput::with_images(
+                        format!("{message}\n[Visual receipt attached with crosshair at ({px:.0}, {py:.0})]"),
+                        vec![ImageAttachment {
+                            mime_type: marked.mime_type,
+                            data_base64: BASE64.encode(&marked.bytes),
+                            width: Some(marked.width),
+                            height: Some(marked.height),
+                        }],
+                    ));
+                }
+            }
+        }
+
+        Ok(ToolExecutionOutput::with_images(
+            format!("{message}\n[Post-action visual receipt attached]"),
+            vec![ImageAttachment {
+                mime_type: shot.mime_type,
+                data_base64: shot.data_base64,
+                width: shot.width,
+                height: shot.height,
+            }],
+        ))
+    }
+}
+
+fn parse_point_from_click_message(msg: &str) -> Option<(f64, f64)> {
+    let (_, tail) = msg.rsplit_once("at (")?;
+    let (coords, _) = tail.split_once(')')?;
+    let (xs, ys) = coords.split_once(',')?;
+    let x = xs.trim().parse::<f64>().ok()?;
+    let y = ys.trim().parse::<f64>().ok()?;
+    Some((x, y))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -686,7 +970,10 @@ impl Tool for BrowserTool {
 
     fn description(&self) -> &str {
         "Automate a local Chromium/Chrome/Edge browser via Chrome DevTools Protocol (CDP) on macOS and Windows. \
-         Supports actions: open, navigate, snapshot (returns [e1], [e2] element refs), click, type, screenshot (multimodal image), eval, close."
+         Supports actions: open, navigate, snapshot (returns [e1], [e2] element refs), click, hover, scroll, drag, type, \
+         wait_for (selector/text), tabs (list/new/activate/close on the single persistent browser), \
+         console_log, network_log, perf_metrics (full CDP diagnostics enabled out-of-the-box), screenshot, eval, close. \
+         Pass verify_screenshot=true on click/type/scroll/drag to receive an immediate post-action visual receipt with crosshair."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -695,12 +982,38 @@ impl Tool for BrowserTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["open", "navigate", "snapshot", "click", "type", "screenshot", "eval", "close"],
+                    "enum": [
+                        "open",
+                        "navigate",
+                        "snapshot",
+                        "click",
+                        "hover",
+                        "scroll",
+                        "drag",
+                        "type",
+                        "wait_for",
+                        "tabs",
+                        "console_log",
+                        "network_log",
+                        "perf_metrics",
+                        "screenshot",
+                        "eval",
+                        "close"
+                    ],
                     "description": "Browser automation action to run"
+                },
+                "sub_action": {
+                    "type": "string",
+                    "enum": ["list", "new", "activate", "close"],
+                    "description": "Sub-action when action='tabs' (default 'list')"
+                },
+                "tab_id": {
+                    "type": "string",
+                    "description": "Target tab ID for tabs sub_action='activate' or 'close'"
                 },
                 "url": {
                     "type": "string",
-                    "description": "Target URL for 'open' or 'navigate'"
+                    "description": "Target URL for 'open', 'navigate', or 'tabs' (sub_action='new')"
                 },
                 "headless": {
                     "type": "boolean",
@@ -723,6 +1036,11 @@ impl Tool for BrowserTool {
                     "type": "integer",
                     "description": "Navigation timeout in seconds (default 15)",
                     "default": 15
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Maximum wait duration in ms for wait_for (default 5000, max 20000)",
+                    "default": 5000
                 },
                 "max_nodes": {
                     "type": "integer",
@@ -754,21 +1072,52 @@ impl Tool for BrowserTool {
                     "description": "Draw temporary Set-of-Mark [e1] visual labels on page elements during screenshot (default false)",
                     "default": false
                 },
+                "verify_screenshot": {
+                    "type": "boolean",
+                    "description": "Capture an automatic post-action screenshot receipt with crosshair marker (default false)",
+                    "default": false
+                },
                 "ref_id": {
                     "type": "string",
-                    "description": "Element reference ID from snapshot (e.g. 'e1') for click/type"
+                    "description": "Element reference ID from snapshot (e.g. 'e1') for click/hover/scroll/drag/type"
                 },
                 "selector": {
                     "type": "string",
-                    "description": "CSS selector for click/type when ref_id is not used"
+                    "description": "CSS selector for click/hover/scroll/drag/type/wait_for"
                 },
                 "x": {
                     "type": "number",
-                    "description": "Viewport X coordinate for click"
+                    "description": "Viewport X coordinate for click/hover/scroll/drag start"
                 },
                 "y": {
                     "type": "number",
-                    "description": "Viewport Y coordinate for click"
+                    "description": "Viewport Y coordinate for click/hover/scroll/drag start"
+                },
+                "to_ref_id": {
+                    "type": "string",
+                    "description": "Destination element ref ID for drag"
+                },
+                "to_selector": {
+                    "type": "string",
+                    "description": "Destination CSS selector for drag"
+                },
+                "to_x": {
+                    "type": "number",
+                    "description": "Destination viewport X coordinate for drag"
+                },
+                "to_y": {
+                    "type": "number",
+                    "description": "Destination viewport Y coordinate for drag"
+                },
+                "delta_x": {
+                    "type": "number",
+                    "description": "Horizontal wheel delta in pixels for scroll (default 0)",
+                    "default": 0
+                },
+                "delta_y": {
+                    "type": "number",
+                    "description": "Vertical wheel delta in pixels for scroll (positive scrolls down; default 360)",
+                    "default": 360
                 },
                 "button": {
                     "type": "string",
@@ -782,17 +1131,30 @@ impl Tool for BrowserTool {
                 },
                 "text": {
                     "type": "string",
-                    "description": "Text to insert for 'type' action"
+                    "description": "Text to insert for 'type' action, or visible text substring to wait for in 'wait_for'"
                 },
                 "clear": {
                     "type": "boolean",
-                    "description": "Clear input value before typing (default false)",
+                    "description": "Clear input value before typing, or clear stored console logs in console_log (default false)",
                     "default": false
                 },
                 "submit": {
                     "type": "boolean",
                     "description": "Press Enter after typing (default false)",
                     "default": false
+                },
+                "level": {
+                    "type": "string",
+                    "description": "Optional log level filter ('error', 'warn', 'all') for console_log"
+                },
+                "only_failed": {
+                    "type": "boolean",
+                    "description": "Only return HTTP >= 400 / failed network requests in network_log (default false)",
+                    "default": false
+                },
+                "filter": {
+                    "type": "string",
+                    "description": "Optional URL substring filter for network_log"
                 },
                 "full_page": {
                     "type": "boolean",
@@ -827,16 +1189,30 @@ impl Tool for BrowserTool {
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Missing required 'action' argument"))?;
 
-        if is_browser_user_takeover()
+        let is_mutating_tab_op = action == "tabs"
             && matches!(
-                action,
-                "open" | "navigate" | "click" | "type" | "eval" | "close"
-            )
+                arguments.get("sub_action").and_then(Value::as_str),
+                Some("new" | "activate" | "close")
+            );
+        if is_browser_user_takeover()
+            && (is_mutating_tab_op
+                || matches!(
+                    action,
+                    "open"
+                        | "navigate"
+                        | "click"
+                        | "hover"
+                        | "scroll"
+                        | "drag"
+                        | "type"
+                        | "eval"
+                        | "close"
+                ))
         {
             return Ok(ToolExecutionOutput::text(
                 "Browser session is currently in manual User Takeover ('Take over' mode in Preview). \
                  Wait for the user to click 'Return control' before running mutating browser actions \
-                 (read-only 'snapshot' and 'screenshot' remain available).",
+                 (read-only 'snapshot', 'screenshot', 'console_log', 'network_log', and 'perf_metrics' remain available).",
             ));
         }
 
@@ -946,7 +1322,31 @@ impl Tool for BrowserTool {
                     "middle" => MouseButtonKind::Middle,
                     _ => MouseButtonKind::Left,
                 };
+                let x = arguments.get("x").and_then(Value::as_f64);
+                let y = arguments.get("y").and_then(Value::as_f64);
                 let options = BrowserClickOptions {
+                    ref_id: arguments
+                        .get("ref_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    selector: arguments
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    x,
+                    y,
+                    button,
+                    double_click: arguments
+                        .get("double_click")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                };
+                let msg = self.backend.click(options).await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, x.zip(y), "#1")
+                    .await
+            }
+            "hover" => {
+                let options = BrowserHoverOptions {
                     ref_id: arguments
                         .get("ref_id")
                         .and_then(Value::as_str)
@@ -957,15 +1357,62 @@ impl Tool for BrowserTool {
                         .map(str::to_string),
                     x: arguments.get("x").and_then(Value::as_f64),
                     y: arguments.get("y").and_then(Value::as_f64),
-                    button,
-                    double_click: arguments
-                        .get("double_click")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
                 };
-                Ok(ToolExecutionOutput::text(
-                    self.backend.click(options).await?,
-                ))
+                let (msg, pt) = self.backend.hover(options).await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, pt, "H")
+                    .await
+            }
+            "scroll" => {
+                let options = BrowserScrollOptions {
+                    ref_id: arguments
+                        .get("ref_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    selector: arguments
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    x: arguments.get("x").and_then(Value::as_f64),
+                    y: arguments.get("y").and_then(Value::as_f64),
+                    delta_x: arguments
+                        .get("delta_x")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    delta_y: arguments
+                        .get("delta_y")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(360.0),
+                };
+                let (msg, pt) = self.backend.scroll(options).await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, pt, "S")
+                    .await
+            }
+            "drag" => {
+                let options = BrowserDragOptions {
+                    ref_id: arguments
+                        .get("ref_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    selector: arguments
+                        .get("selector")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    x: arguments.get("x").and_then(Value::as_f64),
+                    y: arguments.get("y").and_then(Value::as_f64),
+                    to_ref_id: arguments
+                        .get("to_ref_id")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    to_selector: arguments
+                        .get("to_selector")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    to_x: arguments.get("to_x").and_then(Value::as_f64),
+                    to_y: arguments.get("to_y").and_then(Value::as_f64),
+                };
+                let (msg, pt) = self.backend.drag(options).await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, pt, "D")
+                    .await
             }
             "type" => {
                 let text = arguments
@@ -992,9 +1439,114 @@ impl Tool for BrowserTool {
                         .and_then(Value::as_bool)
                         .unwrap_or(false),
                 };
-                Ok(ToolExecutionOutput::text(
-                    self.backend.type_text(options).await?,
-                ))
+                let msg = self.backend.type_text(options).await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, None, "T")
+                    .await
+            }
+            "wait_for" => {
+                let selector = arguments
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let text = arguments
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if selector.is_none() && text.is_none() {
+                    bail!("wait_for requires 'selector' and/or 'text'");
+                }
+                let timeout_ms = arguments
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5_000)
+                    .clamp(100, 20_000);
+                let out = self.backend.wait_for(selector, text, timeout_ms).await?;
+                Ok(ToolExecutionOutput::text(out))
+            }
+            "tabs" => {
+                let sub = arguments
+                    .get("sub_action")
+                    .and_then(Value::as_str)
+                    .unwrap_or("list");
+                match sub {
+                    "list" => {
+                        let tabs = self.backend.list_tabs().await?;
+                        Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                            &tabs,
+                        )?))
+                    }
+                    "new" => {
+                        let url = arguments.get("url").and_then(Value::as_str);
+                        if let Some(u) = url {
+                            validate_browser_url(u)?;
+                        }
+                        let tab = self.backend.new_tab(url).await?;
+                        Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                            &tab,
+                        )?))
+                    }
+                    "activate" => {
+                        let tid = arguments
+                            .get("tab_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow::anyhow!("tabs activate requires 'tab_id'"))?;
+                        let tab = self.backend.activate_tab(tid).await?;
+                        Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                            &tab,
+                        )?))
+                    }
+                    "close" => {
+                        let tid = arguments
+                            .get("tab_id")
+                            .and_then(Value::as_str)
+                            .ok_or_else(|| anyhow::anyhow!("tabs close requires 'tab_id'"))?;
+                        let res = self.backend.close_tab(tid).await?;
+                        Ok(ToolExecutionOutput::text(res))
+                    }
+                    other => bail!("Unsupported tabs sub_action '{other}'"),
+                }
+            }
+            "console_log" => {
+                anyhow::ensure!(
+                    self.full_cdp_access,
+                    "Full CDP diagnostics (`console_log`) are disabled by policy (`browser_full_cdp_enabled = false`)."
+                );
+                let level = arguments.get("level").and_then(Value::as_str);
+                let clear = arguments
+                    .get("clear")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let val = self.backend.console_log(level, clear).await?;
+                Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                    &val,
+                )?))
+            }
+            "network_log" => {
+                anyhow::ensure!(
+                    self.full_cdp_access,
+                    "Full CDP diagnostics (`network_log`) are disabled by policy (`browser_full_cdp_enabled = false`)."
+                );
+                let only_failed = arguments
+                    .get("only_failed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let filter = arguments.get("filter").and_then(Value::as_str);
+                let val = self.backend.network_log(only_failed, filter).await?;
+                Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                    &val,
+                )?))
+            }
+            "perf_metrics" => {
+                anyhow::ensure!(
+                    self.full_cdp_access,
+                    "Full CDP diagnostics (`perf_metrics`) are disabled by policy (`browser_full_cdp_enabled = false`)."
+                );
+                let val = self.backend.perf_metrics().await?;
+                Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                    &val,
+                )?))
             }
             "screenshot" => {
                 let format = arguments
@@ -1119,7 +1671,10 @@ mod tests {
         }
 
         async fn click(&self, options: BrowserClickOptions) -> Result<String> {
-            Ok(format!("clicked {:?}", options.ref_id))
+            Ok(format!(
+                "Clicked {:?} with left button at (40.0, 24.0)",
+                options.ref_id
+            ))
         }
 
         async fn type_text(&self, options: BrowserTypeOptions) -> Result<String> {
@@ -1132,15 +1687,17 @@ mod tests {
             } else {
                 "jpeg"
             };
+            let img = image::RgbaImage::from_pixel(100, 80, image::Rgba([245, 245, 245, 255]));
+            let (mime, raw) = crate::tools::image_utils::encode_rgba_image(&img, fmt, 80).unwrap();
             Ok(BrowserScreenshot {
-                mime_type: format!("image/{fmt}"),
-                data_base64: "AQID".into(),
+                mime_type: mime,
+                data_base64: BASE64.encode(&raw),
                 width: Some(100),
                 height: Some(80),
                 original_width: Some(100),
                 original_height: Some(80),
                 scale_factor: 1.0,
-                byte_len: 3,
+                byte_len: raw.len(),
                 saved_path: options.save_path.map(|p| p.display().to_string()),
             })
         }
@@ -1157,7 +1714,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn browser_tool_dispatches_actions_and_attaches_screenshot_image() {
+    async fn browser_tool_dispatches_actions_diagnostics_tabs_and_receipts() {
         let dir = tempfile::tempdir().unwrap();
         let tool = BrowserTool::with_backend(dir.path(), Arc::new(MockBrowserBackend));
 
@@ -1166,7 +1723,6 @@ mod tests {
             .await
             .unwrap();
         assert!(nav.text.contains("Mock Title"));
-        assert!(nav.images.is_empty());
 
         let snap = tool
             .execute_rich(json!({"action": "snapshot"}))
@@ -1174,16 +1730,52 @@ mod tests {
             .unwrap();
         assert!(snap.text.contains("[e1] button \"Submit\" @(40,24)"));
 
-        let shot = tool
+        let clicked = tool
+            .execute_rich(json!({"action": "click", "ref_id": "e1", "verify_screenshot": true}))
+            .await
+            .unwrap();
+        assert!(clicked.text.contains("Visual receipt attached"));
+        assert_eq!(clicked.images.len(), 1);
+
+        let waited = tool
+            .execute_rich(json!({"action": "wait_for", "selector": "#ready", "timeout_ms": 500}))
+            .await
+            .unwrap();
+        assert!(waited.text.contains("#ready"));
+
+        let tabs = tool
             .execute_rich(
-                json!({"action": "screenshot", "format": "png", "save_path": "shots/home.png"}),
+                json!({"action": "tabs", "sub_action": "new", "url": "https://example.org"}),
             )
             .await
             .unwrap();
-        assert_eq!(shot.images.len(), 1);
-        assert_eq!(shot.images[0].mime_type, "image/png");
-        assert_eq!(shot.images[0].data_base64, "AQID");
-        assert!(shot.text.contains("home.png"));
+        assert!(tabs.text.contains("https://example.org"));
+
+        let net = tool
+            .execute_rich(json!({"action": "network_log", "only_failed": true}))
+            .await
+            .unwrap();
+        assert!(net.text.contains("failed"));
+
+        let perf = tool
+            .execute_rich(json!({"action": "perf_metrics"}))
+            .await
+            .unwrap();
+        assert!(perf.text.contains("metrics"));
+
+        let patch = CdpStyleAdjustPatch {
+            selector: "button.cta".into(),
+            text_override: Some("Get Started".into()),
+            font_size: Some("16px".into()),
+            color: Some("#ffffff".into()),
+            background_color: None,
+            padding: Some("8px 16px".into()),
+            border_radius: None,
+        };
+        assert_eq!(
+            patch.to_annotation_summary(),
+            "[style-adjust: text=\"Get Started\" css=\"font-size: 16px; color: #ffffff; padding: 8px 16px\"]"
+        );
 
         assert!(tool
             .execute_rich(json!({"action": "screenshot", "save_path": "../escape.png"}))

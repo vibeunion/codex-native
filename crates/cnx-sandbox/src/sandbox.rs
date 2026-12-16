@@ -296,6 +296,84 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn push_unique_path(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !out.contains(&candidate) {
+        out.push(candidate);
+    }
+}
+
+/// Collects sensitive workspace metadata paths (`.git/hooks`, `.git/config`, `.codex`) across
+/// both raw and canonical/symlinked roots, including Git worktree `gitdir:` targets and parent
+/// `commondir` repositories (`#64415, #64829, #66576`), so sandboxed commands and resumed
+/// subagent workers cannot tamper with Git hooks, Git config, or `.codex` trust/hook policies.
+pub fn protected_workspace_metadata_subpaths(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut bases = vec![root.to_path_buf()];
+    let canon = canonical_or_raw(root);
+    if canon != root {
+        bases.push(canon);
+    }
+    for base in bases {
+        for rel in [".git/hooks", ".git/config", ".codex"] {
+            let p = base.join(rel);
+            push_unique_path(&mut out, p.clone());
+            if let Ok(pc) = std::fs::canonicalize(&p) {
+                push_unique_path(&mut out, pc);
+            }
+        }
+        let dot_git = base.join(".git");
+        if dot_git.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&dot_git) {
+                if let Some(gitdir_raw) = raw
+                    .lines()
+                    .find_map(|line| line.trim().strip_prefix("gitdir:"))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let gitdir_path = if Path::new(gitdir_raw).is_absolute() {
+                        PathBuf::from(gitdir_raw)
+                    } else {
+                        base.join(gitdir_raw)
+                    };
+                    let gitdir = canonical_or_raw(&gitdir_path);
+                    for rel in ["hooks", "config"] {
+                        push_unique_path(&mut out, gitdir.join(rel));
+                    }
+                    let commondir_file = gitdir.join("commondir");
+                    if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+                        let common_trimmed = common_raw.trim();
+                        if !common_trimmed.is_empty() {
+                            let common_path = if Path::new(common_trimmed).is_absolute() {
+                                PathBuf::from(common_trimmed)
+                            } else {
+                                gitdir.join(common_trimmed)
+                            };
+                            let common_canon = canonical_or_raw(&common_path);
+                            for rel in ["hooks", "config"] {
+                                push_unique_path(&mut out, common_canon.join(rel));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn collect_all_protected_metadata_subpaths(
+    workspace_dir: &Path,
+    config: &SandboxConfig,
+) -> Vec<PathBuf> {
+    let mut protected = protected_workspace_metadata_subpaths(workspace_dir);
+    for root in &config.writable_roots {
+        for p in protected_workspace_metadata_subpaths(root) {
+            push_unique_path(&mut protected, p);
+        }
+    }
+    protected
+}
+
 pub fn build_macos_seatbelt_profile(workspace_dir: &Path, config: &SandboxConfig) -> String {
     build_macos_seatbelt_profile_with_proxy(workspace_dir, config, None)
 }
@@ -344,6 +422,17 @@ pub fn build_macos_seatbelt_profile_with_proxy(
         }
         ws_rule.push(')');
         rules.push(ws_rule);
+
+        let protected = collect_all_protected_metadata_subpaths(workspace_dir, config);
+        if !protected.is_empty() {
+            let mut deny_rule = String::from("(deny file-write*");
+            for meta_path in protected {
+                let escaped = escape_sbpl_string(&meta_path.to_string_lossy());
+                deny_rule.push_str(&format!(" (subpath \"{escaped}\") (literal \"{escaped}\")"));
+            }
+            deny_rule.push(')');
+            rules.push(deny_rule);
+        }
     }
 
     if config.allow_network {
@@ -406,6 +495,14 @@ pub fn build_ephemeral_container_command(
                 "-v",
                 &format!("{}:{}:{}", rc.display(), rc.display(), mode_flag),
             ]);
+        }
+    }
+    if config.mode == SandboxMode::WorkspaceWrite {
+        for meta_path in collect_all_protected_metadata_subpaths(workspace_dir, config) {
+            if meta_path.exists() {
+                let mc = canonical_or_raw(&meta_path);
+                cmd.args(["-v", &format!("{}:{}:ro", mc.display(), mc.display())]);
+            }
         }
     }
     cmd.args(["-w", &ws.to_string_lossy()]);
@@ -514,6 +611,12 @@ pub fn build_sandboxed_shell_command_with_proxy(
                 if rc.exists() {
                     let rs = rc.to_string_lossy().to_string();
                     cmd.args(["--bind", &rs, &rs]);
+                }
+            }
+            for meta_path in collect_all_protected_metadata_subpaths(workspace_dir, &config) {
+                if meta_path.exists() {
+                    let ms = canonical_or_raw(&meta_path).to_string_lossy().to_string();
+                    cmd.args(["--ro-bind", &ms, &ms]);
                 }
             }
         }
@@ -859,6 +962,68 @@ mod tests {
         );
         assert!(ok_target.exists());
         assert!(!outside_target.exists());
+
+        // WorkspaceWrite must block tampering with `.git/hooks`, `.git/config`, `.codex`,
+        // and Git worktree `gitdir:` hook/config targets (#64415, #64829, #66576).
+        let hooks_dir = ws.path().join(".git/hooks");
+        let codex_dir = ws.path().join(".codex");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        std::fs::write(ws.path().join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(codex_dir.join("config.toml"), "model = \"safe\"\n").unwrap();
+
+        let mut meta_cmd = build_sandboxed_shell_command(
+            ws.path(),
+            "! touch .git/hooks/pre-commit && ! sh -c 'echo x >> .git/config' && ! touch .codex/evil.toml",
+            SandboxConfig {
+                mode: SandboxMode::WorkspaceWrite,
+                allow_network: false,
+                ..Default::default()
+            },
+        );
+        let meta_res = meta_cmd.output().await.unwrap();
+        assert!(
+            meta_res.status.success(),
+            "metadata write should be denied by Seatbelt; stderr: {}",
+            String::from_utf8_lossy(&meta_res.stderr)
+        );
+        assert!(!hooks_dir.join("pre-commit").exists());
+        assert!(!codex_dir.join("evil.toml").exists());
+
+        // Worktree `.git` file pointing to an external `gitdir:` must also protect target hooks/config.
+        let wt = tempfile::tempdir().unwrap();
+        let main_git = tempfile::tempdir().unwrap();
+        let wt_gitdir = main_git.path().join("worktrees/worker-1");
+        std::fs::create_dir_all(wt_gitdir.join("hooks")).unwrap();
+        std::fs::create_dir_all(main_git.path().join("hooks")).unwrap();
+        std::fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt.path().join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        let mut wt_cmd = build_sandboxed_shell_command(
+            wt.path(),
+            &format!(
+                "echo ok > wt_ok.txt && ! touch '{}' && ! touch '{}'",
+                wt_gitdir.join("hooks/post-checkout").display(),
+                main_git.path().join("hooks/pre-push").display()
+            ),
+            SandboxConfig {
+                mode: SandboxMode::WorkspaceWrite,
+                allow_network: false,
+                ..Default::default()
+            },
+        );
+        let wt_res = wt_cmd.output().await.unwrap();
+        assert!(
+            wt_res.status.success(),
+            "worktree gitdir hooks must be write-protected; stderr: {}",
+            String::from_utf8_lossy(&wt_res.stderr)
+        );
+        assert!(wt.path().join("wt_ok.txt").exists());
+        assert!(!wt_gitdir.join("hooks/post-checkout").exists());
+        assert!(!main_git.path().join("hooks/pre-push").exists());
     }
 
     #[test]

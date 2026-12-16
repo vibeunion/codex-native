@@ -1444,28 +1444,36 @@ impl PiDesktopApp {
         self.dev_preview.dev_server_notice =
             format!("Capturing live CDP preview ({})...", viewport.label());
         let worker = self.runtime.spawn(async move {
-            cnx_runtime::capture_cdp_preview(&url, viewport, cdp_ep.as_deref()).await
+            let cap_res = cnx_runtime::capture_cdp_preview(&url, viewport, cdp_ep.as_deref()).await;
+            let tabs = cnx_runtime::list_live_cdp_tabs(cdp_ep.as_deref())
+                .await
+                .unwrap_or_default();
+            (cap_res, tabs)
         });
         cx.spawn(async move |this, cx| {
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.dev_preview.preview_cdp_busy = false;
                 match res {
-                    Ok(Ok(cap)) => {
+                    Ok((Ok(cap), tabs)) => {
                         this.dev_preview.preview_snapshot_image =
                             Self::decode_preview_image("cdp-preview.png", cap.png_bytes.clone());
                         this.dev_preview.preview_snapshot_bytes = Some(cap.png_bytes);
                         this.dev_preview.preview_console_errors = cap.console_errors;
                         this.dev_preview.preview_failed_requests = cap.failed_requests;
+                        if !tabs.is_empty() {
+                            this.dev_preview.preview_tabs = tabs;
+                        }
                         this.dev_preview.preview_pins.clear();
                         this.dev_preview.preview_pending_pin = None;
                         this.dev_preview.preview_last_dom_hit = None;
+                        this.dev_preview.preview_last_style_patch = None;
                         this.dev_preview.dev_server_notice = format!(
                             "CDP captured {} ({}x{}). Click directly on the preview canvas to pin & inspect DOM.",
                             cap.page_title, cap.width, cap.height
                         );
                     }
-                    Ok(Err(err)) => {
+                    Ok((Err(err), _)) => {
                         this.dev_preview.dev_server_notice = format!("CDP capture failed: {err:#}");
                     }
                     Err(err) => {
@@ -1528,9 +1536,9 @@ impl PiDesktopApp {
         let worker = self.runtime.spawn(async move {
             cnx_runtime::inspect_cdp_element_at(&url, xn, yn, viewport, cdp_ep.as_deref()).await
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = worker.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 if let Ok(Ok(hit)) = res {
                     if !hit.selector.is_empty() {
                         this.dev_preview.dev_server_notice = format!(
@@ -1540,6 +1548,24 @@ impl PiDesktopApp {
                             hit.selector,
                             hit.text
                         );
+                        if let Some(ref dp) = this.dev_preview.inputs {
+                            let txt: String = hit.text.chars().take(120).collect();
+                            let fs = hit.font_size.clone();
+                            let col = hit.color.clone();
+                            let bg = hit.background_color.clone();
+                            let pad = hit.padding.clone();
+                            dp.style_text_input
+                                .update(cx, |i, cx| i.set_value(txt, window, cx));
+                            dp.style_font_input
+                                .update(cx, |i, cx| i.set_value(fs, window, cx));
+                            dp.style_color_input
+                                .update(cx, |i, cx| i.set_value(col, window, cx));
+                            dp.style_bg_input
+                                .update(cx, |i, cx| i.set_value(bg, window, cx));
+                            dp.style_padding_input
+                                .update(cx, |i, cx| i.set_value(pad, window, cx));
+                        }
+                        this.dev_preview.preview_last_style_patch = None;
                         this.dev_preview.preview_last_dom_hit = Some(hit);
                     }
                 }

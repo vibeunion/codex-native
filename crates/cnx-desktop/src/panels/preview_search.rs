@@ -834,6 +834,104 @@ impl PiDesktopApp {
                     ),
             )
             .child(self.render_browser_dom_audit_strip(colors, cx))
+            .when(
+                self.native_ui.browser_canvas.is_open()
+                    || self.dev_preview.preview_snapshot_image.is_some()
+                    || !self.dev_preview.preview_tabs.is_empty(),
+                |col| {
+                    let tabs = self.dev_preview.preview_tabs.clone();
+                    let tab_count = tabs.len();
+                    col.child(
+                        div()
+                            .id("ds-browser-tabs-strip")
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgba(colors.card_user_bg))
+                            .child(
+                                Button::new("ds-tab-new-btn")
+                                    .secondary()
+                                    .xsmall()
+                                    .child(self.tr("+ 新标签", "+ Tab"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.new_live_cdp_tab_action(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("ds-tab-refresh-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip(self.tr("同步当前浏览器标签页 (⌘⇧B)", "Sync browser tabs (⌘⇧B)"))
+                                    .child("⟳")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_live_cdp_tabs_action(cx);
+                                    })),
+                            )
+                            .children(tabs.into_iter().take(8).enumerate().map(|(t_idx, tab)| {
+                                let tid_act = tab.id.clone();
+                                let tid_close = tab.id.clone();
+                                let raw_lbl = if !tab.title.trim().is_empty()
+                                    && tab.title.trim() != "about:blank"
+                                {
+                                    tab.title.trim()
+                                } else if !tab.url.trim().is_empty() {
+                                    tab.url
+                                        .trim_start_matches("https://")
+                                        .trim_start_matches("http://")
+                                } else {
+                                    "New Tab"
+                                };
+                                let short_lbl: String = raw_lbl.chars().take(20).collect();
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(1.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(if tab.active {
+                                        rgb(colors.link)
+                                    } else {
+                                        rgba(colors.card_border)
+                                    })
+                                    .bg(rgb(colors.card_bg))
+                                    .child(
+                                        Button::new(("ds-tab-activate", t_idx))
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(tab.active)
+                                            .tooltip(format!("{}\n{}", tab.title, tab.url))
+                                            .child(short_lbl)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.activate_live_cdp_tab_action(
+                                                    tid_act.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                    .when(tab_count > 1, |pill| {
+                                        pill.child(
+                                            Button::new(("ds-tab-close", t_idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .child("×")
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.close_live_cdp_tab_action(
+                                                        tid_close.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        )
+                                    })
+                            })),
+                    )
+                },
+            )
             .when(!self.preferences.browser_url_history.is_empty(), |col| {
                 let hist = self.preferences.browser_url_history.clone();
                 col.child(
@@ -1593,6 +1691,12 @@ impl PiDesktopApp {
                                         cx.stop_propagation();
                                     },
                                 ))
+                                .on_key_up(cx.listener(
+                                    |this, ev: &gpui::KeyUpEvent, _window, cx| {
+                                        this.handle_browser_canvas_key_up(ev, cx);
+                                        cx.stop_propagation();
+                                    },
+                                ))
                                 .on_mouse_down(
                                     gpui::MouseButton::Left,
                                     cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
@@ -1819,13 +1923,84 @@ impl PiDesktopApp {
                                 ),
                                 _ => String::new(),
                             };
-                            box_div.child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(colors.link))
-                                    .truncate()
-                                    .child(format!("Picked DOM: `{}`{} ({})", hit.selector, rect_tag, hit.styles)),
-                            )
+                            box_div
+                                .child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(colors.link))
+                                        .truncate()
+                                        .child(format!("Picked DOM: `{}`{} ({})", hit.selector, rect_tag, hit.styles)),
+                                )
+                                .when_some(self.dev_preview.inputs.as_ref(), |col, dp_inputs| {
+                                    col.child(
+                                        div()
+                                            .id("ds-style-adjust-bar")
+                                            .p(px(6.))
+                                            .rounded(px(6.))
+                                            .bg(rgba(colors.card_user_bg))
+                                            .v_flex()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .font_semibold()
+                                                            .child(self.tr(
+                                                                "样式实时微调 (Style Adjust · 预览后随批注发给 AI)",
+                                                                "Style Adjust (Live DOM Preview -> Send to AI)",
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("ds-style-live-apply-btn")
+                                                            .primary()
+                                                            .xsmall()
+                                                            .disabled(self.dev_preview.preview_cdp_busy)
+                                                            .child(self.tr("实时预览", "Live Apply"))
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.apply_live_cdp_style_adjust_action(cx);
+                                                            })),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w(px(110.))
+                                                            .child(Input::new(&dp_inputs.style_text_input).h(px(24.))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(64.))
+                                                            .child(Input::new(&dp_inputs.style_font_input).h(px(24.))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(88.))
+                                                            .child(Input::new(&dp_inputs.style_color_input).h(px(24.))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(88.))
+                                                            .child(Input::new(&dp_inputs.style_bg_input).h(px(24.))),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(84.))
+                                                            .child(Input::new(&dp_inputs.style_padding_input).h(px(24.))),
+                                                    ),
+                                            ),
+                                    )
+                                })
                         })
                         .when_some(self.dev_preview.inputs.as_ref(), |box_div, dp_inputs| {
                             let next_num = self.dev_preview.preview_pins.len() + 1;

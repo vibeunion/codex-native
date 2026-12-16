@@ -228,6 +228,34 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "切换输入框 Vim 键位模式",
         summary_en: "Toggle Vim keybindings in the prompt composer",
     },
+    SlashCommandSpec {
+        name: "hooks",
+        aliases: &[],
+        usage: "/hooks [trust-all]",
+        summary_zh: "打开生命周期钩子 SHA-256 信任审查器，查看或批准新增与磁盘已修改的 Hook",
+        summary_en: "Open the Lifecycle Hooks SHA-256 trust browser to inspect or approve new/modified hooks",
+    },
+    SlashCommandSpec {
+        name: "presets",
+        aliases: &["preset"],
+        usage: "/presets [1..0]",
+        summary_zh: "打开 10 槽位快捷提示词与命令菜单，或直接载入指定数字槽位 (1..0)",
+        summary_en: "Open the 10-slot reusable prompt/command menu or load a numbered slot (1..0)",
+    },
+    SlashCommandSpec {
+        name: "subagents",
+        aliases: &["agents"],
+        usage: "/subagents",
+        summary_zh: "在主对话旁打开子智能体并排轨迹检视器（支持 .codex/agents/*.toml）",
+        summary_en: "Open the side-by-side Subagent Transcripts inspector (supports `.codex/agents/*.toml`)",
+    },
+    SlashCommandSpec {
+        name: "keymap",
+        aliases: &["shortcuts", "keys"],
+        usage: "/keymap",
+        summary_zh: "打开全局快捷键速查与自定义映射面板",
+        summary_en: "Open the keyboard shortcuts & keymap cheat sheet",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -271,6 +299,10 @@ pub enum SlashCommand {
     ShowBackgroundPs,
     StopActiveRun,
     ToggleVim { enabled: Option<bool> },
+    OpenHooks { trust_all: bool },
+    OpenPresets { slot: Option<u8> },
+    OpenSubagents,
+    OpenKeymap,
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -387,6 +419,19 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
             };
             Some(SlashCommand::ToggleVim { enabled })
         }
+        "hooks" | "hook" => {
+            let trust_all = matches!(
+                rest.to_ascii_lowercase().as_str(),
+                "trust-all" | "trust_all" | "approve-all"
+            );
+            Some(SlashCommand::OpenHooks { trust_all })
+        }
+        "presets" | "preset" => {
+            let slot = rest.parse::<u8>().ok().filter(|&n| n <= 9);
+            Some(SlashCommand::OpenPresets { slot })
+        }
+        "subagents" | "agents" => Some(SlashCommand::OpenSubagents),
+        "keymap" | "shortcuts" | "keys" => Some(SlashCommand::OpenKeymap),
         _ => None,
     }
 }

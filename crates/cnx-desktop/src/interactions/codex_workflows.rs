@@ -1184,57 +1184,20 @@ impl PiDesktopApp {
             return;
         }
         let ks = &event.keystroke;
-        if ks.modifiers.platform || ks.modifiers.control {
+        let Some(cdp_key) = crate::interactions::parity_v12_actions::map_gpui_key_to_cdp_key(ks)
+        else {
             return;
-        }
-        let action = match ks.key.as_str() {
-            "enter" => cnx_runtime::CdpInteractionKind::KeyPress {
-                key: "Enter".into(),
-            },
-            "backspace" => cnx_runtime::CdpInteractionKind::KeyPress {
-                key: "Backspace".into(),
-            },
-            "tab" => cnx_runtime::CdpInteractionKind::KeyPress { key: "Tab".into() },
-            "escape" => cnx_runtime::CdpInteractionKind::KeyPress {
-                key: "Escape".into(),
-            },
-            "up" => cnx_runtime::CdpInteractionKind::KeyPress {
-                key: "ArrowUp".into(),
-            },
-            "down" => cnx_runtime::CdpInteractionKind::KeyPress {
-                key: "ArrowDown".into(),
-            },
-            "left" => cnx_runtime::CdpInteractionKind::KeyPress {
-                key: "ArrowLeft".into(),
-            },
-            "right" => cnx_runtime::CdpInteractionKind::KeyPress {
-                key: "ArrowRight".into(),
-            },
-            "space" => cnx_runtime::CdpInteractionKind::TypeText {
-                text: " ".into(),
-                submit: false,
-            },
-            _ => {
-                if let Some(ref ch) = ks.key_char {
-                    if !ch.is_empty() {
-                        cnx_runtime::CdpInteractionKind::TypeText {
-                            text: ch.clone(),
-                            submit: false,
-                        }
-                    } else {
-                        return;
-                    }
-                } else if ks.key.chars().count() == 1 {
-                    cnx_runtime::CdpInteractionKind::TypeText {
-                        text: ks.key.clone(),
-                        submit: false,
-                    }
-                } else {
-                    return;
-                }
-            }
         };
-        self.preview_cdp_interact_action(action, cx);
+        let modifiers =
+            crate::interactions::parity_v12_actions::cdp_modifiers_bitmask(&ks.modifiers);
+        self.preview_cdp_interact_action(
+            cnx_runtime::CdpInteractionKind::KeyEvent {
+                event_type: "rawKeyDown".into(),
+                key: cdp_key,
+                modifiers,
+            },
+            cx,
+        );
     }
 
     // ========================================================================

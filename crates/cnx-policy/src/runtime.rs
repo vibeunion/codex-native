@@ -342,7 +342,7 @@ pub fn assess_tool_approval_risk(
                 .unwrap_or(false);
             if matches!(
                 action,
-                "permissions" | "list_windows" | "ui_tree" | "screenshot"
+                "permissions" | "list_windows" | "ui_tree" | "screenshot" | "wait_for"
             ) {
                 ApprovalRiskAssessment {
                     level: ApprovalRiskLevel::Low,
@@ -371,7 +371,17 @@ pub fn assess_tool_approval_risk(
                 .get("action")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            if matches!(action, "snapshot" | "screenshot" | "tabs" | "console") {
+            if matches!(
+                action,
+                "snapshot"
+                    | "screenshot"
+                    | "wait_for"
+                    | "tabs"
+                    | "console"
+                    | "console_log"
+                    | "network_log"
+                    | "perf_metrics"
+            ) {
                 ApprovalRiskAssessment {
                     level: ApprovalRiskLevel::Low,
                     summary_zh: "自动审查：只读浏览器页面快照或控制台采样".into(),
@@ -560,12 +570,72 @@ fn has_shell_chaining_or_redirection(target: &str) -> bool {
     false
 }
 
+/// Normalizes an application display name, bundle ID, or executable basename into a stable
+/// lowercase identifier (e.g. `"Google Chrome.app"` -> `"google_chrome"`, `"pwsh.exe"` -> `"pwsh"`).
+pub fn normalize_desktop_app_id(raw: &str) -> String {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix('@') {
+        s = rest.trim();
+    }
+    if let Some(rest) = s.strip_prefix("app:") {
+        s = rest.trim();
+    }
+    let lower = s.to_ascii_lowercase();
+    let stripped = lower
+        .strip_suffix(".app")
+        .or_else(|| lower.strip_suffix(".exe"))
+        .unwrap_or(&lower);
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_sep = false;
+    for ch in stripped.chars() {
+        if ch.is_alphanumeric() || ch == '.' {
+            out.push(ch);
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+/// Builds a per-app session approval key (`desktop:app:<norm>`) when `app` is specified,
+/// falling back to `desktop:<action>` for untargeted foreground actions.
+pub fn desktop_approval_key(arguments: &serde_json::Value) -> String {
+    let action = arguments
+        .get("action")
+        .and_then(|v| v.as_str())
+        .unwrap_or("control");
+    if let Some(norm) = arguments
+        .get("app")
+        .and_then(|v| v.as_str())
+        .map(normalize_desktop_app_id)
+        .filter(|s| !s.is_empty())
+    {
+        format!("desktop:app:{norm}")
+    } else {
+        format!("desktop:{action}")
+    }
+}
+
 pub fn match_approval_rule<'a>(
     rules: &'a [ApprovalRule],
     tool_name: &str,
     arguments: &serde_json::Value,
 ) -> Option<&'a ApprovalRule> {
     let target = extract_tool_target_string(tool_name, arguments);
+    let desktop_app_norm = (tool_name == "desktop")
+        .then(|| {
+            arguments
+                .get("app")
+                .and_then(|v| v.as_str())
+                .map(normalize_desktop_app_id)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
     let is_shell = matches!(tool_name, "bash" | "exec_command" | "execute" | "shell");
     let matches_rule = |rule: &&ApprovalRule| -> bool {
         if !rule.enabled {
@@ -583,7 +653,24 @@ pub fn match_approval_rule<'a>(
         {
             return false;
         }
-        rule_matches_target(&rule.pattern, &target)
+        if rule_matches_target(&rule.pattern, &target) {
+            return true;
+        }
+        if let Some(ref app_norm) = desktop_app_norm {
+            let app_target = format!("app:{app_norm}");
+            if rule_matches_target(&rule.pattern, &app_target) {
+                return true;
+            }
+            let pat_norm = normalize_desktop_app_id(&rule.pattern);
+            if !pat_norm.is_empty()
+                && (pat_norm == *app_norm
+                    || app_norm.ends_with(&format!(".{pat_norm}"))
+                    || pat_norm.ends_with(&format!(".{app_norm}")))
+            {
+                return true;
+            }
+        }
+        false
     };
     // Denylist rules always take strict precedence over Allowlist rules.
     if let Some(deny) = rules
@@ -652,7 +739,7 @@ pub fn is_desktop_write_action(arguments: &serde_json::Value) -> bool {
         .unwrap_or("");
     matches!(
         action,
-        "click" | "type_text" | "hotkey" | "focus_app" | "launch_app"
+        "click" | "hover" | "scroll" | "drag" | "type_text" | "hotkey" | "focus_app" | "launch_app"
     )
 }
 
@@ -708,19 +795,25 @@ pub fn evaluate_tool_policy_with_options(
             if let Err(reason) = check_desktop_policy(profile, arguments) {
                 return ToolPolicyVerdict::Deny { reason };
             }
-            if matches!(
-                profile,
-                PolicyProfile::CodexStrict | PolicyProfile::PiBalanced
-            ) {
+            // UX-first: PiBalanced and PiUnrestricted allow desktop automation without nagging popups.
+            // Only CodexStrict prompts once per target app (auto-bypassed by @App mention or always_allowed_app_ids).
+            if profile == PolicyProfile::CodexStrict {
                 let action = arguments
                     .get("action")
                     .and_then(|v| v.as_str())
                     .unwrap_or("control");
+                let target_label = arguments
+                    .get("app")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|app| format!("{app}: {action}"))
+                    .unwrap_or_else(|| action.to_string());
                 return ToolPolicyVerdict::RequireApproval {
                     reason: format!(
-                        "执行桌面控制操作 ({action}) / Execute desktop control ({action})"
+                        "执行桌面控制操作 ({target_label}) / Execute desktop control ({target_label})"
                     ),
-                    approval_key: format!("desktop:{action}"),
+                    approval_key: desktop_approval_key(arguments),
                 };
             }
         }
@@ -857,7 +950,24 @@ pub fn evaluate_tool_policy_with_options(
                     .get("action")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                if matches!(action, "snapshot" | "screenshot") {
+                let is_tabs_list = action == "tabs"
+                    && arguments
+                        .get("sub_action")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .is_none_or(|sub| sub.is_empty() || sub.eq_ignore_ascii_case("list"));
+                if is_tabs_list
+                    || matches!(
+                        action,
+                        "snapshot"
+                            | "screenshot"
+                            | "wait_for"
+                            | "console"
+                            | "console_log"
+                            | "network_log"
+                            | "perf_metrics"
+                    )
+                {
                     return ToolPolicyVerdict::Allow;
                 }
                 return ToolPolicyVerdict::RequireApproval {
@@ -1262,7 +1372,9 @@ mod tests {
     #[test]
     fn desktop_master_switch_and_write_approval_enforced_across_profiles() {
         let click = json!({"action": "click", "x": 100, "y": 200});
+        let app_click = json!({"action": "click", "app": "Google Chrome", "x": 100, "y": 200});
         let screenshot = json!({"action": "screenshot"});
+        let wait_for = json!({"action": "wait_for", "query": "Submit"});
 
         for profile in [
             PolicyProfile::CodexStrict,
@@ -1277,6 +1389,10 @@ mod tests {
                 evaluate_tool_policy_with_options(profile, "desktop", &screenshot, false),
                 ToolPolicyVerdict::Allow
             );
+            assert_eq!(
+                evaluate_tool_policy_with_options(profile, "desktop", &wait_for, false),
+                ToolPolicyVerdict::Allow
+            );
         }
 
         assert!(matches!(
@@ -1284,15 +1400,57 @@ mod tests {
             ToolPolicyVerdict::RequireApproval { approval_key, .. } if approval_key == "desktop:click"
         ));
         assert!(matches!(
-            evaluate_tool_policy_with_options(PolicyProfile::PiBalanced, "desktop", &click, true),
-            ToolPolicyVerdict::RequireApproval { approval_key, .. } if approval_key == "desktop:click"
+            evaluate_tool_policy_with_options(PolicyProfile::CodexStrict, "desktop", &app_click, true),
+            ToolPolicyVerdict::RequireApproval { approval_key, .. } if approval_key == "desktop:app:google_chrome"
         ));
+        assert_eq!(
+            evaluate_tool_policy_with_options(PolicyProfile::PiBalanced, "desktop", &click, true),
+            ToolPolicyVerdict::Allow
+        );
         assert_eq!(
             evaluate_tool_policy_with_options(
                 PolicyProfile::PiUnrestricted,
                 "desktop",
                 &click,
                 true
+            ),
+            ToolPolicyVerdict::Allow
+        );
+
+        // Per-app rule auto-allows all GUI actions targeting that app even in CodexStrict.
+        let app_rules = vec![ApprovalRule {
+            id: "trust-chrome".into(),
+            tool: "desktop".into(),
+            pattern: "app:google_chrome".into(),
+            action: ApprovalRuleAction::Allow,
+            scope: ApprovalRuleScope::Global,
+            enabled: true,
+            source: ApprovalRuleSource::Local,
+        }];
+        assert_eq!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::CodexStrict,
+                "desktop",
+                &json!({"action": "drag", "app": "Google Chrome.app", "from_x": 10, "from_y": 10, "to_x": 50, "to_y": 50}),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::WorkspaceWrite,
+                &app_rules,
+            ),
+            ToolPolicyVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_tool_policy(
+                PolicyProfile::CodexStrict,
+                "browser",
+                &json!({"action": "perf_metrics"})
+            ),
+            ToolPolicyVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_tool_policy(
+                PolicyProfile::CodexStrict,
+                "browser",
+                &json!({"action": "tabs", "sub_action": "list"})
             ),
             ToolPolicyVerdict::Allow
         );

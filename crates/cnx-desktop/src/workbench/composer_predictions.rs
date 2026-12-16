@@ -430,37 +430,133 @@ impl PiDesktopApp {
                             ),
                     )
                     .when(status_tab == 0, |col| {
-                        col.child(format!(
-                            "{}: {run_state}  ·  {}: {model} ({effort:?} · {tier_txt})",
-                            if is_zh { "状态" } else { "State" },
-                            if is_zh { "模型" } else { "Model" },
-                        ))
-                        .child(format!(
-                            "{}: {} / {} tok ({}%)  ·  Est: ${:.4}",
-                            if is_zh { "上下文" } else { "Context" },
-                            usage.estimated_tokens,
-                            usage.context_window,
-                            usage.usage_pct,
-                            usage.estimated_cost_usd,
-                        ))
-                        .child(format!(
-                            "{}: {rate_req_summary}  ·  {rate_tok_summary}  ·  Git: {branch}",
-                            if is_zh { "速率配额" } else { "Rate Limits" },
-                        ))
+                        let summary_mode = self.preferences.reasoning_summary;
+                        let rollout_cap = if self.preferences.rollout_token_budget == 0 {
+                            "unlimited".to_string()
+                        } else {
+                            format!("{} tok", self.preferences.rollout_token_budget)
+                        };
+                        let session_spend: f64 = usage.estimated_cost_usd;
+                        let total_spend: f64 =
+                            self.aux_ui.usage_ledger.iter().map(|e| e.cost_usd).sum();
+                        let sticky_prov = self
+                            .session
+                            .model_provider
+                            .as_deref()
+                            .unwrap_or("auto");
+                        let rows = [
+                            (
+                                "status-copy-model",
+                                format!(
+                                    "{}: {run_state} · {}: {model} ({effort:?} · sum:{summary_mode:?} · {tier_txt} · {sticky_prov})",
+                                    if is_zh { "状态" } else { "State" },
+                                    if is_zh { "模型" } else { "Model" },
+                                ),
+                            ),
+                            (
+                                "status-copy-ctx",
+                                format!(
+                                    "{}: {} / {} tok ({}%) · Rollout: {rollout_cap} · Spend: ${session_spend:.4} (Total ${total_spend:.4})",
+                                    if is_zh { "上下文与花费" } else { "Context & Spend" },
+                                    usage.estimated_tokens,
+                                    usage.context_window,
+                                    usage.usage_pct,
+                                ),
+                            ),
+                            (
+                                "status-copy-rate",
+                                format!(
+                                    "{}: {rate_req_summary} · {rate_tok_summary} · Git: {branch}",
+                                    if is_zh { "速率配额" } else { "Rate Limits" },
+                                ),
+                            ),
+                        ];
+                        col.children(rows.into_iter().map(|(btn_id, line)| {
+                            let val_to_copy = line.clone();
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().min_w_0().flex_1().truncate().child(line))
+                                .child(
+                                    Button::new(btn_id)
+                                        .ghost()
+                                        .xsmall()
+                                        .child(if is_zh { "复制" } else { "Copy" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(
+                                                    val_to_copy.clone(),
+                                                ),
+                                            );
+                                            this.status_message = this
+                                                .tr("已复制该状态字段", "Copied status field")
+                                                .into();
+                                            cx.notify();
+                                        })),
+                                )
+                        }))
                     })
                     .when(status_tab == 1, |col| {
-                        col.child(format!(
-                            "{}: {:?}  ·  Sandbox: {:?} (Net: {})",
-                            if is_zh { "执行策略" } else { "Policy" },
-                            policy,
-                            sandbox.mode,
-                            if sandbox.allow_network { "allow" } else { "off" },
-                        ))
-                        .child(format!(
-                            "{}: {approved_session_cnt}  ·  {}: {project_rules_cnt} project / {global_rules_cnt} global",
-                            if is_zh { "本会话已授权工具" } else { "Session Approved" },
-                            if is_zh { "持久化规则" } else { "Saved Rules" },
-                        ))
+                        let hook_entries = self.collect_hook_trust_entries();
+                        let hooks_trusted = hook_entries
+                            .iter()
+                            .filter(|e| {
+                                matches!(
+                                    e.status,
+                                    cnx_runtime::HookTrustStatus::Trusted { .. }
+                                        | cnx_runtime::HookTrustStatus::ManagedTrusted
+                                )
+                            })
+                            .count();
+                        let hooks_total = hook_entries.len();
+                        let rows = [
+                            (
+                                "status-copy-policy",
+                                format!(
+                                    "{}: {:?} · Sandbox: {:?} (Net: {})",
+                                    if is_zh { "执行策略" } else { "Policy" },
+                                    policy,
+                                    sandbox.mode,
+                                    if sandbox.allow_network { "allow" } else { "off" },
+                                ),
+                            ),
+                            (
+                                "status-copy-rules",
+                                format!(
+                                    "{}: {approved_session_cnt} · {}: {project_rules_cnt} proj / {global_rules_cnt} global · Hooks: {hooks_trusted}/{hooks_total} trusted",
+                                    if is_zh { "本会话授权" } else { "Session Approved" },
+                                    if is_zh { "持久化规则" } else { "Saved Rules" },
+                                ),
+                            ),
+                        ];
+                        col.children(rows.into_iter().map(|(btn_id, line)| {
+                            let val_to_copy = line.clone();
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().min_w_0().flex_1().truncate().child(line))
+                                .child(
+                                    Button::new(btn_id)
+                                        .ghost()
+                                        .xsmall()
+                                        .child(if is_zh { "复制" } else { "Copy" })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(
+                                                gpui::ClipboardItem::new_string(
+                                                    val_to_copy.clone(),
+                                                ),
+                                            );
+                                            this.status_message = this
+                                                .tr("已复制该权限字段", "Copied permission field")
+                                                .into();
+                                            cx.notify();
+                                        })),
+                                )
+                        }))
                     })
                     .into_any_element()
             }

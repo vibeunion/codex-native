@@ -785,10 +785,32 @@ impl PiDesktopApp {
                                                                         },
                                                                     )),
                                                             )
-                                                            .child(
+                                                            .child({
+                                                                let yolo_net_restricted = self.preferences.policy_profile
+                                                                    == cnx_runtime::PolicyProfile::PiUnrestricted
+                                                                    && (!eff_sandbox.allow_network
+                                                                        || !eff_sandbox.allowed_domains.is_empty());
+                                                                let approval_tip = if yolo_net_restricted {
+                                                                    self.tr(
+                                                                        "注意：当前虽为 YOLO 免审批策略，但沙箱网络限制仍强制生效 (#66514)",
+                                                                        "Note: YOLO/never approval policy is active, while sandbox network restrictions remain enforced (#66514)",
+                                                                    )
+                                                                } else if self.preferences.policy_profile
+                                                                    == cnx_runtime::PolicyProfile::PiUnrestricted
+                                                                {
+                                                                    self.tr(
+                                                                        "YOLO 模式：常规编辑与命令自动放行，仅高危破坏性命令需确认",
+                                                                        "YOLO mode: auto-approves normal edits & commands; guards destructive commands",
+                                                                    )
+                                                                } else {
+                                                                    mode_label
+                                                                };
                                                                 composer_toolbar::button("composer-approval")
                                                                     .ghost()
                                                                     .flex_shrink_0()
+                                                                    .when(yolo_net_restricted, |button| {
+                                                                        button.border_color(rgb(c.workflow_active))
+                                                                    })
                                                                     .when(toolbar_fit.mode_compact, |button| {
                                                                         button.w(px(28.)).p_0()
                                                                     })
@@ -799,14 +821,7 @@ impl PiDesktopApp {
                                                                         c,
                                                                     ))
                                                                     .accessibility_label(mode_label)
-                                                                    .tooltip(if self.preferences.policy_profile == cnx_runtime::PolicyProfile::PiUnrestricted {
-                                                                        self.tr(
-                                                                            "YOLO 模式：常规编辑与命令自动放行，仅高危破坏性命令需确认",
-                                                                            "YOLO mode: auto-approves normal edits & commands; guards destructive commands",
-                                                                        )
-                                                                    } else {
-                                                                        mode_label
-                                                                    })
+                                                                    .tooltip(approval_tip)
                                                                     .disabled(self.is_executing)
                                                                     .dropdown_menu_with_anchor(
                                                                         Anchor::BottomLeft,
@@ -848,8 +863,8 @@ impl PiDesktopApp {
                                                                                 menu
                                                                             }
                                                                         },
-                                                                    ),
-                                                            )
+                                                                    )
+                                                            })
                                                             .child(
                                                                 composer_toolbar::button("composer-run-options")
                                                                     .ghost()
@@ -880,7 +895,19 @@ impl PiDesktopApp {
                                                                             let current_effort = displayed_effort;
                                                                             let sub_efforts = supported_efforts.clone();
                                                                             let sub_default_effort = default_effort;
+                                                                            let current_rsum = self.preferences.reasoning_summary;
+                                                                            let supports_rsum = self.active_endpoint_supports_persistent_cache();
+                                                                            let rsum_sub_lbl = format!(
+                                                                                "{}: {}",
+                                                                                self.tr("思考摘要", "Reasoning summary"),
+                                                                                if is_zh {
+                                                                                    current_rsum.label_zh()
+                                                                                } else {
+                                                                                    current_rsum.label_en()
+                                                                                }
+                                                                            );
                                                                             let current_tier = tier_mode;
+                                                                            let supports_fast_tier = self.active_endpoint_supports_fast_tier();
                                                                             let current_sandbox = eff_sandbox.mode;
                                                                             let current_net = eff_sandbox.allow_network;
                                                                             let current_best_of_n = self.aux_ui.best_of_n;
@@ -921,6 +948,7 @@ impl PiDesktopApp {
                                                                             move |menu, window, cx| {
                                                                                 let plan_app = app.clone();
                                                                                 let effort_app = app.clone();
+                                                                                let rsum_app = app.clone();
                                                                                 let tier_app = app.clone();
                                                                                 let sandbox_app = app.clone();
                                                                                 let arena_app = app.clone();
@@ -972,30 +1000,60 @@ impl PiDesktopApp {
                                                                                         },
                                                                                     )
                                                                                 })
-                                                                                .submenu(
-                                                                                    tier_sub_lbl.clone(),
-                                                                                    window,
-                                                                                    cx,
-                                                                                    move |mut sub, _, _| {
-                                                                                        for (val, lbl) in [
-                                                                                            ("", "Auto"),
-                                                                                            ("priority", "⚡ Fast (priority)"),
-                                                                                            ("flex", "Flex"),
-                                                                                        ] {
-                                                                                            let tier_app = tier_app.clone();
-                                                                                            sub = sub.item(
-                                                                                                PopupMenuItem::new(lbl)
-                                                                                                    .checked(current_tier == val)
-                                                                                                    .on_click(move |_, _, cx| {
-                                                                                                        let _ = tier_app.update(cx, |this, cx| {
-                                                                                                            this.set_service_tier_mode(val, cx);
-                                                                                                        });
-                                                                                                    }),
-                                                                                            );
-                                                                                        }
-                                                                                        sub
-                                                                                    },
-                                                                                )
+                                                                                .when(!sub_efforts.is_empty() && supports_rsum, |menu| {
+                                                                                    menu.submenu(
+                                                                                        rsum_sub_lbl.clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                        move |mut sub, _, _| {
+                                                                                            for mode in cnx_runtime::ReasoningSummaryMode::ALL {
+                                                                                                let rsum_app = rsum_app.clone();
+                                                                                                let lbl = if is_zh {
+                                                                                                    mode.label_zh()
+                                                                                                } else {
+                                                                                                    mode.label_en()
+                                                                                                };
+                                                                                                sub = sub.item(
+                                                                                                    PopupMenuItem::new(lbl)
+                                                                                                        .checked(current_rsum == mode)
+                                                                                                        .on_click(move |_, _, cx| {
+                                                                                                            let _ = rsum_app.update(cx, |this, cx| {
+                                                                                                                this.set_reasoning_summary_mode(mode, cx);
+                                                                                                            });
+                                                                                                        }),
+                                                                                                );
+                                                                                            }
+                                                                                            sub
+                                                                                        },
+                                                                                    )
+                                                                                })
+                                                                                .when(supports_fast_tier, |menu| {
+                                                                                    menu.submenu(
+                                                                                        tier_sub_lbl.clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                        move |mut sub, _, _| {
+                                                                                            for (val, lbl) in [
+                                                                                                ("", "Auto"),
+                                                                                                ("ultrafast", "⚡⚡ Ultrafast"),
+                                                                                                ("priority", "⚡ Fast (priority)"),
+                                                                                                ("flex", "Flex"),
+                                                                                            ] {
+                                                                                                let tier_app = tier_app.clone();
+                                                                                                sub = sub.item(
+                                                                                                    PopupMenuItem::new(lbl)
+                                                                                                        .checked(current_tier == val)
+                                                                                                        .on_click(move |_, _, cx| {
+                                                                                                            let _ = tier_app.update(cx, |this, cx| {
+                                                                                                                this.set_service_tier_mode(val, cx);
+                                                                                                            });
+                                                                                                        }),
+                                                                                                );
+                                                                                            }
+                                                                                            sub
+                                                                                        },
+                                                                                    )
+                                                                                })
                                                                                 .submenu(
                                                                                     sandbox_sub_lbl.clone(),
                                                                                     window,

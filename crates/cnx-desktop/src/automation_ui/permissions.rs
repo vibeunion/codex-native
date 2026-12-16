@@ -174,8 +174,8 @@ impl PiDesktopApp {
                                     .text_size(self.ui_text(12.))
                                     .text_color(rgba(c.foreground_subtle))
                                     .child(self.tr(
-                                        "默认仅允许读屏与控件树查询；开启后点击/输入/热键/启动应用仍需审批确认。",
-                                        "Read-only observation is always allowed; writes (click/type/hotkey/launch) require enabling this switch and approval.",
+                                        "默认开箱启用（已拦截系统提权弹窗与自身递归点击）；Balanced/YOLO 直接放行，Strict 按应用记住授权。",
+                                        "Enabled by default (blocks OS auth prompts & self-recursion); Balanced/YOLO run friction-free, Strict remembers per-app trust.",
                                     )),
                             ),
                     )
@@ -199,7 +199,93 @@ impl PiDesktopApp {
                                 this.toggle_desktop_control(cx);
                             })),
                     ),
-            );
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child({
+                let full_cdp = self.preferences.browser_full_cdp_enabled;
+                let (cdp_bg, cdp_fg) = if full_cdp {
+                    (c.card_user_bg, c.accent_green)
+                } else {
+                    (c.shortcut_bg, c.shortcut_foreground)
+                };
+                div()
+                    .h_flex()
+                    .w_full()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .px(px(16.))
+                    .py(px(12.))
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(14.))
+                                            .font_medium()
+                                            .child(self.tr(
+                                                "浏览器全量 CDP 诊断（Console / Network / Perf）",
+                                                "Full Browser CDP Access (Console / Network / Perf)",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(6.))
+                                            .bg(rgba(cdp_bg))
+                                            .text_size(self.ui_text(11.))
+                                            .font_medium()
+                                            .text_color(rgb(cdp_fg))
+                                            .child(if full_cdp {
+                                                self.tr("已开启", "Enabled")
+                                            } else {
+                                                self.tr("已限制", "Restricted")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "默认开启，允许 @Browser / @Chrome 直接读取控制台日志、网络耗时与页面性能指标。",
+                                        "Enabled by default so @Browser and @Chrome can inspect console logs, failed requests, and performance metrics.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        Button::new("toggle-browser-full-cdp")
+                            .ghost()
+                            .small()
+                            .h(px(28.))
+                            .px(px(10.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .font_medium()
+                                    .child(if full_cdp {
+                                        self.tr("关闭", "Disable")
+                                    } else {
+                                        self.tr("开启", "Enable")
+                                    }),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preferences.browser_full_cdp_enabled =
+                                    !this.preferences.browser_full_cdp_enabled;
+                                this.persist_active_session();
+                                cx.notify();
+                            })),
+                    )
+            });
 
         for item in &report.items {
             container = container
@@ -442,6 +528,18 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if self.native_ui.dismissed_cu_perm_wizard || !self.preferences.desktop_control_enabled {
+            return None;
+        }
+        let draft = self.input_state.read(cx).value();
+        let session_uses_cu = crate::workbench::mentions::prompt_requests_computer_use(&draft)
+            || self.session.messages.iter().rev().take(12).any(|m| {
+                crate::workbench::mentions::prompt_requests_computer_use(&m.content)
+                    || m.tool_calls.iter().flatten().any(|tc| tc.name == "desktop")
+                    || m.tool_result
+                        .as_ref()
+                        .is_some_and(|tr| tr.name == "desktop")
+            });
+        if !session_uses_cu {
             return None;
         }
         let denied: Vec<&PermissionItem> = self

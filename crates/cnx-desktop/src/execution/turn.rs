@@ -138,6 +138,12 @@ impl PiDesktopApp {
 
         let creds = CredentialStore::new(CredentialStore::default_path());
         let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let session_sticky_provider = self
+            .session_ref(&session_id)
+            .and_then(|s| s.model_provider.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_string);
         let session_model_override = self
             .session_ref(&session_id)
             .and_then(|s| s.model.as_deref())
@@ -147,7 +153,27 @@ impl PiDesktopApp {
         let preferred_model = session_model_override
             .clone()
             .unwrap_or_else(|| self.effective_model_id());
-        let target = if session_model_override.is_some() || self.project_overrides.model.is_some() {
+        let target = if let Some(ref sticky_key) = session_sticky_provider {
+            let sticky_query = if let Some(ref m_override) = session_model_override {
+                if let Some((chan, _)) = sticky_key.split_once("::") {
+                    format!("{chan}::{m_override}")
+                } else {
+                    format!("{sticky_key}::{m_override}")
+                }
+            } else {
+                sticky_key.clone()
+            };
+            self.provider_ui
+                .provider_registry
+                .resolve_target(&sticky_query, &creds, env_fallback)
+                .or_else(|| {
+                    self.provider_ui.provider_registry.resolve_target(
+                        &preferred_model,
+                        &creds,
+                        env_fallback,
+                    )
+                })
+        } else if session_model_override.is_some() || self.project_overrides.model.is_some() {
             self.provider_ui.provider_registry.resolve_target(
                 &preferred_model,
                 &creds,
@@ -175,6 +201,13 @@ impl PiDesktopApp {
 
         let (mut model, extra_headers, active_account_id, fallback_accounts) = match target {
             Some(resolved) => {
+                if session_sticky_provider.is_none() {
+                    if self.session.id == session_id {
+                        self.session.model_provider = Some(resolved.model_key.clone());
+                    } else if let Some(hist) = self.session_history.get_mut(&session_id) {
+                        hist.model_provider = Some(resolved.model_key.clone());
+                    }
+                }
                 let mut headers = Vec::new();
                 if let Some(acct_hdr) = resolved.account_id_header {
                     headers.push(("chatgpt-account-id".to_string(), acct_hdr));
@@ -215,6 +248,7 @@ impl PiDesktopApp {
         let run_workspace = self.session_workspace_dir(&session_id);
         let run_workspace_trusted = self.is_workspace_trusted(&run_workspace);
         let mut reasoning_effort = self.effective_reasoning_effort();
+        let reasoning_summary = self.preferences.reasoning_summary;
         let web_search_enabled = self.preferences.web_search_enabled;
         let mut sandbox_cfg = self.effective_sandbox_config();
         let mut project_service_tier: Option<String> = None;
@@ -331,6 +365,29 @@ impl PiDesktopApp {
                 None
             };
 
+        let last_user_prompt = self
+            .session_ref(&session_id)
+            .and_then(|s| {
+                s.messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == cnx_runtime::Role::User)
+            })
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+        let has_computer_mention =
+            crate::workbench::mentions::prompt_requests_computer_use(&last_user_prompt);
+        let has_chrome_mention =
+            crate::workbench::mentions::prompt_requests_chrome_bridge(&last_user_prompt);
+        let mentioned_apps =
+            crate::workbench::mentions::extract_targeted_desktop_apps(&last_user_prompt);
+        let codex_cu = cnx_runtime::load_default_codex_computer_use_config();
+        let enterprise_cu_disabled = codex_cu.requirements_computer_use_enabled == Some(false);
+        let enterprise_full_cdp_disabled =
+            codex_cu.requirements_browser_full_cdp_enabled == Some(false);
+        let effective_full_cdp =
+            !enterprise_full_cdp_disabled && self.preferences.browser_full_cdp_enabled;
+
         let mut combined_rules = if run_workspace_trusted {
             self.policy_hooks.project_approval_rules.clone()
         } else {
@@ -343,6 +400,34 @@ impl PiDesktopApp {
                 self.policy_hooks.codex_approval_rules.clone(),
             );
         }
+        // Auto-trust apps listed in Preferences, $CODEX_HOME/config.toml [computer_use], or explicitly @mentioned by the user.
+        for trusted_app in self
+            .preferences
+            .desktop_always_allowed_apps
+            .iter()
+            .chain(codex_cu.always_allowed_app_ids.iter())
+            .chain(mentioned_apps.iter())
+        {
+            let norm = cnx_runtime::normalize_desktop_app_id(trusted_app);
+            if norm.is_empty() {
+                continue;
+            }
+            let pat = format!("app:{norm}");
+            if !combined_rules
+                .iter()
+                .any(|r| r.enabled && r.tool == "desktop" && r.pattern == pat)
+            {
+                combined_rules.push(cnx_runtime::ApprovalRule {
+                    id: format!("auto-trust-app-{norm}"),
+                    tool: "desktop".into(),
+                    pattern: pat,
+                    action: cnx_runtime::ApprovalRuleAction::Allow,
+                    scope: cnx_runtime::ApprovalRuleScope::Global,
+                    enabled: true,
+                    source: cnx_runtime::ApprovalRuleSource::Local,
+                });
+            }
+        }
 
         let mut combined_hooks = self.policy_hooks.lifecycle_hooks.clone();
         if let Some(ref snap) = self.codex_eco.codex_plugins {
@@ -354,12 +439,21 @@ impl PiDesktopApp {
         }
 
         let mut extra_tools: Vec<Arc<dyn cnx_runtime::Tool>> = Vec::new();
-        let cdp_override = self.preferences.browser_cdp_url.trim().to_string();
-        if !cdp_override.is_empty() {
+        let mut cdp_override = self.preferences.browser_cdp_url.trim().to_string();
+        if cdp_override.is_empty() && has_chrome_mention {
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], 9222));
+            if std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(80))
+                .is_ok()
+            {
+                cdp_override = "http://127.0.0.1:9222".to_string();
+            }
+        }
+        if !cdp_override.is_empty() || !effective_full_cdp {
             extra_tools.push(Arc::new(
-                cnx_runtime::tools::browser::BrowserTool::with_default_cdp_url(
+                cnx_runtime::tools::browser::BrowserTool::with_options(
                     run_workspace.clone(),
-                    Some(cdp_override),
+                    (!cdp_override.is_empty()).then_some(cdp_override),
+                    effective_full_cdp,
                 ),
             ));
         }
@@ -383,6 +477,7 @@ impl PiDesktopApp {
         let mut spec = cnx_runtime::AgentAssemblySpec::new(run_workspace, model.clone());
         spec.extra_headers = extra_headers;
         spec.reasoning_effort = Some(reasoning_effort);
+        spec.reasoning_summary = Some(reasoning_summary);
         spec.web_search_enabled = web_search_enabled;
         spec.prompt_cache_retention = cache_retention.clone();
         spec.prompt_cache_key = Some(session_id.clone());
@@ -411,20 +506,10 @@ impl PiDesktopApp {
         spec.prompt_options.active_context_paths = active_ctx_paths;
         spec.prompt_options.extra_agent_dirs = self.active_plugin_agent_dirs();
 
-        let has_computer_mention = self
-            .session_ref(&session_id)
-            .and_then(|s| {
-                s.messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == cnx_runtime::Role::User)
-            })
-            .is_some_and(|m| crate::workbench::mentions::prompt_requests_computer_use(&m.content));
-
         spec.policy_options.profile = profile;
         spec.policy_options.plan_mode = self.plan_mode_sessions.contains(&session_id);
-        spec.policy_options.desktop_control_enabled =
-            self.preferences.desktop_control_enabled || has_computer_mention;
+        spec.policy_options.desktop_control_enabled = !enterprise_cu_disabled
+            && (self.preferences.desktop_control_enabled || has_computer_mention);
         spec.policy_options.enforce_dangerous_command_guard =
             self.preferences.enforce_dangerous_command_guard;
         spec.policy_options.workspace_trusted = run_workspace_trusted;
@@ -441,6 +526,13 @@ impl PiDesktopApp {
         spec.policy_options.auto_compact_threshold_pct =
             self.preferences.auto_compact_enabled.then_some(80);
         spec.policy_options.session_budget_usd = self.preferences.session_budget_usd;
+        spec.policy_options.rollout_token_budget = (self.preferences.rollout_token_budget > 0)
+            .then(|| {
+                Arc::new(cnx_runtime::RolloutTokenBudget::new(
+                    self.preferences.rollout_token_budget,
+                ))
+            });
+        spec.policy_options.hook_policy = self.current_hook_execution_policy(&session_id);
         spec.policy_options.audit_log_path = Some(cnx_runtime::default_audit_log_path());
         spec.policy_options.audit_session_id = session_id.clone();
 
@@ -577,7 +669,7 @@ impl PiDesktopApp {
             .and_then(|s| s.codex_thread_id.clone());
         #[cfg(feature = "codex-harness")]
         let requires_pi_exclusive = has_computer_mention
-            || self.preferences.desktop_control_enabled
+            || crate::workbench::mentions::prompt_requests_browser_focus(&last_user_prompt)
             || used_daemon_remote
             || used_direct_remote
             || is_dry_run_session;
@@ -654,6 +746,7 @@ impl PiDesktopApp {
                 fallback_targets,
                 client_settings: cnx_app::turn_runner::TurnClientSettings {
                     reasoning_effort,
+                    reasoning_summary,
                     web_search_enabled,
                     prompt_cache_retention: cache_retention,
                     prompt_cache_key: Some(cache_session_id),

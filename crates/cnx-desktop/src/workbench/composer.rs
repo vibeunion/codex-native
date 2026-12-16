@@ -16,7 +16,10 @@ impl PiDesktopApp {
         let target_width = if empty {
             content_width.min(px(672.))
         } else {
-            conversation_composer_width(content_width)
+            crate::ui_primitives::conversation_composer_width_with_max(
+                content_width,
+                self.preferences.max_conversation_width_px,
+            )
         };
         let mode_label = policy_mode_label(
             self.preferences.policy_profile,
@@ -120,143 +123,19 @@ impl PiDesktopApp {
                                     .collect();
                         }
                         Some(mentions::ActiveMention::File { token_start, query }) => {
-                            let q_low = query.trim().to_lowercase();
-                            let mut dyn_hits: Vec<(String, String)> = Vec::new();
-                            if let Some((_, ref subagents_arc)) = subagents_opt {
-                                for sa in &subagents_arc.0 {
-                                    let sa_desc = sa.localized_description(is_zh);
-                                    let matches = q_low.is_empty()
-                                        || contains_ignore_case(&sa.name, &q_low)
-                                        || contains_ignore_case(sa_desc, &q_low)
-                                        || ((q_low.starts_with("@agent")
-                                            || q_low.starts_with("agent"))
-                                            && contains_ignore_case(
-                                                &format!("@agent:{}", sa.name),
-                                                &q_low,
-                                            ));
-                                    if matches {
-                                        dyn_hits.push((
-                                            format!("@agent:{}", sa.name),
-                                            sa_desc.to_string(),
-                                        ));
-                                    }
-                                }
-                            }
-                            for doc in &self.sync_remote.cached_docs {
-                                let matches = q_low.is_empty()
-                                    || contains_ignore_case(&doc.slug, &q_low)
-                                    || contains_ignore_case(&doc.title, &q_low)
-                                    || ((q_low.starts_with("@doc") || q_low.starts_with("doc"))
-                                        && contains_ignore_case(
-                                            &format!("@doc:{}", doc.slug),
-                                            &q_low,
-                                        ));
-                                if matches {
-                                    dyn_hits
-                                        .push((format!("@doc:{}", doc.slug), doc.title.clone()));
-                                }
-                            }
-                            for (server_id, _server_name, res) in self.mcp_manager.all_resources() {
-                                let desc = if res.name.is_empty() {
-                                    &res.description
-                                } else {
-                                    &res.name
-                                };
-                                let matches = q_low.is_empty()
-                                    || contains_ignore_case(server_id.as_str(), &q_low)
-                                    || contains_ignore_case(&res.uri, &q_low)
-                                    || contains_ignore_case(desc, &q_low)
-                                    || ((q_low.starts_with("@mcp") || q_low.starts_with("mcp"))
-                                        && contains_ignore_case(
-                                            &format!("@mcp:{}:{}", server_id, res.uri),
-                                            &q_low,
-                                        ));
-                                if matches {
-                                    dyn_hits.push((
-                                        format!("@mcp:{}:{}", server_id, res.uri),
-                                        desc.clone(),
-                                    ));
-                                }
-                            }
-                            for sym in mentions::filter_workspace_symbols(
-                                &self.ws_index.workspace_symbols,
-                                query,
-                            ) {
-                                let tok =
-                                    format!("@sym:{}:{}:{}", sym.file_path, sym.line, sym.name);
-                                let desc = format!(
-                                    "{} {} ({}:{})",
-                                    sym.kind, sym.name, sym.file_path, sym.line
-                                );
-                                dyn_hits.push((tok, desc));
-                            }
-                            if q_low.starts_with("app")
-                                || q_low.starts_with("@app")
-                                || q_low == "notes"
-                                || q_low == "safari"
-                                || q_low == "simulator"
-                                || q_low == "xcode"
-                                || q_low == "chrome"
-                            {
-                                let app_candidates: &[(&str, &str, &str)] = &[
-                                    (
-                                        "@app:Simulator",
-                                        "iOS / watchOS Simulator (后台操控)",
-                                        "iOS Simulator (background control)",
-                                    ),
-                                    (
-                                        "@app:Safari",
-                                        "Safari 浏览器窗口 (后台操控)",
-                                        "Safari window (background control)",
-                                    ),
-                                    (
-                                        "@app:Google_Chrome",
-                                        "Google Chrome 窗口 (后台操控)",
-                                        "Google Chrome (background control)",
-                                    ),
-                                    (
-                                        "@app:Notes",
-                                        "macOS 备忘录 Notes (后台操控)",
-                                        "macOS Notes (background control)",
-                                    ),
-                                    (
-                                        "@app:Xcode",
-                                        "Xcode 窗口 (后台操控)",
-                                        "Xcode window (background control)",
-                                    ),
-                                ];
-                                for (tok, dzh, den) in app_candidates {
-                                    if q_low.is_empty()
-                                        || contains_ignore_case(tok, &q_low)
-                                        || q_low == "app"
-                                        || q_low == "app:"
-                                    {
-                                        let desc = if is_zh { *dzh } else { *den };
-                                        dyn_hits.push(((*tok).to_string(), desc.to_string()));
-                                    }
-                                }
-                            }
-                            if let Some(ref snap) = self.codex_eco.codex_plugins {
-                                for plug in &snap.plugins {
-                                    let tok = format!("@plugin/{}", plug.name);
-                                    let desc = if !plug.manifest.description.trim().is_empty() {
-                                        plug.manifest.description.clone()
-                                    } else if is_zh {
-                                        format!("Codex 插件 · {} 项技能", plug.skills.len())
-                                    } else {
-                                        format!("Codex Plugin · {} skill(s)", plug.skills.len())
-                                    };
-                                    if q_low.is_empty()
-                                        || contains_ignore_case(&tok, &q_low)
-                                        || contains_ignore_case(&plug.id, &q_low)
-                                        || contains_ignore_case(&desc, &q_low)
-                                        || q_low.starts_with("plug")
-                                    {
-                                        dyn_hits.push((tok, desc));
-                                    }
-                                }
-                            }
-                            dyn_hits.truncate(8);
+                            let dyn_hits = mentions::build_dynamic_at_suggestions(
+                                mentions::DynamicAtSuggestionInputs {
+                                    query,
+                                    is_zh,
+                                    subagents: subagents_opt
+                                        .as_ref()
+                                        .map(|(_, arc)| arc.0.as_slice()),
+                                    cached_docs: &self.sync_remote.cached_docs,
+                                    mcp_resources: self.mcp_manager.all_resources(),
+                                    workspace_symbols: &self.ws_index.workspace_symbols,
+                                    codex_plugins: self.codex_eco.codex_plugins.as_ref(),
+                                },
+                            );
                             data.file_mention_token = Some(token_start);
                             data.virtual_mention_suggestions =
                                 mentions::filter_virtual_mentions(query);

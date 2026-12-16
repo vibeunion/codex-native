@@ -2,7 +2,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
 
-use cnx_protocol::types::{AgentEvent, Message, ModelConfig, ReasoningEffort, Role, ToolCall};
+use cnx_protocol::types::{
+    AgentEvent, Message, ModelConfig, ReasoningEffort, ReasoningSummaryMode, Role, ToolCall,
+};
 
 const MAX_EVENT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -40,6 +42,7 @@ pub(super) fn responses_request_body(
     messages: &[Message],
     tools: Option<Value>,
     reasoning_effort: ReasoningEffort,
+    reasoning_summary: ReasoningSummaryMode,
     web_search_enabled: bool,
 ) -> Result<Value> {
     if config.model.trim().is_empty()
@@ -134,14 +137,24 @@ pub(super) fn responses_request_body(
     if let Some(max_tokens) = config.max_tokens {
         body["max_output_tokens"] = json!(max_tokens);
     }
+    let supports_summary = super::wire::endpoint_supports_persistent_prompt_cache(
+        config.api_base.as_deref(),
+        &config.model,
+    );
+    let summary_opt = reasoning_summary.as_api_str().filter(|_| supports_summary);
     if let Some(effort) = reasoning_effort.as_api_str() {
-        body["reasoning"] = json!({ "effort": effort, "summary": "auto" });
+        body["reasoning"] = match summary_opt {
+            Some(summary) => json!({ "effort": effort, "summary": summary }),
+            None => json!({ "effort": effort }),
+        };
         body["include"] = json!(["reasoning.encrypted_content"]);
     } else if crate::model_capabilities::builtin_model_capabilities(&config.model)
         .supports_reasoning()
     {
-        body["reasoning"] = json!({ "summary": "auto" });
-        body["include"] = json!(["reasoning.encrypted_content"]);
+        if let Some(summary) = summary_opt {
+            body["reasoning"] = json!({ "summary": summary });
+            body["include"] = json!(["reasoning.encrypted_content"]);
+        }
     }
     let mut mapped: Vec<Value> = if let Some(Value::Array(raw_tools)) = tools {
         raw_tools

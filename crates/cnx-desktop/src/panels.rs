@@ -874,6 +874,29 @@ impl PiDesktopApp {
         mode: review::ReviewMode,
         cx: &mut Context<Self>,
     ) {
+        let confirm_key = format!("discard:{path}:{mode:?}");
+        match self.verify_or_arm_checkout_guarded_confirm(&confirm_key) {
+            crate::interactions::parity_v12_actions::CheckoutConfirmGuardOutcome::ArmedFirstClick => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("再次点击以确认放弃 {path} 的变更")
+                } else {
+                    format!("Click Revert again to confirm discarding changes in {path}")
+                };
+                cx.notify();
+                return;
+            }
+            crate::interactions::parity_v12_actions::CheckoutConfirmGuardOutcome::AbortedCheckoutChanged => {
+                self.status_message = self
+                    .tr(
+                        "确认期间工作区检出（分支/Worktree）已切换，已自动取消操作，请在新检出中重试。",
+                        "Checkout changed while confirming Revert; cancelled for safety—please try again in the new checkout.",
+                    )
+                    .into();
+                cx.notify();
+                return;
+            }
+            crate::interactions::parity_v12_actions::CheckoutConfirmGuardOutcome::ConfirmedSameCheckout => {}
+        }
         let extras: Vec<PathBuf> = self
             .project_overrides
             .additional_workspaces

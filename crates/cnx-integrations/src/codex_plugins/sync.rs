@@ -56,22 +56,59 @@ pub(super) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     copy_inner(src, dst, 0, &mut count)
 }
 
-fn normalize_git_clone_urls(raw: &str, proxy: &ProxyConfig) -> Result<(String, Vec<String>)> {
+pub(crate) fn normalize_git_clone_urls(
+    raw: &str,
+    proxy: &ProxyConfig,
+) -> Result<(String, Vec<String>)> {
     let trimmed = raw.trim();
     anyhow::ensure!(!trimmed.is_empty(), "Marketplace Git URL must not be empty");
-    let raw_url = if trimmed.starts_with("https://")
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("git@")
-        || trimmed.starts_with("file://")
-        || Path::new(trimmed).exists()
-    {
+    if trimmed.contains("::") {
+        bail!("Git transport helper prefixes (such as ext::) are forbidden in marketplace URLs");
+    }
+    let raw_url = if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        let parsed = crate::marketplace::validate_safe_marketplace_http_url(trimmed)?;
+        parsed.to_string()
+    } else if let Some(rest) = trimmed.strip_prefix("git@") {
+        let Some((host, path)) = rest.split_once(':') else {
+            bail!("Invalid SSH Git marketplace URL: {trimmed}");
+        };
+        if host.is_empty()
+            || path.is_empty()
+            || host.starts_with('-')
+            || host.contains('@')
+            || host.contains('/')
+            || host.contains('\\')
+            || host.chars().any(char::is_whitespace)
+        {
+            bail!("Unsafe SSH host in Git marketplace URL: {trimmed}");
+        }
         trimmed.to_string()
-    } else if !trimmed.contains("://") && trimmed.split('/').count() == 2 {
-        format!("https://github.com/{trimmed}.git")
+    } else if trimmed.starts_with("file://") || Path::new(trimmed).exists() {
+        trimmed.to_string()
+    } else if !trimmed.contains("://") && !trimmed.contains('@') && trimmed.split('/').count() == 2
+    {
+        let mut parts = trimmed.split('/');
+        let owner = parts.next().unwrap_or("").trim();
+        let repo = parts.next().unwrap_or("").trim();
+        if owner.is_empty()
+            || repo.is_empty()
+            || owner == "."
+            || owner == ".."
+            || repo == "."
+            || repo == ".."
+        {
+            bail!("Invalid owner/repo marketplace slug: {trimmed}");
+        }
+        format!("https://github.com/{owner}/{repo}.git")
     } else {
         bail!("Unsupported Git marketplace URL: {trimmed}");
     };
     let candidates = proxy.github_url_candidates_prioritized(&raw_url);
+    for cand in &candidates {
+        if cand.starts_with("https://") || cand.starts_with("http://") {
+            crate::marketplace::validate_safe_marketplace_http_url(cand)?;
+        }
+    }
     Ok((raw_url, candidates))
 }
 
@@ -201,6 +238,12 @@ fn sync_git_marketplace_into_cache_dir(
     for clone_url in &clone_candidates {
         let _ = fs::remove_dir_all(&tmp_dir);
         let mut cmd = Command::new("git");
+        cmd.args(["-c", "protocol.ext.allow=never"]);
+        if clone_url.starts_with("https://") {
+            cmd.args(["-c", "protocol.allow=https"]);
+        } else if clone_url.starts_with("http://") {
+            cmd.args(["-c", "protocol.allow=http:https"]);
+        }
         cmd.arg("clone").arg("--depth").arg("1");
         if !mp.sparse_paths.is_empty() {
             cmd.arg("--filter=blob:none").arg("--sparse");
@@ -532,4 +575,20 @@ pub fn install_marketplace_plugin_subpath_to_managed(
         mp.sparse_paths = vec![sub.to_string()];
     }
     sync_git_marketplace_to_managed(managed_plugins_root, &mp, proxy)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_git_clone_urls_rejects_host_confusion_and_ext_transport() {
+        let proxy = ProxyConfig::default();
+        let host_confused = format!("{}github.com@127.0.0.1/acme/plugins.git", "https://");
+        assert!(normalize_git_clone_urls(&host_confused, &proxy).is_err());
+        assert!(normalize_git_clone_urls("ext::sh -c echo", &proxy).is_err());
+        assert!(normalize_git_clone_urls("git@-oProxyCommand=id:acme/repo.git", &proxy).is_err());
+        let (ok_url, _) = normalize_git_clone_urls("openai/skills", &proxy).unwrap();
+        assert_eq!(ok_url, "https://github.com/openai/skills.git");
+    }
 }

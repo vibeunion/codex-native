@@ -1597,4 +1597,207 @@ mod project_config_tests {
             .unwrap();
         assert_eq!(text_only.supports_vision, Some(false));
     }
+
+    #[test]
+    fn loads_and_appends_codex_computer_use_and_requirements_config() {
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(
+            home.path().join("config.toml"),
+            r#"
+model = "gpt-5.4"
+
+[computer_use]
+always_allowed_app_ids = ["com.apple.Notes", "Figma"]
+
+[computer_use.windows]
+always_allowed_app_ids = ["pwsh.exe", "Figma"]
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            home.path().join("requirements.toml"),
+            r#"
+[features]
+computer_use = true
+browser_use_full_cdp_access = false
+"#,
+        )
+        .unwrap();
+
+        let cfg = load_codex_computer_use_config(home.path());
+        assert_eq!(
+            cfg.always_allowed_app_ids,
+            vec!["com.apple.Notes", "Figma", "pwsh.exe"]
+        );
+        assert_eq!(cfg.requirements_computer_use_enabled, Some(true));
+        assert_eq!(cfg.requirements_browser_full_cdp_enabled, Some(false));
+
+        let saved = append_codex_always_allowed_app(home.path(), "Google Chrome").unwrap();
+        let reloaded = load_codex_computer_use_config(home.path());
+        assert!(reloaded
+            .always_allowed_app_ids
+            .iter()
+            .any(|a| a == "Google Chrome"));
+        let raw = std::fs::read_to_string(&saved).unwrap();
+        assert!(raw.contains("model = \"gpt-5.4\""));
+    }
+}
+
+/// Computer-use and browser policy settings parsed from `$CODEX_HOME/config.toml` and
+/// optional enterprise `requirements.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CodexComputerUseConfig {
+    pub always_allowed_app_ids: Vec<String>,
+    pub requirements_computer_use_enabled: Option<bool>,
+    pub requirements_browser_full_cdp_enabled: Option<bool>,
+}
+
+pub fn load_codex_computer_use_config(codex_home: &Path) -> CodexComputerUseConfig {
+    let mut out = CodexComputerUseConfig::default();
+
+    if let Ok(raw) = read_capped_utf8(&codex_home.join("config.toml"), MAX_CONFIG_TOML_BYTES) {
+        if let Ok(doc) = toml::from_str::<toml::Value>(&raw) {
+            let mut push_apps = |arr_val: Option<&toml::Value>| {
+                if let Some(arr) = arr_val.and_then(|v| v.as_array()) {
+                    for item in arr {
+                        if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !out
+                                .always_allowed_app_ids
+                                .iter()
+                                .any(|existing| existing.eq_ignore_ascii_case(s))
+                            {
+                                out.always_allowed_app_ids.push(s.to_string());
+                            }
+                        }
+                    }
+                }
+            };
+            if let Some(cu) = doc.get("computer_use").and_then(|v| v.as_table()) {
+                push_apps(cu.get("always_allowed_app_ids"));
+                if let Some(win) = cu.get("windows").and_then(|v| v.as_table()) {
+                    push_apps(win.get("always_allowed_app_ids"));
+                }
+            }
+        }
+    }
+
+    let mut apply_requirements = |req_path: &Path| {
+        let Ok(raw) = read_capped_utf8(req_path, MAX_CONFIG_TOML_BYTES) else {
+            return;
+        };
+        let Ok(doc) = toml::from_str::<toml::Value>(&raw) else {
+            return;
+        };
+        if let Some(features) = doc.get("features").and_then(|v| v.as_table()) {
+            if let Some(cu_enabled) = features.get("computer_use").and_then(|v| v.as_bool()) {
+                out.requirements_computer_use_enabled = Some(cu_enabled);
+            }
+            if let Some(cdp_enabled) = features
+                .get("browser_use_full_cdp_access")
+                .and_then(|v| v.as_bool())
+            {
+                out.requirements_browser_full_cdp_enabled = Some(cdp_enabled);
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    {
+        let system_req = Path::new("/etc/codex/requirements.toml");
+        if system_req.is_file() {
+            apply_requirements(system_req);
+        }
+    }
+    let user_req = codex_home.join("requirements.toml");
+    if user_req.is_file() {
+        apply_requirements(&user_req);
+    }
+
+    out
+}
+
+pub fn load_default_codex_computer_use_config() -> CodexComputerUseConfig {
+    let Some(dir) = default_codex_dir() else {
+        return CodexComputerUseConfig::default();
+    };
+    load_codex_computer_use_config(&dir)
+}
+
+/// Appends `app_id` to `[computer_use].always_allowed_app_ids` in `<codex_home>/config.toml`
+/// (and `[computer_use.windows].always_allowed_app_ids` on Windows) while preserving all
+/// existing TOML tables.
+pub fn append_codex_always_allowed_app(codex_home: &Path, app_id: &str) -> Result<PathBuf> {
+    let trimmed = app_id.trim();
+    anyhow::ensure!(!trimmed.is_empty(), "app_id cannot be empty");
+    std::fs::create_dir_all(codex_home)?;
+    let cfg_path = codex_home.join("config.toml");
+
+    let mut root: toml::map::Map<String, toml::Value> = if cfg_path.exists() {
+        let raw = std::fs::read_to_string(&cfg_path)?;
+        toml::from_str::<toml::Value>(&raw)
+            .context("Existing config.toml contains invalid TOML; refusing to overwrite")?
+            .as_table()
+            .cloned()
+            .context("Existing config.toml root must be a TOML table")?
+    } else {
+        toml::map::Map::new()
+    };
+
+    let cu_entry = root
+        .entry("computer_use".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    if !cu_entry.is_table() {
+        *cu_entry = toml::Value::Table(toml::map::Map::new());
+    }
+    if let Some(cu_tbl) = cu_entry.as_table_mut() {
+        let upsert_into_table = |tbl: &mut toml::map::Map<String, toml::Value>| {
+            let arr_entry = tbl
+                .entry("always_allowed_app_ids".to_string())
+                .or_insert_with(|| toml::Value::Array(Vec::new()));
+            if !arr_entry.is_array() {
+                *arr_entry = toml::Value::Array(Vec::new());
+            }
+            if let Some(arr) = arr_entry.as_array_mut() {
+                let exists = arr.iter().any(|v| {
+                    v.as_str()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(trimmed))
+                });
+                if !exists {
+                    arr.push(toml::Value::String(trimmed.to_string()));
+                }
+            }
+        };
+        upsert_into_table(cu_tbl);
+
+        #[cfg(target_os = "windows")]
+        {
+            let win_entry = cu_tbl
+                .entry("windows".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+            if !win_entry.is_table() {
+                *win_entry = toml::Value::Table(toml::map::Map::new());
+            }
+            if let Some(win_tbl) = win_entry.as_table_mut() {
+                upsert_into_table(win_tbl);
+            }
+        }
+    }
+
+    let serialized = toml::to_string_pretty(&toml::Value::Table(root))
+        .context("Failed to serialize updated config.toml")?;
+    {
+        use std::io::Write as _;
+        let mut tmp = tempfile::NamedTempFile::new_in(codex_home)?;
+        tmp.write_all(serialized.as_bytes())?;
+        tmp.flush()?;
+        tmp.as_file().sync_all()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+        }
+        tmp.persist(&cfg_path).map_err(|e| e.error)?;
+    }
+    Ok(cfg_path)
 }

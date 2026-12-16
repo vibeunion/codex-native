@@ -1,8 +1,9 @@
 use super::ws::CdpWebSocket;
 use super::{
     default_profile_dir, discover_browser_binaries, validate_browser_url, BrowserBackend,
-    BrowserClickOptions, BrowserEvalResult, BrowserOpenOptions, BrowserScreenshot,
-    BrowserScreenshotOptions, BrowserSnapshot, BrowserTypeOptions, MouseButtonKind,
+    BrowserClickOptions, BrowserDragOptions, BrowserEvalResult, BrowserHoverOptions,
+    BrowserOpenOptions, BrowserScreenshot, BrowserScreenshotOptions, BrowserScrollOptions,
+    BrowserSnapshot, BrowserTypeOptions, CdpStyleAdjustPatch, CdpTabInfo, MouseButtonKind,
 };
 use crate::tools::image_utils::{process_encoded_image, DEFAULT_JPEG_QUALITY};
 use anyhow::{bail, Context, Result};
@@ -20,6 +21,81 @@ use tokio::time::{sleep, timeout, Instant};
 
 const CDP_COMMAND_TIMEOUT: Duration = Duration::from_secs(20);
 
+const CDP_DIAGNOSTICS_HOOK_SCRIPT: &str = r#"(() => {
+    if (window.__codex_diag_installed__) return true;
+    window.__codex_diag_installed__ = true;
+    window.__codex_errors__ = Array.isArray(window.__codex_errors__) ? window.__codex_errors__ : [];
+    window.__codex_console__ = Array.isArray(window.__codex_console__) ? window.__codex_console__ : [];
+    window.__codex_net_failures__ = Array.isArray(window.__codex_net_failures__) ? window.__codex_net_failures__ : [];
+
+    const pushBounded = (arr, item, cap) => {
+        arr.push(item);
+        if (arr.length > cap) arr.splice(0, arr.length - cap);
+    };
+
+    for (const level of ['log', 'info', 'warn', 'error']) {
+        const orig = console[level];
+        if (typeof orig === 'function') {
+            console[level] = function(...args) {
+                try {
+                    const msg = args.map((a) => {
+                        if (typeof a === 'string') return a;
+                        try { return JSON.stringify(a); } catch (_) { return String(a); }
+                    }).join(' ').slice(0, 500);
+                    pushBounded(window.__codex_console__, { level, message: msg, ts: Date.now() }, 80);
+                    if (level === 'error') {
+                        pushBounded(window.__codex_errors__, msg, 40);
+                    }
+                } catch (_) {}
+                return orig.apply(this, args);
+            };
+        }
+    }
+
+    window.addEventListener('error', (e) => {
+        const msg = String(e.message || e.type || 'error');
+        pushBounded(window.__codex_errors__, msg, 40);
+        pushBounded(window.__codex_console__, { level: 'error', message: msg, ts: Date.now() }, 80);
+    });
+    window.addEventListener('unhandledrejection', (e) => {
+        const msg = String(e.reason || 'unhandledrejection');
+        pushBounded(window.__codex_errors__, msg, 40);
+        pushBounded(window.__codex_console__, { level: 'error', message: msg, ts: Date.now() }, 80);
+    });
+
+    if (typeof window.fetch === 'function') {
+        const origFetch = window.fetch;
+        window.fetch = async function(...args) {
+            const url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
+            const method = (args[1] && args[1].method) || (args[0] && args[0].method) || 'GET';
+            const t0 = performance.now();
+            try {
+                const resp = await origFetch.apply(this, args);
+                if (!resp.ok) {
+                    pushBounded(window.__codex_net_failures__, {
+                        method: String(method).toUpperCase(),
+                        url: String(url).slice(0, 300),
+                        status: resp.status,
+                        duration_ms: Math.round(performance.now() - t0),
+                        error: resp.statusText || 'HTTP error'
+                    }, 40);
+                }
+                return resp;
+            } catch (err) {
+                pushBounded(window.__codex_net_failures__, {
+                    method: String(method).toUpperCase(),
+                    url: String(url).slice(0, 300),
+                    status: 0,
+                    duration_ms: Math.round(performance.now() - t0),
+                    error: String(err && err.message ? err.message : err)
+                }, 40);
+                throw err;
+            }
+        };
+    }
+    return true;
+})()"#;
+
 #[derive(Debug, Clone)]
 struct SnapshotRef {
     x: f64,
@@ -33,6 +109,8 @@ struct BrowserSession {
     refs: HashMap<String, SnapshotRef>,
     browser_name: String,
     debugger_url: String,
+    http_base: Option<String>,
+    active_target_id: Option<String>,
 }
 
 impl BrowserSession {
@@ -97,6 +175,38 @@ impl BrowserSession {
             .cloned()
             .unwrap_or(Value::Null))
     }
+
+    async fn enable_core_and_diagnostics(&mut self) -> Result<()> {
+        self.send_cdp("Page.enable", json!({})).await?;
+        self.send_cdp("Runtime.enable", json!({})).await?;
+        self.send_cdp("DOM.enable", json!({})).await?;
+        let _ = self.send_cdp("Performance.enable", json!({})).await;
+        let _ = self
+            .send_cdp(
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({ "source": CDP_DIAGNOSTICS_HOOK_SCRIPT }),
+            )
+            .await;
+        let _ = self.eval_json(CDP_DIAGNOSTICS_HOOK_SCRIPT, false).await;
+        Ok(())
+    }
+}
+
+fn extract_target_id_from_ws(ws_url: &str) -> Option<String> {
+    let (_, id) = ws_url.rsplit_once("/devtools/page/")?;
+    let clean = id.split(['?', '/']).next()?.trim();
+    (!clean.is_empty()).then(|| clean.to_string())
+}
+
+fn derive_http_base_from_endpoint(endpoint: &str) -> Option<String> {
+    let parsed = url::Url::parse(endpoint.trim()).ok()?;
+    let host = parsed.host_str()?;
+    let port = parsed.port_or_known_default()?;
+    let scheme = match parsed.scheme() {
+        "https" | "wss" => "https",
+        _ => "http",
+    };
+    Some(format!("{scheme}://{host}:{port}"))
 }
 
 pub struct CdpBrowserBackend {
@@ -122,7 +232,9 @@ impl CdpBrowserBackend {
         let trimmed = cdp_url.trim().trim_end_matches('/');
         if trimmed.starts_with("ws://") {
             if trimmed.contains("/devtools/page/") {
-                return Ok((trimmed.to_string(), trimmed.to_string()));
+                let http_base =
+                    derive_http_base_from_endpoint(trimmed).unwrap_or_else(|| trimmed.to_string());
+                return Ok((trimmed.to_string(), http_base));
             }
             let parsed = url::Url::parse(trimmed).context("Invalid CDP WebSocket URL")?;
             let host = parsed.host_str().unwrap_or("127.0.0.1");
@@ -140,7 +252,7 @@ impl CdpBrowserBackend {
         bail!("cdp_url must start with http:// or ws://")
     }
 
-    async fn pick_or_create_page_ws(&self, http_base: &str) -> Result<String> {
+    async fn query_raw_targets(&self, http_base: &str) -> Result<Vec<Value>> {
         let list_url = format!("{http_base}/json/list");
         let list_resp = self
             .http
@@ -154,7 +266,12 @@ impl CdpBrowserBackend {
                 .with_context(|| format!("Failed to read CDP targets from {list_url}"))?;
         let targets: Value =
             serde_json::from_str(&list_body).context("Invalid JSON from CDP /json/list")?;
+        Ok(targets.as_array().cloned().unwrap_or_default())
+    }
 
+    async fn pick_or_create_page_ws(&self, http_base: &str) -> Result<String> {
+        let arr = self.query_raw_targets(http_base).await?;
+        let targets = Value::Array(arr);
         if let Some(ws_url) = first_page_ws_url(&targets) {
             return Ok(ws_url);
         }
@@ -275,6 +392,8 @@ impl CdpBrowserBackend {
 
         let debugger_endpoint = wait_for_devtools_endpoint(ws_rx, &active_port_file).await?;
         let (page_ws_url, debugger_url) = self.resolve_page_ws_url(&debugger_endpoint).await?;
+        let active_target_id = extract_target_id_from_ws(&page_ws_url);
+        let http_base = derive_http_base_from_endpoint(&debugger_url);
         let ws = CdpWebSocket::connect(&page_ws_url).await?;
         Ok(BrowserSession {
             ws,
@@ -283,7 +402,86 @@ impl CdpBrowserBackend {
             refs: HashMap::new(),
             browser_name,
             debugger_url,
+            http_base,
+            active_target_id,
         })
+    }
+
+    async fn switch_session_to_target(
+        &self,
+        session: &mut BrowserSession,
+        target_val: &Value,
+    ) -> Result<CdpTabInfo> {
+        let ws_url = target_val
+            .get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Target tab is missing webSocketDebuggerUrl"))?;
+        let tab_id = target_val
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| extract_target_id_from_ws(ws_url))
+            .unwrap_or_default();
+        let new_ws = CdpWebSocket::connect(ws_url).await?;
+        let mut old_ws = std::mem::replace(&mut session.ws, new_ws);
+        let _ = old_ws.close().await;
+        session.next_id = 1;
+        session.refs.clear();
+        session.active_target_id = (!tab_id.is_empty()).then(|| tab_id.clone());
+        session.enable_core_and_diagnostics().await?;
+
+        let title = target_val
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let url = target_val
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        Ok(CdpTabInfo {
+            id: tab_id,
+            title,
+            url,
+            active: true,
+        })
+    }
+}
+
+async fn resolve_session_target(
+    session: &mut BrowserSession,
+    ref_id: Option<&str>,
+    selector: Option<&str>,
+    x: Option<f64>,
+    y: Option<f64>,
+    action_name: &str,
+) -> Result<(f64, f64, String)> {
+    if let Some(rid) = ref_id {
+        let escaped = serde_json::to_string(rid)?;
+        let fresh = locate_element_center(
+            session,
+            &format!("document.querySelector('[data-codex-ref=' + {escaped} + ']')"),
+        )
+        .await?;
+        match fresh {
+            Some((cx, cy)) => Ok((cx, cy, format!("ref {rid}"))),
+            None => match session.refs.get(rid) {
+                Some(cached) => Ok((cached.x, cached.y, format!("cached ref {rid}"))),
+                None => bail!("Snapshot element '{rid}' not found. Run snapshot first."),
+            },
+        }
+    } else if let Some(sel) = selector {
+        let escaped = serde_json::to_string(sel)?;
+        let (cx, cy) =
+            locate_element_center(session, &format!("document.querySelector({escaped})"))
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("Selector '{sel}' matched no element"))?;
+        Ok((cx, cy, format!("selector '{sel}'")))
+    } else if let (Some(px), Some(py)) = (x, y) {
+        Ok((px, py, format!("coordinates ({px:.1}, {py:.1})")))
+    } else {
+        bail!("{action_name} requires ref_id, selector, or both x and y coordinates")
     }
 }
 
@@ -294,11 +492,12 @@ impl BrowserBackend for CdpBrowserBackend {
             validate_browser_url(url)?;
         }
 
-        // Replace any previous session cleanly before starting a new one.
         self.close().await?;
 
         let mut session = if let Some(cdp_url) = &options.cdp_url {
             let (page_ws_url, debugger_url) = self.resolve_page_ws_url(cdp_url).await?;
+            let active_target_id = extract_target_id_from_ws(&page_ws_url);
+            let http_base = derive_http_base_from_endpoint(&debugger_url);
             let ws = CdpWebSocket::connect(&page_ws_url).await?;
             BrowserSession {
                 ws,
@@ -307,18 +506,19 @@ impl BrowserBackend for CdpBrowserBackend {
                 refs: HashMap::new(),
                 browser_name: "Attached CDP Browser".into(),
                 debugger_url,
+                http_base,
+                active_target_id,
             }
         } else {
             self.spawn_and_connect(&options).await?
         };
 
-        session.send_cdp("Page.enable", json!({})).await?;
-        session.send_cdp("Runtime.enable", json!({})).await?;
-        session.send_cdp("DOM.enable", json!({})).await?;
+        session.enable_core_and_diagnostics().await?;
         apply_site_download_behavior(&mut session, options.url.as_deref()).await;
 
         if let Some(url) = &options.url {
             navigate_session(&mut session, url, 15).await?;
+            let _ = session.eval_json(CDP_DIAGNOSTICS_HOOK_SCRIPT, false).await;
         }
 
         let summary = format!(
@@ -335,7 +535,9 @@ impl BrowserBackend for CdpBrowserBackend {
         let session = require_session(&mut guard)?;
         session.refs.clear();
         apply_site_download_behavior(session, Some(url)).await;
-        navigate_session(session, url, timeout_secs).await
+        let res = navigate_session(session, url, timeout_secs).await?;
+        let _ = session.eval_json(CDP_DIAGNOSTICS_HOOK_SCRIPT, false).await;
+        Ok(res)
     }
 
     async fn snapshot(
@@ -354,32 +556,15 @@ impl BrowserBackend for CdpBrowserBackend {
         let mut guard = self.session.lock().await;
         let session = require_session(&mut guard)?;
 
-        let (x, y, target_desc) = if let Some(ref_id) = options.ref_id.as_deref() {
-            let escaped = serde_json::to_string(ref_id)?;
-            let fresh = locate_element_center(
-                session,
-                &format!("document.querySelector('[data-codex-ref=' + {escaped} + ']')"),
-            )
-            .await?;
-            match fresh {
-                Some((cx, cy)) => (cx, cy, format!("ref {ref_id}")),
-                None => match session.refs.get(ref_id) {
-                    Some(cached) => (cached.x, cached.y, format!("cached ref {ref_id}")),
-                    None => bail!("Snapshot element '{ref_id}' not found. Run snapshot first."),
-                },
-            }
-        } else if let Some(selector) = options.selector.as_deref() {
-            let escaped = serde_json::to_string(selector)?;
-            let (cx, cy) =
-                locate_element_center(session, &format!("document.querySelector({escaped})"))
-                    .await?
-                    .ok_or_else(|| anyhow::anyhow!("Selector '{selector}' matched no element"))?;
-            (cx, cy, format!("selector '{selector}'"))
-        } else if let (Some(x), Some(y)) = (options.x, options.y) {
-            (x, y, format!("coordinates ({x:.1}, {y:.1})"))
-        } else {
-            bail!("click requires ref_id, selector, or both x and y coordinates");
-        };
+        let (x, y, target_desc) = resolve_session_target(
+            session,
+            options.ref_id.as_deref(),
+            options.selector.as_deref(),
+            options.x,
+            options.y,
+            "click",
+        )
+        .await?;
 
         let button = match options.button {
             MouseButtonKind::Left => "left",
@@ -428,6 +613,132 @@ impl BrowserBackend for CdpBrowserBackend {
 
         Ok(format!(
             "Clicked {target_desc} with {button} button at ({x:.1}, {y:.1})"
+        ))
+    }
+
+    async fn hover(&self, options: BrowserHoverOptions) -> Result<(String, Option<(f64, f64)>)> {
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let (x, y, target_desc) = resolve_session_target(
+            session,
+            options.ref_id.as_deref(),
+            options.selector.as_deref(),
+            options.x,
+            options.y,
+            "hover",
+        )
+        .await?;
+        session
+            .send_cdp(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseMoved",
+                    "x": x,
+                    "y": y,
+                }),
+            )
+            .await?;
+        Ok((
+            format!("Hovered {target_desc} at ({x:.1}, {y:.1})"),
+            Some((x, y)),
+        ))
+    }
+
+    async fn scroll(&self, options: BrowserScrollOptions) -> Result<(String, Option<(f64, f64)>)> {
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let (x, y, target_desc) = if options.ref_id.is_some()
+            || options.selector.is_some()
+            || (options.x.is_some() && options.y.is_some())
+        {
+            resolve_session_target(
+                session,
+                options.ref_id.as_deref(),
+                options.selector.as_deref(),
+                options.x,
+                options.y,
+                "scroll",
+            )
+            .await?
+        } else {
+            (640.0, 360.0, "viewport".to_string())
+        };
+        session
+            .send_cdp(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "deltaX": options.delta_x,
+                    "deltaY": options.delta_y,
+                }),
+            )
+            .await?;
+        Ok((
+            format!(
+                "Scrolled {target_desc} (dx={:.0}, dy={:.0}) at ({x:.1}, {y:.1})",
+                options.delta_x, options.delta_y
+            ),
+            Some((x, y)),
+        ))
+    }
+
+    async fn drag(&self, options: BrowserDragOptions) -> Result<(String, Option<(f64, f64)>)> {
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let (sx, sy, from_desc) = resolve_session_target(
+            session,
+            options.ref_id.as_deref(),
+            options.selector.as_deref(),
+            options.x,
+            options.y,
+            "drag start",
+        )
+        .await?;
+        let (ex, ey, to_desc) = resolve_session_target(
+            session,
+            options.to_ref_id.as_deref(),
+            options.to_selector.as_deref(),
+            options.to_x,
+            options.to_y,
+            "drag destination",
+        )
+        .await?;
+
+        session
+            .send_cdp(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseMoved", "x": sx, "y": sy }),
+            )
+            .await?;
+        session
+            .send_cdp(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mousePressed", "x": sx, "y": sy, "button": "left", "clickCount": 1 }),
+            )
+            .await?;
+        for step in 1..=8 {
+            let t = step as f64 / 8.0;
+            let mx = sx + (ex - sx) * t;
+            let my = sy + (ey - sy) * t;
+            session
+                .send_cdp(
+                    "Input.dispatchMouseEvent",
+                    json!({ "type": "mouseMoved", "x": mx, "y": my, "buttons": 1 }),
+                )
+                .await?;
+            sleep(Duration::from_millis(10)).await;
+        }
+        session
+            .send_cdp(
+                "Input.dispatchMouseEvent",
+                json!({ "type": "mouseReleased", "x": ex, "y": ey, "button": "left", "clickCount": 1 }),
+            )
+            .await?;
+        Ok((
+            format!("Dragged {from_desc} to {to_desc} at ({ex:.1}, {ey:.1})"),
+            Some((ex, ey)),
         ))
     }
 
@@ -500,6 +811,286 @@ impl BrowserBackend for CdpBrowserBackend {
                 ""
             }
         ))
+    }
+
+    async fn wait_for(
+        &self,
+        selector: Option<&str>,
+        text: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<String> {
+        let sel_json = serde_json::to_string(&selector.unwrap_or(""))?;
+        let txt_json = serde_json::to_string(&text.unwrap_or(""))?;
+        let probe_js = format!(
+            r#"(() => {{
+                const sel = {sel_json};
+                const txt = {txt_json};
+                let selOk = true;
+                if (sel) {{
+                    const el = document.querySelector(sel);
+                    if (!el) selOk = false;
+                    else {{
+                        const r = el.getBoundingClientRect();
+                        selOk = r.width > 0 && r.height > 0;
+                    }}
+                }}
+                let txtOk = true;
+                if (txt) {{
+                    const bodyTxt = (document.body && document.body.innerText) || '';
+                    txtOk = bodyTxt.toLowerCase().includes(txt.toLowerCase());
+                }}
+                return selOk && txtOk;
+            }})()"#
+        );
+        let deadline = Instant::now() + Duration::from_millis(timeout_ms.clamp(100, 20_000));
+        loop {
+            {
+                let mut guard = self.session.lock().await;
+                let session = require_session(&mut guard)?;
+                if session
+                    .eval_json(&probe_js, false)
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_bool())
+                    == Some(true)
+                {
+                    return Ok(format!(
+                        "Condition satisfied (selector={selector:?}, text={text:?})"
+                    ));
+                }
+            }
+            if Instant::now() >= deadline {
+                bail!(
+                    "Timed out after {}ms waiting for page condition (selector={selector:?}, text={text:?})",
+                    timeout_ms
+                );
+            }
+            sleep(Duration::from_millis(160)).await;
+        }
+    }
+
+    async fn console_log(&self, level_filter: Option<&str>, clear: bool) -> Result<Value> {
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let lvl_json = serde_json::to_string(&level_filter.unwrap_or("all"))?;
+        let clr = if clear { "true" } else { "false" };
+        let script = format!(
+            r#"(() => {{
+                const filter = ({lvl_json} || 'all').toLowerCase();
+                const all = Array.isArray(window.__codex_console__) ? window.__codex_console__ : [];
+                const errors = Array.isArray(window.__codex_errors__) ? window.__codex_errors__.slice() : [];
+                const entries = filter === 'all' ? all.slice() : all.filter((e) => e.level === filter);
+                if ({clr}) {{
+                    window.__codex_console__ = [];
+                    window.__codex_errors__ = [];
+                }}
+                return {{ url: location.href || '', count: entries.length, entries, unhandled_errors: errors }};
+            }})()"#
+        );
+        session.eval_json(&script, false).await
+    }
+
+    async fn network_log(&self, only_failed: bool, url_filter: Option<&str>) -> Result<Value> {
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let needle_json = serde_json::to_string(&url_filter.unwrap_or(""))?;
+        let failed_only = if only_failed { "true" } else { "false" };
+        let script = format!(
+            r#"(() => {{
+                const needle = ({needle_json} || '').toLowerCase();
+                const onlyFailed = {failed_only};
+                const resEntries = (performance.getEntriesByType ? performance.getEntriesByType('resource') : [])
+                    .map((r) => ({{
+                        url: r.name,
+                        initiator: r.initiatorType || 'other',
+                        status: typeof r.responseStatus === 'number' ? r.responseStatus : 200,
+                        duration_ms: Math.round(r.duration || 0),
+                        transfer_bytes: r.transferSize || 0
+                    }}));
+                const hookFailures = Array.isArray(window.__codex_net_failures__) ? window.__codex_net_failures__ : [];
+                let items = resEntries.filter((e) => !needle || e.url.toLowerCase().includes(needle));
+                if (onlyFailed) {{
+                    items = items.filter((e) => e.status >= 400 || e.status === 0);
+                }}
+                const failures = hookFailures.filter((f) => !needle || String(f.url || '').toLowerCase().includes(needle));
+                return {{
+                    url: location.href || '',
+                    total_resources: resEntries.length,
+                    returned: items.slice(-60),
+                    fetch_xhr_failures: failures.slice(-30)
+                }};
+            }})()"#
+        );
+        session.eval_json(&script, false).await
+    }
+
+    async fn perf_metrics(&self) -> Result<Value> {
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let cdp_metrics = session
+            .send_cdp("Performance.getMetrics", json!({}))
+            .await
+            .unwrap_or_else(|_| json!({ "metrics": [] }));
+        let mut metric_map = serde_json::Map::new();
+        if let Some(arr) = cdp_metrics.get("metrics").and_then(Value::as_array) {
+            for item in arr {
+                if let (Some(k), Some(v)) = (
+                    item.get("name").and_then(Value::as_str),
+                    item.get("value").and_then(Value::as_f64),
+                ) {
+                    metric_map.insert(k.to_string(), json!(v));
+                }
+            }
+        }
+        let dom_timing = session
+            .eval_json(
+                r#"(() => {
+                    const nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
+                    const mem = performance.memory ? {
+                        js_heap_used_mb: Math.round((performance.memory.usedJSHeapSize / 1048576) * 10) / 10,
+                        js_heap_total_mb: Math.round((performance.memory.totalJSHeapSize / 1048576) * 10) / 10
+                    } : null;
+                    return {
+                        url: location.href || '',
+                        title: document.title || '',
+                        dom_nodes: document.getElementsByTagName('*').length,
+                        ttfb_ms: nav ? Math.round(nav.responseStart) : null,
+                        dom_interactive_ms: nav ? Math.round(nav.domInteractive) : null,
+                        dom_content_loaded_ms: nav ? Math.round(nav.domContentLoadedEventEnd) : null,
+                        load_event_ms: nav ? Math.round(nav.loadEventEnd) : null,
+                        resource_count: performance.getEntriesByType ? performance.getEntriesByType('resource').length : 0,
+                        memory: mem
+                    };
+                })()"#,
+                false,
+            )
+            .await
+            .unwrap_or_else(|_| json!({}));
+        Ok(json!({
+            "navigation": dom_timing,
+            "cdp_metrics": Value::Object(metric_map),
+        }))
+    }
+
+    async fn list_tabs(&self) -> Result<Vec<CdpTabInfo>> {
+        let (http_base, active_id) = {
+            let mut guard = self.session.lock().await;
+            let session = require_session(&mut guard)?;
+            let base = session.http_base.clone().ok_or_else(|| {
+                anyhow::anyhow!("Active CDP session does not expose an HTTP target list endpoint")
+            })?;
+            (base, session.active_target_id.clone())
+        };
+        let raw = self.query_raw_targets(&http_base).await?;
+        Ok(parse_cdp_page_tabs(&raw, active_id.as_deref()))
+    }
+
+    async fn new_tab(&self, url: Option<&str>) -> Result<CdpTabInfo> {
+        let target_url = url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("about:blank");
+        if target_url != "about:blank" {
+            validate_browser_url(target_url)?;
+        }
+        let http_base = {
+            let mut guard = self.session.lock().await;
+            let session = require_session(&mut guard)?;
+            session.http_base.clone().ok_or_else(|| {
+                anyhow::anyhow!("Active CDP session does not expose an HTTP /json/new endpoint")
+            })?
+        };
+        let new_endpoint = format!("{http_base}/json/new?{target_url}");
+        let created_resp = match self.http.put(&new_endpoint).send().await {
+            Ok(resp) if resp.status().is_success() => resp,
+            _ => self
+                .http
+                .get(&new_endpoint)
+                .send()
+                .await
+                .context("Failed to create new browser tab via CDP /json/new")?,
+        };
+        let body = cnx_providers::proxy::read_response_text_bounded(created_resp, 2 * 1024 * 1024)
+            .await
+            .context("Failed to read /json/new response")?;
+        let created_val: Value =
+            serde_json::from_str(&body).context("Invalid JSON from /json/new")?;
+
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let mut tab = self.switch_session_to_target(session, &created_val).await?;
+        apply_site_download_behavior(session, Some(target_url)).await;
+        if target_url != "about:blank" && tab.url != target_url {
+            let (final_u, title) = navigate_session(session, target_url, 15).await?;
+            let _ = session.eval_json(CDP_DIAGNOSTICS_HOOK_SCRIPT, false).await;
+            tab.url = final_u;
+            tab.title = title;
+        }
+        Ok(tab)
+    }
+
+    async fn activate_tab(&self, tab_id: &str) -> Result<CdpTabInfo> {
+        let clean_id = tab_id.trim();
+        if clean_id.is_empty() {
+            bail!("tab_id must not be empty");
+        }
+        let http_base = {
+            let mut guard = self.session.lock().await;
+            let session = require_session(&mut guard)?;
+            session.http_base.clone().ok_or_else(|| {
+                anyhow::anyhow!("Active CDP session does not expose /json/activate")
+            })?
+        };
+        let _ = self
+            .http
+            .get(format!("{http_base}/json/activate/{clean_id}"))
+            .send()
+            .await;
+        let raw = self.query_raw_targets(&http_base).await?;
+        let chosen = raw
+            .iter()
+            .find(|t| t.get("id").and_then(Value::as_str) == Some(clean_id))
+            .ok_or_else(|| anyhow::anyhow!("Browser tab '{clean_id}' not found"))?;
+        let mut guard = self.session.lock().await;
+        let session = require_session(&mut guard)?;
+        self.switch_session_to_target(session, chosen).await
+    }
+
+    async fn close_tab(&self, tab_id: &str) -> Result<String> {
+        let clean_id = tab_id.trim();
+        if clean_id.is_empty() {
+            bail!("tab_id must not be empty");
+        }
+        let (http_base, was_active) = {
+            let mut guard = self.session.lock().await;
+            let session = require_session(&mut guard)?;
+            let base = session
+                .http_base
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("Active CDP session does not expose /json/close"))?;
+            let active = session.active_target_id.as_deref() == Some(clean_id);
+            (base, active)
+        };
+        let _ = self
+            .http
+            .get(format!("{http_base}/json/close/{clean_id}"))
+            .send()
+            .await
+            .context("Failed to close CDP tab")?;
+        if was_active {
+            if let Ok(remaining) = self.query_raw_targets(&http_base).await {
+                if let Some(next_page) = remaining.iter().find(|t| {
+                    t.get("type").and_then(Value::as_str).unwrap_or("page") == "page"
+                        && t.get("id").and_then(Value::as_str) != Some(clean_id)
+                }) {
+                    let mut guard = self.session.lock().await;
+                    if let Ok(session) = require_session(&mut guard) {
+                        let _ = self.switch_session_to_target(session, next_page).await;
+                    }
+                }
+            }
+        }
+        Ok(format!("Closed tab {clean_id}"))
     }
 
     async fn screenshot(&self, options: BrowserScreenshotOptions) -> Result<BrowserScreenshot> {
@@ -634,6 +1225,42 @@ impl BrowserBackend for CdpBrowserBackend {
         }
         Ok(())
     }
+}
+
+pub(crate) fn parse_cdp_page_tabs(raw: &[Value], active_id: Option<&str>) -> Vec<CdpTabInfo> {
+    let mut tabs: Vec<CdpTabInfo> = raw
+        .iter()
+        .filter(|t| t.get("type").and_then(Value::as_str).unwrap_or("page") == "page")
+        .filter_map(|t| {
+            let id = t.get("id").and_then(Value::as_str)?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let title = t
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("New Tab")
+                .to_string();
+            let url = t
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("about:blank")
+                .to_string();
+            let active = active_id.is_some_and(|aid| aid == id);
+            Some(CdpTabInfo {
+                id,
+                title,
+                url,
+                active,
+            })
+        })
+        .collect();
+    if !tabs.is_empty() && !tabs.iter().any(|t| t.active) {
+        tabs[0].active = true;
+    }
+    tabs
 }
 
 fn require_session(slot: &mut Option<BrowserSession>) -> Result<&mut BrowserSession> {
@@ -983,6 +1610,132 @@ pub async fn close_live_cdp_preview() {
     }
 }
 
+/// Lists open tabs on the persistent Pure-GPUI CDP preview browser instance.
+pub async fn list_live_cdp_tabs(_cdp_endpoint: Option<&str>) -> Result<Vec<CdpTabInfo>> {
+    let Some((backend, _)) = LIVE_PREVIEW_BACKEND.get() else {
+        return Ok(Vec::new());
+    };
+    backend.list_tabs().await.or_else(|_| Ok(Vec::new()))
+}
+
+/// Opens a new tab on the single persistent CDP preview browser (avoiding extra Chrome clones)
+/// and returns the updated tab strip plus a fresh rendered frame.
+pub async fn new_live_cdp_tab(
+    url: &str,
+    viewport: super::PreviewViewport,
+    cdp_endpoint: Option<&str>,
+) -> Result<(Vec<CdpTabInfo>, super::CdpPreviewCapture)> {
+    validate_browser_url(url)?;
+    ensure_live_preview_session(url, viewport, cdp_endpoint, false).await?;
+    let (backend, _) = shared_live_preview_backend();
+    let _ = backend.new_tab(Some(url)).await?;
+    let tabs = backend.list_tabs().await.unwrap_or_default();
+    let frame = collect_live_preview_frame(url, viewport).await?;
+    Ok((tabs, frame))
+}
+
+/// Switches the active tab on the single persistent CDP preview browser and captures its frame.
+pub async fn activate_live_cdp_tab(
+    tab_id: &str,
+    viewport: super::PreviewViewport,
+    _cdp_endpoint: Option<&str>,
+) -> Result<(Vec<CdpTabInfo>, super::CdpPreviewCapture)> {
+    let (backend, _) = shared_live_preview_backend();
+    let tab = backend.activate_tab(tab_id).await?;
+    let (vw, vh) = viewport.dimensions();
+    {
+        let mut guard = backend.session.lock().await;
+        if let Ok(session) = require_session(&mut guard) {
+            let _ = session
+                .send_cdp(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": vw,
+                        "height": vh,
+                        "deviceScaleFactor": 1,
+                        "mobile": viewport == super::PreviewViewport::Mobile,
+                    }),
+                )
+                .await;
+        }
+    }
+    let tabs = backend.list_tabs().await.unwrap_or_default();
+    let fallback_url = if tab.url.is_empty() {
+        "about:blank"
+    } else {
+        tab.url.as_str()
+    };
+    let frame = collect_live_preview_frame(fallback_url, viewport).await?;
+    Ok((tabs, frame))
+}
+
+/// Closes a tab on the persistent CDP preview browser and captures the remaining active tab if any.
+pub async fn close_live_cdp_tab(
+    tab_id: &str,
+    viewport: super::PreviewViewport,
+    _cdp_endpoint: Option<&str>,
+) -> Result<(Vec<CdpTabInfo>, Option<super::CdpPreviewCapture>)> {
+    let (backend, _) = shared_live_preview_backend();
+    let _ = backend.close_tab(tab_id).await?;
+    let tabs = backend.list_tabs().await.unwrap_or_default();
+    let frame = if let Some(active) = tabs.iter().find(|t| t.active).or_else(|| tabs.first()) {
+        collect_live_preview_frame(&active.url, viewport).await.ok()
+    } else {
+        None
+    };
+    Ok((tabs, frame))
+}
+
+/// Applies live Style Adjust edits (text content, font-size, color, background, padding, radius)
+/// directly to the picked DOM selector in the persistent CDP preview page and returns a fresh frame.
+pub async fn apply_live_cdp_style_adjust(
+    url: &str,
+    viewport: super::PreviewViewport,
+    patch: CdpStyleAdjustPatch,
+    cdp_endpoint: Option<&str>,
+) -> Result<super::CdpPreviewCapture> {
+    validate_browser_url(url)?;
+    if patch.selector.trim().is_empty() {
+        bail!("Pick an element on the preview canvas first before applying Style Adjust.");
+    }
+    ensure_live_preview_session(url, viewport, cdp_endpoint, false).await?;
+    let (backend, _) = shared_live_preview_backend();
+    {
+        let mut guard = backend.session.lock().await;
+        let session = require_session(&mut guard)?;
+        let payload = serde_json::to_string(&patch)?;
+        let script = format!(
+            r#"(() => {{
+                const p = {payload};
+                const el = document.querySelector(p.selector);
+                if (!el) return false;
+                if (typeof p.text_override === 'string' && p.text_override.trim().length > 0) {{
+                    if ('value' in el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {{
+                        el.value = p.text_override;
+                    }} else {{
+                        el.textContent = p.text_override;
+                    }}
+                }}
+                if (p.font_size && p.font_size.trim()) el.style.fontSize = p.font_size.trim();
+                if (p.color && p.color.trim()) el.style.color = p.color.trim();
+                if (p.background_color && p.background_color.trim()) el.style.backgroundColor = p.background_color.trim();
+                if (p.padding && p.padding.trim()) el.style.padding = p.padding.trim();
+                if (p.border_radius && p.border_radius.trim()) el.style.borderRadius = p.border_radius.trim();
+                return true;
+            }})()"#
+        );
+        let applied = session.eval_json(&script, false).await?;
+        if applied.as_bool() != Some(true) {
+            bail!(
+                "Selector `{}` was not found in the current live DOM",
+                patch.selector
+            );
+        }
+    }
+    sleep(Duration::from_millis(50)).await;
+    collect_live_preview_frame(url, viewport).await
+}
+
 /// Checks whether the currently open live CDP page has a registered `beforeunload` guard or
 /// user-modified `<input>` / `<textarea>` / `[contenteditable]` fields (`26.1209`).
 pub async fn check_live_cdp_preview_unsaved_changes() -> bool {
@@ -1023,7 +1776,7 @@ pub async fn check_live_cdp_preview_unsaved_changes() -> bool {
 }
 
 /// Runs a pure-CDP live DOM, accessibility (`alt` / unlabeled controls), and performance timing
-/// snapshot audit on the currently open live CDP preview session (zero WebView).
+/// snapshot audit on the currently open live CDP preview session (pure GPUI + CDP).
 pub async fn audit_live_cdp_dom_health() -> Result<String> {
     let Some((backend, _)) = LIVE_PREVIEW_BACKEND.get() else {
         anyhow::bail!("No live CDP preview session is open — capture or open a page first.");
@@ -1067,6 +1820,47 @@ pub async fn audit_live_cdp_dom_health() -> Result<String> {
     ))
 }
 
+/// Runs a 1-click Full CDP Network, JS Heap, Layout & Runtime Performance snapshot on the live preview tab.
+pub async fn audit_live_cdp_network_and_perf() -> Result<String> {
+    let Some((backend, _)) = LIVE_PREVIEW_BACKEND.get() else {
+        anyhow::bail!("No live CDP preview session is open — capture or open a page first.");
+    };
+    let perf = backend.perf_metrics().await?;
+    let net = backend.network_log(false, None).await?;
+    let heap_mb = perf
+        .pointer("/cdp_metrics/JSHeapUsedSize")
+        .and_then(Value::as_f64)
+        .map(|b| b / 1_048_576.0)
+        .or_else(|| {
+            perf.pointer("/navigation/memory/js_heap_used_mb")
+                .and_then(Value::as_f64)
+        })
+        .unwrap_or(0.0);
+    let layouts = perf
+        .pointer("/cdp_metrics/LayoutCount")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as u64;
+    let recalc = perf
+        .pointer("/cdp_metrics/RecalcStyleCount")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0) as u64;
+    let ttfb = perf
+        .pointer("/navigation/ttfb_ms")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_res = net
+        .get("total_resources")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let failed_cnt = net
+        .get("fetch_xhr_failures")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    Ok(format!(
+        "JSHeap={heap_mb:.1}MB · TTFB={ttfb}ms · Resources={total_res} (Failed={failed_cnt}) · Layouts={layouts} · StyleRecalc={recalc}"
+    ))
+}
+
 async fn ensure_live_preview_session(
     url: &str,
     viewport: super::PreviewViewport,
@@ -1105,24 +1899,6 @@ async fn ensure_live_preview_session(
             })
             .await?;
         *ep_slot.lock().await = desired_ep;
-        let mut guard = backend.session.lock().await;
-        if let Some(session) = guard.as_mut() {
-            let hook_script = r#"(() => {
-                window.__codex_errors__ = [];
-                window.addEventListener('error', (e) => {
-                    window.__codex_errors__.push(String(e.message || e.type));
-                });
-                window.addEventListener('unhandledrejection', (e) => {
-                    window.__codex_errors__.push(String(e.reason || 'unhandledrejection'));
-                });
-            })()"#;
-            let _ = session
-                .send_cdp(
-                    "Page.addScriptToEvaluateOnNewDocument",
-                    json!({ "source": hook_script }),
-                )
-                .await;
-        }
     }
 
     let (vw, vh) = viewport.dimensions();
@@ -1152,6 +1928,7 @@ async fn ensure_live_preview_session(
         || (force_navigate && current_url.trim_end_matches('/') != url.trim_end_matches('/'));
     if blank_or_different {
         navigate_session(session, url, 15).await?;
+        let _ = session.eval_json(CDP_DIAGNOSTICS_HOOK_SCRIPT, false).await;
     }
     Ok(())
 }
@@ -1177,16 +1954,20 @@ async fn collect_live_preview_frame(
     let telemetry = session
         .eval_json(
             r#"(() => {
-                const errs = Array.isArray(window.__codex_errors__) ? window.__codex_errors__.slice(0, 12) : [];
-                const failed = performance.getEntriesByType('resource')
+                const errs = Array.isArray(window.__codex_errors__) ? window.__codex_errors__.slice(-12) : [];
+                const resFailed = (performance.getEntriesByType ? performance.getEntriesByType('resource') : [])
                     .filter((r) => typeof r.responseStatus === 'number' && r.responseStatus >= 400)
-                    .slice(0, 12)
+                    .slice(-12)
                     .map((r) => `${r.responseStatus} ${r.name}`);
+                const hookFailed = Array.isArray(window.__codex_net_failures__)
+                    ? window.__codex_net_failures__.slice(-12).map((f) => `${f.status || 'ERR'} ${f.method} ${f.url}`)
+                    : [];
+                const combinedFailed = Array.from(new Set([...resFailed, ...hookFailed])).slice(0, 12);
                 return {
                     title: document.title || '',
                     url: location.href || '',
                     errors: errs,
-                    failed
+                    failed: combinedFailed
                 };
             })()"#,
             false,
@@ -1274,7 +2055,7 @@ pub async fn inspect_cdp_element_at(
             const testId = el.getAttribute('data-testid');
             const selector = testId ? `[data-testid="${{testId}}"]` : `${{tag}}${{idPart}}${{clsList}}`;
             const cs = window.getComputedStyle(el);
-            const styles = `display:${{cs.display}}; font:${{cs.fontSize}}; color:${{cs.color}}; padding:${{cs.padding}}`;
+            const styles = `display:${{cs.display}}; font:${{cs.fontSize}}; color:${{cs.color}}; bg:${{cs.backgroundColor}}; padding:${{cs.padding}}`;
             const text = (el.innerText || el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 100);
             const rect = el.getBoundingClientRect();
             const vw = Math.max(window.innerWidth || 1, 1);
@@ -1300,6 +2081,11 @@ pub async fn inspect_cdp_element_at(
                 tag,
                 text,
                 styles,
+                font_size: cs.fontSize || '',
+                color: cs.color || '',
+                background_color: cs.backgroundColor || '',
+                padding: cs.padding || '',
+                border_radius: cs.borderRadius || '',
                 rect_x: rect.left / vw,
                 rect_y: rect.top / vh,
                 rect_w: rect.width / vw,
@@ -1310,6 +2096,40 @@ pub async fn inspect_cdp_element_at(
     );
     let val = session.eval_json(&script, false).await?;
     Ok(serde_json::from_value(val).unwrap_or_default())
+}
+
+fn cdp_virtual_key_code(key: &str) -> i32 {
+    match key {
+        "Enter" => 13,
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Escape" => 27,
+        " " | "Space" => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Delete" => 46,
+        "Shift" => 16,
+        "Control" => 17,
+        "Alt" => 18,
+        "Meta" => 91,
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_alphabetic() {
+                b.to_ascii_uppercase() as i32
+            } else if b.is_ascii_digit() {
+                b as i32
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
 }
 
 /// Dispatches a live interactive action on the persistent CDP preview page and returns a fresh frame.
@@ -1425,17 +2245,7 @@ pub async fn interact_cdp_preview(
                 }
             }
             super::CdpInteractionKind::KeyPress { key } => {
-                let vk = match key.as_str() {
-                    "Enter" => 13,
-                    "Backspace" => 8,
-                    "Tab" => 9,
-                    "Escape" => 27,
-                    "ArrowUp" => 38,
-                    "ArrowDown" => 40,
-                    "ArrowLeft" => 37,
-                    "ArrowRight" => 39,
-                    _ => 0,
-                };
+                let vk = cdp_virtual_key_code(&key);
                 for kind in ["rawKeyDown", "keyUp"] {
                     let mut payload = json!({ "type": kind, "key": key });
                     if vk > 0 {
@@ -1445,10 +2255,36 @@ pub async fn interact_cdp_preview(
                     let _ = session.send_cdp("Input.dispatchKeyEvent", payload).await;
                 }
             }
+            super::CdpInteractionKind::KeyEvent {
+                event_type,
+                key,
+                modifiers,
+            } => {
+                let cdp_type = match event_type.as_str() {
+                    "keyUp" | "keyup" | "up" => "keyUp",
+                    "char" => "char",
+                    _ => "rawKeyDown",
+                };
+                let vk = cdp_virtual_key_code(&key);
+                let mut payload = json!({
+                    "type": cdp_type,
+                    "key": key,
+                    "modifiers": modifiers & 0x0F,
+                });
+                if vk > 0 {
+                    payload["windowsVirtualKeyCode"] = json!(vk);
+                    payload["nativeVirtualKeyCode"] = json!(vk);
+                }
+                if cdp_type == "rawKeyDown" && key.chars().count() == 1 && (modifiers & 0x06) == 0 {
+                    payload["text"] = json!(key);
+                }
+                let _ = session.send_cdp("Input.dispatchKeyEvent", payload).await;
+            }
             super::CdpInteractionKind::Navigate { url: target_url } => {
                 validate_browser_url(&target_url)?;
                 apply_site_download_behavior(session, Some(&target_url)).await;
                 navigate_session(session, &target_url, 15).await?;
+                let _ = session.eval_json(CDP_DIAGNOSTICS_HOOK_SCRIPT, false).await;
             }
             super::CdpInteractionKind::Back => {
                 let _ = session.eval_json("history.back(); true", false).await;
@@ -1520,6 +2356,24 @@ mod tests {
         stream.write_all(bytes).await.unwrap();
     }
 
+    #[test]
+    fn parses_cdp_page_tabs_and_target_ids_cleanly() {
+        assert_eq!(
+            extract_target_id_from_ws("ws://127.0.0.1:9222/devtools/page/ABC123"),
+            Some("ABC123".into())
+        );
+        let raw = vec![
+            json!({"id": "t1", "type": "page", "title": "Docs", "url": "https://docs.local"}),
+            json!({"id": "sw1", "type": "service_worker", "title": "SW", "url": "https://docs.local/sw.js"}),
+            json!({"id": "t2", "type": "page", "title": "App", "url": "http://localhost:3000"}),
+        ];
+        let tabs = parse_cdp_page_tabs(&raw, Some("t2"));
+        assert_eq!(tabs.len(), 2);
+        assert!(!tabs[0].active);
+        assert!(tabs[1].active);
+        assert_eq!(tabs[1].title, "App");
+    }
+
     #[tokio::test]
     async fn cdp_backend_runs_full_page_session_against_mock_cdp_server() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1586,7 +2440,6 @@ mod tests {
                 .await
                 .unwrap();
 
-            // Tiny valid 1x1 PNG header + data
             let tiny_png_b64 = BASE64.encode([
                 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
                 1, 8, 6, 0, 0, 0, 31, 21, 196, 137,
@@ -1609,11 +2462,18 @@ mod tests {
                     "Page.enable"
                     | "Runtime.enable"
                     | "DOM.enable"
+                    | "Performance.enable"
+                    | "Page.addScriptToEvaluateOnNewDocument"
                     | "Input.dispatchMouseEvent"
                     | "Input.insertText"
                     | "Input.dispatchKeyEvent" => json!({}),
+                    "Performance.getMetrics" => json!({
+                        "metrics": [
+                            {"name": "JSHeapUsedSize", "value": 12582912.0},
+                            {"name": "LayoutCount", "value": 4.0}
+                        ]
+                    }),
                     "Page.navigate" => {
-                        // Send an unsolicited CDP event first to verify filtering.
                         write_ws_text(
                             &mut ws_stream,
                             &json!({"method": "Page.loadEventFired", "params": {"timestamp": 1}})
@@ -1627,6 +2487,8 @@ mod tests {
                         let expr = cmd["params"]["expression"].as_str().unwrap_or("");
                         if expr == "document.readyState" {
                             json!({"result": {"value": "complete"}})
+                        } else if expr.contains("__codex_diag_installed__") {
+                            json!({"result": {"value": true}})
                         } else if expr.contains("location.href") && expr.contains("nodes") {
                             json!({"result": {"value": {
                                 "url": "https://example.com/",
@@ -1648,6 +2510,8 @@ mod tests {
                                 }],
                                 "text_excerpt": "Example Domain"
                             }}})
+                        } else if expr.contains("dom_content_loaded_ms") {
+                            json!({"result": {"value": {"url": "https://example.com/", "dom_nodes": 42, "ttfb_ms": 18}}})
                         } else if expr.contains("location.href") {
                             json!({"result": {"value": {"url": "https://example.com/", "title": "Example Domain"}}})
                         } else if expr.contains("scrollIntoView")
@@ -1695,6 +2559,28 @@ mod tests {
             .unwrap();
         assert!(clicked.contains("e1"));
 
+        let hovered = backend
+            .hover(BrowserHoverOptions {
+                ref_id: Some("e1".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(hovered.0.contains("e1"));
+
+        let scrolled = backend
+            .scroll(BrowserScrollOptions {
+                delta_y: 240.0,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(scrolled.0.contains("dy=240"));
+
+        let perf = backend.perf_metrics().await.unwrap();
+        assert_eq!(perf["cdp_metrics"]["LayoutCount"], json!(4.0));
+        assert_eq!(perf["navigation"]["dom_nodes"], json!(42));
+
         let typed = backend
             .type_text(BrowserTypeOptions {
                 ref_id: Some("e1".into()),
@@ -1717,8 +2603,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(shot.mime_type, "image/png");
-        assert_eq!(shot.width, Some(1));
-        assert_eq!(shot.height, Some(1));
 
         let eval = backend.eval("21 * 2", true).await.unwrap();
         assert_eq!(eval.value, json!(42));

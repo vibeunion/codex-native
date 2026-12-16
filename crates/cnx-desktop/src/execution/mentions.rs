@@ -47,6 +47,7 @@ impl PiDesktopApp {
                 custom_patterns: self.preferences.dlp_custom_patterns.clone(),
             },
             browser_canvas_open: self.native_ui.browser_canvas.is_open(),
+            browser_cdp_url: self.preferences.browser_cdp_url.clone(),
             preview_url,
             preview_console_errors: self.dev_preview.preview_console_errors.clone(),
             preview_failed_requests: self.dev_preview.preview_failed_requests.clone(),
@@ -64,6 +65,7 @@ pub(super) struct MentionExpansionInput {
     clipboard_text: Option<String>,
     dlp_config: cnx_runtime::dlp::DlpConfig,
     browser_canvas_open: bool,
+    browser_cdp_url: String,
     preview_url: Option<String>,
     preview_console_errors: Vec<String>,
     preview_failed_requests: Vec<String>,
@@ -121,6 +123,25 @@ pub(super) async fn expand_virtual_mentions_async(
             (url, res)
         });
     }
+    let want_chrome_probe = crate::workbench::mentions::prompt_requests_chrome_bridge(&prompt);
+    let chrome_ep = if input.browser_cdp_url.trim().is_empty() {
+        "http://127.0.0.1:9222".to_string()
+    } else {
+        input.browser_cdp_url.trim().to_string()
+    };
+    let chrome_probe_fut = async move {
+        if !want_chrome_probe {
+            return None;
+        }
+        Some((
+            chrome_ep.clone(),
+            tokio::time::timeout(
+                std::time::Duration::from_millis(1200),
+                cnx_runtime::probe_chrome_cdp(&chrome_ep),
+            )
+            .await,
+        ))
+    };
     let prompt_bg = prompt.clone();
     let sync_fut =
         tokio::task::spawn_blocking(move || expand_sync_virtual_mentions(input, &prompt_bg));
@@ -133,8 +154,42 @@ pub(super) async fn expand_virtual_mentions_async(
         }
         results
     };
-    let (url_results, sync_blocks_res) = tokio::join!(url_collect_fut, sync_fut);
+    let (url_results, sync_blocks_res, chrome_probe_res) =
+        tokio::join!(url_collect_fut, sync_fut, chrome_probe_fut);
     let mut blocks = sync_blocks_res.unwrap_or_default();
+    if let Some((ep, probe_outcome)) = chrome_probe_res {
+        match probe_outcome {
+            Ok(Ok(probe)) => {
+                let tab_lines: Vec<String> = probe
+                    .tabs
+                    .iter()
+                    .take(10)
+                    .map(|t| format!("- {} (`{}`)", t.title, t.url))
+                    .collect();
+                blocks.push(format!(
+                    "[@Chrome — Signed-in Chrome CDP Session Attached]:\n\
+                     Browser: {} · Endpoint: `{ep}`\n\
+                     Open tabs ({}):\n{}\n\
+                     Routing hint: Call `browser` with `action=\"open\"`, `cdp_url=\"{ep}\"` (or `tabs`, `snapshot`, `console_log`, `network_log`, `perf_metrics`) to reuse signed-in cookies and active tabs directly.",
+                    probe.browser_version,
+                    probe.tabs.len(),
+                    if tab_lines.is_empty() {
+                        "- (no page tabs open)".to_string()
+                    } else {
+                        tab_lines.join("\n")
+                    }
+                ));
+            }
+            _ => {
+                let launch_cmd = cnx_runtime::chrome_debug_launch_command(9222);
+                blocks.push(format!(
+                    "[@Chrome — Chrome Bridge Context]:\n\
+                     No existing Chrome debug port responded at `{ep}` yet. The `browser` tool works immediately out-of-the-box using the managed profile (`action=\"open\"`), or you can launch a persistent signed-in bridge session via:\n\
+                     `{launch_cmd}`"
+                ));
+            }
+        }
+    }
 
     for (url, fetched) in url_results {
         match fetched {

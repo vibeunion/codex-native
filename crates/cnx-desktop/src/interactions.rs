@@ -15,6 +15,7 @@ mod git_mcp_arena;
 mod github_files;
 mod import_config;
 mod lsp_ops;
+pub(crate) mod parity_v12_actions;
 mod remote_control;
 mod terminal_voice_swarm;
 mod thread_ext_actions;
@@ -544,6 +545,7 @@ impl PiDesktopApp {
         self.touch_session_lru(&self.session.id.clone());
         self.evict_cold_sessions();
         self.unread_completed_sessions.remove(&self.session.id);
+        self.session_always_approved_tools.remove(&self.session.id);
         self.scroll_ui.transcript_list = self.new_transcript_list(cx);
         self.scroll_ui.scroll_pinned = true;
         self.scroll_ui.transcript_visible_limit = workbench::DEFAULT_TRANSCRIPT_VISIBLE_LIMIT;

@@ -132,10 +132,25 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Div {
-        dock
-            .when_some(
-                self.aux_ui.worktree_checkout_warning.clone(),
-                |dock, warn_msg| {
+        dock.when_some(
+            self.render_active_bg_commands_bar(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
+            self.render_hooks_trust_banner_and_inspector(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
+            self.render_presets_popover(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
+            self.render_subagent_transcripts_inspector(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
+            self.aux_ui.worktree_checkout_warning.clone(),
+            |dock, warn_msg| {
                     dock.child(
                         div()
                             .id("worktree-incomplete-warning-banner")
@@ -1175,7 +1190,33 @@ impl PiDesktopApp {
                                                     this.submit_prompt(prompt, cx);
                                                 }
                                             })),
-                                    ),
+                                    )
+                                    .child({
+                                        let tool_for_safe = blocked.tool_name.clone();
+                                        Button::new("blocked-safe-plan-followup-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr(
+                                                "生成零副作用分步方案",
+                                                "Suggest Safe Step-by-Step Plan",
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.aux_ui.last_blocked_action = None;
+                                                if !this.is_executing {
+                                                    let prompt = if this.language == Language::Chinese
+                                                    {
+                                                        format!(
+                                                            "请避免触发受策略或安全护栏限制的操作（`{tool_for_safe}`），在不扩大权限的前提下给出可审阅的最小变更补丁草案与验证步骤。"
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Without escalating permissions or invoking restricted `{tool_for_safe}`, propose a safe, reviewable minimal diff and manual verification plan."
+                                                        )
+                                                    };
+                                                    this.submit_prompt(prompt, cx);
+                                                }
+                                            }))
+                                    }),
                             ),
                     )
                 },

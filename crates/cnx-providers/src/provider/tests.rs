@@ -1,5 +1,9 @@
-use super::{request_headers, request_url, LlmClient, RequestTimeouts};
-use cnx_protocol::types::{AgentEvent, ImageAttachment, Message, ModelConfig, ReasoningEffort};
+use super::{
+    is_non_retryable_provider_error, request_headers, request_url, LlmClient, RequestTimeouts,
+};
+use cnx_protocol::types::{
+    AgentEvent, ImageAttachment, Message, ModelConfig, ReasoningEffort, ReasoningSummaryMode,
+};
 use reqwest::header::AUTHORIZATION;
 use std::time::Duration;
 use tokio::{
@@ -504,6 +508,7 @@ fn reasoning_effort_and_user_images_encode_in_chat_and_responses_bodies() {
         &[user_msg],
         None,
         ReasoningEffort::High,
+        ReasoningSummaryMode::Auto,
         true,
     )
     .unwrap();
@@ -623,11 +628,36 @@ fn default_effort_enables_auto_reasoning_summary_and_extracts_completed_item_fal
         &[Message::user("analyze")],
         None,
         ReasoningEffort::Default,
+        ReasoningSummaryMode::Auto,
         false,
     )
     .unwrap();
     assert_eq!(body_default["reasoning"]["summary"], "auto");
     assert!(body_default["reasoning"].get("effort").is_none());
+
+    let body_detailed = super::responses::responses_request_body(
+        &reasoning_cfg,
+        &[Message::user("analyze")],
+        None,
+        ReasoningEffort::Medium,
+        ReasoningSummaryMode::Detailed,
+        false,
+    )
+    .unwrap();
+    assert_eq!(body_detailed["reasoning"]["effort"], "medium");
+    assert_eq!(body_detailed["reasoning"]["summary"], "detailed");
+
+    let body_none = super::responses::responses_request_body(
+        &reasoning_cfg,
+        &[Message::user("analyze")],
+        None,
+        ReasoningEffort::Medium,
+        ReasoningSummaryMode::None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(body_none["reasoning"]["effort"], "medium");
+    assert!(body_none["reasoning"].get("summary").is_none());
 
     let non_reasoning_cfg = ModelConfig {
         provider: "openai-responses".into(),
@@ -639,6 +669,7 @@ fn default_effort_enables_auto_reasoning_summary_and_extracts_completed_item_fal
         &[Message::user("hi")],
         None,
         ReasoningEffort::Default,
+        ReasoningSummaryMode::Auto,
         false,
     )
     .unwrap();
@@ -707,6 +738,7 @@ fn chat_stream_splits_inline_think_tags_across_arbitrary_chunks_and_sets_sse_hea
         messages: &msgs,
         tools: None,
         reasoning_effort: ReasoningEffort::Default,
+        reasoning_summary: ReasoningSummaryMode::Auto,
         web_search_enabled: false,
         prompt_cache_retention: None,
         prompt_cache_key: None,
@@ -720,4 +752,20 @@ fn chat_stream_splits_inline_think_tags_across_arbitrary_chunks_and_sets_sse_hea
     assert_eq!(hdrs.get("accept").unwrap(), "text/event-stream");
     assert_eq!(hdrs.get("cache-control").unwrap(), "no-cache");
     assert_eq!(hdrs.get("x-accel-buffering").unwrap(), "no");
+}
+
+#[test]
+fn non_retryable_provider_error_classifier_fast_fails_hard_billing_and_missing_models() {
+    assert!(is_non_retryable_provider_error(
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":{"code":"billing_hard_limit_reached","message":"Monthly spend limit reached"}}"#,
+    ));
+    assert!(is_non_retryable_provider_error(
+        reqwest::StatusCode::NOT_FOUND,
+        r#"{"error":{"code":"model_not_found","message":"The model `gpt-nonexistent` does not exist"}}"#,
+    ));
+    assert!(!is_non_retryable_provider_error(
+        reqwest::StatusCode::TOO_MANY_REQUESTS,
+        "HTTP 429: Rate limit reached for TPM (tokens per min)",
+    ));
 }

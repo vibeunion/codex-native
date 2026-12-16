@@ -1144,6 +1144,10 @@ impl PiDesktopApp {
                 let active_find_clone = active_find_id.clone();
                 let top_offset = usize::from(show_top_banner);
                 let cw_for_list = cached_window.clone();
+                let conv_max_w = crate::ui_primitives::conversation_composer_width_with_max(
+                    content_width,
+                    self.preferences.max_conversation_width_px,
+                );
                 let list_el = gpui::list(self.scroll_ui.transcript_list.clone(), move |ix, window, cx| {
                     let app_row = app_entity.clone();
                     if show_top_banner && ix == 0 {
@@ -1156,7 +1160,7 @@ impl PiDesktopApp {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(conversation_composer_width(content_width))
+                                    .max_w(conv_max_w)
                                     .px(transcript_turn_padding(content_width))
                                     .pt(px(12.))
                                     .h_flex()
@@ -1216,7 +1220,7 @@ impl PiDesktopApp {
                             .child(
                                 div()
                                     .w_full()
-                                    .max_w(conversation_composer_width(content_width))
+                                    .max_w(conv_max_w)
                                     .px(transcript_turn_padding(content_width))
                                     .pt(px(12.))
                                     .h_flex()
@@ -1293,7 +1297,7 @@ impl PiDesktopApp {
                         };
                         let mut row = div()
                             .w_full()
-                            .max_w(conversation_composer_width(content_width))
+                            .max_w(conv_max_w)
                             .min_w_0()
                             .px(transcript_turn_padding(content_width))
                             .v_flex()
@@ -1728,7 +1732,10 @@ impl PiDesktopApp {
                 .child(
                     div()
                         .w_full()
-                        .max_w(conversation_composer_width(content_width))
+                        .max_w(crate::ui_primitives::conversation_composer_width_with_max(
+                            content_width,
+                            self.preferences.max_conversation_width_px,
+                        ))
                         .min_w_0()
                         .px(transcript_turn_padding(content_width))
                         .h_flex()

@@ -15,7 +15,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 use cnx_protocol::types::{
-    AgentEvent, ImageAttachment, Message, ModelConfig, ProviderRateLimitInfo, ReasoningEffort, Role,
+    AgentEvent, ImageAttachment, Message, ModelConfig, ProviderRateLimitInfo, ReasoningEffort,
+    ReasoningSummaryMode, Role,
 };
 pub use wire::{resolve_wire_provider, ChatRequestContext, WireProvider, WireStreamDecoder};
 
@@ -70,6 +71,7 @@ pub struct LlmClient {
     retry_policy: RetryPolicy,
     extra_headers: Vec<(String, String)>,
     reasoning_effort: ReasoningEffort,
+    reasoning_summary: ReasoningSummaryMode,
     web_search_enabled: bool,
     prompt_cache_retention: Option<String>,
     prompt_cache_key: Option<String>,
@@ -205,6 +207,7 @@ impl LlmClient {
             retry_policy: RetryPolicy::disabled(),
             extra_headers: Vec::new(),
             reasoning_effort: ReasoningEffort::Default,
+            reasoning_summary: ReasoningSummaryMode::Auto,
             web_search_enabled: false,
             prompt_cache_retention: None,
             prompt_cache_key: None,
@@ -231,6 +234,11 @@ impl LlmClient {
 
     pub fn with_reasoning_effort(mut self, effort: ReasoningEffort) -> Self {
         self.reasoning_effort = effort;
+        self
+    }
+
+    pub fn with_reasoning_summary(mut self, summary: ReasoningSummaryMode) -> Self {
+        self.reasoning_summary = summary;
         self
     }
 
@@ -265,6 +273,10 @@ impl LlmClient {
 
     pub fn reasoning_effort(&self) -> ReasoningEffort {
         self.reasoning_effort
+    }
+
+    pub fn reasoning_summary(&self) -> ReasoningSummaryMode {
+        self.reasoning_summary
     }
 
     pub fn web_search_enabled(&self) -> bool {
@@ -402,6 +414,7 @@ impl LlmClient {
             messages,
             tools,
             reasoning_effort: self.reasoning_effort,
+            reasoning_summary: self.reasoning_summary,
             web_search_enabled: self.web_search_enabled,
             prompt_cache_retention: self.prompt_cache_retention.as_deref(),
             prompt_cache_key: self.prompt_cache_key.as_deref(),
@@ -436,7 +449,10 @@ impl LlmClient {
                         parse_retry_after(resp.headers(), self.retry_policy.max_backoff);
                     let message = self.http_error(resp, deadline).await;
                     let message = redact_credential(&message, config.api_key.as_deref());
-                    if is_retryable_status(status) && attempt + 1 < max_attempts {
+                    if is_retryable_status(status)
+                        && !is_non_retryable_provider_error(status, &message)
+                        && attempt + 1 < max_attempts
+                    {
                         let delay = compute_retry_delay(self.retry_policy, attempt, retry_after);
                         attempt += 1;
                         let _ = tx.try_send(AgentEvent::ProviderRetry {
@@ -516,7 +532,15 @@ impl LlmClient {
             Ok(Err(error)) => format!("error details unavailable: {error:#}"),
             Err(_) => "error details exceeded the request deadline".to_owned(),
         };
-        format!("LLM API returned error {status}: {details}")
+        let raw_msg = format!("LLM API returned error {status}: {details}");
+        if let Some(diag) = crate::quota_otel::classify_provider_quota_error(&raw_msg) {
+            format!(
+                "[Quota Window: {} / {}] {raw_msg}",
+                diag.summary_en, diag.summary_zh
+            )
+        } else {
+            raw_msg
+        }
     }
 
     async fn read_wire_stream(
@@ -799,6 +823,28 @@ pub fn parse_rate_limit_headers(headers: &HeaderMap) -> Option<ProviderRateLimit
 
 fn is_retryable_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// Fast-fails terminal provider errors (`0.173.0`): unknown/nonexistent models and
+/// hard monthly org spend / billing caps (`MonthlyOrgSpendCap`) must not burn retry backoff.
+pub fn is_non_retryable_provider_error(status: reqwest::StatusCode, message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("model_not_found")
+        || (lower.contains("model") && lower.contains("does not exist"))
+        || lower.contains("unknown model")
+        || lower.contains("invalid model")
+        || lower.contains("model is not supported")
+    {
+        return true;
+    }
+    if matches!(status.as_u16(), 402 | 429)
+        && crate::quota_otel::classify_provider_quota_error(message).is_some_and(|diag| {
+            diag.kind == crate::quota_otel::ProviderQuotaLimitKind::MonthlyOrgSpendCap
+        })
+    {
+        return true;
+    }
+    false
 }
 
 fn parse_retry_after(headers: &HeaderMap, max_backoff: Duration) -> Option<Duration> {

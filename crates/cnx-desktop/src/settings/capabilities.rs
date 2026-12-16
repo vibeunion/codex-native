@@ -310,6 +310,200 @@ impl PiDesktopApp {
                 narrow,
                 c,
             ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child({
+                let entries = self.collect_hook_trust_entries();
+                let pending_count = entries
+                    .iter()
+                    .filter(|e| matches!(e.status, cnx_runtime::HookTrustStatus::NeedsReview { .. }))
+                    .count();
+                let trusted_count = entries
+                    .iter()
+                    .filter(|e| matches!(e.status, cnx_runtime::HookTrustStatus::Trusted { .. } | cnx_runtime::HookTrustStatus::ManagedTrusted))
+                    .count();
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .v_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(13.))
+                                            .font_medium()
+                                            .text_color(rgb(c.text_primary))
+                                            .child(self.tr(
+                                                "工作区与插件 Hook SHA-256 指纹强制信任 (Hook Hash Pinning)",
+                                                "Workspace & Plugin Hook SHA-256 Hash Pinning",
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(if pending_count > 0 {
+                                                rgb(c.workflow_active)
+                                            } else {
+                                                rgba(c.foreground_subtle)
+                                            })
+                                            .child(if is_zh {
+                                                format!(
+                                                    "已信任 {trusted_count} 条 · 待审查 {pending_count} 条（磁盘内容一旦变更自动重新拦截）"
+                                                )
+                                            } else {
+                                                format!(
+                                                    "{trusted_count} trusted · {pending_count} pending review (disk modifications require re-approval)"
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(pending_count > 0, |bar| {
+                                        bar.child(
+                                            Button::new("settings-hooks-trust-all")
+                                                .secondary()
+                                                .xsmall()
+                                                .child(self.tr("全部批准", "Trust All Pending"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.trust_all_pending_hooks_action(cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(SettingsSwitch::new(
+                                        "settings-enforce-hook-hash-trust",
+                                        self.preferences.enforce_hook_hash_trust,
+                                        self.preferences.reduced_motion,
+                                        "Enforce Hook SHA-256 Trust".into(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.preferences.enforce_hook_hash_trust =
+                                                !this.preferences.enforce_hook_hash_trust;
+                                            this.schedule_save(cx);
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .children(
+                        entries
+                            .into_iter()
+                            .filter(|e| e.hook.source_kind.requires_hash_trust())
+                            .enumerate()
+                            .map(|(idx, entry)| {
+                                let key = entry.trust_key.clone();
+                                let src_lbl = if is_zh {
+                                    entry.hook.source_kind.label_zh()
+                                } else {
+                                    entry.hook.source_kind.label_en()
+                                };
+                                let (status_lbl, status_color, action_el) = match entry.status {
+                                    cnx_runtime::HookTrustStatus::Trusted { hash } => {
+                                        let short_h = hash[..10.min(hash.len())].to_string();
+                                        let k = key.clone();
+                                        (
+                                            format!("Trusted · {short_h}"),
+                                            rgb(c.accent_green),
+                                            Some(
+                                                Button::new(format!("settings-hook-revoke-{idx}"))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .child(self.tr("撤销", "Revoke"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.revoke_hook_hash_trust_action(
+                                                            k.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .into_any_element(),
+                                            ),
+                                        )
+                                    }
+                                    cnx_runtime::HookTrustStatus::NeedsReview {
+                                        current_hash,
+                                        ..
+                                    } => {
+                                        let short_h =
+                                            current_hash[..10.min(current_hash.len())].to_string();
+                                        let k = key.clone();
+                                        let h_full = current_hash;
+                                        (
+                                            format!(
+                                                "{} · {short_h}",
+                                                self.tr("未信任", "Needs Trust")
+                                            ),
+                                            rgb(c.workflow_active),
+                                            Some(
+                                                Button::new(format!("settings-hook-trust-{idx}"))
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .child(self.tr("信任此哈希", "Trust Hash"))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.trust_single_hook_hash_action(
+                                                            k.clone(),
+                                                            h_full.clone(),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .into_any_element(),
+                                            ),
+                                        )
+                                    }
+                                    _ => (
+                                        "Policy".to_string(),
+                                        rgba(c.foreground_subtle),
+                                        None,
+                                    ),
+                                };
+                                div()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .rounded(px(6.))
+                                    .bg(rgba(c.card_user_bg))
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_medium()
+                                                    .truncate()
+                                                    .child(format!(
+                                                        "{} [{}]",
+                                                        entry.hook.name,
+                                                        entry.hook.event.as_str()
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(status_color)
+                                                    .child(format!("{src_lbl} · {status_lbl}")),
+                                            ),
+                                    )
+                                    .when_some(action_el, |row, btn| row.child(btn))
+                            }),
+                    )
+            })
             .when(self.settings_ui.hook_form_open, |col| {
                 let app = cx.entity().downgrade();
                 let current_event_label = if is_zh {

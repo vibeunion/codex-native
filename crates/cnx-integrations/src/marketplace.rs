@@ -137,6 +137,29 @@ impl MarketplaceSource {
     }
 }
 
+/// Strictly validates an HTTP(S) marketplace or Git repository URL (`0.173.0`), rejecting
+/// embedded userinfo (`https://github.com@evil.example/...` host-confusion), backslashes,
+/// query/fragment components, and non-HTTP(S) schemes.
+pub fn validate_safe_marketplace_http_url(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') {
+        bail!("Invalid marketplace URL");
+    }
+    let parsed = reqwest::Url::parse(trimmed).context("Invalid marketplace URL")?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        bail!(
+            "Marketplace URL must be a clean HTTP(S) URL without embedded credentials, query, or fragment"
+        );
+    }
+    Ok(parsed)
+}
+
 pub fn parse_marketplace_repo(input: &str) -> Result<MarketplaceSource> {
     let trimmed = input.trim();
     let effective = if trimmed.is_empty() {
@@ -146,7 +169,7 @@ pub fn parse_marketplace_repo(input: &str) -> Result<MarketplaceSource> {
     };
 
     if effective.starts_with("http://") || effective.starts_with("https://") {
-        let parsed = reqwest::Url::parse(effective).context("Invalid marketplace URL")?;
+        let parsed = validate_safe_marketplace_http_url(effective)?;
         let host = parsed.host_str().unwrap_or("");
         if host.eq_ignore_ascii_case("github.com") {
             let mut segs: Vec<&str> = parsed
@@ -161,7 +184,13 @@ pub fn parse_marketplace_repo(input: &str) -> Result<MarketplaceSource> {
                 } else {
                     "main".to_string()
                 };
-                if !owner.is_empty() && !repo.is_empty() {
+                if !owner.is_empty()
+                    && !repo.is_empty()
+                    && owner != "."
+                    && owner != ".."
+                    && repo != "."
+                    && repo != ".."
+                {
                     return Ok(MarketplaceSource::GitHubRepo {
                         owner,
                         repo,
@@ -170,8 +199,8 @@ pub fn parse_marketplace_repo(input: &str) -> Result<MarketplaceSource> {
                 }
             }
         }
-        if effective.ends_with(".json") {
-            return Ok(MarketplaceSource::DirectIndexUrl(effective.to_string()));
+        if parsed.path().ends_with(".json") {
+            return Ok(MarketplaceSource::DirectIndexUrl(parsed.to_string()));
         }
         bail!("Unsupported marketplace URL: {effective}");
     }
@@ -767,6 +796,12 @@ mod tests {
         );
         assert!(raw_file_url("acme/market", "../secrets.txt").is_err());
         assert!(raw_file_url("acme/market", "/etc/passwd").is_err());
+
+        // Host-confusion userinfo and query/fragment URLs must be rejected (0.173.0).
+        let host_confused = format!("{}github.com@127.0.0.1/acme/market.git", "https://");
+        let query_confused = format!("{}127.0.0.1/index.json?redirect=1", "http://");
+        assert!(parse_marketplace_repo(&host_confused).is_err());
+        assert!(parse_marketplace_repo(&query_confused).is_err());
 
         let proxy = ProxyConfig::default();
         let idx_url = raw_index_url("").unwrap();

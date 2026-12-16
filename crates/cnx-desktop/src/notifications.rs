@@ -123,10 +123,42 @@ pub fn send_desktop_notification(title: &str, body: &str) {
 }
 
 pub fn speak_completion_summary(text: &str) {
+    speak_text_aloud_bounded(text, 160, NOTIFICATION_REAPER_TIMEOUT);
+}
+
+pub fn speak_text_aloud(text: &str) {
+    let stripped: String = text
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(['*', '`', '#', '_'], "");
+    speak_text_aloud_bounded(&stripped, 1400, std::time::Duration::from_secs(75));
+}
+
+pub fn stop_speaking_aloud() {
     if cfg!(test) {
         return;
     }
-    let clean = sanitize_notification_text(text, 160);
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("killall");
+        cmd.arg("say");
+        spawn_reaped_with_timeout(cmd, std::time::Duration::from_secs(2));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut cmd = Command::new("spd-say");
+        cmd.arg("-S");
+        spawn_reaped_with_timeout(cmd, std::time::Duration::from_secs(2));
+    }
+}
+
+fn speak_text_aloud_bounded(text: &str, max_chars: usize, timeout: std::time::Duration) {
+    if cfg!(test) {
+        return;
+    }
+    let clean = sanitize_notification_text(text, max_chars);
     if clean.is_empty() {
         return;
     }
@@ -134,13 +166,13 @@ pub fn speak_completion_summary(text: &str) {
     {
         let mut cmd = Command::new("say");
         cmd.args(["--", &clean]);
-        spawn_reaped(cmd);
+        spawn_reaped_with_timeout(cmd, timeout);
     }
     #[cfg(target_os = "linux")]
     {
         let mut cmd = Command::new("spd-say");
         cmd.args(["--", &clean]);
-        spawn_reaped(cmd);
+        spawn_reaped_with_timeout(cmd, timeout);
     }
     #[cfg(target_os = "windows")]
     {
@@ -153,7 +185,7 @@ pub fn speak_completion_summary(text: &str) {
             "-Command",
             script,
         ]);
-        spawn_reaped(cmd);
+        spawn_reaped_with_timeout(cmd, timeout);
     }
 }
 
