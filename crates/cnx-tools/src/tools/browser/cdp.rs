@@ -2489,7 +2489,9 @@ mod tests {
                             json!({"result": {"value": "complete"}})
                         } else if expr.contains("__codex_diag_installed__") {
                             json!({"result": {"value": true}})
-                        } else if expr.contains("location.href") && expr.contains("nodes") {
+                        } else if expr.contains("dom_content_loaded_ms") {
+                            json!({"result": {"value": {"url": "https://example.com/", "dom_nodes": 42, "ttfb_ms": 18}}})
+                        } else if expr.contains("location.href") && expr.contains("walkRoot") {
                             json!({"result": {"value": {
                                 "url": "https://example.com/",
                                 "title": "Example Domain",
@@ -2510,8 +2512,6 @@ mod tests {
                                 }],
                                 "text_excerpt": "Example Domain"
                             }}})
-                        } else if expr.contains("dom_content_loaded_ms") {
-                            json!({"result": {"value": {"url": "https://example.com/", "dom_nodes": 42, "ttfb_ms": 18}}})
                         } else if expr.contains("location.href") {
                             json!({"result": {"value": {"url": "https://example.com/", "title": "Example Domain"}}})
                         } else if expr.contains("scrollIntoView")
