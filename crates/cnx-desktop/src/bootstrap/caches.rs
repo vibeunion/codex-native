@@ -347,6 +347,174 @@ impl PiDesktopApp {
 
     pub(crate) fn invalidate_workspace_hooks_cache(&self) {
         *self.caches.workspace_hooks_cache.borrow_mut() = None;
+        *self.caches.hook_trust_cache.borrow_mut() = None;
+    }
+
+    pub(crate) fn cached_hook_trust_entries(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Arc<Vec<ui_state::HookTrustAuditEntry>> {
+        use std::hash::{Hash, Hasher};
+        let ws = self.active_workspace_dir();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.preferences.enforce_hook_hash_trust.hash(&mut h);
+        self.preferences.trusted_hook_hashes.len().hash(&mut h);
+        let mut hash_acc = 0u64;
+        for (k, v) in &self.preferences.trusted_hook_hashes {
+            let mut kh = std::collections::hash_map::DefaultHasher::new();
+            k.hash(&mut kh);
+            v.hash(&mut kh);
+            hash_acc = hash_acc.wrapping_add(kh.finish());
+        }
+        hash_acc.hash(&mut h);
+        self.policy_hooks.lifecycle_hooks.len().hash(&mut h);
+        for hk in &self.policy_hooks.lifecycle_hooks {
+            hk.id.hash(&mut h);
+            hk.command.hash(&mut h);
+            hk.enabled.hash(&mut h);
+        }
+        let plugin_hooks: Vec<cnx_runtime::HookConfig> = self
+            .codex_eco
+            .codex_plugins
+            .as_ref()
+            .map(|snap| snap.active_hooks(&self.preferences.codex_plugin_overrides))
+            .unwrap_or_default();
+        plugin_hooks.len().hash(&mut h);
+        for hk in &plugin_hooks {
+            hk.id.hash(&mut h);
+            hk.command.hash(&mut h);
+        }
+        let config_sig = h.finish();
+
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(8);
+        let (needs_spawn, entries) = {
+            let mut cache = self.caches.hook_trust_cache.borrow_mut();
+            if let Some(entry) = cache
+                .as_mut()
+                .filter(|c| c.workspace == ws && c.config_sig == config_sig)
+            {
+                if now.duration_since(entry.fetched_at) < ttl || entry.refreshing {
+                    (false, Arc::clone(&entry.entries))
+                } else {
+                    entry.refreshing = true;
+                    (true, Arc::clone(&entry.entries))
+                }
+            } else {
+                let prev = cache
+                    .as_ref()
+                    .filter(|c| c.workspace == ws)
+                    .map(|c| Arc::clone(&c.entries))
+                    .unwrap_or_else(|| Arc::new(Vec::new()));
+                *cache = Some(ui_state::CachedHookTrustEntries {
+                    workspace: ws.clone(),
+                    config_sig,
+                    fetched_at: now,
+                    refreshing: true,
+                    entries: Arc::clone(&prev),
+                });
+                (true, prev)
+            }
+        };
+
+        if needs_spawn {
+            let ws_bg = ws.clone();
+            let ws_done = ws;
+            let policy = self.current_hook_execution_policy(&self.session.id);
+            let lifecycle_hooks = self.policy_hooks.lifecycle_hooks.clone();
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move {
+                        interactions::parity_v12_actions::evaluate_hook_trust_entries_blocking(
+                            &ws_bg,
+                            &policy,
+                            &lifecycle_hooks,
+                            &plugin_hooks,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let mut cache = this.caches.hook_trust_cache.borrow_mut();
+                    if let Some(entry) = cache
+                        .as_mut()
+                        .filter(|c| c.workspace == ws_done && c.config_sig == config_sig)
+                    {
+                        let changed = entry.entries.as_ref() != &loaded;
+                        entry.entries = Arc::new(loaded);
+                        entry.fetched_at = std::time::Instant::now();
+                        entry.refreshing = false;
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+
+        entries
+    }
+
+    pub(crate) fn invalidate_hook_trust_cache(&self) {
+        *self.caches.hook_trust_cache.borrow_mut() = None;
+    }
+
+    pub(crate) fn cached_persisted_subagent_runs(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Arc<Vec<cnx_runtime::PersistedSubagentRun>> {
+        let now = std::time::Instant::now();
+        let ttl = std::time::Duration::from_secs(2);
+        let (needs_spawn, runs) = {
+            let mut cache = self.caches.subagent_runs_cache.borrow_mut();
+            if let Some(entry) = cache.as_mut() {
+                if now.duration_since(entry.fetched_at) < ttl || entry.refreshing {
+                    (false, Arc::clone(&entry.runs))
+                } else {
+                    entry.refreshing = true;
+                    (true, Arc::clone(&entry.runs))
+                }
+            } else {
+                let empty = Arc::new(Vec::new());
+                *cache = Some(ui_state::CachedPersistedSubagentRuns {
+                    fetched_at: now,
+                    refreshing: true,
+                    runs: Arc::clone(&empty),
+                });
+                (true, empty)
+            }
+        };
+
+        if needs_spawn {
+            cx.spawn(async move |this, cx| {
+                let loaded = cx
+                    .background_executor()
+                    .spawn(async move { cnx_runtime::list_persisted_subagent_runs(16) })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let mut cache = this.caches.subagent_runs_cache.borrow_mut();
+                    if let Some(entry) = cache.as_mut() {
+                        let changed = entry.runs.len() != loaded.len()
+                            || entry.runs.iter().zip(loaded.iter()).any(|(a, b)| {
+                                a.worker_id != b.worker_id
+                                    || a.updated_at != b.updated_at
+                                    || a.status != b.status
+                                    || a.messages.len() != b.messages.len()
+                            });
+                        entry.runs = Arc::new(loaded);
+                        entry.fetched_at = std::time::Instant::now();
+                        entry.refreshing = false;
+                        if changed {
+                            cx.notify();
+                        }
+                    }
+                });
+            })
+            .detach();
+        }
+
+        runs
     }
 
     pub(crate) fn invalidate_workspace_file_cache(&mut self) {

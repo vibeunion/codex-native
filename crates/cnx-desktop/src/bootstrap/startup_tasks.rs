@@ -290,8 +290,10 @@ impl PiDesktopApp {
             let detected_devcontainer = cnx_runtime::discover_devcontainer(&probe_ws);
             let permissions_report = cnx_runtime::tools::desktop::check_permissions();
             let has_external_codex_dir = ext_codex_home.as_deref().is_some_and(|p| p.is_dir());
+            let docs_cache_dir = cnx_runtime::default_docs_cache_dir();
+            let _ = cnx_runtime::sync_workspace_wiki_and_docs_manifest(&probe_ws, &docs_cache_dir);
             let cached_docs =
-                cnx_runtime::doc_cache::list_cached_docs(&cnx_runtime::default_docs_cache_dir());
+                cnx_runtime::list_cached_docs_for_workspace(&docs_cache_dir, Some(&probe_ws));
             let (marketplace_index, _) = cnx_runtime::marketplace::load_cached_or_builtin_index(
                 &desktop_state::state_root().join("marketplace_cache.json"),
             );
@@ -671,6 +673,7 @@ impl PiDesktopApp {
                             .and_then(|s| s.load_session(&sid).ok().flatten());
                         if let Some(session) = loaded {
                             let _ = fts_bg.upsert_session(&session);
+                            std::thread::sleep(std::time::Duration::from_millis(3));
                         }
                     }
                 })

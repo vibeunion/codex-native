@@ -1,11 +1,48 @@
 use super::*;
 use std::path::Path;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct HookTrustAuditEntry {
-    pub hook: cnx_runtime::HookConfig,
-    pub trust_key: String,
-    pub status: cnx_runtime::HookTrustStatus,
+pub(crate) use ui_state::HookTrustAuditEntry;
+
+pub(crate) fn evaluate_hook_trust_entries_blocking(
+    ws: &Path,
+    policy: &cnx_runtime::HookExecutionPolicy,
+    lifecycle_hooks: &[cnx_runtime::HookConfig],
+    plugin_hooks: &[cnx_runtime::HookConfig],
+) -> Vec<HookTrustAuditEntry> {
+    let mut all_hooks = cnx_runtime::load_system_managed_hooks();
+    for h in lifecycle_hooks {
+        if !all_hooks.iter().any(|x| x.id == h.id) {
+            all_hooks.push(h.clone());
+        }
+    }
+    let home = cnx_runtime::workspace_context::user_home_dir();
+    for h in cnx_runtime::hooks::load_global_codex_hooks(home.as_deref()) {
+        if !all_hooks.iter().any(|x| x.id == h.id) {
+            all_hooks.push(h);
+        }
+    }
+    for h in plugin_hooks {
+        if !all_hooks.iter().any(|x| x.id == h.id) {
+            all_hooks.push(h.clone());
+        }
+    }
+    for h in cnx_runtime::hooks::load_workspace_hooks(ws) {
+        if !all_hooks.iter().any(|x| x.id == h.id) {
+            all_hooks.push(h);
+        }
+    }
+    all_hooks
+        .into_iter()
+        .map(|hook| {
+            let trust_key = cnx_runtime::hook_trust_key(&hook, Some(ws));
+            let status = cnx_runtime::evaluate_hook_trust(&hook, Some(ws), policy);
+            HookTrustAuditEntry {
+                hook,
+                trust_key,
+                status,
+            }
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,43 +180,18 @@ impl PiDesktopApp {
     pub(crate) fn collect_hook_trust_entries(&self) -> Vec<HookTrustAuditEntry> {
         let ws = self.active_workspace_dir();
         let policy = self.current_hook_execution_policy(&self.session.id);
-        let mut all_hooks = cnx_runtime::load_system_managed_hooks();
-        for h in &self.policy_hooks.lifecycle_hooks {
-            if !all_hooks.iter().any(|x| x.id == h.id) {
-                all_hooks.push(h.clone());
-            }
-        }
-        let home = cnx_runtime::workspace_context::user_home_dir();
-        for h in cnx_runtime::hooks::load_global_codex_hooks(home.as_deref()) {
-            if !all_hooks.iter().any(|x| x.id == h.id) {
-                all_hooks.push(h);
-            }
-        }
-        if let Some(ref snap) = self.codex_eco.codex_plugins {
-            for h in snap.active_hooks(&self.preferences.codex_plugin_overrides) {
-                if !all_hooks.iter().any(|x| x.id == h.id) {
-                    all_hooks.push(h);
-                }
-            }
-        }
-        for h in cnx_runtime::hooks::load_workspace_hooks(&ws) {
-            if !all_hooks.iter().any(|x| x.id == h.id) {
-                all_hooks.push(h);
-            }
-        }
-
-        all_hooks
-            .into_iter()
-            .map(|hook| {
-                let trust_key = cnx_runtime::hook_trust_key(&hook, Some(&ws));
-                let status = cnx_runtime::evaluate_hook_trust(&hook, Some(&ws), &policy);
-                HookTrustAuditEntry {
-                    hook,
-                    trust_key,
-                    status,
-                }
-            })
-            .collect()
+        let plugin_hooks: Vec<cnx_runtime::HookConfig> = self
+            .codex_eco
+            .codex_plugins
+            .as_ref()
+            .map(|snap| snap.active_hooks(&self.preferences.codex_plugin_overrides))
+            .unwrap_or_default();
+        evaluate_hook_trust_entries_blocking(
+            &ws,
+            &policy,
+            &self.policy_hooks.lifecycle_hooks,
+            &plugin_hooks,
+        )
     }
 
     pub(crate) fn trust_single_hook_hash_action(
@@ -191,6 +203,7 @@ impl PiDesktopApp {
         self.preferences
             .trusted_hook_hashes
             .insert(trust_key, sha256);
+        self.invalidate_hook_trust_cache();
         self.schedule_save(cx);
         self.status_message = self
             .tr(
@@ -207,6 +220,7 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.preferences.trusted_hook_hashes.remove(&trust_key);
+        self.invalidate_hook_trust_cache();
         self.schedule_save(cx);
         self.status_message = self
             .tr("已撤销该 Hook 信任授权", "Revoked hook trust approval")
@@ -225,6 +239,7 @@ impl PiDesktopApp {
                 count += 1;
             }
         }
+        self.invalidate_hook_trust_cache();
         self.schedule_save(cx);
         self.status_message = if self.language == Language::Chinese {
             format!("已批量信任 {count} 条待审 Hook 的当前 SHA-256 指纹")
@@ -427,8 +442,6 @@ impl PiDesktopApp {
             .model
             .clone()
             .unwrap_or_else(|| self.effective_model_id());
-        let creds = CredentialStore::new(CredentialStore::default_path());
-        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
         if let Some(sticky_prov) = self
             .session
             .model_provider
@@ -444,13 +457,30 @@ impl PiDesktopApp {
             {
                 return (Some(ch.base_url.clone()), model_id);
             }
-        }
-        if let Some(resolved) =
-            self.provider_ui
+            if let Some((base_url, resolved_model)) = self
+                .provider_ui
                 .provider_registry
-                .resolve_target(&model_id, &creds, env_fallback)
+                .resolve_endpoint_and_model(sticky_prov)
+            {
+                return (Some(base_url), resolved_model);
+            }
+        }
+        if let Some((base_url, resolved_model)) = self
+            .provider_ui
+            .provider_registry
+            .resolve_endpoint_and_model(&model_id)
+            .or_else(|| {
+                self.provider_ui
+                    .provider_registry
+                    .active_model()
+                    .and_then(|active| {
+                        self.provider_ui
+                            .provider_registry
+                            .resolve_endpoint_and_model(&active.key)
+                    })
+            })
         {
-            return (Some(resolved.base_url), resolved.model_id);
+            return (Some(base_url), resolved_model);
         }
         (
             (!self.api_base.trim().is_empty()).then(|| self.api_base.clone()),

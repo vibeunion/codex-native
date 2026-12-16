@@ -505,11 +505,7 @@ impl PiDesktopApp {
             let guard = self.caches.workspace_trust_cache.borrow();
             guard
                 .as_ref()
-                .filter(|c| {
-                    c.workspace == root
-                        && !c.refreshing
-                        && now.duration_since(c.fetched_at) < std::time::Duration::from_secs(8)
-                })
+                .filter(|c| c.workspace == root && !c.report.workspace_key.is_empty())
                 .map(|c| Arc::clone(&c.report))
         };
         let report = if let Some(hit) = cached {

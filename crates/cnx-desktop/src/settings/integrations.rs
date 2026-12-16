@@ -669,7 +669,9 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let is_zh = self.language == Language::Chinese;
         let busy = self.sync_remote.doc_cache_busy;
+        let scope_ws = self.sync_remote.doc_scope_workspace;
         let docs = &self.sync_remote.cached_docs;
         let pins = &self.project_overrides.pinned_files;
         card(c)
@@ -681,21 +683,86 @@ impl PiDesktopApp {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(self.ui_text(14.))
-                            .font_medium()
-                            .text_color(rgb(c.text_primary))
-                            .child(self.tr(
-                                "本地文档缓存 (@docs / @doc:<slug>) 与固定上下文文件",
-                                "Local Web Docs Cache (@docs) & Pinned Context Files",
-                            )),
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(14.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "参考资料库与 Repo Wiki (@docs / @doc:<slug> / /wiki)",
+                                        "Reference Docs & Repo Wiki (@docs / @doc:<slug> / /wiki)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Button::new("doc-cache-scope-toggle")
+                                            .ghost()
+                                            .small()
+                                            .selected(scope_ws)
+                                            .child(if scope_ws {
+                                                self.tr("作用域: 当前项目", "Scope: Workspace")
+                                            } else {
+                                                self.tr("作用域: 全局共享", "Scope: Global")
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_doc_cache_scope(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("kb-import-files-btn")
+                                            .secondary()
+                                            .small()
+                                            .disabled(busy)
+                                            .child(self.tr(
+                                                "+ 导入文档 (PDF/Office/MD)",
+                                                "+ Import Files (PDF/Office/MD)",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_local_files_to_kb_action(false, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("kb-import-folder-btn")
+                                            .secondary()
+                                            .small()
+                                            .disabled(busy)
+                                            .child(self.tr("+ 关联资料目录", "+ Index Folder"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.import_local_files_to_kb_action(true, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("kb-refresh-wiki-btn")
+                                            .secondary()
+                                            .small()
+                                            .disabled(busy)
+                                            .child(self.tr(
+                                                "生成/同步 Repo Wiki",
+                                                "Sync Repo Wiki",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_workspace_wiki_action(false, cx);
+                                            })),
+                                    ),
+                            ),
                     )
                     .child(
                         div()
                             .text_size(self.ui_text(12.))
                             .text_color(rgba(c.foreground_subtle))
                             .child(self.tr(
-                                "抓取并清洗官方技术文档缓存在本地，发送消息时通过 @docs 或 @doc:<slug> 直接注入上下文；固定文件会在每次对话时自动附带。",
-                                "Fetch and cache technical docs locally for @docs / @doc:<slug> mentions; pinned workspace files are always included in prompts.",
+                                "零本地模型包 · WAL SQLite FTS5 标题树与代码块原子切片：自动探测 llms.txt 抓取多页技术文档，导入本地 PDF/Word/Excel/PPT/OpenAPI，自动索引 .codex/wiki/*.md 与 .codex/docs.toml，供 @docs、@doc:<slug> 及智能体 kb_search 工具按需检索。",
+                                "Zero bundled model weights · WAL SQLite FTS5 heading-tree & code-fence chunking: auto-probes llms.txt, indexes local PDF/Office/MD/OpenAPI, and syncs .codex/wiki/*.md & .codex/docs.toml for @docs, @doc:<slug>, and agent kb_search tools.",
                             )),
                     )
                     .when_some(self.sync_remote.inputs.as_ref(), |col, sr_inputs| {
@@ -711,7 +778,7 @@ impl PiDesktopApp {
                                         .primary()
                                         .small()
                                         .disabled(busy)
-                                        .child(self.tr("抓取并缓存", "Fetch & Cache"))
+                                        .child(self.tr("抓取并建索引", "Fetch & Index"))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.fetch_and_cache_doc_from_input(window, cx);
                                         })),
@@ -720,6 +787,13 @@ impl PiDesktopApp {
                     })
                     .children(docs.iter().map(|doc| {
                         let del_slug = doc.slug.clone();
+                        let scope_badge = if doc.is_workspace_scoped() {
+                            if is_zh { "项目" } else { "workspace" }
+                        } else if is_zh {
+                            "全局"
+                        } else {
+                            "global"
+                        };
                         div()
                             .px(px(8.))
                             .py(px(6.))
@@ -735,14 +809,21 @@ impl PiDesktopApp {
                                     .flex_1()
                                     .min_w_0()
                                     .v_flex()
+                                    .gap(px(2.))
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(rgb(c.text_primary))
                                             .truncate()
                                             .child(format!(
-                                                "@doc:{} · {} ({} chars)",
-                                                doc.slug, doc.title, doc.char_count
+                                                "@doc:{} · [{} · {}] {} ({} docs · {} chunks · {} chars)",
+                                                doc.slug,
+                                                doc.kind_badge(),
+                                                scope_badge,
+                                                doc.title,
+                                                doc.doc_count,
+                                                doc.chunk_count,
+                                                doc.char_count
                                             )),
                                     )
                                     .child(
@@ -754,7 +835,7 @@ impl PiDesktopApp {
                                     ),
                             )
                             .child(
-                                Button::new(format!("del-doc-{}", doc.slug))
+                                Button::new(format!("del-doc-{}-{}", doc.scope, doc.slug))
                                     .ghost()
                                     .small()
                                     .child(self.tr("删除", "Delete"))

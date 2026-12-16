@@ -113,7 +113,13 @@ pub use devcontainer::{
     stop_devcontainer, DevContainerSpec,
 };
 pub use dlp::{DlpConfig, DlpRedactionReport};
-pub use doc_cache::{default_docs_cache_dir, CachedDocEntry};
+pub use doc_cache::{
+    default_docs_cache_dir, delete_cached_doc_for_workspace, fetch_and_cache_doc_scoped,
+    format_knowledge_catalog_appendix, generate_workspace_wiki_baseline_sync,
+    ingest_local_paths_to_kb_sync, list_cached_docs_for_workspace, save_artifact_to_kb_sync,
+    sync_workspace_wiki_and_docs_manifest, CachedDocEntry, KnowledgeChunkHit, KnowledgeIndex,
+    KnowledgeSectionView,
+};
 pub use gist_sync::{GistPullOutcome, GistPushResult, GistSyncConfig, GistSyncManifest};
 pub use github_actions::{WorkflowExportSpec, WorkflowSchedule};
 pub use hook_trust::{
@@ -262,8 +268,9 @@ pub use types::{
 pub use updater::{ReleaseAsset, UpdateCheckResult};
 pub use voice_models::WhisperModelPreset;
 pub use workspace_context::{
-    build_prompt_context_breakdown, discover_instructions_for_paths, estimate_tokens,
-    PromptContextBreakdown, PromptContextItem, WorkspaceInstruction,
+    build_prompt_context_breakdown, build_prompt_context_breakdown_full,
+    discover_instructions_for_paths, estimate_tokens, PromptContextBreakdown, PromptContextItem,
+    WorkspaceInstruction,
 };
 pub use workspace_search::{
     analyze_workspace_stats, apply_workspace_replace, preview_workspace_replace,

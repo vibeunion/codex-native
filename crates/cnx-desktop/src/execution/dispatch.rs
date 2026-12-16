@@ -977,10 +977,17 @@ impl PiDesktopApp {
                         .map_or(0, HashSet::len);
                     let policy_lbl =
                         crate::workbench::policy_mode_label(self.preferences.policy_profile, is_zh);
+                    let active_rules_tok: usize = xray
+                        .instruction_items
+                        .iter()
+                        .filter(|i| i.enabled)
+                        .map(|i| i.tokens)
+                        .sum();
                     let summary = format!(
                         "### `/status` — {title}\n\n\
                          #### 1. {sec1}\n\
-                         - **Context Window**: `~{tot_tok} / {win_tok} tok` (`{pct}%`) · System `{sys_tok}`, History `{hist_tok}`, Tools `{tool_tok}`\n\
+                         - **Context Window**: `~{tot_tok} / {win_tok} tok` (`{pct}%`)\n\
+                         - **Context Breakdown**: System `{sys_tok}` · Rules `{rules_tok}` · Skills `{sk_tok}` · Memories `{mem_tok}` · Docs/Wiki `{kb_tok}` · Tools `{tool_tok}` · MCP `{mcp_tok}` · IDE `{ide_tok}` · History `{hist_tok}`\n\
                          - **Spend & Budget**: Session `${sess_usd:.4}` (cap `{budget_cap}`) · Today `${today_usd:.4}`\n\
                          - **Rate-Limit Telemetry**: `{rate_limit_str}`\n\n\
                          #### 2. {sec2}\n\
@@ -989,17 +996,23 @@ impl PiDesktopApp {
                          #### 3. {sec3}\n\
                          - **Workspace & Trust**: `{ws_disp}` (Branch `{branch}`, Trust `{trust_str}`)\n\
                          - **Policy & Approvals**: `{policy_lbl}` · Session Pre-approved `{session_preapproved}` · Rules `{rules_cnt}` global / `{proj_rules_cnt}` project\n\
-                         - **Sandbox & MCP**: `{sb_summary}` (Mode `{sb_mode}`, Net `{sb_net}`, Domains `{domains_str}`) · MCP `{mcp_connected}/{mcp_tot}`",
+                         - **Sandbox & MCP**: `{sb_summary}` (Mode `{sb_mode}`, Net `{sb_net}`, Domains `{domains_str}`) · MCP `{mcp_connected}/{mcp_tot}` · Indexed Docs `{docs_cnt}`",
                         title = if is_zh { "会话实时状态报告" } else { "Live Session Report" },
-                        sec1 = if is_zh { "用量、上下文与预算 (Usage & Limits)" } else { "Usage, Context & Limits" },
+                        sec1 = if is_zh { "用量、上下文构成与预算 (Usage, Context Breakdown & Limits)" } else { "Usage, Context Breakdown & Limits" },
                         sec2 = if is_zh { "模型、账号池与容灾路由 (Model & Failover)" } else { "Model, Auth & Failover" },
                         sec3 = if is_zh { "已确认权限、信任与沙箱 (Permissions & Sandbox)" } else { "Confirmed Permissions, Trust & Sandbox" },
                         tot_tok = xray.total_tokens,
                         win_tok = ctx_usage.context_window,
                         pct = ctx_usage.usage_pct,
                         sys_tok = xray.system_tokens,
-                        hist_tok = xray.history_tokens,
+                        rules_tok = active_rules_tok,
+                        sk_tok = xray.skills_tokens,
+                        mem_tok = xray.memories_tokens,
+                        kb_tok = xray.knowledge_tokens,
                         tool_tok = xray.tools_tokens,
+                        mcp_tok = xray.mcp_tokens,
+                        ide_tok = xray.ide_tokens,
+                        hist_tok = xray.history_tokens,
                         sess_usd = session_usd,
                         today_usd = today_usd,
                         eff = self.effective_reasoning_effort(),
@@ -1011,6 +1024,7 @@ impl PiDesktopApp {
                         sb_mode = sb_cfg.mode.as_str(),
                         sb_net = sb_cfg.allow_network,
                         mcp_tot = mcp_list.len(),
+                        docs_cnt = self.sync_remote.cached_docs.len(),
                     );
                     self.session.messages.push(Message::assistant(summary));
                     self.persist_active_session();
@@ -1446,6 +1460,86 @@ impl PiDesktopApp {
                 }
                 crate::workbench::SlashCommand::OpenKeymap => {
                     self.toggle_shortcuts_modal(window, cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenDocsSettings => {
+                    self.ensure_sync_remote_inputs(window, cx);
+                    self.settings_ui.show_settings = true;
+                    self.settings_ui.settings_section =
+                        crate::ui_primitives::SettingsSection::AgentCapabilities;
+                    self.refresh_cached_docs_async(cx);
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::ManageWiki { arg } => {
+                    let is_zh = self.language == Language::Chinese;
+                    match arg.as_deref().map(str::trim) {
+                        None | Some("") | Some("list") => {
+                            let docs = &self.sync_remote.cached_docs;
+                            let reply = if docs.is_empty() {
+                                if is_zh {
+                                    "当前尚未索引任何 Repo Wiki 或参考资料。\n\n- 运行 `/wiki refresh` 立即生成并索引 `.codex/wiki/` 仓库架构知识卡片 (`@doc:repo-wiki`)\n- 运行 `/wiki <模块主题>` 让智能体深度梳理指定模块并写入 `.codex/wiki/<topic>.md`\n- 运行 `/docs` 打开参考资料库导入网页 (`llms.txt`)、PDF 或 Office 规范文档".to_string()
+                                } else {
+                                    "No Repo Wiki or Reference Docs indexed yet.\n\n- Run `/wiki refresh` to synthesize `.codex/wiki/` baseline cards (`@doc:repo-wiki`)\n- Run `/wiki <topic>` to have the agent write a deep architecture card under `.codex/wiki/<topic>.md`\n- Run `/docs` to import `llms.txt` web docs, PDFs, or Office specs".to_string()
+                                }
+                            } else {
+                                let rows: Vec<String> = docs
+                                    .iter()
+                                    .map(|d| {
+                                        format!(
+                                            "- `@doc:{}` **[{} · {}]** — {} ({} docs · {} chunks)",
+                                            d.slug,
+                                            d.kind_badge(),
+                                            d.scope,
+                                            d.title,
+                                            d.doc_count,
+                                            d.chunk_count
+                                        )
+                                    })
+                                    .collect();
+                                if is_zh {
+                                    format!(
+                                        "### 📚 已索引参考资料与 Repo Wiki ({})\n{}\n\n提示：输入 `/wiki refresh` 同步 `.codex/wiki/` 基线，输入 `/wiki <主题>` 生成深度架构卡片，或在对话中使用 `@docs` / `@doc:<slug>`。",
+                                        rows.len(),
+                                        rows.join("\n")
+                                    )
+                                } else {
+                                    format!(
+                                        "### 📚 Indexed Reference Docs & Repo Wiki ({})\n{}\n\nTip: Run `/wiki refresh` to sync `.codex/wiki/`, `/wiki <topic>` to generate a deep module card, or mention `@docs` / `@doc:<slug>`.",
+                                        rows.len(),
+                                        rows.join("\n")
+                                    )
+                                }
+                            };
+                            self.session.messages.push(Message::assistant(reply));
+                            self.persist_active_session();
+                            self.refresh_cached_docs_async(cx);
+                            cx.notify();
+                        }
+                        Some(act)
+                            if act.eq_ignore_ascii_case("refresh")
+                                || act.eq_ignore_ascii_case("sync")
+                                || act.eq_ignore_ascii_case("init") =>
+                        {
+                            self.refresh_workspace_wiki_action(true, cx);
+                        }
+                        Some(topic) => {
+                            let topic_slug = cnx_protocol::util::slugify(topic);
+                            let slug = if topic_slug.is_empty() {
+                                "topic".to_string()
+                            } else {
+                                topic_slug
+                            };
+                            let wiki_prompt = format!(
+                                "Synthesize or update a concise, high-signal Repo Wiki architecture card for topic `{topic}` at `.codex/wiki/{slug}.md`.\n\
+                                 1. Inspect the relevant source files, entrypoints, types, and invariants in this workspace using read-only search/read tools.\n\
+                                 2. Write `.codex/wiki/{slug}.md` with clear Markdown `#` / `##` headings covering: Module Purpose, Core Data Structures & Entrypoints (with exact relative file paths), Execution / Data Flow, Key Invariants & Guardrails, and Verification Commands.\n\
+                                 3. Keep every claim strictly grounded in actual workspace files."
+                            );
+                            self.submit_prompt(wiki_prompt, cx);
+                            self.refresh_cached_docs_async(cx);
+                        }
+                    }
                     return;
                 }
             }

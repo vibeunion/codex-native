@@ -157,6 +157,12 @@ impl PiDesktopApp {
         self.notify_composer(cx);
     }
 
+    pub fn toggle_context_docs_action(&mut self, cx: &mut Context<Self>) {
+        self.aux_ui.context_include_docs = !self.aux_ui.context_include_docs;
+        *self.caches.context_xray_cache.borrow_mut() = None;
+        self.notify_composer(cx);
+    }
+
     pub(crate) fn prune_session_tool_outputs_action(&mut self, cx: &mut Context<Self>) {
         if self.is_executing {
             return;
@@ -302,6 +308,12 @@ impl PiDesktopApp {
             self.preferences.use_local_memories.hash(&mut h);
             self.aux_ui.context_include_memories.hash(&mut h);
             self.sync_remote.local_memories.len().hash(&mut h);
+            self.aux_ui.context_include_docs.hash(&mut h);
+            self.sync_remote.cached_docs.len().hash(&mut h);
+            for d in &self.sync_remote.cached_docs {
+                d.slug.hash(&mut h);
+                d.chunk_count.hash(&mut h);
+            }
             self.codex_eco.ide_context_attached.hash(&mut h);
             self.codex_eco
                 .ide_context
@@ -340,6 +352,13 @@ impl PiDesktopApp {
             } else {
                 0
             };
+        let knowledge_tokens = if self.aux_ui.context_include_docs {
+            cnx_runtime::format_knowledge_catalog_appendix(&self.sync_remote.cached_docs, 700)
+                .map(|s| cnx_runtime::estimate_tokens(&s))
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let ide_tokens = if self.codex_eco.ide_context_attached {
             self.codex_eco
                 .ide_context
@@ -350,29 +369,41 @@ impl PiDesktopApp {
         } else {
             0
         };
-        let full_tools_tokens =
-            cnx_runtime::estimate_tokens(&self.agent.tools.to_schema_json().to_string());
+        let mut builtin_tools_tokens = 0usize;
+        let mut raw_mcp_tokens = 0usize;
+        for tool in self.agent.tools.iter_tools() {
+            let schema_tok = cnx_runtime::estimate_tokens(&tool.parameters_schema().to_string())
+                .saturating_add(cnx_runtime::estimate_tokens(tool.description()))
+                .saturating_add(8);
+            let tname = tool.name();
+            if tname.starts_with("mcp__") || tname.starts_with("mcp_") {
+                raw_mcp_tokens = raw_mcp_tokens.saturating_add(schema_tok);
+            } else {
+                builtin_tools_tokens = builtin_tools_tokens.saturating_add(schema_tok);
+            }
+        }
         let deferred_preview = self.mcp_manager.deferred_stats_preview(
             self.preferences
                 .mcp_deferred_loading
                 .then_some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD),
         );
-        let tools_tokens =
-            full_tools_tokens.saturating_sub(deferred_preview.estimated_tokens_saved);
+        let mcp_tokens = raw_mcp_tokens.saturating_sub(deferred_preview.estimated_tokens_saved);
         let history_tokens: usize = self
             .session
             .messages
             .iter()
             .map(|m| cnx_runtime::estimate_tokens(&m.content))
             .sum();
-        let breakdown = cnx_runtime::build_prompt_context_breakdown(
+        let breakdown = cnx_runtime::build_prompt_context_breakdown_full(
             350,
             &instrs,
             &self.aux_ui.disabled_instruction_labels,
             skills_tokens,
             memories_tokens,
+            knowledge_tokens,
             ide_tokens,
-            tools_tokens,
+            builtin_tools_tokens,
+            mcp_tokens,
             history_tokens,
         );
         *self.caches.context_xray_cache.borrow_mut() = Some((xray_sig, breakdown.clone()));

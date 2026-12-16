@@ -262,10 +262,10 @@ pub const VIRTUAL_MENTIONS: &[VirtualMentionSpec] = &[
     },
     VirtualMentionSpec {
         token: "@docs",
-        label_zh: "@docs (本地缓存网页技术文档)",
-        label_en: "@docs (Cached web documentation)",
-        desc_zh: "注入本地缓存的网页技术文档索引与摘要（也支持 @doc:<slug>）",
-        desc_en: "Inject cached web docs index/excerpts (also supports @doc:<slug>)",
+        label_zh: "@docs (本地参考资料库与 Repo Wiki)",
+        label_en: "@docs (Local Reference Docs & Repo Wiki)",
+        desc_zh: "检索本地缓存的技术文档、PDF/Office 规范、沉淀产物与 Repo Wiki（也支持 @doc:<slug>）",
+        desc_en: "Search indexed web/llms.txt docs, PDF/Office specs, saved artifacts & Repo Wiki (@doc:<slug>)",
     },
     VirtualMentionSpec {
         token: "@problems",
@@ -559,10 +559,25 @@ pub(crate) fn build_dynamic_at_suggestions(
         let matches = q_low.is_empty()
             || crate::workbench::contains_ignore_case(&doc.slug, &q_low)
             || crate::workbench::contains_ignore_case(&doc.title, &q_low)
+            || crate::workbench::contains_ignore_case(doc.kind_badge(), &q_low)
             || ((q_low.starts_with("@doc") || q_low.starts_with("doc"))
                 && crate::workbench::contains_ignore_case(&format!("@doc:{}", doc.slug), &q_low));
         if matches {
-            dyn_hits.push((format!("@doc:{}", doc.slug), doc.title.clone()));
+            let scope_lbl = if doc.is_workspace_scoped() {
+                if is_zh {
+                    "项目"
+                } else {
+                    "workspace"
+                }
+            } else if is_zh {
+                "全局"
+            } else {
+                "global"
+            };
+            dyn_hits.push((
+                format!("@doc:{}", doc.slug),
+                format!("[{} · {}] {}", doc.kind_badge(), scope_lbl, doc.title),
+            ));
         }
     }
 

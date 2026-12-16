@@ -93,9 +93,9 @@ impl PiAgent {
         format!(
             "You are {} ({}), a high-performance, autonomous native AI coding and office assistant.\n\
             Current workspace directory: {}\n\n\
-            You have access to native tools for inspecting files, editing code, searching patterns, executing shell commands, high-performance office table/document processing (`office`), scientific computing (`calc`), CDP browser automation (`browser`), and native macOS/Windows desktop & application automation (`desktop`).\n\
+            You have access to native tools for inspecting files, editing code, searching patterns, querying indexed Reference Docs & Repo Wiki (`kb_list_sources`, `kb_search`, `kb_read_section`), executing shell commands, high-performance office table/document processing (`office`), scientific computing (`calc`), CDP browser automation (`browser`), and native macOS/Windows desktop & application automation (`desktop`).\n\
             Rules:\n\
-            1. Analyze the context before editing. Use read_file to inspect target files.\n\
+            1. Analyze the context before editing. Use read_file to inspect target files, and call `kb_search` -> `kb_read_section` when Reference Docs (`@doc:*`) or Repo Wiki cards are relevant.\n\
             2. When modifying files, prefer `edit_file` for surgical single-file edits, `apply_patch` for atomic multi-file structured diffs, or `write_file` for new files.\n\
             3. Run shell commands using bash when necessary to build, test, or verify your changes.\n\
             4. For table queries, CSV/TSV processing, Markdown tables, docx extraction, slide generation, and reports, use the native `office` tool.\n\

@@ -896,7 +896,6 @@ impl PiDesktopApp {
                                                                             let sub_efforts = supported_efforts.clone();
                                                                             let sub_default_effort = default_effort;
                                                                             let current_rsum = self.preferences.reasoning_summary;
-                                                                            let supports_rsum = self.active_endpoint_supports_persistent_cache();
                                                                             let rsum_sub_lbl = format!(
                                                                                 "{}: {}",
                                                                                 self.tr("思考摘要", "Reasoning summary"),
@@ -907,7 +906,6 @@ impl PiDesktopApp {
                                                                                 }
                                                                             );
                                                                             let current_tier = tier_mode;
-                                                                            let supports_fast_tier = self.active_endpoint_supports_fast_tier();
                                                                             let current_sandbox = eff_sandbox.mode;
                                                                             let current_net = eff_sandbox.allow_network;
                                                                             let current_best_of_n = self.aux_ui.best_of_n;
@@ -946,6 +944,16 @@ impl PiDesktopApp {
                                                                                 "Context X-Ray",
                                                                             );
                                                                             move |menu, window, cx| {
+                                                                                let (supports_rsum, supports_fast_tier) = app
+                                                                                    .upgrade()
+                                                                                    .map(|ent| {
+                                                                                        let read = ent.read(cx);
+                                                                                        (
+                                                                                            read.active_endpoint_supports_persistent_cache(),
+                                                                                            read.active_endpoint_supports_fast_tier(),
+                                                                                        )
+                                                                                    })
+                                                                                    .unwrap_or((false, false));
                                                                                 let plan_app = app.clone();
                                                                                 let effort_app = app.clone();
                                                                                 let rsum_app = app.clone();

@@ -163,7 +163,7 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let entries = self.collect_hook_trust_entries();
+        let entries = self.cached_hook_trust_entries(cx);
         let pending_count = entries
             .iter()
             .filter(|e| matches!(e.status, cnx_runtime::HookTrustStatus::NeedsReview { .. }))
@@ -301,7 +301,7 @@ impl PiDesktopApp {
                             )),
                     )
                 })
-                .children(entries.into_iter().enumerate().map(|(idx, entry)| {
+                .children(entries.iter().cloned().enumerate().map(|(idx, entry)| {
                     let key = entry.trust_key.clone();
                     let src_lbl = if self.language == Language::Chinese {
                         entry.hook.source_kind.label_zh()
@@ -575,7 +575,6 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let runs = cnx_runtime::list_persisted_subagent_runs(16);
         let live_wf_nodes: Vec<(String, String)> = self
             .task_states
             .get(&self.session.id)
@@ -596,37 +595,13 @@ impl PiDesktopApp {
                     .collect()
             })
             .unwrap_or_default();
-        let persisted_running: Vec<&cnx_runtime::PersistedSubagentRun> = runs
-            .iter()
-            .filter(|r| {
-                r.status.eq_ignore_ascii_case("running")
-                    && (r.parent_session_id.is_empty() || r.parent_session_id == self.session.id)
-            })
-            .collect();
-        let active_subagent_count = live_wf_nodes.len().max(persisted_running.len());
 
         if !self.aux_ui.subagent_inspector_open {
+            let active_subagent_count = live_wf_nodes.len();
             if active_subagent_count == 0 {
                 return None;
             }
-            let chips: Vec<(String, String)> = if !persisted_running.is_empty() {
-                persisted_running
-                    .iter()
-                    .take(4)
-                    .map(|r| {
-                        (
-                            r.worker_id.clone(),
-                            if r.label.trim().is_empty() {
-                                r.worker_id.clone()
-                            } else {
-                                r.label.clone()
-                            },
-                        )
-                    })
-                    .collect()
-            } else {
-                live_wf_nodes.into_iter().take(4).collect()
-            };
+            let chips: Vec<(String, String)> = live_wf_nodes.into_iter().take(4).collect();
             return Some(
                 div()
                     .id("active-subagents-live-bar")
@@ -702,6 +677,16 @@ impl PiDesktopApp {
                     .into_any_element(),
             );
         }
+
+        let runs = self.cached_persisted_subagent_runs(cx);
+        let persisted_running_cnt = runs
+            .iter()
+            .filter(|r| {
+                r.status.eq_ignore_ascii_case("running")
+                    && (r.parent_session_id.is_empty() || r.parent_session_id == self.session.id)
+            })
+            .count();
+        let active_subagent_count = live_wf_nodes.len().max(persisted_running_cnt);
 
         let active_run = self
             .aux_ui

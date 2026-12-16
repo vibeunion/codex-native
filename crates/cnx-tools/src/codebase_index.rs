@@ -853,7 +853,7 @@ fn build_fts_query(raw: &str) -> Option<String> {
     }
 }
 
-fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
+pub(crate) fn encode_f32_blob(vec: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vec.len() * 4);
     for &f in vec {
         out.extend_from_slice(&f.to_le_bytes());
@@ -886,7 +886,7 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     }
 }
 
-fn cosine_similarity_blob(query: &[f32], query_norm: f32, blob: &[u8]) -> f32 {
+pub(crate) fn cosine_similarity_blob(query: &[f32], query_norm: f32, blob: &[u8]) -> f32 {
     if query.is_empty() || query_norm == 0.0 || blob.len() != query.len() * 4 {
         return 0.0;
     }
@@ -906,7 +906,7 @@ fn cosine_similarity_blob(query: &[f32], query_norm: f32, blob: &[u8]) -> f32 {
     }
 }
 
-fn embeddings_endpoint_and_is_ollama(cfg: &EmbeddingConfig) -> (String, bool) {
+pub(crate) fn embeddings_endpoint_and_is_ollama(cfg: &EmbeddingConfig) -> (String, bool) {
     let base = cfg.api_base.trim().trim_end_matches('/');
     let is_ollama = base.ends_with("/api/embeddings") || base.contains(":11434");
     let url = if base.ends_with("/embeddings") {
@@ -919,7 +919,7 @@ fn embeddings_endpoint_and_is_ollama(cfg: &EmbeddingConfig) -> (String, bool) {
     (url, is_ollama)
 }
 
-async fn request_embeddings_batch(
+pub(crate) async fn request_embeddings_batch(
     client: &reqwest::Client,
     cfg: &EmbeddingConfig,
     inputs: &[String],
@@ -970,7 +970,7 @@ async fn request_embeddings_batch(
     Ok(indexed.into_iter().map(|(_, vec)| vec).collect())
 }
 
-async fn request_embedding(
+pub(crate) async fn request_embedding(
     client: &reqwest::Client,
     cfg: &EmbeddingConfig,
     input: &str,

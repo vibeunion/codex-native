@@ -1,9 +1,9 @@
 //! OS-native Keychain-backed master key & AES-256-GCM credential envelope.
 //!
-//! Uses system keychain tools cleanly without introducing native C/Rust crate dependencies:
+//! Uses system keychain facilities cleanly without introducing third-party C/Rust keychain crates:
 //! - macOS: `/usr/bin/security`
 //! - Linux: `secret-tool` (libsecret)
-//! - Windows: PowerShell `[System.Security.Cryptography.ProtectedData]` DPAPI file
+//! - Windows: direct Win32 `CryptProtectData` / `CryptUnprotectData` (`crypt32.dll`) DPAPI file
 //!
 //! Gracefully falls back to `LocalFile0600` if no interactive keychain is available.
 
@@ -15,12 +15,47 @@ use anyhow::{bail, Context, Result};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::process::{Command, Stdio};
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const KEYCHAIN_SERVICE: &str = "codex-native.master-key";
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 const KEYCHAIN_ACCOUNT: &str = "default";
 
-static CACHED_MASTER_KEY: std::sync::Mutex<Option<[u8; 32]>> = std::sync::Mutex::new(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MasterKeyCacheState {
+    Unprobed,
+    Missing,
+    Present([u8; 32]),
+}
+
+static CACHED_MASTER_KEY: std::sync::Mutex<MasterKeyCacheState> =
+    std::sync::Mutex::new(MasterKeyCacheState::Unprobed);
+
+fn read_with_negative_cache<F>(
+    cache: &std::sync::Mutex<MasterKeyCacheState>,
+    probe: F,
+) -> Result<Option<[u8; 32]>>
+where
+    F: FnOnce() -> Result<Option<[u8; 32]>>,
+{
+    if let Ok(guard) = cache.lock() {
+        match *guard {
+            MasterKeyCacheState::Present(k) => return Ok(Some(k)),
+            MasterKeyCacheState::Missing => return Ok(None),
+            MasterKeyCacheState::Unprobed => {}
+        }
+    }
+    let loaded = probe()?;
+    if let Ok(mut guard) = cache.lock() {
+        *guard = match loaded {
+            Some(k) => MasterKeyCacheState::Present(k),
+            None => MasterKeyCacheState::Missing,
+        };
+    }
+    Ok(loaded)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialProtectionLevel {
@@ -102,6 +137,7 @@ pub fn is_sealed_v2_bytes(raw: &[u8]) -> bool {
         && val.get("cipher").and_then(|v| v.as_str()) == Some("aes-256-gcm")
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn decode_key_b64(raw: &str) -> Option<[u8; 32]> {
     let bytes = B64.decode(raw.trim()).ok()?;
     if bytes.len() != 32 {
@@ -112,6 +148,7 @@ fn decode_key_b64(raw: &str) -> Option<[u8; 32]> {
     Some(key)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_keychain_cmd_bounded(
     mut cmd: Command,
     stdin_bytes: Option<&[u8]>,
@@ -284,46 +321,150 @@ fn platform_read_or_store_key(create_if_missing: bool) -> Result<Option<[u8; 32]
 }
 
 #[cfg(target_os = "windows")]
+mod win_dpapi {
+    use anyhow::{bail, Result};
+
+    #[repr(C)]
+    struct CryptoApiBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            p_data_in: *const CryptoApiBlob,
+            sz_data_descr: *const u16,
+            p_optional_entropy: *const CryptoApiBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *mut core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptoApiBlob,
+        ) -> i32;
+
+        fn CryptUnprotectData(
+            p_data_in: *const CryptoApiBlob,
+            ppsz_data_descr: *mut *mut u16,
+            p_optional_entropy: *const CryptoApiBlob,
+            pv_reserved: *mut core::ffi::c_void,
+            p_prompt_struct: *mut core::ffi::c_void,
+            dw_flags: u32,
+            p_data_out: *mut CryptoApiBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LocalFree(h_mem: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    }
+
+    pub(super) fn protect_current_user(plaintext: &[u8]) -> Result<Vec<u8>> {
+        let in_blob = CryptoApiBlob {
+            cb_data: plaintext.len() as u32,
+            pb_data: plaintext.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CryptoApiBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptProtectData(
+                &in_blob,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            bail!(
+                "CryptProtectData failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let bytes =
+            unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data.cast());
+        }
+        Ok(bytes)
+    }
+
+    pub(super) fn unprotect_current_user(ciphertext: &[u8]) -> Result<Vec<u8>> {
+        if ciphertext.is_empty() {
+            bail!("Empty DPAPI ciphertext");
+        }
+        let in_blob = CryptoApiBlob {
+            cb_data: ciphertext.len() as u32,
+            pb_data: ciphertext.as_ptr() as *mut u8,
+        };
+        let mut out_blob = CryptoApiBlob {
+            cb_data: 0,
+            pb_data: core::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            CryptUnprotectData(
+                &in_blob,
+                core::ptr::null_mut(),
+                core::ptr::null(),
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out_blob,
+            )
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            bail!(
+                "CryptUnprotectData failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let bytes =
+            unsafe { core::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize) }
+                .to_vec();
+        unsafe {
+            LocalFree(out_blob.pb_data.cast());
+        }
+        Ok(bytes)
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn platform_read_or_store_key(create_if_missing: bool) -> Result<Option<[u8; 32]>> {
     let data_dir = cnx_protocol::paths::default_managed_data_dir()
         .context("Cannot resolve managed data directory for DPAPI master key")?;
     let key_file = data_dir.join(".dpapi_master_key");
     if key_file.is_file() {
         let protected = std::fs::read_to_string(&key_file).unwrap_or_default();
-        let script = r#"Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String($env:CN_DPAPI); $u=[System.Security.Cryptography.ProtectedData]::Unprotect($b,$null,'CurrentUser'); [Convert]::ToBase64String($u)"#;
-        let mut cmd = Command::new("powershell");
-        cmd.args(["-NoProfile", "-Command", script])
-            .env("CN_DPAPI", protected.trim());
-        let (status, stdout, _) =
-            run_keychain_cmd_bounded(cmd, None, "powershell DPAPI unprotect")?;
-        if !status.success() {
-            bail!(
-                "Existing Windows DPAPI master key could not be unprotected; refusing to overwrite"
-            );
+        let encrypted = B64
+            .decode(protected.trim())
+            .context("Existing Windows DPAPI master key is not valid Base64")?;
+        let raw = win_dpapi::unprotect_current_user(&encrypted).context(
+            "Existing Windows DPAPI master key could not be unprotected; refusing to overwrite",
+        )?;
+        if raw.len() != 32 {
+            bail!("Existing Windows DPAPI master key has invalid length; refusing to overwrite");
         }
-        let s = String::from_utf8_lossy(&stdout);
-        return decode_key_b64(&s)
-            .map(Some)
-            .context("Existing Windows DPAPI master key is invalid; refusing to overwrite");
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&raw);
+        return Ok(Some(key));
     }
     if !create_if_missing {
         return Ok(None);
     }
     let mut key = [0u8; 32];
     rand::rng().fill_bytes(&mut key);
-    let b64 = B64.encode(key);
-    let script = r#"Add-Type -AssemblyName System.Security; $b=[Convert]::FromBase64String($env:CN_RAW); $p=[System.Security.Cryptography.ProtectedData]::Protect($b,$null,'CurrentUser'); [Convert]::ToBase64String($p)"#;
-    let mut cmd = Command::new("powershell");
-    cmd.args(["-NoProfile", "-Command", script])
-        .env("CN_RAW", &b64);
-    let (status, stdout, _) = run_keychain_cmd_bounded(cmd, None, "powershell DPAPI protect")?;
-    if !status.success() {
-        bail!("Windows DPAPI failed to protect master key");
-    }
+    let encrypted = win_dpapi::protect_current_user(&key)
+        .context("Windows DPAPI failed to protect master key")?;
     if let Some(parent) = key_file.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    std::fs::write(&key_file, String::from_utf8_lossy(&stdout).trim())?;
+    std::fs::write(&key_file, B64.encode(encrypted))?;
     Ok(Some(key))
 }
 
@@ -339,15 +480,16 @@ pub fn get_or_create_master_key() -> Option<[u8; 32]> {
         return None;
     }
     if let Ok(guard) = CACHED_MASTER_KEY.lock() {
-        if let Some(k) = *guard {
+        if let MasterKeyCacheState::Present(k) = *guard {
             return Some(k);
         }
     }
     let loaded = platform_read_or_store_key(true).ok().flatten();
-    if let Some(k) = loaded {
-        if let Ok(mut guard) = CACHED_MASTER_KEY.lock() {
-            *guard = Some(k);
-        }
+    if let Ok(mut guard) = CACHED_MASTER_KEY.lock() {
+        *guard = match loaded {
+            Some(k) => MasterKeyCacheState::Present(k),
+            None => MasterKeyCacheState::Missing,
+        };
     }
     loaded
 }
@@ -357,18 +499,7 @@ pub fn read_existing_master_key() -> Result<Option<[u8; 32]>> {
     if cfg!(test) || std::env::var_os("CODEX_NATIVE_DISABLE_KEYCHAIN").is_some() {
         return Ok(None);
     }
-    if let Ok(guard) = CACHED_MASTER_KEY.lock() {
-        if let Some(k) = *guard {
-            return Ok(Some(k));
-        }
-    }
-    let loaded = platform_read_or_store_key(false)?;
-    if let Some(k) = loaded {
-        if let Ok(mut guard) = CACHED_MASTER_KEY.lock() {
-            *guard = Some(k);
-        }
-    }
-    Ok(loaded)
+    read_with_negative_cache(&CACHED_MASTER_KEY, || platform_read_or_store_key(false))
 }
 
 pub fn probe_existing_master_key() -> Option<[u8; 32]> {
@@ -396,5 +527,20 @@ mod tests {
         // Plaintext v1 returns Ok(None) so legacy stores load seamlessly.
         assert!(!is_sealed_v2_bytes(plaintext));
         assert_eq!(open_json_payload(plaintext, &key).unwrap(), None);
+    }
+
+    #[test]
+    fn negative_keychain_probe_is_cached_without_repeating_subprocess_calls() {
+        let cache = std::sync::Mutex::new(MasterKeyCacheState::Unprobed);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..5 {
+            let res = read_with_negative_cache(&cache, || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(None)
+            })
+            .unwrap();
+            assert_eq!(res, None);
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }

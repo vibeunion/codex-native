@@ -58,8 +58,12 @@ pub struct PromptContextBreakdown {
     pub instruction_items: Vec<PromptContextItem>,
     pub skills_tokens: usize,
     pub memories_tokens: usize,
+    #[serde(default)]
+    pub knowledge_tokens: usize,
     pub ide_tokens: usize,
     pub tools_tokens: usize,
+    #[serde(default)]
+    pub mcp_tokens: usize,
     pub history_tokens: usize,
     pub total_tokens: usize,
 }
@@ -544,6 +548,33 @@ pub fn build_prompt_context_breakdown(
     tools_tokens: usize,
     history_tokens: usize,
 ) -> PromptContextBreakdown {
+    build_prompt_context_breakdown_full(
+        system_base_tokens,
+        instructions,
+        disabled_labels,
+        skills_tokens,
+        memories_tokens,
+        0,
+        ide_tokens,
+        tools_tokens,
+        0,
+        history_tokens,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_prompt_context_breakdown_full(
+    system_base_tokens: usize,
+    instructions: &[WorkspaceInstruction],
+    disabled_labels: &std::collections::HashSet<String>,
+    skills_tokens: usize,
+    memories_tokens: usize,
+    knowledge_tokens: usize,
+    ide_tokens: usize,
+    tools_tokens: usize,
+    mcp_tokens: usize,
+    history_tokens: usize,
+) -> PromptContextBreakdown {
     let mut instruction_items = Vec::new();
     let mut active_instr_tokens = 0usize;
     for instr in instructions {
@@ -568,16 +599,20 @@ pub fn build_prompt_context_breakdown(
         .saturating_add(active_instr_tokens)
         .saturating_add(skills_tokens)
         .saturating_add(memories_tokens)
+        .saturating_add(knowledge_tokens)
         .saturating_add(ide_tokens)
         .saturating_add(tools_tokens)
+        .saturating_add(mcp_tokens)
         .saturating_add(history_tokens);
     PromptContextBreakdown {
         system_tokens: system_base_tokens,
         instruction_items,
         skills_tokens,
         memories_tokens,
+        knowledge_tokens,
         ide_tokens,
         tools_tokens,
+        mcp_tokens,
         history_tokens,
         total_tokens,
     }

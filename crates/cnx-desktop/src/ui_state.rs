@@ -171,6 +171,27 @@ pub(crate) struct CachedWorkspaceHooks {
     pub(crate) hooks: Arc<Vec<cnx_runtime::HookConfig>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct HookTrustAuditEntry {
+    pub(crate) hook: cnx_runtime::HookConfig,
+    pub(crate) trust_key: String,
+    pub(crate) status: cnx_runtime::HookTrustStatus,
+}
+
+pub(crate) struct CachedHookTrustEntries {
+    pub(crate) workspace: PathBuf,
+    pub(crate) config_sig: u64,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) entries: Arc<Vec<HookTrustAuditEntry>>,
+}
+
+pub(crate) struct CachedPersistedSubagentRuns {
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) runs: Arc<Vec<cnx_runtime::PersistedSubagentRun>>,
+}
+
 #[derive(Default)]
 pub(crate) struct RenderCaches {
     pub(crate) tool_image_cache: std::cell::RefCell<HashMap<String, Arc<Image>>>,
@@ -206,6 +227,8 @@ pub(crate) struct RenderCaches {
     pub(crate) workspace_trust_cache: std::cell::RefCell<Option<CachedWorkspaceTrust>>,
     pub(crate) disk_skills_cache: std::cell::RefCell<Option<CachedDiskSkills>>,
     pub(crate) workspace_hooks_cache: std::cell::RefCell<Option<CachedWorkspaceHooks>>,
+    pub(crate) hook_trust_cache: std::cell::RefCell<Option<CachedHookTrustEntries>>,
+    pub(crate) subagent_runs_cache: std::cell::RefCell<Option<CachedPersistedSubagentRuns>>,
     pub(crate) usage_analytics_summary_cache: UsageAnalyticsSummaryCache,
     pub(crate) composer_popup_cache: std::cell::RefCell<Option<workbench::CachedComposerPopup>>,
     pub(crate) approval_preview_cache: std::cell::RefCell<Option<workbench::CachedApprovalPreview>>,
