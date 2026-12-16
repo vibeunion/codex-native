@@ -19,31 +19,31 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.4.13"
+version = "0.4.14"
 edition = "2021"
 authors = ["zhd"]
 license = "AGPL-3.0-only"
 
 [workspace.dependencies]
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "process"] }
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "macros", "sync", "time", "fs", "io-util", "io-std", "net", "process"] }
 tokio-rustls = "0.26.6"
-rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1.16.0"
 rustls-native-certs = "0.8.5"
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 anyhow = "1.0.105"
 thiserror = "2.0.21"
 async-trait = "0.1.92"
 futures = "0.3.34"
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls", "form"] }
 regex = "1.13.2"
 rusqlite = { version = "0.44", features = ["bundled"] }
 aes-gcm = "0.11.1"
 base64 = "0.23.1"
-rand = "0.10.4"
+rand = "0.10.5"
 sha2 = "0.11.3"
 url = { version = "2.5.9", features = ["serde"] }
 toml = "1.2.3"
@@ -51,16 +51,21 @@ libc = "0.2.191"
 tempfile = "3.27.0"
 pbkdf2 = "0.13.0"
 flate2 = "1.1.11"
-xcap = "0.10.0"
-image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+xcap = "0.10.1"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 nsh-core = "0.9.0"
 nsh-base = { version = "0.9.0", default-features = false, features = ["plot"] }
 nsh-bundler = { version = "0.9.0", default-features = false }
 nsh-engine = { version = "0.9.0", default-features = false, features = ["js-core"] }
 accessibility-sys = "0.2.0"
-core-foundation-sys = "0.8"
-uiautomation = "0.25.3"
-encoding_rs = "0.8"
+core-foundation-sys = "0.8.7"
+uiautomation = "0.26.0"
+encoding_rs = "0.8.44"
+
+# Compatibility patch for gpui-fast 0.1.23 (ScrollDelta::Pages and FontFeatures API).
+# Remove once nsh-platform-gpui publishes an upstream fix.
+[patch.crates-io]
+nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
 
 [profile.release]
 lto = "thin"

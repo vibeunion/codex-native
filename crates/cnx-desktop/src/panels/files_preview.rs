@@ -64,22 +64,14 @@ impl PiDesktopApp {
                             .w_full()
                             .overflow_x_scroll()
                             .track_scroll(&self.ws_ops.file_tabs_scroll)
-                            .on_scroll(cx.listener(move |_, ev: &gpui::ScrollEvent, _, cx| {
-                                let delta = match ev.delta {
-                                    gpui::ScrollDelta::Pixels(pt) => {
-                                        if pt.x.abs() > pt.y.abs() {
-                                            f32::from(pt.x)
-                                        } else {
-                                            f32::from(pt.y)
-                                        }
-                                    }
-                                    gpui::ScrollDelta::Lines(pt) => {
-                                        if pt.x.abs() > pt.y.abs() {
-                                            pt.x * 36.0
-                                        } else {
-                                            pt.y * 36.0
-                                        }
-                                    }
+                            .on_scroll(cx.listener(move |_, ev: &gpui::ScrollEvent, window, cx| {
+                                let pt = ev
+                                    .delta
+                                    .pixel_delta_for_viewport(px(36.0), window.viewport_size());
+                                let delta = if pt.x.abs() > pt.y.abs() {
+                                    f32::from(pt.x)
+                                } else {
+                                    f32::from(pt.y)
                                 };
                                 if delta.abs() > 0.5 {
                                     let cur = tabs_scroll.offset();

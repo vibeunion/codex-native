@@ -3,7 +3,10 @@ use gpui_kit::component::StyledExt;
 use gpui_kit::{
     div, px, relative, rgb, rgba, Div, FontFeatures, InteractiveElement, Pixels, Styled,
 };
-use std::sync::Arc;
+
+fn tabular_number_features() -> FontFeatures {
+    FontFeatures::new([("tnum".parse().expect("valid font feature tag"), 1)])
+}
 
 pub(crate) fn file_surface(colors: &ThemeColors) -> Div {
     let mut background = rgb(colors.root_bg);
@@ -44,7 +47,7 @@ pub(crate) fn counts(font_size: Pixels) -> Div {
         .text_size(font_size)
         .line_height(relative(1.5))
         .font_normal()
-        .font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
+        .font_features(tabular_number_features())
 }
 
 #[cfg(test)]
@@ -113,10 +116,7 @@ mod tests {
             assert_eq!(style.text.line_height, Some(relative(1.5)));
             assert_eq!(style.text.font_weight, Some(FontWeight::NORMAL));
             assert!(style.text.font_family.is_none());
-            assert_eq!(
-                style.text.font_features,
-                Some(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
-            );
+            assert_eq!(style.text.font_features, Some(tabular_number_features()));
         }
     }
 }

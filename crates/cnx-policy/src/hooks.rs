@@ -1452,6 +1452,7 @@ mod tests {
             name: "Async Logger".into(),
             event: HookEvent::PostToolUse,
             command: "echo '{\"systemMessage\":\"bg-done\"}'".into(),
+            command_windows: Some("echo {\"systemMessage\":\"bg-done\"}".into()),
             async_bg: true,
             ..Default::default()
         };
@@ -1470,8 +1471,15 @@ mod tests {
         )
         .await;
         assert!(immediate.is_empty());
-        tokio::time::sleep(Duration::from_millis(120)).await;
-        let drained = drain_completed_async_hook_outcomes("sess-async-bg");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut drained = Vec::new();
+        while std::time::Instant::now() < deadline {
+            drained = drain_completed_async_hook_outcomes("sess-async-bg");
+            if !drained.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(drained.len(), 1);
         assert_eq!(drained[0].system_message.as_deref(), Some("bg-done"));
     }

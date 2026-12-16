@@ -60,7 +60,7 @@ impl Platform for HeadlessTestPlatform {
     }
 
     fn background_executor(&self) -> BackgroundExecutor {
-        self.inner.background_executor()
+        self.inner.foreground_executor().background_executor()
     }
 
     fn foreground_executor(&self) -> ForegroundExecutor {
@@ -302,11 +302,11 @@ impl HeadlessTestWindow {
             .and_then(|t| t.title.as_ref())
             .map(|s| s.to_string())
             .unwrap_or_default();
-        let bounds = if options.bounds.size.width <= px(0.) || options.bounds.size.height <= px(0.)
-        {
+        let bounds = options.window_bounds.get_bounds();
+        let bounds = if bounds.size.width <= px(0.) || bounds.size.height <= px(0.) {
             Bounds::new(point(px(0.), px(0.)), size(px(1200.), px(800.)))
         } else {
-            options.bounds
+            bounds
         };
         Self {
             state: Mutex::new(HeadlessWindowState {

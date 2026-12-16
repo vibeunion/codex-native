@@ -298,8 +298,12 @@ fn main() {
     let identity = AppIdentity::from_environment();
     let (url_sender, mut url_receiver) = tokio::sync::mpsc::channel(16);
     let (cli_sender, mut cli_receiver) = tokio::sync::mpsc::channel(16);
-    if !cli_payload.is_empty() {
-        let _ = cli_sender.try_send(cli_payload);
+    // AgentConfig URLs in the initial argv are delivered by the bounded URL queue
+    // below, so keep them out of the local CLI payload to avoid handling them twice.
+    let mut local_payload = cli_payload;
+    local_payload.url = None;
+    if !local_payload.is_empty() {
+        let _ = cli_sender.try_send(local_payload);
     }
     single_instance::start_ipc_listener(ipc_sock, cli_sender.clone());
     for argument in std::env::args().skip(1) {

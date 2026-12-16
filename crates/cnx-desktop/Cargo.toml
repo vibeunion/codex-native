@@ -22,7 +22,7 @@ path = "src/main.rs"
 cnx-app = { path = "../cnx-app", default-features = false }
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
 cnx-runtime = { path = "../cnx-runtime", default-features = false }
-gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
 cpal = "0.18.2"
 tokio = { workspace = true }
 futures = { workspace = true }
