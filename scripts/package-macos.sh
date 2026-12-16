@@ -17,9 +17,19 @@ require_notarization="${MACOS_REQUIRE_NOTARIZATION:-0}"
 notarization_requested=0
 cleanup_dirs=()
 dmg_mount_dir=""
+detach_dmg_volume() {
+    local target="$1"
+    for _attempt in 1 2 3 4 5; do
+        if hdiutil detach "$target" -quiet; then
+            return 0
+        fi
+        sleep 1
+    done
+    hdiutil detach -force "$target" -quiet
+}
 cleanup() {
     if [[ -n "$dmg_mount_dir" ]]; then
-        hdiutil detach "$dmg_mount_dir" -quiet || hdiutil detach -force "$dmg_mount_dir" -quiet || true
+        detach_dmg_volume "$dmg_mount_dir" || true
     fi
     if [[ ${#cleanup_dirs[@]} -gt 0 ]]; then
         rm -rf "${cleanup_dirs[@]}"
@@ -147,7 +157,7 @@ if [[ -n "$setfile_bin" ]]; then
     hdiutil attach -nobrowse -readwrite -mountpoint "$dmg_mount_dir" "$rw_dmg"
     "$setfile_bin" -a C "$dmg_mount_dir"
     sync
-    hdiutil detach "$dmg_mount_dir" -quiet
+    detach_dmg_volume "$dmg_mount_dir"
     dmg_mount_dir=""
 fi
 
