@@ -3,7 +3,7 @@
 ;   iscc /DAppVersion=0.4.6 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.4.14"
+  #define AppVersion "0.4.15"
 #endif
 
 #ifndef SourceDir
