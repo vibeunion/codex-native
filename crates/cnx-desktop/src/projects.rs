@@ -1087,6 +1087,7 @@ impl DesktopShell {
         self.runtime_keys.insert(current_dir, source_key);
 
         let next = if let Some(cached) = self.workspaces.get(&target_path).cloned() {
+            cached.update(cx, |app, cx| app.refresh_cached_docs_async(cx));
             cached
         } else {
             let runtime_key = self.runtime_keys.get(&target_path).cloned();

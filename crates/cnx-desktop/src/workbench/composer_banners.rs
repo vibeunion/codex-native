@@ -627,6 +627,12 @@ impl PiDesktopApp {
             .when(self.aux_ui.context_xray_open, |dock| {
                 let xray = self.compute_context_xray_breakdown(cx);
                 let active_rules = xray.instruction_items.iter().filter(|i| i.enabled).count();
+                let rules_tokens: usize = xray
+                    .instruction_items
+                    .iter()
+                    .filter(|i| i.enabled)
+                    .map(|i| i.tokens)
+                    .sum();
                 let deferred_preview = self.mcp_manager.deferred_stats_preview(
                     self.preferences
                         .mcp_deferred_loading
@@ -634,9 +640,12 @@ impl PiDesktopApp {
                 );
                 let summary_line = if deferred_preview.deferred_tools > 0 {
                     format!(
-                        "System: ~{} tok · Tools Schema: ~{} tok (MCP Deferred -~{} tok / {} tools) · IDE: ~{} tok · History: ~{} tok",
+                        "System: ~{} · Rules: ~{} · Docs/Wiki: ~{} · Tools: ~{} · MCP: ~{} (-~{} deferred / {} tools) · IDE: ~{} · History: ~{} tok",
                         xray.system_tokens,
+                        rules_tokens,
+                        xray.knowledge_tokens,
                         xray.tools_tokens,
+                        xray.mcp_tokens,
                         deferred_preview.estimated_tokens_saved,
                         deferred_preview.deferred_tools,
                         xray.ide_tokens,
@@ -644,9 +653,12 @@ impl PiDesktopApp {
                     )
                 } else {
                     format!(
-                        "System: ~{} tok · Tools Schema: ~{} tok · IDE: ~{} tok · History: ~{} tok",
+                        "System: ~{} · Rules: ~{} · Docs/Wiki: ~{} · Tools: ~{} · MCP: ~{} · IDE: ~{} · History: ~{} tok",
                         xray.system_tokens,
+                        rules_tokens,
+                        xray.knowledge_tokens,
                         xray.tools_tokens,
+                        xray.mcp_tokens,
                         xray.ide_tokens,
                         xray.history_tokens
                     )
@@ -675,10 +687,11 @@ impl PiDesktopApp {
                                         .ghost()
                                         .xsmall()
                                         .child(format!(
-                                            "{}: ~{} tok · {} rules · {} hist",
+                                            "{}: ~{} tok · {} rules · {} docs · {} hist",
                                             self.tr("上下文透视", "Context X-Ray"),
                                             xray.total_tokens,
                                             active_rules,
+                                            self.sync_remote.cached_docs.len(),
                                             xray.history_tokens
                                         ))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -708,6 +721,20 @@ impl PiDesktopApp {
                                                 .child(format!("Mem ~{}", xray.memories_tokens))
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_context_memories_action(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ctx-xray-docs")
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(self.aux_ui.context_include_docs)
+                                                .tooltip(self.tr(
+                                                    "一键开关参考资料库与 Repo Wiki 紧凑目录提示",
+                                                    "Toggle Reference Docs & Repo Wiki catalog appendix",
+                                                ))
+                                                .child(format!("Docs ~{}", xray.knowledge_tokens))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_context_docs_action(cx);
                                                 })),
                                         )
                                         .child(

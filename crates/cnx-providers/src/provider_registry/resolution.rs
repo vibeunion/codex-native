@@ -274,6 +274,46 @@ impl ProviderRegistry {
             .any(|c| c.enabled && channel_keys.contains_key(&c.id))
     }
 
+    pub fn resolve_endpoint_and_model(&self, key_or_model_id: &str) -> Option<(String, String)> {
+        let needle = key_or_model_id.trim();
+        let model = self
+            .models
+            .iter()
+            .find(|m| m.key == needle && m.enabled && self.is_source_enabled(&m.source))
+            .or_else(|| {
+                self.models.iter().find(|m| {
+                    m.model_id == needle && m.enabled && self.is_source_enabled(&m.source)
+                })
+            })
+            .or_else(|| self.models.iter().find(|m| m.key == needle))
+            .or_else(|| self.models.iter().find(|m| m.model_id == needle))?;
+
+        match &model.source {
+            ModelSource::Channel { channel_id } => {
+                let channel = self.channels.iter().find(|c| c.id == *channel_id)?;
+                Some((channel.base_url.clone(), model.model_id.clone()))
+            }
+            ModelSource::Account { account_id } => {
+                let account = self.accounts.iter().find(|a| a.id == *account_id)?;
+                Some((account.base_url.clone(), model.model_id.clone()))
+            }
+            ModelSource::ProviderPool { provider } => {
+                let primary = self
+                    .accounts
+                    .iter()
+                    .filter(|a| a.provider == *provider && a.enabled)
+                    .min_by_key(|a| (!a.is_default, a.created_at))
+                    .or_else(|| {
+                        self.accounts
+                            .iter()
+                            .filter(|a| a.provider == *provider)
+                            .min_by_key(|a| (!a.is_default, a.created_at))
+                    })?;
+                Some((primary.base_url.clone(), model.model_id.clone()))
+            }
+        }
+    }
+
     pub fn enabled_counts(&self) -> (usize, usize, usize, usize, usize, usize) {
         let enabled_accounts = self.accounts.iter().filter(|a| a.enabled).count();
         let total_accounts = self.accounts.len();

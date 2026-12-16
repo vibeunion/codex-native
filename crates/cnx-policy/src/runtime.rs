@@ -442,6 +442,19 @@ pub fn extract_tool_target_string(tool_name: &str, arguments: &serde_json::Value
             .unwrap_or("")
             .trim()
             .to_string(),
+        "kb_search" | "semantic_search" => arguments
+            .get("query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        "kb_read_section" => arguments
+            .get("source")
+            .or_else(|| arguments.get("section"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
         _ => arguments.to_string(),
     }
 }
@@ -904,6 +917,10 @@ pub fn evaluate_tool_policy_with_options(
             | "grep"
             | "find"
             | "find_files"
+            | "semantic_search"
+            | "kb_list_sources"
+            | "kb_search"
+            | "kb_read_section"
             | "todo"
             | "calc"
             | "web_search"

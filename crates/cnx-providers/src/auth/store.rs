@@ -5,7 +5,9 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
+    path::{Path, PathBuf},
+    sync::LazyLock,
+    time::SystemTime,
 };
 
 use super::{extract_jwt_exp, extract_jwt_profile, random_urlsafe, AuthProvider, OAuthToken};
@@ -133,7 +135,54 @@ struct CredentialFile {
     named_secrets: HashMap<String, String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedCredentialFile {
+    stamp: FileStamp,
+    is_sealed_v2: bool,
+    file: CredentialFile,
+}
+
 static STORE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static CREDENTIAL_FILE_CACHE: LazyLock<std::sync::Mutex<HashMap<PathBuf, CachedCredentialFile>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn probe_file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(FileStamp {
+            exists: true,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(FileStamp {
+            exists: false,
+            len: 0,
+            modified: None,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn store_cache_entry(path: &Path, entry: CachedCredentialFile) {
+    if let Ok(mut guard) = CREDENTIAL_FILE_CACHE.lock() {
+        if guard.len() >= 32 && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), entry);
+    }
+}
+
+fn invalidate_cache_entry(path: &Path) {
+    if let Ok(mut guard) = CREDENTIAL_FILE_CACHE.lock() {
+        guard.remove(path);
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CredentialStore {
@@ -157,19 +206,50 @@ impl CredentialStore {
     }
 
     fn load_file(&self) -> Result<CredentialFile> {
+        let stamp = probe_file_stamp(&self.path)?;
+        if let Ok(guard) = CREDENTIAL_FILE_CACHE.lock() {
+            if let Some(hit) = guard.get(&self.path).filter(|c| c.stamp == stamp) {
+                return Ok(hit.file.clone());
+            }
+        }
+        if !stamp.exists {
+            let empty = CredentialFile::default();
+            store_cache_entry(
+                &self.path,
+                CachedCredentialFile {
+                    stamp,
+                    is_sealed_v2: false,
+                    file: empty.clone(),
+                },
+            );
+            return Ok(empty);
+        }
         match fs::read(&self.path) {
             Ok(bytes) => {
-                if crate::keychain::is_sealed_v2_bytes(&bytes) {
+                let is_sealed_v2 = crate::keychain::is_sealed_v2_bytes(&bytes);
+                let parsed = if is_sealed_v2 {
                     let key = crate::keychain::read_existing_master_key()?
                         .context("Encrypted credential store requires access to the existing OS keychain master key")?;
                     let decrypted = crate::keychain::open_json_payload(&bytes, &key)?
                         .context("Missing v2 encrypted credential payload")?;
-                    Ok(serde_json::from_slice::<CredentialFile>(&decrypted)?)
+                    serde_json::from_slice::<CredentialFile>(&decrypted)?
                 } else {
-                    Ok(serde_json::from_slice::<CredentialFile>(&bytes)?)
+                    serde_json::from_slice::<CredentialFile>(&bytes)?
+                };
+                if let Ok(fresh_stamp) = probe_file_stamp(&self.path) {
+                    store_cache_entry(
+                        &self.path,
+                        CachedCredentialFile {
+                            stamp: fresh_stamp,
+                            is_sealed_v2,
+                            file: parsed.clone(),
+                        },
+                    );
                 }
+                Ok(parsed)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                invalidate_cache_entry(&self.path);
                 Ok(CredentialFile::default())
             }
             Err(error) => Err(error.into()),
@@ -177,11 +257,24 @@ impl CredentialStore {
     }
 
     pub fn protection_status(&self) -> crate::keychain::CredentialProtectionLevel {
-        if let Ok(bytes) = fs::read(&self.path) {
-            if crate::keychain::is_sealed_v2_bytes(&bytes) {
-                return crate::keychain::CredentialProtectionLevel::OsKeychainAes256Gcm;
+        if let Ok(stamp) = probe_file_stamp(&self.path) {
+            if stamp.exists {
+                if let Ok(guard) = CREDENTIAL_FILE_CACHE.lock() {
+                    if let Some(hit) = guard.get(&self.path).filter(|c| c.stamp == stamp) {
+                        return if hit.is_sealed_v2 {
+                            crate::keychain::CredentialProtectionLevel::OsKeychainAes256Gcm
+                        } else {
+                            crate::keychain::CredentialProtectionLevel::LocalFile0600
+                        };
+                    }
+                }
+                if let Ok(bytes) = fs::read(&self.path) {
+                    if crate::keychain::is_sealed_v2_bytes(&bytes) {
+                        return crate::keychain::CredentialProtectionLevel::OsKeychainAes256Gcm;
+                    }
+                    return crate::keychain::CredentialProtectionLevel::LocalFile0600;
+                }
             }
-            return crate::keychain::CredentialProtectionLevel::LocalFile0600;
         }
         if crate::keychain::probe_existing_master_key().is_some() {
             crate::keychain::CredentialProtectionLevel::OsKeychainAes256Gcm
@@ -198,6 +291,7 @@ impl CredentialStore {
     }
 
     fn write_file(&self, file: &CredentialFile) -> Result<()> {
+        invalidate_cache_entry(&self.path);
         if file.records.is_empty()
             && file.api_key.is_none()
             && file.account_tokens.is_empty()
@@ -209,6 +303,18 @@ impl CredentialStore {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error.into()),
             }
+            store_cache_entry(
+                &self.path,
+                CachedCredentialFile {
+                    stamp: FileStamp {
+                        exists: false,
+                        len: 0,
+                        modified: None,
+                    },
+                    is_sealed_v2: false,
+                    file: CredentialFile::default(),
+                },
+            );
             return Ok(());
         }
         let parent = self
@@ -221,19 +327,24 @@ impl CredentialStore {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
-        let raw_payload = serde_json::to_vec_pretty(&CredentialFile {
+        let normalized = CredentialFile {
             version: 1,
             records: file.records.clone(),
             api_key: file.api_key.clone(),
             account_tokens: file.account_tokens.clone(),
             channel_keys: file.channel_keys.clone(),
             named_secrets: file.named_secrets.clone(),
-        })?;
-        let payload = if let Some(key) = crate::keychain::get_or_create_master_key() {
-            crate::keychain::seal_json_payload(&raw_payload, &key)
-                .context("Failed to encrypt credential store with OS keychain master key")?
+        };
+        let raw_payload = serde_json::to_vec_pretty(&normalized)?;
+        let (payload, is_sealed_v2) = if let Some(key) = crate::keychain::get_or_create_master_key()
+        {
+            (
+                crate::keychain::seal_json_payload(&raw_payload, &key)
+                    .context("Failed to encrypt credential store with OS keychain master key")?,
+                true,
+            )
         } else {
-            raw_payload
+            (raw_payload, false)
         };
         let temp = parent.join(format!(".credentials-{}.tmp", random_urlsafe(12)));
         let mut options = OpenOptions::new();
@@ -253,6 +364,15 @@ impl CredentialStore {
         })();
         if written.is_err() {
             let _ = fs::remove_file(&temp);
+        } else if let Ok(stamp) = probe_file_stamp(&self.path) {
+            store_cache_entry(
+                &self.path,
+                CachedCredentialFile {
+                    stamp,
+                    is_sealed_v2,
+                    file: normalized,
+                },
+            );
         }
         written
     }
@@ -388,4 +508,53 @@ pub(super) fn resolve_default_credentials_path(
         .filter(|path| !path.as_os_str().is_empty())
         .map(|home| home.join(".local/share/codex-native/credentials.json"))
         .unwrap_or_else(|| PathBuf::from("credentials.json"))
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn credential_store_memory_cache_stays_coherent_across_fast_writes_and_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cred_path = dir.path().join("credentials.json");
+        let store = CredentialStore::new(&cred_path);
+
+        assert_eq!(store.load_api_key().unwrap(), None);
+
+        // Rapid back-to-back writes within the same filesystem timestamp tick must immediately
+        // reflect the latest value in memory.
+        store
+            .save_api_key(StoredApiKey {
+                api_key: "sk-first".into(),
+                api_base: None,
+            })
+            .unwrap();
+        assert_eq!(store.load_api_key().unwrap().unwrap().api_key, "sk-first");
+
+        store
+            .save_api_key(StoredApiKey {
+                api_key: "sk-second-longer".into(),
+                api_base: Some("https://api.openai.com/v1".into()),
+            })
+            .unwrap();
+        assert_eq!(
+            store.load_api_key().unwrap().unwrap().api_key,
+            "sk-second-longer"
+        );
+
+        // Out-of-band external file change (different byte length) invalidates the stamp cache.
+        fs::write(
+            &cred_path,
+            r#"{"version":1,"api_key":{"api_key":"sk-external-edit-value"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            store.load_api_key().unwrap().unwrap().api_key,
+            "sk-external-edit-value"
+        );
+
+        store.remove_api_key().unwrap();
+        assert_eq!(store.load_api_key().unwrap(), None);
+    }
 }

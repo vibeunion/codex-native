@@ -194,22 +194,45 @@ pub fn load_persisted_subagent_run(worker_id: &str) -> Option<PersistedSubagentR
     load_subagent_run(worker_id)
 }
 
-pub fn list_persisted_subagent_runs(limit: usize) -> Vec<PersistedSubagentRun> {
-    let dir = subagent_runs_dir();
+const MAX_SUBAGENT_RUN_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
+fn list_persisted_subagent_runs_in_dir(dir: &Path, limit: usize) -> Vec<PersistedSubagentRun> {
+    let cap = limit.max(1);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut runs: Vec<PersistedSubagentRun> = entries
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(|e| e.ok())
-        .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("json"))
         .filter_map(|e| {
-            let raw = std::fs::read_to_string(e.path()).ok()?;
+            let path = e.path();
+            if path.extension().and_then(|x| x.to_str()) != Some("json") {
+                return None;
+            }
+            let meta = e.metadata().ok()?;
+            if !meta.is_file() || meta.len() > MAX_SUBAGENT_RUN_FILE_BYTES {
+                return None;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((mtime, path))
+        })
+        .collect();
+    candidates.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    let scan_budget = cap.saturating_mul(2).max(16);
+    let mut runs: Vec<PersistedSubagentRun> = candidates
+        .into_iter()
+        .take(scan_budget)
+        .filter_map(|(_, path)| {
+            let raw = std::fs::read_to_string(path).ok()?;
             serde_json::from_str::<PersistedSubagentRun>(&raw).ok()
         })
         .collect();
     runs.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-    runs.truncate(limit.max(1));
+    runs.truncate(cap);
     runs
+}
+
+pub fn list_persisted_subagent_runs(limit: usize) -> Vec<PersistedSubagentRun> {
+    list_persisted_subagent_runs_in_dir(&subagent_runs_dir(), limit)
 }
 
 fn load_subagent_run(worker_id: &str) -> Option<PersistedSubagentRun> {
@@ -1400,6 +1423,15 @@ fn writable_tools_for_worktree(
     register_if_allowed(Arc::new(crate::tools::search::FindTool::new(
         wt_path.to_path_buf(),
     )));
+    register_if_allowed(Arc::new(crate::tools::kb::tools::KbListSourcesTool::new(
+        wt_path.to_path_buf(),
+    )));
+    register_if_allowed(Arc::new(crate::tools::kb::tools::KbSearchTool::new(
+        wt_path.to_path_buf(),
+    )));
+    register_if_allowed(Arc::new(crate::tools::kb::tools::KbReadSectionTool::new(
+        wt_path.to_path_buf(),
+    )));
     register_if_allowed(Arc::new(
         crate::tools::bash::BashTool::with_sandbox_and_policy(
             wt_path.to_path_buf(),
@@ -1804,6 +1836,29 @@ fn read_only_tools_for_profile(
             tools.register(tool);
         }
     }
+    let has_kb_context = parent
+        .local_memory_appendix
+        .as_deref()
+        .is_some_and(|s| s.contains("[Indexed Reference Docs & Repo Wiki"));
+    let profile_requests_kb = allow.as_ref().is_some_and(|list| {
+        list.iter()
+            .any(|t| matches!(*t, "kb_list_sources" | "kb_search" | "kb_read_section"))
+    });
+    if has_kb_context || profile_requests_kb {
+        for name in ["kb_list_sources", "kb_search", "kb_read_section"] {
+            if let Some(allowed) = &allow {
+                if !allowed.contains(&name) {
+                    continue;
+                }
+            }
+            if deny.contains(&name) {
+                continue;
+            }
+            if let Some(tool) = parent.tools.get(name) {
+                tools.register(tool);
+            }
+        }
+    }
     attach_parent_mcp_tools(&mut tools, parent, profile, true);
     tools
 }
@@ -2071,5 +2126,33 @@ mod tests {
         assert!(is_read_only_mcp_tool("mcp__srv__list_prs"));
         assert!(is_read_only_mcp_tool("mcp__srv__searchCode"));
         assert!(is_read_only_mcp_tool("mcp_read_resource"));
+    }
+
+    #[test]
+    fn list_persisted_subagent_runs_bounds_deserialization_and_sorts_latest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..24u64 {
+            let run = PersistedSubagentRun {
+                worker_id: format!("w-{i}"),
+                label: format!("Worker {i}"),
+                profile_name: None,
+                model: "gpt-5.4".into(),
+                status: "completed".into(),
+                updated_at: 1000 + i,
+                parent_session_id: "sess-1".into(),
+                worktree_path: None,
+                branch_name: None,
+                messages: vec![Message::user("check")],
+            };
+            std::fs::write(
+                dir.path().join(format!("w-{i:02}.json")),
+                serde_json::to_vec(&run).unwrap(),
+            )
+            .unwrap();
+        }
+        let top = list_persisted_subagent_runs_in_dir(dir.path(), 4);
+        assert_eq!(top.len(), 4);
+        assert_eq!(top[0].updated_at, 1023);
+        assert_eq!(top[3].updated_at, 1020);
     }
 }

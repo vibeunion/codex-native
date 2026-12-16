@@ -196,6 +196,8 @@ impl PiDesktopApp {
                     );
             }
             let regen_id = id.clone();
+            let save_kb_id = id.clone();
+            let save_kb_text = aloud_source_text.clone();
             let aloud_text = aloud_source_text;
             let aloud_lbl = if self.preferences.voice_muted {
                 self.tr("朗读（已静音·按 F9 解除）", "Read Aloud (Muted · Press F9)")
@@ -203,6 +205,19 @@ impl PiDesktopApp {
                 self.tr("朗读此回复", "Read Aloud")
             };
             row = row
+                .child(
+                    Button::new(format!("save-kb-{message_id}"))
+                        .ghost()
+                        .xsmall()
+                        .tooltip(self.tr(
+                            "一键沉淀到当前项目参考资料库 (.codex/docs/) 并建立 @doc:<slug> 索引",
+                            "Save reply into workspace Reference Docs (.codex/docs/) and index as @doc:<slug>",
+                        ))
+                        .child(self.tr("+ 资料库", "+ Docs"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.save_message_to_kb_action(&save_kb_id, save_kb_text.clone(), cx);
+                        })),
+                )
                 .child(
                     Button::new(format!("read-aloud-{message_id}"))
                         .ghost()

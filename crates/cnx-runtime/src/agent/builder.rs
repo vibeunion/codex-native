@@ -24,6 +24,7 @@ pub struct AgentPromptOptions {
     pub personality: AgentPersonality,
     pub custom_personality_note: Option<String>,
     pub local_memory_appendix: Option<String>,
+    pub knowledge_appendix: Option<String>,
     pub include_skills_in_prompt: Option<bool>,
     pub disabled_skills: HashSet<String>,
     pub disabled_instruction_labels: HashSet<String>,
@@ -260,10 +261,11 @@ impl AgentBuilder {
     }
 
     pub fn build(self) -> PiAgent {
-        let mut agent = PiAgent::with_profile(
+        let mut agent = PiAgent::with_preloaded(
             self.workspace_dir,
             self.model_config,
             self.policy_options.profile,
+            self.skills,
         );
         if let Some(client) = self.client {
             agent.client = client;
@@ -280,9 +282,6 @@ impl AgentBuilder {
         agent.set_sandbox_config(self.policy_options.sandbox_config);
         if let Some(env_policy) = self.shell_env_policy {
             agent.set_shell_env_policy(env_policy);
-        }
-        if let Some(skills) = self.skills {
-            agent.set_skills(skills);
         }
         agent.plan_mode = self.policy_options.plan_mode;
         agent.desktop_control_enabled = self.policy_options.desktop_control_enabled;
@@ -302,7 +301,19 @@ impl AgentBuilder {
 
         agent.personality = self.prompt_options.personality;
         agent.custom_personality_note = self.prompt_options.custom_personality_note;
-        agent.local_memory_appendix = self.prompt_options.local_memory_appendix;
+        agent.local_memory_appendix = match (
+            self.prompt_options
+                .local_memory_appendix
+                .filter(|s| !s.trim().is_empty()),
+            self.prompt_options
+                .knowledge_appendix
+                .filter(|s| !s.trim().is_empty()),
+        ) {
+            (Some(mem), Some(kb)) => Some(format!("{mem}\n\n{kb}")),
+            (Some(mem), None) => Some(mem),
+            (None, Some(kb)) => Some(kb),
+            (None, None) => None,
+        };
         if let Some(include) = self.prompt_options.include_skills_in_prompt {
             agent.include_skills_in_prompt = include;
         }

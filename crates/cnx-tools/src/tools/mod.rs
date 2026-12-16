@@ -10,6 +10,7 @@ pub mod file_guard;
 pub mod fs;
 pub mod image_gen;
 pub mod image_utils;
+pub mod kb;
 pub mod lsp;
 pub mod memory_tool;
 #[cfg(feature = "nsh-ui")]
@@ -77,6 +78,9 @@ pub fn standard_tools_with_process_manager(
     registry.register(Arc::new(semantic_search::SemanticSearchTool::new(
         ws.clone(),
     )));
+    registry.register(Arc::new(kb::tools::KbListSourcesTool::new(ws.clone())));
+    registry.register(Arc::new(kb::tools::KbSearchTool::new(ws.clone())));
+    registry.register(Arc::new(kb::tools::KbReadSectionTool::new(ws.clone())));
     registry.register(Arc::new(calc::CalcTool::new()));
     registry.register(Arc::new(office::OfficeTool::new(ws.clone())));
     registry.register(Arc::new(todo::TodoTool::new()));

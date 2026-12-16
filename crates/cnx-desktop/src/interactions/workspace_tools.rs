@@ -737,7 +737,31 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    // ── Local @doc Web Documentation Cache ──────────────────────────────────
+    // ── Local @docs Reference Docs, PDF/Office Ingest & Repo Wiki ───────────
+
+    pub fn refresh_cached_docs_async(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let dir = cnx_runtime::default_docs_cache_dir();
+        let worker = self.runtime.spawn_blocking(move || {
+            let _ = cnx_runtime::sync_workspace_wiki_and_docs_manifest(&ws, &dir);
+            cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(entries) = worker.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_remote.cached_docs = entries;
+                    *this.caches.context_xray_cache.borrow_mut() = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn toggle_doc_cache_scope(&mut self, cx: &mut Context<Self>) {
+        self.sync_remote.doc_scope_workspace = !self.sync_remote.doc_scope_workspace;
+        cx.notify();
+    }
 
     pub fn fetch_and_cache_doc_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sync_remote.doc_cache_busy {
@@ -755,16 +779,31 @@ impl PiDesktopApp {
         let slug_hint = (!slug_val.is_empty()).then_some(slug_val);
         let dir = cnx_runtime::default_docs_cache_dir();
         let proxy = self.preferences.proxy.clone();
+        let ws = self.active_workspace_dir();
+        let scope: &'static str = if self.sync_remote.doc_scope_workspace {
+            "workspace"
+        } else {
+            "global"
+        };
         self.sync_remote.doc_cache_busy = true;
         self.sync_remote.doc_cache_notice = self
             .tr(
-                "正在抓取并缓存文档页面...",
-                "Fetching & caching documentation...",
+                "正在探测 llms.txt 并抓取多页技术文档入库...",
+                "Probing llms.txt & indexing multi-page documentation...",
             )
             .into();
         let worker = self.runtime.spawn(async move {
-            cnx_runtime::doc_cache::fetch_and_cache_doc(&url, slug_hint.as_deref(), &dir, &proxy)
-                .await
+            let entry = cnx_runtime::fetch_and_cache_doc_scoped(
+                &url,
+                slug_hint.as_deref(),
+                scope,
+                Some(&ws),
+                &dir,
+                &proxy,
+            )
+            .await?;
+            let entries = cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws));
+            Ok::<_, anyhow::Error>((entry, entries))
         });
         let win = window.window_handle();
         cx.spawn(async move |this, cx| {
@@ -773,21 +812,22 @@ impl PiDesktopApp {
                 let _ = this.update(cx, |this, cx| {
                     this.sync_remote.doc_cache_busy = false;
                     match res {
-                        Ok(Ok(entry)) => {
+                        Ok(Ok((entry, entries))) => {
                             if let Some(sr) = this.sync_remote.inputs.as_ref() {
                                 let (url_in, slug_in) =
                                     (sr.doc_url_input.clone(), sr.doc_slug_input.clone());
                                 url_in.update(cx, |i, cx| i.set_value("", window, cx));
                                 slug_in.update(cx, |i, cx| i.set_value("", window, cx));
                             }
-                            this.sync_remote.cached_docs = cnx_runtime::doc_cache::list_cached_docs(
-                                &cnx_runtime::default_docs_cache_dir(),
-                            );
+                            this.sync_remote.cached_docs = entries;
+                            *this.caches.context_xray_cache.borrow_mut() = None;
                             this.sync_remote.doc_cache_notice = format!(
-                                "{} @doc:{} ({} chars)",
-                                this.tr("已缓存文档", "Cached doc"),
+                                "{} @doc:{} [{} · {} docs · {} chunks]",
+                                this.tr("已建立离线索引", "Indexed doc"),
                                 entry.slug,
-                                entry.char_count
+                                entry.kind_badge(),
+                                entry.doc_count,
+                                entry.chunk_count
                             );
                         }
                         Ok(Err(err)) => {
@@ -805,11 +845,277 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub fn import_local_files_to_kb_action(&mut self, directories: bool, cx: &mut Context<Self>) {
+        if self.sync_remote.doc_cache_busy {
+            return;
+        }
+        let prompt_lbl = if directories {
+            self.tr(
+                "选择要索引的参考资料目录",
+                "Select reference docs folder(s)",
+            )
+        } else {
+            self.tr(
+                "选择参考文档 (MD / PDF / Word / Excel / PPT / OpenAPI / SQL)",
+                "Select reference docs (MD / PDF / Office / OpenAPI / SQL)",
+            )
+        };
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: !directories,
+            directories,
+            multiple: true,
+            prompt: Some(prompt_lbl.into()),
+        });
+        let ws = self.active_workspace_dir();
+        let scope: &'static str = if self.sync_remote.doc_scope_workspace {
+            "workspace"
+        } else {
+            "global"
+        };
+        let dir = cnx_runtime::default_docs_cache_dir();
+        let slug_hint = self
+            .sync_remote
+            .inputs
+            .as_ref()
+            .map(|sr| sr.doc_slug_input.read(cx).value().trim().to_string())
+            .filter(|s| !s.is_empty());
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            if paths.is_empty() {
+                return;
+            }
+            let rt_opt = this
+                .update(cx, |this, cx| {
+                    this.sync_remote.doc_cache_busy = true;
+                    this.sync_remote.doc_cache_notice = this
+                        .tr(
+                            "正在解析文档标题树与代码块并写入 FTS5 索引...",
+                            "Parsing document sections & indexing into FTS5...",
+                        )
+                        .into();
+                    cx.notify();
+                    this.runtime.handle().clone()
+                })
+                .ok();
+            let Some(rt) = rt_opt else {
+                return;
+            };
+            let res = rt
+                .spawn_blocking(move || {
+                    let entry = cnx_runtime::ingest_local_paths_to_kb_sync(
+                        &paths,
+                        None,
+                        slug_hint.as_deref(),
+                        None,
+                        scope,
+                        Some(&ws),
+                        &dir,
+                    )?;
+                    let entries = cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws));
+                    Ok::<_, anyhow::Error>((entry, entries))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.doc_cache_busy = false;
+                match res {
+                    Ok(Ok((entry, entries))) => {
+                        this.sync_remote.cached_docs = entries;
+                        *this.caches.context_xray_cache.borrow_mut() = None;
+                        let msg = if this.language == Language::Chinese {
+                            format!(
+                                "已导入本地资料 @doc:{}（{} 篇文档 · {} 个章节分块）",
+                                entry.slug, entry.doc_count, entry.chunk_count
+                            )
+                        } else {
+                            format!(
+                                "Indexed local docs @doc:{} ({} doc(s), {} chunks)",
+                                entry.slug, entry.doc_count, entry.chunk_count
+                            )
+                        };
+                        this.sync_remote.doc_cache_notice = msg.clone();
+                        this.status_message = msg;
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.doc_cache_notice = format!("Import failed: {err}");
+                    }
+                    Err(err) => {
+                        this.sync_remote.doc_cache_notice = format!("Import task error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_workspace_wiki_action(&mut self, post_to_chat: bool, cx: &mut Context<Self>) {
+        if self.sync_remote.doc_cache_busy {
+            return;
+        }
+        let ws = self.active_workspace_dir();
+        let dir = cnx_runtime::default_docs_cache_dir();
+        self.sync_remote.doc_cache_busy = true;
+        self.sync_remote.doc_cache_notice = self
+            .tr(
+                "正在扫描仓库拓扑并生成/同步 .codex/wiki/*.md...",
+                "Synthesizing & indexing .codex/wiki/*.md...",
+            )
+            .into();
+        let worker = self.runtime.spawn_blocking(move || {
+            let (entry, _) = cnx_runtime::generate_workspace_wiki_baseline_sync(&ws, &dir)?;
+            let entries = cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws));
+            Ok::<_, anyhow::Error>((entry, entries))
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.doc_cache_busy = false;
+                match res {
+                    Ok(Ok((entry, entries))) => {
+                        this.sync_remote.cached_docs = entries;
+                        *this.caches.context_xray_cache.borrow_mut() = None;
+                        let notice = if this.language == Language::Chinese {
+                            format!(
+                                "Repo Wiki 已同步：@doc:{}（.codex/wiki/ · {} 篇卡片 · {} 个分块）",
+                                entry.slug, entry.doc_count, entry.chunk_count
+                            )
+                        } else {
+                            format!(
+                                "Repo Wiki synced: @doc:{} (.codex/wiki/ · {} page(s), {} chunks)",
+                                entry.slug, entry.doc_count, entry.chunk_count
+                            )
+                        };
+                        this.sync_remote.doc_cache_notice = notice.clone();
+                        this.status_message = notice.clone();
+                        if post_to_chat {
+                            let msg = if this.language == Language::Chinese {
+                                format!(
+                                    "**📚 Repo Wiki 已生成并建立索引 (`@doc:{}`)**\n\
+                                     - 目录：`.codex/wiki/`（含 `overview.md`、`architecture.md` 等 {} 篇知识卡片，共 {} 个标题树分块）\n\
+                                     - 用法：在对话中输入 `@doc:repo-wiki` 或 `/wiki <模块主题>` 让智能体继续深度撰写专项架构卡片；Git 提交 `.codex/wiki/*.md` 即可团队共享。",
+                                    entry.slug, entry.doc_count, entry.chunk_count
+                                )
+                            } else {
+                                format!(
+                                    "**📚 Repo Wiki Synthesized & Indexed (`@doc:{}`)**\n\
+                                     - Path: `.codex/wiki/` ({} card(s), {} heading-tree chunks)\n\
+                                     - Usage: Mention `@doc:repo-wiki` in prompts, or run `/wiki <topic>` to generate deep module architecture cards. Commit `.codex/wiki/*.md` to share with your team.",
+                                    entry.slug, entry.doc_count, entry.chunk_count
+                                )
+                            };
+                            this.session.messages.push(Message::assistant(msg));
+                            this.persist_active_session();
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        let e = format!("Wiki sync failed: {err}");
+                        this.sync_remote.doc_cache_notice = e.clone();
+                        if post_to_chat {
+                            this.run_error = Some(e);
+                        }
+                    }
+                    Err(err) => {
+                        this.sync_remote.doc_cache_notice = format!("Wiki task error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn save_message_to_kb_action(
+        &mut self,
+        _message_id: &str,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = content.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let first_line = trimmed
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("Saved Artifact")
+            .trim()
+            .trim_start_matches('#')
+            .trim();
+        let title: String = first_line.chars().take(48).collect();
+        let title = if title.is_empty() {
+            self.session.title.clone()
+        } else {
+            title
+        };
+        let ws = self.active_workspace_dir();
+        let is_standalone = crate::projects::is_standalone_workspace(&ws);
+        let scope: &'static str = if is_standalone { "global" } else { "workspace" };
+        let dir = cnx_runtime::default_docs_cache_dir();
+        let worker = self.runtime.spawn_blocking(move || {
+            let (entry, saved_path) = cnx_runtime::save_artifact_to_kb_sync(
+                &title,
+                None,
+                &trimmed,
+                scope,
+                Some(&ws),
+                &dir,
+            )?;
+            let entries = cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws));
+            Ok::<_, anyhow::Error>((entry, saved_path, entries))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = worker.await {
+                let _ = this.update(cx, |this, cx| {
+                    match res {
+                        Ok((entry, saved_path, entries)) => {
+                            this.sync_remote.cached_docs = entries;
+                            *this.caches.context_xray_cache.borrow_mut() = None;
+                            this.status_message = if this.language == Language::Chinese {
+                                format!(
+                                    "已沉淀至资料库 @doc:{}（{}）",
+                                    entry.slug,
+                                    saved_path.display()
+                                )
+                            } else {
+                                format!(
+                                    "Saved to Reference Docs as @doc:{} ({})",
+                                    entry.slug,
+                                    saved_path.display()
+                                )
+                            };
+                        }
+                        Err(err) => {
+                            this.run_error = Some(format!("Save to Docs failed: {err}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     pub fn delete_cached_doc_entry(&mut self, slug: &str, cx: &mut Context<Self>) {
         let dir = cnx_runtime::default_docs_cache_dir();
-        let _ = cnx_runtime::doc_cache::delete_cached_doc(&dir, slug);
-        self.sync_remote.cached_docs = cnx_runtime::doc_cache::list_cached_docs(&dir);
-        cx.notify();
+        let ws = self.active_workspace_dir();
+        let slug_owned = slug.to_string();
+        let worker = self.runtime.spawn_blocking(move || {
+            let _ = cnx_runtime::delete_cached_doc_for_workspace(&dir, &slug_owned, Some(&ws));
+            cnx_runtime::list_cached_docs_for_workspace(&dir, Some(&ws))
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(entries) = worker.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.sync_remote.cached_docs = entries;
+                    *this.caches.context_xray_cache.borrow_mut() = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 
     // ── Git Merge Conflict Resolution ──────────────────────────────────────

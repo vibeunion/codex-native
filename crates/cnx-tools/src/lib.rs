@@ -21,10 +21,20 @@ pub use skills::{
     discover_github_repo_skills, import_skills_from_local_dir, install_github_skill, CliExample,
     GitHubSkillEntry, Skill, SkillCategory, SkillRegistry,
 };
+pub use tools::kb::{
+    default_docs_cache_dir, default_knowledge_db_path, format_knowledge_catalog_appendix,
+    ingest::{
+        generate_workspace_wiki_baseline_sync, ingest_local_paths_to_kb_sync, ingest_url_to_kb,
+        save_artifact_to_kb_sync, sync_workspace_wiki_and_docs_manifest,
+    },
+    sanitize_doc_slug, workspace_scope_key, CachedDocEntry, KnowledgeChunkHit,
+    KnowledgeDocumentInput, KnowledgeIndex, KnowledgeSectionView,
+};
 pub use tools::{Tool, ToolExecutionOutput, ToolRegistry, WorkspacePath};
 pub use workspace_context::{
-    build_prompt_context_breakdown, discover_instructions_for_paths, estimate_tokens,
-    PromptContextBreakdown, PromptContextItem, WorkspaceInstruction,
+    build_prompt_context_breakdown, build_prompt_context_breakdown_full,
+    discover_instructions_for_paths, estimate_tokens, PromptContextBreakdown, PromptContextItem,
+    WorkspaceInstruction,
 };
 pub use workspace_search::{
     analyze_workspace_stats, apply_workspace_replace, preview_workspace_replace,

@@ -256,6 +256,20 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "打开全局快捷键速查与自定义映射面板",
         summary_en: "Open the keyboard shortcuts & keymap cheat sheet",
     },
+    SlashCommandSpec {
+        name: "wiki",
+        aliases: &["kb"],
+        usage: "/wiki [list|refresh|<topic>]",
+        summary_zh: "查看或生成当前仓库的 Repo Wiki 架构知识卡片 (.codex/wiki/*.md，可通过 @doc:repo-wiki 共享)",
+        summary_en: "List, refresh, or synthesize Repo Wiki architecture cards (.codex/wiki/*.md, indexed as @doc:repo-wiki)",
+    },
+    SlashCommandSpec {
+        name: "docs",
+        aliases: &[],
+        usage: "/docs",
+        summary_zh: "打开本地参考资料库管理面板（支持 llms.txt 网页抓取、PDF/Office 导入与项目绑定）",
+        summary_en: "Open Reference Docs settings (llms.txt crawling, PDF/Office import, workspace scoping)",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -303,6 +317,8 @@ pub enum SlashCommand {
     OpenPresets { slot: Option<u8> },
     OpenSubagents,
     OpenKeymap,
+    ManageWiki { arg: Option<String> },
+    OpenDocsSettings,
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -432,6 +448,8 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         }
         "subagents" | "agents" => Some(SlashCommand::OpenSubagents),
         "keymap" | "shortcuts" | "keys" => Some(SlashCommand::OpenKeymap),
+        "wiki" | "kb" => Some(SlashCommand::ManageWiki { arg: opt_rest }),
+        "docs" => Some(SlashCommand::OpenDocsSettings),
         _ => None,
     }
 }
@@ -705,6 +723,22 @@ mod tests {
             Some(SlashCommand::McpLogin {
                 server: Some("github".into())
             })
+        );
+        assert_eq!(
+            parse_slash_command("/wiki refresh"),
+            Some(SlashCommand::ManageWiki {
+                arg: Some("refresh".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/kb auth flow"),
+            Some(SlashCommand::ManageWiki {
+                arg: Some("auth flow".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/docs"),
+            Some(SlashCommand::OpenDocsSettings)
         );
     }
 

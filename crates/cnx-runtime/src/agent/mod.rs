@@ -127,13 +127,21 @@ impl PiAgent {
         model_config: ModelConfig,
         policy_profile: PolicyProfile,
     ) -> Self {
-        let ws = workspace_dir.into();
+        Self::with_preloaded(workspace_dir.into(), model_config, policy_profile, None)
+    }
+
+    pub(crate) fn with_preloaded(
+        ws: PathBuf,
+        model_config: ModelConfig,
+        policy_profile: PolicyProfile,
+        preloaded_skills: Option<SkillRegistry>,
+    ) -> Self {
         let process_manager = Arc::new(crate::process_manager::ProcessManager::new());
         let mut tools = crate::tools::standard_tools_with_process_manager(
             ws.clone(),
             Arc::clone(&process_manager),
         );
-        let skills = SkillRegistry::with_workspace_skills(&ws);
+        let skills = preloaded_skills.unwrap_or_else(|| SkillRegistry::with_workspace_skills(&ws));
         tools.register(Arc::new(crate::tools::skill_read::ReadSkillTool::new(
             skills.all().to_vec(),
         )));

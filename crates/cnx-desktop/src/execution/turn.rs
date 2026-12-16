@@ -364,6 +364,11 @@ impl PiDesktopApp {
             } else {
                 None
             };
+        let knowledge_appendix = if self.aux_ui.context_include_docs {
+            cnx_runtime::format_knowledge_catalog_appendix(&self.sync_remote.cached_docs, 700)
+        } else {
+            None
+        };
 
         let last_user_prompt = self
             .session_ref(&session_id)
@@ -493,6 +498,7 @@ impl PiDesktopApp {
         spec.prompt_options.custom_personality_note =
             (!custom_note.is_empty()).then_some(custom_note);
         spec.prompt_options.local_memory_appendix = local_memory_appendix;
+        spec.prompt_options.knowledge_appendix = knowledge_appendix;
         spec.prompt_options.include_skills_in_prompt = Some(self.aux_ui.context_include_skills);
         spec.prompt_options.disabled_skills = self.skill_prompt.disabled_skills.clone();
         spec.prompt_options.disabled_instruction_labels =

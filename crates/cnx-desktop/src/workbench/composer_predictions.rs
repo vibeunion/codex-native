@@ -411,6 +411,21 @@ impl PiDesktopApp {
                                                 this.aux_ui.status_popover_tab = 1;
                                                 cx.notify();
                                             })),
+                                    )
+                                    .child(
+                                        Button::new("status-tab-context")
+                                            .ghost()
+                                            .xsmall()
+                                            .selected(status_tab == 2)
+                                            .child(if is_zh {
+                                                "上下文构成 (Context)"
+                                            } else {
+                                                "Context Breakdown"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.aux_ui.status_popover_tab = 2;
+                                                cx.notify();
+                                            })),
                                     ),
                             )
                             .child(
@@ -499,7 +514,7 @@ impl PiDesktopApp {
                         }))
                     })
                     .when(status_tab == 1, |col| {
-                        let hook_entries = self.collect_hook_trust_entries();
+                        let hook_entries = self.cached_hook_trust_entries(cx);
                         let hooks_trusted = hook_entries
                             .iter()
                             .filter(|e| {
@@ -555,6 +570,96 @@ impl PiDesktopApp {
                                                 .into();
                                             cx.notify();
                                         })),
+                                )
+                        }))
+                    })
+                    .when(status_tab == 2, |col| {
+                        let xray = self.compute_context_xray_breakdown(cx);
+                        let rules_tok: usize = xray
+                            .instruction_items
+                            .iter()
+                            .filter(|i| i.enabled)
+                            .map(|i| i.tokens)
+                            .sum();
+                        let win = usage.context_window.max(1);
+                        let pct = |tok: usize| -> f64 { (tok as f64 * 100.0) / (win as f64) };
+                        let layers = [
+                            (
+                                if is_zh { "System 基线提示词" } else { "System Base" },
+                                xray.system_tokens,
+                            ),
+                            (
+                                if is_zh { "Rules 规则指令 (AGENTS.md)" } else { "Rules (AGENTS.md / .mdc)" },
+                                rules_tok,
+                            ),
+                            (
+                                if is_zh { "Skills 技能目录" } else { "Skills Catalog" },
+                                xray.skills_tokens,
+                            ),
+                            (
+                                if is_zh { "Memories 本地记忆" } else { "Local Memories" },
+                                xray.memories_tokens,
+                            ),
+                            (
+                                if is_zh { "Docs 资料库与 Wiki (@docs)" } else { "Docs & Repo Wiki (@docs)" },
+                                xray.knowledge_tokens,
+                            ),
+                            (
+                                if is_zh { "Built-in Tools 内置工具" } else { "Built-in Tools Schema" },
+                                xray.tools_tokens,
+                            ),
+                            (
+                                if is_zh { "MCP Schemas (已扣延迟加载)" } else { "MCP Schemas (net active)" },
+                                xray.mcp_tokens,
+                            ),
+                            (
+                                if is_zh { "IDE 活跃编辑器上下文" } else { "IDE Active Context" },
+                                xray.ide_tokens,
+                            ),
+                            (
+                                if is_zh { "History 会话消息与工具输出" } else { "Conversation & Tool History" },
+                                xray.history_tokens,
+                            ),
+                        ];
+                        col.child(
+                            div()
+                                .text_size(self.ui_px(11.))
+                                .text_color(colors.text_muted)
+                                .child(if is_zh {
+                                    format!(
+                                        "总占用 ~{} / {} tok ({:.1}%) · 已索引资料源 {} 个",
+                                        xray.total_tokens,
+                                        usage.context_window,
+                                        pct(xray.total_tokens),
+                                        self.sync_remote.cached_docs.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Total ~{} / {} tok ({:.1}%) · {} indexed doc source(s)",
+                                        xray.total_tokens,
+                                        usage.context_window,
+                                        pct(xray.total_tokens),
+                                        self.sync_remote.cached_docs.len()
+                                    )
+                                }),
+                        )
+                        .children(layers.into_iter().map(|(label, tok)| {
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .px_2()
+                                .py(px(2.))
+                                .rounded(px(5.))
+                                .bg(colors.surface)
+                                .child(div().min_w_0().flex_1().truncate().child(label))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(self.ui_px(11.))
+                                        .text_color(colors.text_muted)
+                                        .child(format!("~{tok} tok ({:.1}%)", pct(tok))),
                                 )
                         }))
                     })

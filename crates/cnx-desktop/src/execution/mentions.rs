@@ -258,14 +258,45 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
     for tok in prompt.split_whitespace() {
         let clean_tok = tok.trim_end_matches([',', '.', ':', ';']);
         if let Some(slug) = clean_tok.strip_prefix("@doc:") {
-            if !slug.trim().is_empty() {
-                match cnx_runtime::doc_cache::load_cached_doc_text(&docs_dir, slug, 8000) {
-                    Ok(doc_text) => blocks.push(format!(
-                        "[@doc:{slug} — Cached Web Documentation]:\n```text\n{}\n```",
-                        doc_text.trim()
-                    )),
-                    Err(err) => blocks.push(format!("[@doc:{slug} unavailable: {err}]")),
-                }
+            let slug = slug.trim();
+            if !slug.is_empty() {
+                let block = match cnx_runtime::KnowledgeIndex::open_in_cache_dir(&docs_dir) {
+                    Ok(idx) => {
+                        let hits = idx.search_fts(prompt, Some(slug), None, Some(ws), 4);
+                        if !hits.is_empty() {
+                            let formatted: Vec<String> = hits
+                                .into_iter()
+                                .map(|h| {
+                                    format!(
+                                        "#### {} (chunk_id={}, `{}`)\n```markdown\n{}\n```",
+                                        if h.heading_path.is_empty() {
+                                            h.source_title
+                                        } else {
+                                            format!("{} · {}", h.source_title, h.heading_path)
+                                        },
+                                        h.chunk_id,
+                                        h.doc_path,
+                                        h.snippet.trim()
+                                    )
+                                })
+                                .collect();
+                            format!(
+                                "[@doc:{slug} — Matched Reference Doc Sections (call `kb_read_section` with `chunk_id` or `kb_search` with `source=\"{slug}\"` for deeper sections)]:\n{}",
+                                formatted.join("\n\n")
+                            )
+                        } else {
+                            match idx.load_source_text(slug, Some(ws), 6000) {
+                                Ok(doc_text) => format!(
+                                    "[@doc:{slug} — Reference Doc Excerpt (use `kb_search` / `kb_read_section` for targeted chapters)]:\n```markdown\n{}\n```",
+                                    doc_text.trim()
+                                ),
+                                Err(err) => format!("[@doc:{slug} unavailable: {err}]"),
+                            }
+                        }
+                    }
+                    Err(err) => format!("[@doc:{slug} unavailable: {err}]"),
+                };
+                blocks.push(block);
             }
         } else if let Some(sym_spec) = clean_tok.strip_prefix("@sym:") {
             let mut parts = sym_spec.splitn(3, ':');
@@ -448,33 +479,57 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
                 ));
             }
             "@docs" => {
-                let entries = cnx_runtime::doc_cache::list_cached_docs(&docs_dir);
+                let entries = cnx_runtime::list_cached_docs_for_workspace(&docs_dir, Some(ws));
                 if entries.is_empty() {
                     blocks.push(
-                        "[@docs — No cached web docs yet; add URLs in Settings -> Agent Capabilities]"
+                        "[@docs — No indexed Reference Docs or Repo Wiki yet; import URLs/PDF/Office/MD in Settings -> Agent Capabilities (`/docs`) or run `/wiki refresh`]"
                             .into(),
                     );
-                } else {
-                    let mut parts = Vec::new();
-                    for entry in entries.into_iter().take(4) {
-                        let excerpt = cnx_runtime::doc_cache::load_cached_doc_text(
-                            &docs_dir,
-                            &entry.slug,
-                            2500,
-                        )
-                        .unwrap_or_default();
-                        parts.push(format!(
-                            "#### @doc:{} ({})\nSource: {}\n```text\n{}\n```",
-                            entry.slug,
-                            entry.title,
-                            entry.url,
-                            excerpt.trim()
+                } else if let Ok(idx) = cnx_runtime::KnowledgeIndex::open_in_cache_dir(&docs_dir) {
+                    let hits = idx.search_fts(prompt, None, None, Some(ws), 5);
+                    if !hits.is_empty() {
+                        let parts: Vec<String> = hits
+                            .into_iter()
+                            .map(|h| {
+                                format!(
+                                    "#### @doc:{} · {} (chunk_id={}, `{}`)\n```markdown\n{}\n```",
+                                    h.source_slug,
+                                    if h.heading_path.is_empty() {
+                                        h.source_title
+                                    } else {
+                                        h.heading_path
+                                    },
+                                    h.chunk_id,
+                                    h.doc_path,
+                                    h.snippet.trim()
+                                )
+                            })
+                            .collect();
+                        blocks.push(format!(
+                            "[@docs — Top FTS5 Reference Docs & Repo Wiki Hits (use `kb_search` / `kb_read_section` for additional sections)]:\n{}",
+                            parts.join("\n\n")
+                        ));
+                    } else {
+                        let catalog: Vec<String> = entries
+                            .into_iter()
+                            .take(8)
+                            .map(|e| {
+                                format!(
+                                    "- `@doc:{}` [{} · {}] — {} ({} docs, {} chunks)",
+                                    e.slug,
+                                    e.kind_badge(),
+                                    e.scope,
+                                    e.title,
+                                    e.doc_count,
+                                    e.chunk_count
+                                )
+                            })
+                            .collect();
+                        blocks.push(format!(
+                            "[@docs — Indexed Reference Docs & Repo Wiki Catalog (call `kb_search` with focused keywords to retrieve exact chapters)]:\n{}",
+                            catalog.join("\n")
                         ));
                     }
-                    blocks.push(format!(
-                        "[@docs — Cached Web Documentation]:\n{}",
-                        parts.join("\n\n")
-                    ));
                 }
             }
             "@problems" => {
