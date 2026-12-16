@@ -15,6 +15,14 @@ pub enum HeadlessCommand {
     Exec {
         prompt: String,
     },
+    Resume {
+        target: String,
+        prompt: String,
+    },
+    Fork {
+        target: String,
+        prompt: String,
+    },
     Review {
         base: Option<String>,
         staged: bool,
@@ -71,19 +79,31 @@ pub fn load_image_attachment_from_path(path: &Path) -> Result<cnx_protocol::Imag
     })
 }
 
-/// Parses `cnx-exec` CLI arguments supporting `exec`/`review`, `--json`, `--output-schema`, `--base`, `--staged`, `--cwd`, etc.
+/// Parses `cnx-exec` CLI arguments supporting `exec`/`resume`/`fork`/`review`, `--json`, `--output-schema`, `--base`, `--staged`, `--cwd`, etc.
 pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<HeadlessArgs> {
     let mut raw: Vec<String> = args.into_iter().collect();
     if raw.is_empty() {
-        bail!("Usage: cnx-exec [review --base main | \"<prompt>\"] [--json] [--output-schema <file>] [--cwd <dir>]");
+        bail!("Usage: cnx-exec [review --base main | resume <id|last> [prompt] | fork <id|last> [prompt] | \"<prompt>\"] [--json] [--output-schema <file>] [--cwd <dir>]");
     }
 
-    let mut is_review = false;
-    if raw.first().map(String::as_str) == Some("review") {
-        is_review = true;
+    if raw.first().map(String::as_str) == Some("exec") {
         raw.remove(0);
-    } else if raw.first().map(String::as_str) == Some("exec") {
-        raw.remove(0);
+    }
+    let mut sub_mode = "exec";
+    match raw.first().map(String::as_str) {
+        Some("review") => {
+            sub_mode = "review";
+            raw.remove(0);
+        }
+        Some("resume") => {
+            sub_mode = "resume";
+            raw.remove(0);
+        }
+        Some("fork") => {
+            sub_mode = "fork";
+            raw.remove(0);
+        }
+        _ => {}
     }
 
     let mut cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -113,6 +133,7 @@ pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<He
             "--staged" => staged = true,
             "--ephemeral" => ephemeral = true,
             "--trust" => trust = true,
+            "--last" => positional.insert(0, "last".to_string()),
             "-" => read_stdin = true,
             "--cwd" | "-C" => {
                 i += 1;
@@ -190,18 +211,32 @@ pub fn parse_headless_args<I: IntoIterator<Item = String>>(args: I) -> Result<He
         i += 1;
     }
 
-    let command = if is_review {
-        HeadlessCommand::Review {
+    let command = match sub_mode {
+        "review" => HeadlessCommand::Review {
             base,
             staged,
             post_pr_comment,
+        },
+        "resume" | "fork" => {
+            let target = if positional.is_empty() {
+                "last".to_string()
+            } else {
+                positional.remove(0)
+            };
+            let prompt = positional.join(" ").trim().to_string();
+            if sub_mode == "resume" {
+                HeadlessCommand::Resume { target, prompt }
+            } else {
+                HeadlessCommand::Fork { target, prompt }
+            }
         }
-    } else {
-        let prompt = positional.join(" ").trim().to_string();
-        if prompt.is_empty() && !read_stdin {
-            bail!("Missing task prompt for headless execution (pass prompt or `-` for stdin)");
+        _ => {
+            let prompt = positional.join(" ").trim().to_string();
+            if prompt.is_empty() && !read_stdin {
+                bail!("Missing task prompt for headless execution (pass prompt or `-` for stdin)");
+            }
+            HeadlessCommand::Exec { prompt }
         }
-        HeadlessCommand::Exec { prompt }
     };
 
     Ok(HeadlessArgs {
@@ -229,7 +264,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn parses_review_and_exec_cli_flags() {
+    fn parses_review_resume_fork_and_exec_cli_flags() {
         let exec = parse_headless_args([
             "Fix bug".into(),
             "--json".into(),
@@ -246,6 +281,37 @@ mod tests {
             exec.command,
             HeadlessCommand::Exec {
                 prompt: "Fix bug".into()
+            }
+        );
+
+        let resumed = parse_headless_args([
+            "exec".into(),
+            "resume".into(),
+            "sess-123".into(),
+            "Continue".into(),
+            "tests".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            resumed.command,
+            HeadlessCommand::Resume {
+                target: "sess-123".into(),
+                prompt: "Continue tests".into(),
+            }
+        );
+
+        let forked = parse_headless_args([
+            "fork".into(),
+            "--last".into(),
+            "Try".into(),
+            "alternative".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            forked.command,
+            HeadlessCommand::Fork {
+                target: "last".into(),
+                prompt: "Try alternative".into(),
             }
         );
 

@@ -155,7 +155,9 @@ impl PiDesktopApp {
             .unwrap_or_else(|| self.effective_model_id());
         let target = if let Some(ref sticky_key) = session_sticky_provider {
             let sticky_query = if let Some(ref m_override) = session_model_override {
-                if let Some((chan, _)) = sticky_key.split_once("::") {
+                if m_override.contains("::") {
+                    m_override.clone()
+                } else if let Some((chan, _)) = sticky_key.split_once("::") {
                     format!("{chan}::{m_override}")
                 } else {
                     format!("{sticky_key}::{m_override}")

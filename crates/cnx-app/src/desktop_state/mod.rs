@@ -18,10 +18,11 @@ use cnx_runtime::Session;
 #[cfg(test)]
 pub use preferences::check_budget_status;
 pub use preferences::{
-    apply_safe_settings_bundle_json, check_budget_status_localized, commit_ui_font_size,
-    current_local_hour, default_prompt_presets, export_safe_settings_bundle_json,
-    is_in_quiet_hours, record_recent_reviewed_pr, toggle_pinned_message_id, ui_text_px,
-    BudgetConfig, DesktopSettingsBundle, ModelRoutingConfig, NavNumberShortcutTarget, Preferences,
+    apply_safe_settings_bundle_json, check_budget_status_localized,
+    check_budget_threshold_warning_localized, commit_ui_font_size, current_local_hour,
+    default_prompt_presets, export_safe_settings_bundle_json, is_in_quiet_hours,
+    record_recent_reviewed_pr, toggle_pinned_message_id, ui_text_px, BudgetConfig,
+    DesktopSettingsBundle, ModelRoutingConfig, NavNumberShortcutTarget, Preferences,
     ProjectOverrides, PromptPresetSlot, RecentReviewedPr, SavedTerminalAction, SideChatThread,
     SidebarSortMode,
 };
@@ -622,6 +623,7 @@ mod tests {
 
         let budget = super::BudgetConfig {
             daily_usd_limit: 5.0,
+            monthly_usd_limit: 20.0,
             session_usd_limit: 1.5,
             automation_usd_limit: 0.5,
             pause_automations_on_limit: true,
@@ -629,6 +631,18 @@ mod tests {
         assert!(super::check_budget_status(&budget, 1.0, 0.2, false).is_none());
         assert!(super::check_budget_status(&budget, 5.1, 0.2, false).is_some());
         assert!(super::check_budget_status(&budget, 1.0, 0.6, true).is_some());
+        assert!(super::check_budget_threshold_warning_localized(
+            &budget, 13.0, 1.0, 0.1, None, false
+        )
+        .is_none());
+        let warn_70 =
+            super::check_budget_threshold_warning_localized(&budget, 14.2, 1.0, 0.1, None, false)
+                .expect("70% threshold warning");
+        assert!(warn_70.contains("70%"));
+        let warn_85 =
+            super::check_budget_threshold_warning_localized(&budget, 17.5, 1.0, 0.1, None, true)
+                .expect("85% threshold warning");
+        assert!(warn_85.contains("85%"));
         assert!(!super::is_in_quiet_hours(14, Some((23, 8))));
         assert!(super::is_in_quiet_hours(23, Some((23, 8))));
         assert!(super::is_in_quiet_hours(3, Some((23, 8))));

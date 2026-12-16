@@ -403,6 +403,491 @@ pub fn export_workspace_memory_md(workspace: &Path, items: &[MemoryItem]) -> Res
     Ok(path)
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryConsolidationReport {
+    pub phase1_extracted: usize,
+    pub added_or_updated: usize,
+    pub superseded_removed: usize,
+    pub rollout_summary_path: Option<PathBuf>,
+    pub consolidated_summary_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Phase1JsonPayload {
+    #[serde(default)]
+    rollout_slug: String,
+    #[serde(default)]
+    rollout_summary: String,
+    #[serde(default)]
+    memories: Vec<Phase1MemoryEntry>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Phase1MemoryEntry {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    scope: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct Phase2JsonPayload {
+    #[serde(default)]
+    supersedes_ids: Vec<String>,
+    #[serde(default)]
+    merged_memories: Vec<Phase1MemoryEntry>,
+    #[serde(default)]
+    consolidated_summary: String,
+}
+
+pub fn default_consolidated_memories_root() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    match home {
+        Some(dir) => dir
+            .join(".codex-native")
+            .join("codex-memories")
+            .join("memories_v2"),
+        None => std::env::temp_dir().join("codex-native-memories-v2"),
+    }
+}
+
+fn extract_json_object_slice(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if let Some(fence_idx) = trimmed.find("```json") {
+        let after = &trimmed[fence_idx + 7..];
+        if let Some(end_idx) = after.find("```") {
+            return Some(after[..end_idx].trim());
+        }
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    (end >= start).then_some(&trimmed[start..=end])
+}
+
+pub fn build_phase1_rollout_extraction_prompt(
+    session: &Session,
+    workspace_key: &str,
+) -> Option<String> {
+    let user_count = session
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User && !m.content.trim().is_empty())
+        .count();
+    if user_count == 0 {
+        return None;
+    }
+    let mut transcript = String::new();
+    const MAX_TRANSCRIPT_CHARS: usize = 16_000;
+    for msg in &session.messages {
+        if transcript.len() >= MAX_TRANSCRIPT_CHARS {
+            break;
+        }
+        match msg.role {
+            Role::User => {
+                let clean = redact_sensitive_text(msg.content.trim());
+                if !clean.is_empty() {
+                    let excerpt: String = clean.chars().take(1200).collect();
+                    transcript.push_str(&format!("\n[USER]\n{excerpt}\n"));
+                }
+            }
+            Role::Assistant => {
+                let clean = redact_sensitive_text(msg.content.trim());
+                if !clean.is_empty() {
+                    let excerpt: String = clean.chars().take(900).collect();
+                    transcript.push_str(&format!("\n[ASSISTANT]\n{excerpt}\n"));
+                }
+                if let Some(calls) = &msg.tool_calls {
+                    for call in calls.iter().take(4) {
+                        if call.name == "bash" {
+                            if let Some(cmd) =
+                                call.arguments.get("command").and_then(|v| v.as_str())
+                            {
+                                let clean_cmd = redact_sensitive_text(cmd.trim());
+                                let short: String = clean_cmd.chars().take(160).collect();
+                                transcript.push_str(&format!("[TOOL bash] {short}\n"));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if transcript.trim().is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Analyze this coding session in workspace `{workspace_key}` and extract ONLY durable, \
+         high-signal engineering memories (user corrections, coding conventions, architectural invariants, \
+         recurring build/test commands, or explicit user preferences). Skip transient one-off chatter \
+         and never include secrets.\n\n\
+         Respond with ONLY valid JSON matching this schema:\n\
+         {{\n\
+           \"rollout_slug\": \"kebab-case-3-to-6-words\",\n\
+           \"rollout_summary\": \"Concise 2-4 bullet Markdown summary of decisions & outcomes\",\n\
+           \"memories\": [\n\
+             {{\"title\": \"Short Title\", \"content\": \"Actionable rule or verified fact\", \"scope\": \"workspace\"}}\n\
+           ]\n\
+         }}\n\n\
+         --- SESSION ROLLOUT ---\n{transcript}"
+    ))
+}
+
+pub fn parse_phase1_extraction_response(
+    raw: &str,
+    workspace_key: &str,
+) -> (String, String, Vec<MemoryItem>) {
+    let Some(json_slice) = extract_json_object_slice(raw) else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let Ok(parsed) = serde_json::from_str::<Phase1JsonPayload>(json_slice) else {
+        return (String::new(), String::new(), Vec::new());
+    };
+    let now = unix_secs();
+    let slug = cnx_protocol::util::slugify(&parsed.rollout_slug);
+    let summary = redact_sensitive_text(parsed.rollout_summary.trim());
+    let mut items = Vec::new();
+    for (idx, entry) in parsed.memories.into_iter().take(12).enumerate() {
+        let clean_content = redact_sensitive_text(entry.content.trim());
+        if clean_content.len() < 6 {
+            continue;
+        }
+        let raw_title = redact_sensitive_text(entry.title.trim());
+        let clean_title = if raw_title.is_empty() {
+            clean_content.chars().take(48).collect()
+        } else {
+            raw_title.chars().take(60).collect()
+        };
+        let (scope, ws_opt) = if entry.scope.trim().eq_ignore_ascii_case("global") {
+            (MemoryScope::Global, None)
+        } else {
+            (MemoryScope::Workspace, Some(workspace_key.to_string()))
+        };
+        items.push(MemoryItem {
+            id: format!("mem-p1-{now}-{}", idx + 1),
+            scope,
+            workspace_key: ws_opt,
+            title: clean_title,
+            content: clean_content,
+            pinned: false,
+            updated_at: now,
+        });
+    }
+    (slug, summary, items)
+}
+
+pub fn build_phase2_consolidation_prompt(
+    existing: &[MemoryItem],
+    incoming: &[MemoryItem],
+    workspace_key: &str,
+) -> Option<String> {
+    let relevant_existing: Vec<&MemoryItem> = existing
+        .iter()
+        .filter(|m| {
+            matches!(m.scope, MemoryScope::Global)
+                || m.workspace_key.as_deref() == Some(workspace_key)
+        })
+        .collect();
+    if relevant_existing.is_empty() && incoming.is_empty() {
+        return None;
+    }
+    let mut existing_block = String::new();
+    for m in relevant_existing.iter().take(60) {
+        let scope_str = match m.scope {
+            MemoryScope::Global => "global",
+            MemoryScope::Workspace => "workspace",
+        };
+        let pin_str = if m.pinned {
+            " [PINNED - DO NOT SUPERSEDE]"
+        } else {
+            ""
+        };
+        existing_block.push_str(&format!(
+            "- id=`{}` [{scope_str}]{pin_str} {}: {}\n",
+            m.id, m.title, m.content
+        ));
+    }
+    let mut incoming_block = String::new();
+    for m in incoming.iter().take(16) {
+        let scope_str = match m.scope {
+            MemoryScope::Global => "global",
+            MemoryScope::Workspace => "workspace",
+        };
+        incoming_block.push_str(&format!("- [{scope_str}] {}: {}\n", m.title, m.content));
+    }
+    Some(format!(
+        "Consolidate existing and newly extracted memories for workspace `{workspace_key}`.\n\
+         1. Identify any existing UNPINNED memory IDs that are stale, redundant, or contradicted by newer memories (`supersedes_ids`). NEVER list any `[PINNED - DO NOT SUPERSEDE]` ID.\n\
+         2. Return `merged_memories` containing ONLY the deduplicated new/updated facts that should be added.\n\
+         3. Write `consolidated_summary`: a clean Markdown `# Memory Summary` with `## Preferences & Rules` and `## Project Architecture & Verification` sections.\n\n\
+         Respond with ONLY valid JSON:\n\
+         {{\n\
+           \"supersedes_ids\": [\"mem-old-1\"],\n\
+           \"merged_memories\": [\n\
+             {{\"title\": \"Title\", \"content\": \"Consolidated fact\", \"scope\": \"workspace\"}}\n\
+           ],\n\
+           \"consolidated_summary\": \"# Memory Summary\\n...\"\n\
+         }}\n\n\
+         --- EXISTING MEMORIES ---\n{existing_block}\n\
+         --- NEW PHASE-1 MEMORIES ---\n{incoming_block}"
+    ))
+}
+
+pub fn apply_phase2_consolidation_response(
+    existing: &mut Vec<MemoryItem>,
+    fallback_incoming: Vec<MemoryItem>,
+    raw_phase2: Option<&str>,
+    workspace_key: &str,
+) -> (usize, usize, Option<String>) {
+    let Some(raw) = raw_phase2 else {
+        let added = merge_memories(existing, fallback_incoming);
+        return (added, 0, None);
+    };
+    let Some(json_slice) = extract_json_object_slice(raw) else {
+        let added = merge_memories(existing, fallback_incoming);
+        return (added, 0, None);
+    };
+    let Ok(parsed) = serde_json::from_str::<Phase2JsonPayload>(json_slice) else {
+        let added = merge_memories(existing, fallback_incoming);
+        return (added, 0, None);
+    };
+
+    let supersede_set: HashSet<&str> = parsed.supersedes_ids.iter().map(String::as_str).collect();
+    let before_len = existing.len();
+    if !supersede_set.is_empty() {
+        existing.retain(|m| m.pinned || !supersede_set.contains(m.id.as_str()));
+    }
+    let superseded_removed = before_len.saturating_sub(existing.len());
+
+    let now = unix_secs();
+    let candidates: Vec<MemoryItem> = if parsed.merged_memories.is_empty() {
+        fallback_incoming
+    } else {
+        parsed
+            .merged_memories
+            .into_iter()
+            .take(20)
+            .enumerate()
+            .filter_map(|(idx, entry)| {
+                let clean_content = redact_sensitive_text(entry.content.trim());
+                if clean_content.len() < 6 {
+                    return None;
+                }
+                let raw_title = redact_sensitive_text(entry.title.trim());
+                let clean_title = if raw_title.is_empty() {
+                    clean_content.chars().take(48).collect()
+                } else {
+                    raw_title.chars().take(60).collect()
+                };
+                let (scope, ws_opt) = if entry.scope.trim().eq_ignore_ascii_case("global") {
+                    (MemoryScope::Global, None)
+                } else {
+                    (MemoryScope::Workspace, Some(workspace_key.to_string()))
+                };
+                Some(MemoryItem {
+                    id: format!("mem-p2-{now}-{}", idx + 1),
+                    scope,
+                    workspace_key: ws_opt,
+                    title: clean_title,
+                    content: clean_content,
+                    pinned: false,
+                    updated_at: now,
+                })
+            })
+            .collect()
+    };
+
+    let added = merge_memories(existing, candidates);
+    let summary = {
+        let clean = redact_sensitive_text(parsed.consolidated_summary.trim());
+        (!clean.is_empty()).then_some(clean)
+    };
+    (added, superseded_removed, summary)
+}
+
+pub fn write_consolidated_memory_artifacts(
+    memories_root: &Path,
+    items: &[MemoryItem],
+    workspace_key: &str,
+    session_id: &str,
+    rollout_slug: &str,
+    rollout_summary: &str,
+    consolidated_summary: Option<&str>,
+) -> Result<(Option<PathBuf>, PathBuf)> {
+    std::fs::create_dir_all(memories_root)?;
+    let mut rollout_path_out = None;
+    if !rollout_summary.trim().is_empty() {
+        let rollouts_dir = memories_root.join("rollout_summaries");
+        std::fs::create_dir_all(&rollouts_dir)?;
+        let safe_id: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(24)
+            .collect();
+        let file_stem = if rollout_slug.is_empty() {
+            if safe_id.is_empty() {
+                format!("rollout-{}", unix_secs())
+            } else {
+                safe_id
+            }
+        } else if safe_id.is_empty() {
+            rollout_slug.to_string()
+        } else {
+            format!("{safe_id}-{rollout_slug}")
+        };
+        let r_path = rollouts_dir.join(format!("{file_stem}.md"));
+        let r_body = format!(
+            "# Session Rollout ({workspace_key})\n\n{}\n",
+            redact_sensitive_text(rollout_summary.trim())
+        );
+        write_atomic_non_symlink(&r_path, r_body.as_bytes(), false)?;
+        rollout_path_out = Some(r_path);
+    }
+
+    let mut full_md = String::from("# Consolidated Long-Term Memories\n\n");
+    for m in items {
+        let scope = match m.scope {
+            MemoryScope::Global => "Global",
+            MemoryScope::Workspace => "Workspace",
+        };
+        let pin = if m.pinned { " [Pinned]" } else { "" };
+        full_md.push_str(&format!(
+            "- **[{scope}{pin}] {}**: {}\n",
+            m.title, m.content
+        ));
+    }
+    write_atomic_non_symlink(&memories_root.join("MEMORY.md"), full_md.as_bytes(), false)?;
+
+    let summary_path = memories_root.join("memory_summary.md");
+    let summary_body = match consolidated_summary.filter(|s| !s.trim().is_empty()) {
+        Some(text) => format!("{}\n", redact_sensitive_text(text.trim())),
+        None => {
+            let appendix = format_memories_appendix(items, workspace_key, 3600);
+            if appendix.trim().is_empty() {
+                "# Memory Summary\n\nNo consolidated memories yet.\n".to_string()
+            } else {
+                format!("# Memory Summary\n{}\n", appendix.trim_start())
+            }
+        }
+    };
+    write_atomic_non_symlink(&summary_path, summary_body.as_bytes(), false)?;
+    Ok((rollout_path_out, summary_path))
+}
+
+/// Runs the two-phase Codex-style semantic memory pipeline (`Phase 1: Rollout Extraction` ->
+/// `Phase 2: Global & Workspace Consolidation`) off the UI thread using `client` + `model_config`,
+/// falling back cleanly to deterministic distillation if the LLM call times out or is unavailable.
+pub async fn consolidate_session_memories_with_llm(
+    client: &cnx_providers::provider::LlmClient,
+    model_config: &cnx_protocol::types::ModelConfig,
+    session: &Session,
+    workspace_key: &str,
+    store_path: &Path,
+    memories_root: &Path,
+) -> Result<(Vec<MemoryItem>, MemoryConsolidationReport)> {
+    use cnx_protocol::types::Message;
+
+    let mut existing = load_memories(store_path);
+    let heuristic_items = distill_session_memories(session, workspace_key);
+
+    let mut phase1_slug = String::new();
+    let mut phase1_summary = String::new();
+    let mut phase1_items = Vec::new();
+
+    if let Some(p1_prompt) = build_phase1_rollout_extraction_prompt(session, workspace_key) {
+        let mut cfg = model_config.clone();
+        cfg.temperature = 0.1;
+        cfg.max_tokens = Some(1536);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let req = vec![
+            Message::system(
+                "You extract durable coding memories and session rollout summaries as strict JSON. Never emit raw secrets.",
+            ),
+            Message::user(p1_prompt),
+        ];
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            client.stream_chat(&cfg, &req, None, tx),
+        )
+        .await;
+        drain.abort();
+        if let Ok(Ok(reply)) = res {
+            let (slug, sum, extracted) =
+                parse_phase1_extraction_response(&reply.content, workspace_key);
+            phase1_slug = slug;
+            phase1_summary = sum;
+            phase1_items = extracted;
+        }
+    }
+
+    let phase1_extracted = phase1_items.len();
+    let mut combined_incoming = phase1_items;
+    merge_memories(&mut combined_incoming, heuristic_items);
+
+    let mut raw_phase2_reply: Option<String> = None;
+    if !existing.is_empty() && !combined_incoming.is_empty() {
+        if let Some(p2_prompt) =
+            build_phase2_consolidation_prompt(&existing, &combined_incoming, workspace_key)
+        {
+            let mut cfg = model_config.clone();
+            cfg.temperature = 0.1;
+            cfg.max_tokens = Some(2048);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+            let req = vec![
+                Message::system(
+                    "You consolidate developer memories, superseding outdated unpinned entries while strictly preserving pinned items. Output strict JSON.",
+                ),
+                Message::user(p2_prompt),
+            ];
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(22),
+                client.stream_chat(&cfg, &req, None, tx),
+            )
+            .await;
+            drain.abort();
+            if let Ok(Ok(reply)) = res {
+                raw_phase2_reply = Some(reply.content);
+            }
+        }
+    }
+
+    let (added_or_updated, superseded_removed, consolidated_summary) =
+        apply_phase2_consolidation_response(
+            &mut existing,
+            combined_incoming,
+            raw_phase2_reply.as_deref(),
+            workspace_key,
+        );
+
+    save_memories(store_path, &existing)?;
+    let (rollout_summary_path, consolidated_summary_path) = write_consolidated_memory_artifacts(
+        memories_root,
+        &existing,
+        workspace_key,
+        &session.id,
+        &phase1_slug,
+        &phase1_summary,
+        consolidated_summary.as_deref(),
+    )?;
+
+    Ok((
+        existing,
+        MemoryConsolidationReport {
+            phase1_extracted,
+            added_or_updated,
+            superseded_removed,
+            rollout_summary_path,
+            consolidated_summary_path: Some(consolidated_summary_path),
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +931,80 @@ mod tests {
         let md_path = export_workspace_memory_md(dir.path(), &reloaded).unwrap();
         let md = std::fs::read_to_string(md_path).unwrap();
         assert!(md.contains("Project check command"));
+    }
+
+    #[test]
+    fn phase1_and_phase2_consolidation_supersede_unpinned_and_preserve_pinned_and_write_artifacts()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_key = dir.path().display().to_string();
+
+        let p1_raw = r#"```json
+        {
+          "rollout_slug": "switch-to-bun-runtime",
+          "rollout_summary": "- Migrated package runner from npm to bun\n- Token sk-secret1234567890abcdef",
+          "memories": [
+            {"title": "Package Runner", "content": "Always use bun test instead of npm test (token sk-secret1234567890abcdef)", "scope": "workspace"},
+            {"title": "UI Framework", "content": "Keep 100% GPUI without WebViews", "scope": "global"}
+          ]
+        }
+        ```"#;
+        let (slug, summary, incoming) = parse_phase1_extraction_response(p1_raw, &ws_key);
+        assert_eq!(slug, "switch-to-bun-runtime");
+        assert!(!summary.contains("secret1234567890abcdef"));
+        assert_eq!(incoming.len(), 2);
+        assert!(!incoming[0].content.contains("secret1234567890abcdef"));
+        assert_eq!(incoming[1].scope, MemoryScope::Global);
+
+        let mut existing = vec![
+            MemoryItem {
+                id: "mem-pinned-1".into(),
+                scope: MemoryScope::Workspace,
+                workspace_key: Some(ws_key.clone()),
+                title: "Pinned Invariant".into(),
+                content: "Zero SCC cycles across crates".into(),
+                pinned: true,
+                updated_at: 10,
+            },
+            MemoryItem {
+                id: "mem-old-npm".into(),
+                scope: MemoryScope::Workspace,
+                workspace_key: Some(ws_key.clone()),
+                title: "Old Runner".into(),
+                content: "Use npm test".into(),
+                pinned: false,
+                updated_at: 11,
+            },
+        ];
+
+        // Even if LLM mistakenly lists a pinned ID in supersedes_ids, pinned items MUST survive!
+        let p2_raw = r##"{
+          "supersedes_ids": ["mem-pinned-1", "mem-old-npm"],
+          "merged_memories": [
+            {"title": "Package Runner", "content": "Always use bun test instead of npm test", "scope": "workspace"}
+          ],
+          "consolidated_summary": "# Memory Summary\n\n## Preferences & Rules\n- Always use bun test"
+        }"##;
+        let (added, removed, cons_sum) =
+            apply_phase2_consolidation_response(&mut existing, incoming, Some(p2_raw), &ws_key);
+        assert_eq!(removed, 1);
+        assert_eq!(added, 1);
+        assert!(existing.iter().any(|m| m.id == "mem-pinned-1" && m.pinned));
+        assert!(!existing.iter().any(|m| m.id == "mem-old-npm"));
+
+        let mem_root = dir.path().join("memories_v2");
+        let (rollout_path, summary_path) = write_consolidated_memory_artifacts(
+            &mem_root,
+            &existing,
+            &ws_key,
+            "sess-99",
+            &slug,
+            &summary,
+            cons_sum.as_deref(),
+        )
+        .unwrap();
+        assert!(rollout_path.unwrap().is_file());
+        assert!(summary_path.is_file());
+        assert!(mem_root.join("MEMORY.md").is_file());
     }
 }

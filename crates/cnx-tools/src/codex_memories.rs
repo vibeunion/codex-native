@@ -172,6 +172,90 @@ fn count_markdown_files(dir: &Path) -> usize {
         .count()
 }
 
+fn count_markdown_files_recursive(dir: &Path, depth: usize, seen: &mut usize) -> usize {
+    if depth > 5 || *seen >= MAX_COPY_FILES {
+        return 0;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return 0;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return 0;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for entry in rd.flatten() {
+        if *seen >= MAX_COPY_FILES {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            count += count_markdown_files_recursive(&p, depth + 1, seen);
+        } else if ft.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            *seen += 1;
+            count += 1;
+        }
+    }
+    count
+}
+
+fn collect_markdown_files_recursive(
+    dir: &Path,
+    depth: usize,
+    limit: usize,
+    out: &mut Vec<(std::time::SystemTime, PathBuf)>,
+) {
+    if depth > 5 || out.len() >= limit {
+        return;
+    }
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            collect_markdown_files_recursive(&p, depth + 1, limit, out);
+        } else if ft.is_file()
+            && p.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            out.push((mtime, p));
+        }
+    }
+}
+
 pub fn inspect_codex_memories(codex_home: &Path) -> Option<CodexMemoryOverview> {
     inspect_codex_memories_with_source(codex_home, CodexMemorySource::ExternalCodexLive)
 }
@@ -197,9 +281,20 @@ pub fn inspect_codex_memories_with_source(
         }
     }
 
+    let mut ext_seen = 0usize;
+    let extension_md_count = [
+        codex_home.join("memories").join("extensions"),
+        codex_home.join("memories_v2").join("extensions"),
+        codex_home.join("memories_extensions"),
+    ]
+    .iter()
+    .map(|dir| count_markdown_files_recursive(dir, 0, &mut ext_seen))
+    .sum::<usize>();
+
     let rollout_summary_count =
         count_markdown_files(&codex_home.join("memories_v2").join("rollout_summaries"))
-            + count_markdown_files(&codex_home.join("memories").join("rollout_summaries"));
+            + count_markdown_files(&codex_home.join("memories").join("rollout_summaries"))
+            + extension_md_count;
     let has_sqlite = codex_home.join("memories_v2_1.sqlite").is_file()
         || codex_home.join("memories_1.sqlite").is_file();
 
@@ -336,7 +431,7 @@ pub fn snapshot_codex_memories_to_managed(
 ) -> Result<CodexMemoryMigrationReport> {
     let mut report = CodexMemoryMigrationReport::default();
     fs::create_dir_all(managed_dir)?;
-    for sub in ["memories", "memories_v2"] {
+    for sub in ["memories", "memories_v2", "memories_extensions"] {
         let src = external_codex_home.join(sub);
         if src.is_dir() {
             report.copied_markdown_files +=
@@ -589,6 +684,36 @@ pub fn search_codex_memories(
         }
     }
 
+    for ext_rel in [
+        "memories/extensions",
+        "memories_v2/extensions",
+        "memories_extensions",
+    ] {
+        let ext_root = codex_home.join(ext_rel);
+        if !ext_root.is_dir() {
+            continue;
+        }
+        let mut ext_files = Vec::new();
+        collect_markdown_files_recursive(&ext_root, 0, MAX_ROLLOUT_FILES, &mut ext_files);
+        ext_files.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, path) in ext_files.into_iter().take(MAX_ROLLOUT_FILES) {
+            if let Some(content) = read_bounded_utf8(&path, 128 * 1024) {
+                let rel_label = path
+                    .strip_prefix(codex_home)
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| {
+                        format!(
+                            "{ext_rel}/{}",
+                            path.file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("extension.md")
+                        )
+                    });
+                collect_markdown_chunks(&rel_label, &content, &full_query_lower, &terms, &mut hits);
+            }
+        }
+    }
+
     for (label, db_path) in [
         (
             "memories_v2_1.sqlite",
@@ -611,11 +736,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inspects_and_searches_codex_memories_markdown_and_rollouts() {
+    fn inspects_and_searches_codex_memories_markdown_rollouts_and_extensions() {
         let dir = tempfile::tempdir().unwrap();
         let mem_v2 = dir.path().join("memories_v2");
         let rollouts = mem_v2.join("rollout_summaries");
+        let skysight = dir.path().join("memories/extensions/skysight");
+        let chronicle = dir.path().join("memories_extensions/chronicle/2026-12");
         fs::create_dir_all(&rollouts).unwrap();
+        fs::create_dir_all(&skysight).unwrap();
+        fs::create_dir_all(&chronicle).unwrap();
 
         fs::write(
             mem_v2.join("memory_summary.md"),
@@ -627,10 +756,20 @@ mod tests {
             "# Deployment\nStaging cluster runs on port 18080 with systemd.",
         )
         .unwrap();
+        fs::write(
+            skysight.join("activity-01.md"),
+            "# Browser Workflow\nInspected Grafana dashboard on port 3100.",
+        )
+        .unwrap();
+        fs::write(
+            chronicle.join("day.md"),
+            "# Editor Session\nEdited Cargo.toml workspace dependencies.",
+        )
+        .unwrap();
 
         let overview = inspect_codex_memories(dir.path()).unwrap();
         assert!(overview.summary_excerpt.contains("GPUI"));
-        assert_eq!(overview.rollout_summary_count, 1);
+        assert_eq!(overview.rollout_summary_count, 3);
 
         let hits = search_codex_memories(dir.path(), "GPUI runtime", 5);
         assert!(!hits.is_empty());
@@ -639,15 +778,27 @@ mod tests {
         let rollout_hits = search_codex_memories(dir.path(), "18080 systemd", 5);
         assert!(!rollout_hits.is_empty());
         assert!(rollout_hits[0].source.contains("thread-42.md"));
+
+        let ext_hits = search_codex_memories(dir.path(), "Grafana 3100", 5);
+        assert!(!ext_hits.is_empty());
+        assert!(ext_hits[0].source.contains("memories/extensions/skysight"));
+
+        let chron_hits = search_codex_memories(dir.path(), "Cargo.toml workspace", 5);
+        assert!(!chron_hits.is_empty());
+        assert!(chron_hits[0]
+            .source
+            .contains("memories_extensions/chronicle"));
     }
 
     #[test]
-    fn snapshots_memories_and_sqlite_to_managed_and_survives_source_deletion() {
+    fn snapshots_memories_extensions_and_sqlite_to_managed_and_survives_source_deletion() {
         let tmp = tempfile::tempdir().unwrap();
         let src_home = tmp.path().join("codex-home");
         let managed_dir = tmp.path().join("managed-memories");
         let rollouts = src_home.join("memories_v2/rollout_summaries");
+        let chron = src_home.join("memories_extensions/chronicle");
         fs::create_dir_all(&rollouts).unwrap();
+        fs::create_dir_all(&chron).unwrap();
 
         fs::write(
             src_home.join("memories_v2/memory_summary.md"),
@@ -655,6 +806,7 @@ mod tests {
         )
         .unwrap();
         fs::write(rollouts.join("r1.md"), "# Build\nVerify with cargo test.").unwrap();
+        fs::write(chron.join("c1.md"), "# Workflow\nRan cargo clippy.").unwrap();
 
         let db_path = src_home.join("memories_v2_1.sqlite");
         {
@@ -668,7 +820,7 @@ mod tests {
         }
 
         let report = snapshot_codex_memories_to_managed(&src_home, &managed_dir).unwrap();
-        assert_eq!(report.copied_markdown_files, 2);
+        assert_eq!(report.copied_markdown_files, 3);
         assert_eq!(report.copied_sqlite_dbs, 1);
         assert!(report
             .summary_excerpt
@@ -686,6 +838,9 @@ mod tests {
 
         let md_hits = search_codex_memories(&overview.codex_home, "GPUI", 5);
         assert!(!md_hits.is_empty());
+
+        let chron_hits = search_codex_memories(&overview.codex_home, "clippy", 5);
+        assert!(!chron_hits.is_empty());
 
         let db_hits = search_codex_memories(&overview.codex_home, "bluegreen 9090", 5);
         assert!(!db_hits.is_empty());

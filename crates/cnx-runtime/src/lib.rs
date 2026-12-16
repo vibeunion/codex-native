@@ -144,9 +144,13 @@ pub use local_llm::{
     DiscoveredLocalProvider,
 };
 pub use local_memory::{
-    default_memory_store_path, distill_session_memories, export_workspace_memory_md,
-    format_memories_appendix, load_memories, merge_memories, save_memories, toggle_memory_pin,
-    toggle_memory_scope, update_memory_item, MemoryItem, MemoryScope,
+    apply_phase2_consolidation_response, build_phase1_rollout_extraction_prompt,
+    build_phase2_consolidation_prompt, consolidate_session_memories_with_llm,
+    default_consolidated_memories_root, default_memory_store_path, distill_session_memories,
+    export_workspace_memory_md, format_memories_appendix, load_memories, merge_memories,
+    parse_phase1_extraction_response, save_memories, toggle_memory_pin, toggle_memory_scope,
+    update_memory_item, write_consolidated_memory_artifacts, MemoryConsolidationReport, MemoryItem,
+    MemoryScope,
 };
 pub use marketplace::{
     builtin_offline_marketplace_index, load_cached_or_builtin_index, MarketplaceIndex,

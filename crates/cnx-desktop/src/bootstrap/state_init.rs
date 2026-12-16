@@ -663,6 +663,7 @@ pub(super) fn init_sync_remote_state() -> app_state::SyncRemoteState {
         memory_editing_id: None,
         memory_scope_workspace: true,
         memory_notice: String::new(),
+        memory_consolidating: false,
         remote_ctrl_notice: String::new(),
         ssh_discovered_hosts: Vec::new(),
     }
@@ -1695,5 +1696,8 @@ pub(super) fn init_aux_ui_state(
         vim_normal_mode: false,
         composer_undo_stack: Vec::new(),
         restoring_composer_undo: false,
+        armed_goal_sessions: HashSet::new(),
+        persistent_goal_sessions: HashSet::new(),
+        model_picker_try_in_thread: false,
     }
 }
