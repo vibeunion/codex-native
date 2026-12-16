@@ -297,10 +297,18 @@ pub const VIRTUAL_MENTIONS: &[VirtualMentionSpec] = &[
     },
     VirtualMentionSpec {
         token: "@browser",
-        label_zh: "@Browser (联动内置浏览器与页面报错)",
-        label_en: "@Browser (Route to built-in WebView & CDP)",
+        label_zh: "@Browser (联动内置 GPUI 浏览器与 CDP 诊断)",
+        label_en: "@Browser (Route to built-in GPUI Browser & CDP)",
         desc_zh: "自动打开或联动内置浏览器，注入当前页面 URL、控制台错误与失败请求",
-        desc_en: "Open or link built-in browser and inject active URL, console & network errors",
+        desc_en:
+            "Open or link built-in GPUI browser and inject active URL, console & network errors",
+    },
+    VirtualMentionSpec {
+        token: "@chrome",
+        label_zh: "@Chrome (桥接本机已登录 Chrome / Edge 调试会话)",
+        label_en: "@Chrome (Attach signed-in Chrome / Edge CDP session)",
+        desc_zh: "自动探测或附着本机 Chrome 远程调试端口，直接复用已登录 Cookie 与活跃标签页",
+        desc_en: "Probe or attach local Chrome/Edge remote debugging port with signed-in tabs",
     },
     VirtualMentionSpec {
         token: "@computer",
@@ -314,10 +322,67 @@ pub const VIRTUAL_MENTIONS: &[VirtualMentionSpec] = &[
         token: "@app:",
         label_zh: "@app:<Name> (定向后台操控指定应用)",
         label_en: "@app:<Name> (Target specific app in background)",
-        desc_zh: "定向操控指定桌面应用窗口（如 @app:Notes、@app:Simulator）而不移动物理光标",
+        desc_zh: "定向操控指定桌面应用窗口（如 @Figma、@Notes、@app:Simulator）而不移动物理光标",
         desc_en:
-            "Target a specific desktop app in background mode (e.g. @app:Notes, @app:Simulator)",
+            "Target a specific desktop app in background mode (e.g. @Figma, @Notes, @app:Simulator)",
     },
+];
+
+const POPULAR_APP_SHORTHANDS: &[(&str, &str, &str, &str)] = &[
+    (
+        "@Simulator",
+        "Simulator",
+        "iOS / watchOS Simulator (后台操控)",
+        "iOS Simulator (background control)",
+    ),
+    (
+        "@Safari",
+        "Safari",
+        "Safari 浏览器窗口 (后台操控)",
+        "Safari window (background control)",
+    ),
+    (
+        "@Figma",
+        "Figma",
+        "Figma 设计稿窗口 (后台操控)",
+        "Figma window (background control)",
+    ),
+    (
+        "@Notes",
+        "Notes",
+        "macOS 备忘录 Notes (后台操控)",
+        "macOS Notes (background control)",
+    ),
+    (
+        "@Xcode",
+        "Xcode",
+        "Xcode 窗口 (后台操控)",
+        "Xcode window (background control)",
+    ),
+    (
+        "@Terminal",
+        "Terminal",
+        "终端窗口 TUI 操控 (后台操控)",
+        "Terminal TUI window (background control)",
+    ),
+    (
+        "@iTerm2",
+        "iTerm2",
+        "iTerm2 终端窗口 (后台操控)",
+        "iTerm2 window (background control)",
+    ),
+    (
+        "@WeChat",
+        "WeChat",
+        "微信桌面端窗口 (后台操控)",
+        "WeChat desktop window (background control)",
+    ),
+    (
+        "@Slack",
+        "Slack",
+        "Slack 桌面窗口 (后台操控)",
+        "Slack window (background control)",
+    ),
 ];
 
 pub(crate) fn filter_virtual_mentions(query: &str) -> Vec<&'static VirtualMentionSpec> {
@@ -353,34 +418,45 @@ pub(crate) fn extract_virtual_mentions_from_prompt(prompt: &str) -> Vec<&'static
 pub(crate) fn extract_targeted_desktop_apps(prompt: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_tok in prompt.split_whitespace() {
-        let lower = raw_tok.to_ascii_lowercase();
-        let rest = if lower.starts_with("@app:") {
-            &raw_tok[5..]
-        } else {
-            continue;
-        };
-        let cleaned = rest
+        let clean_tok = raw_tok
             .trim_matches(['"', '\''])
             .trim_end_matches([',', '.', ';', ':', ')', ']'])
             .trim();
-        if !cleaned.is_empty()
-            && !cleaned.starts_with('-')
-            && !out.iter().any(|e: &String| e.eq_ignore_ascii_case(cleaned))
-        {
-            out.push(cleaned.replace('_', " "));
-            if out.len() >= 3 {
-                break;
+        let lower = clean_tok.to_ascii_lowercase();
+        let resolved = if lower.starts_with("@app:") {
+            let rest = clean_tok[5..].trim();
+            (!rest.is_empty() && !rest.starts_with('-')).then(|| rest.replace('_', " "))
+        } else {
+            POPULAR_APP_SHORTHANDS
+                .iter()
+                .find(|(tok, _, _, _)| clean_tok.eq_ignore_ascii_case(tok))
+                .map(|(_, app_name, _, _)| (*app_name).to_string())
+        };
+        if let Some(app) = resolved {
+            if !out.iter().any(|e: &String| e.eq_ignore_ascii_case(&app)) {
+                out.push(app);
+                if out.len() >= 4 {
+                    break;
+                }
             }
         }
     }
     out
 }
 
-pub(crate) fn prompt_requests_browser_focus(prompt: &str) -> bool {
+pub(crate) fn prompt_requests_chrome_bridge(prompt: &str) -> bool {
     prompt.split_whitespace().any(|tok| {
         let clean = tok.trim_end_matches([',', '.', ':', ';']);
-        clean.eq_ignore_ascii_case("@browser")
+        clean.eq_ignore_ascii_case("@chrome")
     })
+}
+
+pub(crate) fn prompt_requests_browser_focus(prompt: &str) -> bool {
+    prompt_requests_chrome_bridge(prompt)
+        || prompt.split_whitespace().any(|tok| {
+            let clean = tok.trim_end_matches([',', '.', ':', ';']);
+            clean.eq_ignore_ascii_case("@browser")
+        })
 }
 
 pub(crate) fn prompt_requests_computer_use(prompt: &str) -> bool {
@@ -389,6 +465,188 @@ pub(crate) fn prompt_requests_computer_use(prompt: &str) -> bool {
             let clean = tok.trim_end_matches([',', '.', ':', ';']);
             clean.eq_ignore_ascii_case("@computer") || clean.eq_ignore_ascii_case("@desktop")
         })
+}
+
+fn cached_open_desktop_window_apps() -> Vec<String> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+    type WindowCache = (Option<(Instant, Vec<String>)>, bool);
+    static CACHE: OnceLock<Mutex<WindowCache>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| Mutex::new((None, false)));
+    let mut should_spawn = false;
+    let mut current = Vec::new();
+    if let Ok(mut guard) = cell.lock() {
+        if let Some((ts, ref apps)) = guard.0 {
+            current = apps.clone();
+            if ts.elapsed() >= Duration::from_secs(6) && !guard.1 {
+                guard.1 = true;
+                should_spawn = true;
+            }
+        } else if !guard.1 {
+            guard.1 = true;
+            should_spawn = true;
+        }
+    }
+    if should_spawn {
+        std::thread::spawn(move || {
+            let mut discovered = Vec::new();
+            if let Ok(wins) = cnx_runtime::tools::desktop::list_windows_via_xcap() {
+                for w in wins {
+                    let name = w.app.trim();
+                    if name.is_empty()
+                        || name.eq_ignore_ascii_case("codex-native")
+                        || name.eq_ignore_ascii_case("Window Server")
+                        || name.eq_ignore_ascii_case("Control Center")
+                        || name.eq_ignore_ascii_case("Dock")
+                    {
+                        continue;
+                    }
+                    if !discovered
+                        .iter()
+                        .any(|e: &String| e.eq_ignore_ascii_case(name))
+                    {
+                        discovered.push(name.to_string());
+                        if discovered.len() >= 12 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut guard) = cell.lock() {
+                guard.0 = Some((Instant::now(), discovered));
+                guard.1 = false;
+            }
+        });
+    }
+    current
+}
+
+pub(crate) struct DynamicAtSuggestionInputs<'a> {
+    pub query: &'a str,
+    pub is_zh: bool,
+    pub subagents: Option<&'a [cnx_runtime::workspace_context::SubagentProfile]>,
+    pub cached_docs: &'a [cnx_runtime::CachedDocEntry],
+    pub mcp_resources: Vec<(String, String, cnx_runtime::mcp::McpResourceDescriptor)>,
+    pub workspace_symbols: &'a [WorkspaceSymbol],
+    pub codex_plugins: Option<&'a cnx_runtime::CodexPluginSnapshot>,
+}
+
+pub(crate) fn build_dynamic_at_suggestions(
+    inputs: DynamicAtSuggestionInputs<'_>,
+) -> Vec<(String, String)> {
+    let q_low = inputs.query.trim().to_lowercase();
+    let is_zh = inputs.is_zh;
+    let mut dyn_hits: Vec<(String, String)> = Vec::new();
+
+    if let Some(subagents) = inputs.subagents {
+        for sa in subagents {
+            let sa_desc = sa.localized_description(is_zh);
+            let matches = q_low.is_empty()
+                || crate::workbench::contains_ignore_case(&sa.name, &q_low)
+                || crate::workbench::contains_ignore_case(sa_desc, &q_low)
+                || ((q_low.starts_with("@agent") || q_low.starts_with("agent"))
+                    && crate::workbench::contains_ignore_case(
+                        &format!("@agent:{}", sa.name),
+                        &q_low,
+                    ));
+            if matches {
+                dyn_hits.push((format!("@agent:{}", sa.name), sa_desc.to_string()));
+            }
+        }
+    }
+
+    for doc in inputs.cached_docs {
+        let matches = q_low.is_empty()
+            || crate::workbench::contains_ignore_case(&doc.slug, &q_low)
+            || crate::workbench::contains_ignore_case(&doc.title, &q_low)
+            || ((q_low.starts_with("@doc") || q_low.starts_with("doc"))
+                && crate::workbench::contains_ignore_case(&format!("@doc:{}", doc.slug), &q_low));
+        if matches {
+            dyn_hits.push((format!("@doc:{}", doc.slug), doc.title.clone()));
+        }
+    }
+
+    for (server_id, _server_name, res) in inputs.mcp_resources {
+        let desc = if res.name.is_empty() {
+            &res.description
+        } else {
+            &res.name
+        };
+        let matches = q_low.is_empty()
+            || crate::workbench::contains_ignore_case(server_id.as_str(), &q_low)
+            || crate::workbench::contains_ignore_case(&res.uri, &q_low)
+            || crate::workbench::contains_ignore_case(desc, &q_low)
+            || ((q_low.starts_with("@mcp") || q_low.starts_with("mcp"))
+                && crate::workbench::contains_ignore_case(
+                    &format!("@mcp:{}:{}", server_id, res.uri),
+                    &q_low,
+                ));
+        if matches {
+            dyn_hits.push((format!("@mcp:{}:{}", server_id, res.uri), desc.clone()));
+        }
+    }
+
+    for sym in filter_workspace_symbols(inputs.workspace_symbols, inputs.query) {
+        let tok = format!("@sym:{}:{}:{}", sym.file_path, sym.line, sym.name);
+        let desc = format!("{} {} ({}:{})", sym.kind, sym.name, sym.file_path, sym.line);
+        dyn_hits.push((tok, desc));
+    }
+
+    let live_apps = cached_open_desktop_window_apps();
+    for app_name in &live_apps {
+        let slug = app_name.replace(' ', "_");
+        let tok = format!("@app:{slug}");
+        if !q_low.is_empty()
+            && (crate::workbench::contains_ignore_case(app_name, &q_low)
+                || crate::workbench::contains_ignore_case(&tok, &q_low)
+                || q_low.starts_with("app"))
+        {
+            let desc = if is_zh {
+                format!("{app_name} · 当前已打开窗口 (后台操控)")
+            } else {
+                format!("{app_name} · Live open window (background control)")
+            };
+            dyn_hits.push((tok, desc));
+        }
+    }
+    for (tok, app_name, dzh, den) in POPULAR_APP_SHORTHANDS {
+        let already = dyn_hits
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(&format!("@app:{app_name}")));
+        if !already
+            && !q_low.is_empty()
+            && (crate::workbench::contains_ignore_case(tok, &q_low)
+                || crate::workbench::contains_ignore_case(app_name, &q_low)
+                || q_low.starts_with("app"))
+        {
+            let desc = if is_zh { *dzh } else { *den };
+            dyn_hits.push(((*tok).to_string(), desc.to_string()));
+        }
+    }
+
+    if let Some(snap) = inputs.codex_plugins {
+        for plug in &snap.plugins {
+            let tok = format!("@plugin/{}", plug.name);
+            let desc = if !plug.manifest.description.trim().is_empty() {
+                plug.manifest.description.clone()
+            } else if is_zh {
+                format!("Codex 插件 · {} 项技能", plug.skills.len())
+            } else {
+                format!("Codex Plugin · {} skill(s)", plug.skills.len())
+            };
+            if q_low.is_empty()
+                || crate::workbench::contains_ignore_case(&tok, &q_low)
+                || crate::workbench::contains_ignore_case(&plug.id, &q_low)
+                || crate::workbench::contains_ignore_case(&desc, &q_low)
+                || q_low.starts_with("plug")
+            {
+                dyn_hits.push((tok, desc));
+            }
+        }
+    }
+
+    dyn_hits.truncate(8);
+    dyn_hits
 }
 
 pub(crate) fn extract_prefixed_mentions(prompt: &str, prefix: &str) -> Vec<String> {
@@ -811,15 +1069,17 @@ mod tests {
 
     #[test]
     fn filters_and_extracts_virtual_context_mentions() {
-        assert!(VIRTUAL_MENTIONS.len() >= 16);
+        assert!(VIRTUAL_MENTIONS.len() >= 17);
         assert_eq!(filter_virtual_mentions("").len(), VIRTUAL_MENTIONS.len());
         let hits = filter_virtual_mentions("term");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].token, "@terminal");
         let browser_hits = filter_virtual_mentions("Browser");
         assert!(browser_hits.iter().any(|h| h.token == "@browser"));
+        let chrome_hits = filter_virtual_mentions("chrome");
+        assert!(chrome_hits.iter().any(|h| h.token == "@chrome"));
         let extracted = extract_virtual_mentions_from_prompt(
-            "Look at @diff, @staged, @branch, @clipboard, @terminal, @Browser, @Computer and @docs please",
+            "Look at @diff, @staged, @branch, @clipboard, @terminal, @Browser, @Chrome, @Computer and @docs please",
         );
         assert_eq!(
             extracted,
@@ -831,17 +1091,27 @@ mod tests {
                 "@terminal",
                 "@docs",
                 "@browser",
+                "@chrome",
                 "@computer"
             ]
         );
         assert!(prompt_requests_browser_focus(
             "Use @Browser to reproduce login bug"
         ));
+        assert!(prompt_requests_browser_focus(
+            "Attach @Chrome to inspect dashboard"
+        ));
+        assert!(prompt_requests_chrome_bridge("Check @Chrome tab"));
         assert!(prompt_requests_computer_use("Check @Computer layout"));
         assert!(prompt_requests_computer_use("Inspect @app:Simulator state"));
+        assert!(prompt_requests_computer_use("Sync @Figma design tokens"));
         assert_eq!(
-            extract_targeted_desktop_apps("Drive @app:Notes and @app:Google_Chrome"),
-            vec!["Notes".to_string(), "Google Chrome".to_string()]
+            extract_targeted_desktop_apps("Drive @Notes, @Figma and @app:Google_Chrome"),
+            vec![
+                "Notes".to_string(),
+                "Figma".to_string(),
+                "Google Chrome".to_string()
+            ]
         );
     }
 

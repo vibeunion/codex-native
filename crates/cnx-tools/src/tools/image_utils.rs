@@ -171,6 +171,72 @@ pub fn render_visual_pins_overlay(
     })
 }
 
+/// Renders a high-contrast crosshair reticle + action badge at `(x_px, y_px)` (in original image
+/// pixel coordinates) onto an encoded PNG/JPEG screenshot for post-action visual verification.
+pub fn render_action_crosshair_receipt(
+    raw: &[u8],
+    x_px: f64,
+    y_px: f64,
+    label: &str,
+    format: &str,
+) -> Result<ProcessedImage> {
+    let decoded = image::load_from_memory(raw).context("Failed to decode receipt screenshot")?;
+    let rgba = decoded.to_rgba8();
+    let (mut resized, original_width, original_height, scale_factor) =
+        resize_rgba_image(rgba, DEFAULT_MAX_IMAGE_EDGE);
+    let cx = (x_px * scale_factor).round() as i32;
+    let cy = (y_px * scale_factor).round() as i32;
+    draw_crosshair_overlay(&mut resized, cx, cy, label);
+    let width = resized.width();
+    let height = resized.height();
+    let (mime_type, bytes) = encode_rgba_image(&resized, format, DEFAULT_JPEG_QUALITY)?;
+    Ok(ProcessedImage {
+        mime_type,
+        bytes,
+        width,
+        height,
+        original_width,
+        original_height,
+        scale_factor,
+    })
+}
+
+pub fn draw_crosshair_overlay(img: &mut RgbaImage, cx: i32, cy: i32, label: &str) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if w <= 2 || h <= 2 {
+        return;
+    }
+    let cx = cx.clamp(0, w - 1);
+    let cy = cy.clamp(0, h - 1);
+    let red = Rgba([229, 57, 53, 255]);
+    let white = Rgba([255, 255, 255, 255]);
+
+    draw_rect_outline(img, cx - 13, cy - 13, cx + 13, cy + 13, 2, white);
+    draw_rect_outline(img, cx - 11, cy - 11, cx + 11, cy + 11, 2, red);
+    for d in -18..=18i32 {
+        if d.abs() >= 4 {
+            for t in -1..=1 {
+                put_pixel_clamped(img, cx + d, cy + t, if t == 0 { red } else { white });
+                put_pixel_clamped(img, cx + t, cy + d, if t == 0 { red } else { white });
+            }
+        }
+    }
+    fill_rect(img, cx - 2, cy - 2, cx + 3, cy + 3, red);
+
+    let clean_lbl = label.trim();
+    if !clean_lbl.is_empty() {
+        let mark = SomMark {
+            label: clean_lbl.to_string(),
+            x: (cx - 11).clamp(0, (w - 24).max(0)),
+            y: (cy - 11).clamp(0, (h - 24).max(0)),
+            width: 22.min(w),
+            height: 22.min(h),
+        };
+        draw_som_overlay(img, &[mark]);
+    }
+}
+
 const SOM_PALETTE: [Rgba<u8>; 6] = [
     Rgba([229, 57, 53, 255]),  // Red
     Rgba([30, 136, 229, 255]), // Blue
@@ -435,5 +501,9 @@ mod tests {
         .unwrap();
         assert_eq!(out.mime_type, "image/png");
         assert_ne!(out.bytes, raw_png);
+
+        let receipt = render_action_crosshair_receipt(&raw_png, 100.0, 60.0, "#1", "png").unwrap();
+        assert_eq!(receipt.mime_type, "image/png");
+        assert_ne!(receipt.bytes, raw_png);
     }
 }

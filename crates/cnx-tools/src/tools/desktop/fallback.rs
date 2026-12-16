@@ -119,4 +119,16 @@ impl DesktopBackend for FallbackDesktopBackend {
     async fn hotkey(&self, _keys: &[String]) -> Result<String> {
         bail!("Native desktop automation is supported on macOS and Windows")
     }
+
+    async fn hover(&self, _req: super::HoverRequest) -> Result<String> {
+        bail!("Native desktop automation is supported on macOS and Windows")
+    }
+
+    async fn scroll(&self, _req: super::ScrollRequest) -> Result<String> {
+        bail!("Native desktop automation is supported on macOS and Windows")
+    }
+
+    async fn drag(&self, _req: super::DragRequest) -> Result<String> {
+        bail!("Native desktop automation is supported on macOS and Windows")
+    }
 }

@@ -1066,9 +1066,11 @@ impl PiDesktopApp {
                             .text_color(rgba(c.foreground_subtle))
                             .child("Prompt Cache Retention:"),
                     )
-                    .children(
+                    .children({
+                        let allow_persistent = self.active_endpoint_supports_persistent_cache();
                         [("", "Default"), ("in_memory", "in_memory"), ("24h", "24h")]
                             .into_iter()
+                            .filter(move |(val, _)| *val != "24h" || allow_persistent)
                             .map(|(val, lbl)| {
                                 let active = self.preferences.prompt_cache_retention == val;
                                 let next_val = val.to_string();
@@ -1082,7 +1084,152 @@ impl PiDesktopApp {
                                         this.schedule_save(cx);
                                         cx.notify();
                                     }))
-                            }),
+                            })
+                    }),
+            )
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .v_flex()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr("思考摘要模式 (Reasoning Summary):", "Reasoning Summary:")),
+                            )
+                            .children(cnx_runtime::ReasoningSummaryMode::ALL.into_iter().map(
+                                |mode| {
+                                    let active = self.preferences.reasoning_summary == mode;
+                                    let lbl = if self.language == Language::Chinese {
+                                        mode.label_zh()
+                                    } else {
+                                        mode.label_en()
+                                    };
+                                    Button::new(format!("settings-rsum-{mode:?}"))
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(active)
+                                        .child(lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.set_reasoning_summary_mode(mode, cx);
+                                        }))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr("单轮 Token 预算 (Rollout Budget):", "Rollout Token Budget:")),
+                            )
+                            .children(
+                                [
+                                    (0usize, "Unlimited"),
+                                    (50_000, "50k"),
+                                    (100_000, "100k"),
+                                    (250_000, "250k"),
+                                    (500_000, "500k"),
+                                    (1_000_000, "1M"),
+                                ]
+                                .into_iter()
+                                .map(|(cap, lbl)| {
+                                    let active = self.preferences.rollout_token_budget == cap;
+                                    Button::new(format!("settings-rollout-cap-{cap}"))
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(active)
+                                        .child(lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preferences.rollout_token_budget = cap;
+                                            this.schedule_save(cx);
+                                            cx.notify();
+                                        }))
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "最大对话与输入框宽度 (Max Width):",
+                                        "Max Conversation Width:",
+                                    )),
+                            )
+                            .children(
+                                [
+                                    (0u16, "Default"),
+                                    (768, "768px"),
+                                    (960, "960px"),
+                                    (1280, "1280px"),
+                                    (1600, "1600px"),
+                                ]
+                                .into_iter()
+                                .map(|(w_px, lbl)| {
+                                    let active =
+                                        self.preferences.max_conversation_width_px == w_px;
+                                    Button::new(format!("settings-max-conv-w-{w_px}"))
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(active)
+                                        .child(lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preferences.max_conversation_width_px = w_px;
+                                            this.schedule_save(cx);
+                                            this.notify_composer(cx);
+                                            cx.notify();
+                                        }))
+                                }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "托管网关 OpenTelemetry (OTLP/HTTP) 回合链路遥测上报",
+                                        "Managed Gateway OpenTelemetry (OTLP/HTTP) Turn Telemetry Export",
+                                    )),
+                            )
+                            .child(SettingsSwitch::new(
+                                "settings-otlp-export-switch",
+                                self.preferences.otlp_gateway_export_enabled,
+                                self.preferences.reduced_motion,
+                                "Managed gateway OTLP export".into(),
+                                cx.listener(|this, _, _, cx| {
+                                    this.preferences.otlp_gateway_export_enabled =
+                                        !this.preferences.otlp_gateway_export_enabled;
+                                    this.schedule_save(cx);
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))

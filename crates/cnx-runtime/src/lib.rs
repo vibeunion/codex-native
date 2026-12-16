@@ -34,10 +34,12 @@ pub use cnx_integrations::{
     rewind, skill_eval, team_config, transcript_search, updater, voice_models, worktree,
 };
 pub use cnx_mcp as mcp;
-pub use cnx_policy::{audit_log, codex_rules, dlp, hooks, output_spool, runtime};
+pub use cnx_policy::{audit_log, codex_rules, dlp, hook_trust, hooks, output_spool, runtime};
 pub use cnx_protocol::session;
 pub use cnx_providers::{
-    auth, codex_config, keychain, local_llm, model_capabilities, provider, provider_registry, proxy,
+    auth, codex_config, endpoint_is_amazon_bedrock, endpoint_is_google_vertex,
+    endpoint_supports_openai_service_tier, endpoint_supports_persistent_prompt_cache, keychain,
+    local_llm, model_capabilities, provider, provider_registry, proxy, quota_otel,
 };
 pub use cnx_sandbox::{
     command_guard, container_runtime, devcontainer, maybe_run_windows_sandbox_helper_from_args,
@@ -48,10 +50,14 @@ pub use cnx_tools::{
     workspace_search,
 };
 
-pub use agent::delegation::{apply_swarm_worktree_patch, cleanup_swarm_worktree};
+pub use agent::delegation::{
+    apply_swarm_worktree_patch, cleanup_swarm_worktree, list_persisted_subagent_runs,
+    load_persisted_subagent_run, PersistedSubagentRun,
+};
 pub use agent::{
     AgentBuilder, AgentModelTiers, AgentPolicyOptions, AgentPromptOptions, MiddlewareFlow,
-    MiddlewarePipeline, PiAgent, ToolApprovalRequest, TurnMiddleware,
+    MiddlewarePipeline, PiAgent, RolloutBudgetVerdict, RolloutTokenBudget, ToolApprovalRequest,
+    TurnMiddleware,
 };
 pub use audit_log::{default_audit_log_path, export_audit_csv, read_audit_entries, AuditLogEntry};
 pub use cli_handoff::{
@@ -65,9 +71,11 @@ pub use codex_automations::{
     DiscoveredCodexAutomation,
 };
 pub use codex_config::{
-    default_managed_data_dir, list_codex_profiles, list_default_codex_profiles,
-    load_default_model_catalog, load_default_shell_environment_policy, load_model_catalog,
-    load_shell_environment_policy, write_codex_profile, CodexModelCatalogEntry, CodexProfileSpec,
+    append_codex_always_allowed_app, default_managed_data_dir, list_codex_profiles,
+    list_default_codex_profiles, load_codex_computer_use_config,
+    load_default_codex_computer_use_config, load_default_model_catalog,
+    load_default_shell_environment_policy, load_model_catalog, load_shell_environment_policy,
+    write_codex_profile, CodexComputerUseConfig, CodexModelCatalogEntry, CodexProfileSpec,
     CodexShellEnvPolicy,
 };
 pub use codex_memories::{
@@ -108,7 +116,15 @@ pub use dlp::{DlpConfig, DlpRedactionReport};
 pub use doc_cache::{default_docs_cache_dir, CachedDocEntry};
 pub use gist_sync::{GistPullOutcome, GistPushResult, GistSyncConfig, GistSyncManifest};
 pub use github_actions::{WorkflowExportSpec, WorkflowSchedule};
-pub use hooks::{run_hooks_with_mcp, HookConfig, HookEvent, HookKind, HookRunOutcome};
+pub use hook_trust::{
+    apply_hook_updated_input, spill_large_hook_context, HookExecutionPolicy, HookSourceKind,
+    HookTrustStatus,
+};
+pub use hooks::{
+    compute_hook_trust_sha256, drain_completed_async_hook_outcomes, evaluate_hook_trust,
+    hook_trust_key, load_system_managed_hooks, run_hooks_with_mcp, run_hooks_with_policy,
+    HookConfig, HookEvent, HookKind, HookRunOutcome,
+};
 pub use ide_context::{
     default_ide_context_path, format_ide_context_prompt, inspect_ide_bridge_extensions,
     install_ide_bridge_extension, jetbrains_bridge_script, read_ide_context_snapshot,
@@ -168,10 +184,11 @@ pub use remote_sandbox::{
     REMOTE_SANDBOX_PLUGIN_ID,
 };
 pub use runtime::{
-    assess_tool_approval_risk, evaluate_tool_policy, evaluate_tool_policy_full,
-    evaluate_tool_policy_with_rules, suggest_command_prefix, ApprovalRiskAssessment,
-    ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope, ApprovalRuleSource,
-    EngineSelection, PolicyProfile, RuntimeCapabilities, ToolApprovalDecision, ToolPolicyVerdict,
+    assess_tool_approval_risk, desktop_approval_key, evaluate_tool_policy,
+    evaluate_tool_policy_full, evaluate_tool_policy_with_rules, normalize_desktop_app_id,
+    suggest_command_prefix, ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRule,
+    ApprovalRuleAction, ApprovalRuleScope, ApprovalRuleSource, EngineSelection, PolicyProfile,
+    RuntimeCapabilities, ToolApprovalDecision, ToolPolicyVerdict,
 };
 pub use sandbox::{
     detect_sandbox_enforcement, is_sandbox_degraded, sandbox_status_summary, SandboxBackend,
@@ -207,14 +224,16 @@ pub use tools::ask_user::{
     UserQuestionItem, UserQuestionOption, UserQuestionRequest, UserQuestionResponse,
 };
 pub use tools::browser::{
-    audit_live_cdp_dom_health, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
-    chrome_debug_launch_command, close_live_cdp_preview, extract_browser_site_origin,
-    inspect_cdp_element_at, interact_cdp_preview, is_browser_user_takeover,
-    launch_chrome_with_debugging, probe_chrome_cdp, remembered_browser_download_dir,
-    set_browser_site_download_policies, set_browser_user_takeover,
-    set_remembered_browser_download_dir, set_single_browser_site_download_policy,
-    site_download_policy_for_url, BrowserSiteDownloadPolicy, CdpDomHit, CdpInteractionKind,
-    CdpPreviewCapture, ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
+    activate_live_cdp_tab, apply_live_cdp_style_adjust, audit_live_cdp_dom_health,
+    audit_live_cdp_network_and_perf, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
+    chrome_debug_launch_command, close_live_cdp_preview, close_live_cdp_tab,
+    extract_browser_site_origin, inspect_cdp_element_at, interact_cdp_preview,
+    is_browser_user_takeover, launch_chrome_with_debugging, list_live_cdp_tabs, new_live_cdp_tab,
+    probe_chrome_cdp, remembered_browser_download_dir, set_browser_site_download_policies,
+    set_browser_user_takeover, set_remembered_browser_download_dir,
+    set_single_browser_site_download_policy, site_download_policy_for_url,
+    BrowserSiteDownloadPolicy, CdpDomHit, CdpInteractionKind, CdpPreviewCapture,
+    CdpStyleAdjustPatch, CdpTabInfo, ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
 };
 pub use tools::image_gen::GenerateImageTool;
 pub use tools::image_utils::render_visual_pins_overlay;
@@ -237,7 +256,8 @@ pub use turn_runner::{
 };
 pub use types::{
     AgentEvent, AgentPersonality, EngineKind, ImageAttachment, Message, ModelConfig,
-    ProviderRateLimitInfo, ReasoningEffort, Role, SessionSource, ToolCall, ToolResult,
+    ProviderRateLimitInfo, ReasoningEffort, ReasoningSummaryMode, Role, SessionSource, ToolCall,
+    ToolResult,
 };
 pub use updater::{ReleaseAsset, UpdateCheckResult};
 pub use voice_models::WhisperModelPreset;

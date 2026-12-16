@@ -45,6 +45,8 @@ pub struct AgentPolicyOptions {
     pub preapproved_keys: HashSet<String>,
     pub auto_compact_threshold_pct: Option<u8>,
     pub session_budget_usd: Option<f64>,
+    pub rollout_token_budget: Option<Arc<super::middleware::budget::RolloutTokenBudget>>,
+    pub hook_policy: crate::hook_trust::HookExecutionPolicy,
     pub audit_log_path: Option<PathBuf>,
     pub audit_session_id: String,
 }
@@ -63,6 +65,8 @@ impl Default for AgentPolicyOptions {
             preapproved_keys: HashSet::new(),
             auto_compact_threshold_pct: Some(80),
             session_budget_usd: None,
+            rollout_token_budget: None,
+            hook_policy: crate::hook_trust::HookExecutionPolicy::default(),
             audit_log_path: None,
             audit_session_id: String::new(),
         }
@@ -288,6 +292,8 @@ impl AgentBuilder {
         agent.preapproved_keys = self.policy_options.preapproved_keys;
         agent.auto_compact_threshold_pct = self.policy_options.auto_compact_threshold_pct;
         agent.session_budget_usd = self.policy_options.session_budget_usd;
+        agent.rollout_token_budget = self.policy_options.rollout_token_budget;
+        agent.hook_policy = self.policy_options.hook_policy;
         agent.audit_log_path = self.policy_options.audit_log_path;
         agent.audit_session_id = self.policy_options.audit_session_id;
         if !self.policy_options.approval_rules.is_empty() {

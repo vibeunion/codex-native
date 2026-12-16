@@ -47,12 +47,14 @@ pub struct Preferences {
     pub codex_import_prompt_dismissed: bool,
     #[serde(default)]
     pub codex_engine_prompt_dismissed: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub desktop_control_enabled: bool,
     #[serde(default)]
     pub mcp_servers: Vec<cnx_runtime::mcp::McpServerConfig>,
     #[serde(default)]
     pub reasoning_effort: cnx_runtime::ReasoningEffort,
+    #[serde(default)]
+    pub reasoning_summary: cnx_runtime::ReasoningSummaryMode,
     #[serde(default)]
     pub model_reasoning_efforts: HashMap<String, cnx_runtime::ReasoningEffort>,
     #[serde(default = "default_true")]
@@ -239,6 +241,89 @@ pub struct Preferences {
     pub browser_url_history: Vec<String>,
     #[serde(default)]
     pub mcp_cached_tools: HashMap<String, Vec<cnx_runtime::mcp::McpToolDescriptor>>,
+    #[serde(default = "default_true")]
+    pub browser_full_cdp_enabled: bool,
+    #[serde(default)]
+    pub desktop_always_allowed_apps: Vec<String>,
+    #[serde(default)]
+    pub trusted_hook_hashes: std::collections::BTreeMap<String, String>,
+    #[serde(default = "default_true")]
+    pub enforce_hook_hash_trust: bool,
+    #[serde(default = "default_prompt_presets")]
+    pub prompt_presets: Vec<PromptPresetSlot>,
+    #[serde(default)]
+    pub rollout_token_budget: usize,
+    #[serde(default)]
+    pub otlp_gateway_export_enabled: bool,
+    #[serde(default)]
+    pub otlp_endpoint_override: String,
+    #[serde(default)]
+    pub voice_muted: bool,
+    #[serde(default)]
+    pub max_conversation_width_px: u16,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PromptPresetSlot {
+    pub slot: u8,
+    pub label: String,
+    pub prompt: String,
+}
+
+pub fn default_prompt_presets() -> Vec<PromptPresetSlot> {
+    vec![
+        PromptPresetSlot {
+            slot: 1,
+            label: "代码安全与回归审查 / Security & Regression Review".into(),
+            prompt: "/review security".into(),
+        },
+        PromptPresetSlot {
+            slot: 2,
+            label: "运行测试并修复失败用例 / Run Tests & Fix Failures".into(),
+            prompt: "Run the test suite, diagnose any failing tests or lints, and fix the root cause with minimal changes.".into(),
+        },
+        PromptPresetSlot {
+            slot: 3,
+            label: "独立 Worktree 分叉探索 / Fork into Worktree".into(),
+            prompt: "/fork worktree".into(),
+        },
+        PromptPresetSlot {
+            slot: 4,
+            label: "查看运行状态与限额 / Status & Rate Limits".into(),
+            prompt: "/status".into(),
+        },
+        PromptPresetSlot {
+            slot: 5,
+            label: "审查生命周期钩子哈希 / Review Lifecycle Hooks".into(),
+            prompt: "/hooks".into(),
+        },
+        PromptPresetSlot {
+            slot: 6,
+            label: "检视并行子智能体轨迹 / Subagent Transcripts".into(),
+            prompt: "/subagents".into(),
+        },
+        PromptPresetSlot {
+            slot: 7,
+            label: "梳理架构与技术债热点 / Architecture Hotspots".into(),
+            prompt: "Audit the modified modules for cyclic dependencies, hotspots, and missing edge-case tests.".into(),
+        },
+        PromptPresetSlot {
+            slot: 8,
+            label: "压缩上下文保留核心结论 / Compact Context".into(),
+            prompt: "/compact".into(),
+        },
+        PromptPresetSlot {
+            slot: 9,
+            label: "重载 MCP 工具目录 / Reload MCP Catalog".into(),
+            prompt: "/mcp reload".into(),
+        },
+        PromptPresetSlot {
+            slot: 0,
+            label: "生成精炼提交说明 / Draft Clean Commit Message".into(),
+            prompt: "Inspect git status and git diff, then propose a concise conventional commit message and verification summary.".into(),
+        },
+    ]
 }
 
 const fn default_max_managed_worktrees() -> usize {
@@ -477,9 +562,10 @@ impl Default for Preferences {
             auth_provider: None,
             codex_import_prompt_dismissed: false,
             codex_engine_prompt_dismissed: false,
-            desktop_control_enabled: false,
+            desktop_control_enabled: true,
             mcp_servers: Vec::new(),
             reasoning_effort: cnx_runtime::ReasoningEffort::Default,
+            reasoning_summary: cnx_runtime::ReasoningSummaryMode::default(),
             model_reasoning_efforts: HashMap::new(),
             desktop_notifications_enabled: true,
             sandbox_mode: cnx_runtime::SandboxMode::default(),
@@ -570,6 +656,16 @@ impl Default for Preferences {
             side_chat_threads: Vec::new(),
             browser_url_history: Vec::new(),
             mcp_cached_tools: HashMap::new(),
+            browser_full_cdp_enabled: true,
+            desktop_always_allowed_apps: Vec::new(),
+            trusted_hook_hashes: std::collections::BTreeMap::new(),
+            enforce_hook_hash_trust: true,
+            prompt_presets: default_prompt_presets(),
+            rollout_token_budget: 0,
+            otlp_gateway_export_enabled: false,
+            otlp_endpoint_override: String::new(),
+            voice_muted: false,
+            max_conversation_width_px: 0,
         }
     }
 }

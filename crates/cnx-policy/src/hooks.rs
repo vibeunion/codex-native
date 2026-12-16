@@ -1,35 +1,149 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+use crate::hook_trust::{
+    async_hook_semaphore, referenced_script_digest, sha256_hex, spill_large_hook_context,
+    HookExecutionPolicy, HookSourceKind, HookTrustStatus,
+};
+
+static ASYNC_HOOK_QUEUE: OnceLock<Mutex<BTreeMap<String, Vec<HookRunOutcome>>>> = OnceLock::new();
+
+pub fn hook_trust_key(hook: &HookConfig, workspace_dir: Option<&Path>) -> String {
+    let scope = match hook.source_kind {
+        HookSourceKind::Managed => "managed".to_string(),
+        HookSourceKind::User => "user".to_string(),
+        HookSourceKind::Workspace => workspace_dir
+            .map(|p| format!("ws:{}", p.display()))
+            .unwrap_or_else(|| "ws".to_string()),
+        HookSourceKind::Plugin => hook
+            .source_path
+            .as_ref()
+            .map(|p| format!("plugin:{}", p.display()))
+            .unwrap_or_else(|| "plugin".to_string()),
+    };
+    format!("{scope}::{}::{}", hook.event.as_str(), hook.id.trim())
+}
+
+pub fn compute_hook_trust_sha256(hook: &HookConfig, workspace_dir: Option<&Path>) -> String {
+    let mut roots: Vec<&Path> = Vec::new();
+    if let Some(ws) = workspace_dir {
+        roots.push(ws);
+    }
+    if let Some(src_parent) = hook.source_path.as_deref().and_then(Path::parent) {
+        roots.push(src_parent);
+    }
+    let script_hash = if hook.kind == HookKind::Command {
+        referenced_script_digest(&hook.command, &roots)
+    } else {
+        None
+    };
+    let canonical = serde_json::json!({
+        "event": hook.event.as_str(),
+        "kind": match hook.kind {
+            HookKind::Command => "command",
+            HookKind::McpTool => "mcp_tool",
+        },
+        "matcher": hook.tool_matcher.as_deref().unwrap_or(""),
+        "command": hook.command.trim(),
+        "command_windows": hook.command_windows.as_deref().unwrap_or("").trim(),
+        "mcp_server": hook.mcp_server.as_deref().unwrap_or("").trim(),
+        "mcp_tool": hook.mcp_tool.as_deref().unwrap_or("").trim(),
+        "mcp_input": hook.mcp_input_template,
+        "block_on_failure": hook.block_on_failure,
+        "async": hook.async_bg,
+        "script_sha256": script_hash,
+    });
+    sha256_hex(canonical.to_string().as_bytes())
+}
+
+pub fn evaluate_hook_trust(
+    hook: &HookConfig,
+    workspace_dir: Option<&Path>,
+    policy: &HookExecutionPolicy,
+) -> HookTrustStatus {
+    if hook.source_kind == HookSourceKind::Managed {
+        return HookTrustStatus::ManagedTrusted;
+    }
+    if policy.allow_managed_hooks_only {
+        return HookTrustStatus::BlockedByManagedOnlyPolicy;
+    }
+    let current_hash = compute_hook_trust_sha256(hook, workspace_dir);
+    if !policy.enforce_non_managed_trust || !hook.source_kind.requires_hash_trust() {
+        return HookTrustStatus::Trusted { hash: current_hash };
+    }
+    let key = hook_trust_key(hook, workspace_dir);
+    match policy.trusted_hook_hashes.get(&key) {
+        Some(saved) if saved.eq_ignore_ascii_case(&current_hash) => {
+            HookTrustStatus::Trusted { hash: current_hash }
+        }
+        previous => HookTrustStatus::NeedsReview {
+            current_hash,
+            previous_hash: previous.cloned(),
+        },
+    }
+}
+
+pub fn push_completed_async_hook_outcome(scope_key: &str, mut outcome: HookRunOutcome) {
+    outcome.blocked = false;
+    outcome.updated_input = None;
+    let mutex = ASYNC_HOOK_QUEUE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(mut guard) = mutex.lock() {
+        let queue = guard.entry(scope_key.to_string()).or_default();
+        if queue.len() < 64 {
+            queue.push(outcome);
+        }
+    }
+}
+
+pub fn drain_completed_async_hook_outcomes(scope_key: &str) -> Vec<HookRunOutcome> {
+    let Some(mutex) = ASYNC_HOOK_QUEUE.get() else {
+        return Vec::new();
+    };
+    let Ok(mut guard) = mutex.lock() else {
+        return Vec::new();
+    };
+    guard.remove(scope_key).unwrap_or_default()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum HookEvent {
     PreToolUse,
+    PermissionRequest,
     #[default]
     PostToolUse,
     Stop,
     WorktreeCreate,
     SessionStart,
+    SessionEnd,
     UserPromptSubmit,
     PreCompact,
+    PostCompact,
+    SubagentStart,
     SubagentStop,
     Notification,
 }
 
 impl HookEvent {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 13] = [
         Self::PreToolUse,
+        Self::PermissionRequest,
         Self::PostToolUse,
         Self::Stop,
         Self::WorktreeCreate,
         Self::SessionStart,
+        Self::SessionEnd,
         Self::UserPromptSubmit,
         Self::PreCompact,
+        Self::PostCompact,
+        Self::SubagentStart,
         Self::SubagentStop,
         Self::Notification,
     ];
@@ -37,12 +151,16 @@ impl HookEvent {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PreToolUse => "pre_tool_use",
+            Self::PermissionRequest => "permission_request",
             Self::PostToolUse => "post_tool_use",
             Self::Stop => "stop",
             Self::WorktreeCreate => "worktree_create",
             Self::SessionStart => "session_start",
+            Self::SessionEnd => "session_end",
             Self::UserPromptSubmit => "user_prompt_submit",
             Self::PreCompact => "pre_compact",
+            Self::PostCompact => "post_compact",
+            Self::SubagentStart => "subagent_start",
             Self::SubagentStop => "subagent_stop",
             Self::Notification => "notification",
         }
@@ -51,12 +169,16 @@ impl HookEvent {
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::PreToolUse => "工具执行前 (PreToolUse)",
+            Self::PermissionRequest => "审批请求前 (PermissionRequest)",
             Self::PostToolUse => "工具执行后 (PostToolUse)",
             Self::Stop => "回合结束验证 (Stop)",
             Self::WorktreeCreate => "创建 Worktree 后 (WorktreeCreate)",
             Self::SessionStart => "会话开始 (SessionStart)",
+            Self::SessionEnd => "会话结束 (SessionEnd)",
             Self::UserPromptSubmit => "提交提示词前 (UserPromptSubmit)",
             Self::PreCompact => "上下文压缩前 (PreCompact)",
+            Self::PostCompact => "上下文压缩后 (PostCompact)",
+            Self::SubagentStart => "子智能体启动 (SubagentStart)",
             Self::SubagentStop => "子智能体结束 (SubagentStop)",
             Self::Notification => "系统通知 (Notification)",
         }
@@ -65,14 +187,37 @@ impl HookEvent {
     pub const fn label_en(self) -> &'static str {
         match self {
             Self::PreToolUse => "PreToolUse",
+            Self::PermissionRequest => "PermissionRequest",
             Self::PostToolUse => "PostToolUse",
             Self::Stop => "Stop",
             Self::WorktreeCreate => "WorktreeCreate",
             Self::SessionStart => "SessionStart",
+            Self::SessionEnd => "SessionEnd",
             Self::UserPromptSubmit => "UserPromptSubmit",
             Self::PreCompact => "PreCompact",
+            Self::PostCompact => "PostCompact",
+            Self::SubagentStart => "SubagentStart",
             Self::SubagentStop => "SubagentStop",
             Self::Notification => "Notification",
+        }
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "PreToolUse" | "pre_tool_use" => Some(Self::PreToolUse),
+            "PermissionRequest" | "permission_request" => Some(Self::PermissionRequest),
+            "PostToolUse" | "post_tool_use" => Some(Self::PostToolUse),
+            "Stop" | "stop" | "Interrupt" | "interrupt" => Some(Self::Stop),
+            "WorktreeCreate" | "worktree_create" => Some(Self::WorktreeCreate),
+            "SessionStart" | "session_start" => Some(Self::SessionStart),
+            "SessionEnd" | "session_end" => Some(Self::SessionEnd),
+            "UserPromptSubmit" | "user_prompt_submit" => Some(Self::UserPromptSubmit),
+            "PreCompact" | "pre_compact" => Some(Self::PreCompact),
+            "PostCompact" | "post_compact" => Some(Self::PostCompact),
+            "SubagentStart" | "subagent_start" => Some(Self::SubagentStart),
+            "SubagentStop" | "subagent_stop" => Some(Self::SubagentStop),
+            "Notification" | "notification" => Some(Self::Notification),
+            _ => None,
         }
     }
 }
@@ -93,13 +238,24 @@ pub struct HookConfig {
     pub event: HookEvent,
     pub tool_matcher: Option<String>,
     pub command: String,
+    #[serde(alias = "commandWindows")]
+    pub command_windows: Option<String>,
     pub timeout_secs: u64,
+    #[serde(alias = "onFailureBlock")]
     pub block_on_failure: bool,
     pub enabled: bool,
     pub kind: HookKind,
     pub mcp_server: Option<String>,
     pub mcp_tool: Option<String>,
     pub mcp_input_template: Option<serde_json::Value>,
+    #[serde(alias = "async")]
+    pub async_bg: bool,
+    #[serde(alias = "additionalContextLimit")]
+    pub additional_context_limit: Option<usize>,
+    #[serde(alias = "statusMessage")]
+    pub status_message: Option<String>,
+    pub source_kind: HookSourceKind,
+    pub source_path: Option<PathBuf>,
 }
 
 impl Default for HookConfig {
@@ -110,6 +266,7 @@ impl Default for HookConfig {
             event: HookEvent::PostToolUse,
             tool_matcher: None,
             command: String::new(),
+            command_windows: None,
             timeout_secs: 30,
             block_on_failure: false,
             enabled: true,
@@ -117,6 +274,11 @@ impl Default for HookConfig {
             mcp_server: None,
             mcp_tool: None,
             mcp_input_template: None,
+            async_bg: false,
+            additional_context_limit: None,
+            status_message: None,
+            source_kind: HookSourceKind::User,
+            source_path: None,
         }
     }
 }
@@ -132,6 +294,12 @@ pub struct HookRunOutcome {
     pub decision_reason: Option<String>,
     #[serde(default)]
     pub additional_context: Option<String>,
+    #[serde(default)]
+    pub updated_input: Option<serde_json::Value>,
+    #[serde(default)]
+    pub system_message: Option<String>,
+    #[serde(default)]
+    pub skipped_untrusted: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -139,6 +307,8 @@ pub struct HookJsonDecision {
     pub blocked: Option<bool>,
     pub reason: Option<String>,
     pub additional_context: Option<String>,
+    pub updated_input: Option<serde_json::Value>,
+    pub system_message: Option<String>,
 }
 
 /// Parses Codex / Claude Code compatible JSON decision payloads from hook stdout.
@@ -156,6 +326,8 @@ pub fn parse_hook_json_decision(stdout: &str) -> Option<HookJsonDecision> {
                 .find_map(|line| serde_json::from_str::<serde_json::Value>(line.trim()).ok())
         })?;
     let obj = val.as_object()?;
+    let hook_specific = obj.get("hookSpecificOutput").and_then(|v| v.as_object());
+
     let mut blocked = None;
     if let Some(dec) = obj.get("decision").and_then(|v| v.as_str()) {
         match dec.trim().to_ascii_lowercase().as_str() {
@@ -164,35 +336,85 @@ pub fn parse_hook_json_decision(stdout: &str) -> Option<HookJsonDecision> {
             _ => {}
         }
     }
+    if let Some(perm_dec) = hook_specific
+        .and_then(|h| h.get("permissionDecision"))
+        .and_then(|v| v.as_str())
+    {
+        match perm_dec.trim().to_ascii_lowercase().as_str() {
+            "deny" | "block" => blocked = Some(true),
+            "allow" => blocked = Some(false),
+            _ => {}
+        }
+    }
+    if let Some(behavior) = hook_specific
+        .and_then(|h| h.get("decision"))
+        .and_then(|d| d.get("behavior"))
+        .and_then(|v| v.as_str())
+    {
+        match behavior.trim().to_ascii_lowercase().as_str() {
+            "deny" | "block" => blocked = Some(true),
+            "allow" => blocked = Some(false),
+            _ => {}
+        }
+    }
     if obj.get("continue").and_then(|v| v.as_bool()) == Some(false) {
         blocked = Some(true);
     }
+
     let reason = obj
         .get("reason")
         .or_else(|| obj.get("stopReason"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let additional_context = obj
-        .get("additionalContext")
-        .or_else(|| obj.get("additional_context"))
+        .or_else(|| hook_specific.and_then(|h| h.get("permissionDecisionReason")))
         .or_else(|| {
-            obj.get("hookSpecificOutput")
-                .and_then(|h| h.get("additionalContext"))
+            hook_specific
+                .and_then(|h| h.get("decision"))
+                .and_then(|d| d.get("message"))
         })
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
 
-    if blocked.is_none() && reason.is_none() && additional_context.is_none() {
+    let additional_context = obj
+        .get("additionalContext")
+        .or_else(|| obj.get("additional_context"))
+        .or_else(|| hook_specific.and_then(|h| h.get("additionalContext")))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let system_message = obj
+        .get("systemMessage")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Only accept `updatedInput` when the hook allows execution (`blocked != Some(true)`).
+    let updated_input = if blocked == Some(true) {
+        None
+    } else {
+        hook_specific
+            .and_then(|h| h.get("updatedInput"))
+            .or_else(|| obj.get("updatedInput"))
+            .cloned()
+    };
+
+    if blocked.is_none()
+        && reason.is_none()
+        && additional_context.is_none()
+        && updated_input.is_none()
+        && system_message.is_none()
+    {
         return None;
     }
     Some(HookJsonDecision {
         blocked,
         reason,
         additional_context,
+        updated_input,
+        system_message,
     })
 }
 
@@ -204,6 +426,15 @@ enum HooksFileShape {
 }
 
 pub fn parse_hooks_json(raw: &str, id_prefix: &str) -> Vec<HookConfig> {
+    parse_hooks_json_with_source(raw, id_prefix, HookSourceKind::User, None)
+}
+
+pub fn parse_hooks_json_with_source(
+    raw: &str,
+    id_prefix: &str,
+    source_kind: HookSourceKind,
+    source_path: Option<&Path>,
+) -> Vec<HookConfig> {
     if let Ok(parsed) = serde_json::from_str::<HooksFileShape>(raw) {
         let mut list = match parsed {
             HooksFileShape::List(v) | HooksFileShape::Wrapped { hooks: v } => v,
@@ -214,6 +445,10 @@ pub fn parse_hooks_json(raw: &str, id_prefix: &str) -> Vec<HookConfig> {
             }
             if item.name.trim().is_empty() {
                 item.name = format!("Hook {}", idx + 1);
+            }
+            item.source_kind = source_kind;
+            if item.source_path.is_none() {
+                item.source_path = source_path.map(Path::to_path_buf);
             }
         }
         return list;
@@ -232,18 +467,7 @@ pub fn parse_hooks_json(raw: &str, id_prefix: &str) -> Vec<HookConfig> {
     };
     let mut out = Vec::new();
     for (event_name, groups_val) in events_obj {
-        let Some(event) = (match event_name.as_str() {
-            "PreToolUse" | "pre_tool_use" => Some(HookEvent::PreToolUse),
-            "PostToolUse" | "post_tool_use" => Some(HookEvent::PostToolUse),
-            "Stop" | "stop" | "Interrupt" => Some(HookEvent::Stop),
-            "WorktreeCreate" | "worktree_create" => Some(HookEvent::WorktreeCreate),
-            "SessionStart" | "session_start" => Some(HookEvent::SessionStart),
-            "UserPromptSubmit" | "user_prompt_submit" => Some(HookEvent::UserPromptSubmit),
-            "PreCompact" | "pre_compact" => Some(HookEvent::PreCompact),
-            "SubagentStop" | "subagent_stop" => Some(HookEvent::SubagentStop),
-            "Notification" | "notification" => Some(HookEvent::Notification),
-            _ => None,
-        }) else {
+        let Some(event) = HookEvent::from_name(event_name) else {
             continue;
         };
         let Some(groups) = groups_val.as_array() else {
@@ -265,6 +489,43 @@ pub fn parse_hooks_json(raw: &str, id_prefix: &str) -> Vec<HookConfig> {
                     .and_then(|v| v.as_str())
                     .unwrap_or("command");
                 let id = format!("{id_prefix}-{event_name}-{g_idx}-{h_idx}");
+                let default_timeout = if matches!(event, HookEvent::SessionEnd) {
+                    3
+                } else {
+                    60
+                };
+                let timeout_secs = item
+                    .get("timeout")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(default_timeout);
+                let async_bg = item.get("async").and_then(|v| v.as_bool()).unwrap_or(false)
+                    && event != HookEvent::SessionEnd;
+                let block_on_failure = item
+                    .get("onFailure")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("block"))
+                    || item
+                        .get("block_on_failure")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                let additional_context_limit = item
+                    .get("additionalContextLimit")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let status_message = item
+                    .get("statusMessage")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let command_windows = item
+                    .get("commandWindows")
+                    .or_else(|| item.get("command_windows"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
                 if kind_str == "mcp_tool" {
                     let server = item
                         .get("server")
@@ -281,13 +542,20 @@ pub fn parse_hooks_json(raw: &str, id_prefix: &str) -> Vec<HookConfig> {
                     if !server.is_empty() && !tool.is_empty() {
                         out.push(HookConfig {
                             id,
-                            name: format!("Global Hook ({event_name}: {server}.{tool})"),
+                            name: format!("Hook ({event_name}: {server}.{tool})"),
                             event,
                             tool_matcher: matcher.clone(),
+                            timeout_secs,
+                            block_on_failure,
                             kind: HookKind::McpTool,
                             mcp_server: Some(server),
                             mcp_tool: Some(tool),
                             mcp_input_template: item.get("input").cloned(),
+                            async_bg: false,
+                            additional_context_limit,
+                            status_message,
+                            source_kind,
+                            source_path: source_path.map(Path::to_path_buf),
                             ..Default::default()
                         });
                     }
@@ -299,10 +567,18 @@ pub fn parse_hooks_json(raw: &str, id_prefix: &str) -> Vec<HookConfig> {
                 {
                     out.push(HookConfig {
                         id,
-                        name: format!("Global Hook ({event_name})"),
+                        name: format!("Hook ({event_name})"),
                         event,
                         tool_matcher: matcher.clone(),
                         command: command.to_string(),
+                        command_windows,
+                        timeout_secs,
+                        block_on_failure,
+                        async_bg,
+                        additional_context_limit,
+                        status_message,
+                        source_kind,
+                        source_path: source_path.map(Path::to_path_buf),
                         ..Default::default()
                     });
                 }
@@ -320,6 +596,28 @@ fn read_hooks_file_bounded(path: &Path, max_bytes: u64) -> Option<String> {
     std::fs::read_to_string(path).ok()
 }
 
+pub fn load_system_managed_hooks() -> Vec<HookConfig> {
+    #[cfg(target_os = "windows")]
+    let sys_path = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
+        .join("OpenAI")
+        .join("Codex")
+        .join("hooks.json");
+    #[cfg(not(target_os = "windows"))]
+    let sys_path = PathBuf::from("/etc/codex/hooks.json");
+
+    let Some(raw) = read_hooks_file_bounded(&sys_path, 512 * 1024) else {
+        return Vec::new();
+    };
+    parse_hooks_json_with_source(
+        &raw,
+        "managed-sys-hook",
+        HookSourceKind::Managed,
+        Some(&sys_path),
+    )
+}
+
 pub fn load_global_codex_hooks(user_home: Option<&Path>) -> Vec<HookConfig> {
     let Some(home) = user_home else {
         return Vec::new();
@@ -328,7 +626,7 @@ pub fn load_global_codex_hooks(user_home: Option<&Path>) -> Vec<HookConfig> {
     let Some(raw) = read_hooks_file_bounded(&path, 512 * 1024) else {
         return Vec::new();
     };
-    parse_hooks_json(&raw, "codex-global-hook")
+    parse_hooks_json_with_source(&raw, "codex-global-hook", HookSourceKind::User, Some(&path))
 }
 
 pub fn load_workspace_hooks(workspace: &Path) -> Vec<HookConfig> {
@@ -337,7 +635,8 @@ pub fn load_workspace_hooks(workspace: &Path) -> Vec<HookConfig> {
         let Some(raw) = read_hooks_file_bounded(&path, 512 * 1024) else {
             continue;
         };
-        let list = parse_hooks_json(&raw, "ws-hook");
+        let list =
+            parse_hooks_json_with_source(&raw, "ws-hook", HookSourceKind::Workspace, Some(&path));
         if !list.is_empty() {
             return list;
         }
@@ -359,6 +658,17 @@ pub fn save_workspace_hooks(workspace: &Path, hooks: &[HookConfig]) -> Result<Pa
     Ok(path)
 }
 
+fn canonical_matcher_targets(tool_name: &str) -> Vec<&str> {
+    match tool_name {
+        "bash" | "Bash" | "exec_command" => vec![tool_name, "bash", "Bash"],
+        "apply_patch" | "edit_file" | "write_file" => {
+            vec![tool_name, "apply_patch", "Edit", "Write"]
+        }
+        "delegate_subagent" | "spawn_agent" => vec![tool_name, "Agent", "spawn_agent"],
+        _ => vec![tool_name],
+    }
+}
+
 fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
     let Some(pat) = matcher.map(str::trim).filter(|s| !s.is_empty()) else {
         return true;
@@ -369,28 +679,35 @@ fn matcher_matches(matcher: Option<&str>, tool_name: Option<&str>) -> bool {
     let Some(tool) = tool_name else {
         return false;
     };
+    let targets = canonical_matcher_targets(tool);
+    if let Ok(re) = regex::Regex::new(&format!("^(?:{pat})$")) {
+        if targets.iter().any(|t| re.is_match(t)) {
+            return true;
+        }
+    }
     pat.split('|')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .any(|part| {
             if let Some(prefix) = part.strip_suffix('*') {
-                tool.starts_with(prefix)
+                targets.iter().any(|t| t.starts_with(prefix))
             } else {
-                tool == part
+                targets.contains(&part)
             }
         })
 }
 
-/// Returns `true` if `hook` is an enabled `PreToolUse` or `PostToolUse` hook whose
-/// `tool_matcher` applies to `tool_name`.
+/// Returns `true` if `hook` is an enabled tool-lifecycle hook whose `tool_matcher` applies.
 pub fn hook_matches_tool(hook: &HookConfig, tool_name: &str) -> bool {
     hook.enabled
-        && matches!(hook.event, HookEvent::PreToolUse | HookEvent::PostToolUse)
+        && matches!(
+            hook.event,
+            HookEvent::PreToolUse | HookEvent::PermissionRequest | HookEvent::PostToolUse
+        )
         && matcher_matches(hook.tool_matcher.as_deref(), Some(tool_name))
 }
 
-/// Returns `true` if any enabled `PreToolUse` or `PostToolUse` hook in `hooks`
-/// targets `tool_name`.
+/// Returns `true` if any enabled `PreToolUse` or `PostToolUse` hook in `hooks` targets `tool_name`.
 pub fn any_tool_hook_matches(hooks: &[HookConfig], tool_name: &str) -> bool {
     hooks.iter().any(|h| hook_matches_tool(h, tool_name))
 }
@@ -414,7 +731,7 @@ async fn drain_async_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
                 if remaining > 0 {
                     let take = n.min(remaining);
                     out.extend_from_slice(&buf[..take]);
-                    if n > remaining {
+                    if n > take {
                         truncated = true;
                     }
                 } else {
@@ -432,8 +749,18 @@ async fn run_single_hook(
     tool_name: Option<&str>,
     payload_json: &str,
     cwd: &Path,
+    session_id: &str,
 ) -> HookRunOutcome {
+    #[cfg(target_os = "windows")]
+    let shell_cmd = hook
+        .command_windows
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| hook.command.trim());
+    #[cfg(not(target_os = "windows"))]
     let shell_cmd = hook.command.trim();
+
     if shell_cmd.is_empty() {
         return HookRunOutcome {
             hook_name: hook.name.clone(),
@@ -443,6 +770,9 @@ async fn run_single_hook(
             blocked: false,
             decision_reason: None,
             additional_context: None,
+            updated_input: None,
+            system_message: None,
+            skipped_untrusted: false,
         };
     }
 
@@ -471,6 +801,13 @@ async fn run_single_hook(
     if let Some(tool) = tool_name {
         cmd.env("CODEX_HOOK_TOOL", tool);
     }
+    if hook.source_kind == HookSourceKind::Plugin {
+        if let Some(plugin_root) = hook.source_path.as_deref().and_then(Path::parent) {
+            let root_s = plugin_root.display().to_string();
+            cmd.env("PLUGIN_ROOT", &root_s)
+                .env("CLAUDE_PLUGIN_ROOT", &root_s);
+        }
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -483,6 +820,9 @@ async fn run_single_hook(
                 blocked: hook.block_on_failure,
                 decision_reason: None,
                 additional_context: None,
+                updated_input: None,
+                system_message: None,
+                skipped_untrusted: false,
             };
         }
     };
@@ -493,7 +833,12 @@ async fn run_single_hook(
     let stderr_pipe = child.stderr.take();
     let payload_bytes = payload_json.as_bytes().to_vec();
 
-    let timeout_secs = hook.timeout_secs.clamp(1, 300);
+    let max_timeout = if event == HookEvent::SessionEnd {
+        3
+    } else {
+        600
+    };
+    let timeout_secs = hook.timeout_secs.clamp(1, max_timeout);
     let io_and_wait = async {
         let write_fut = async {
             if let Some(mut stdin) = stdin_pipe {
@@ -503,7 +848,7 @@ async fn run_single_hook(
         };
         let ((), (out_bytes, stdout_truncated), (err_bytes, _), wait_res) = tokio::join!(
             write_fut,
-            drain_async_pipe_bounded(stdout_pipe, 64 * 1024),
+            drain_async_pipe_bounded(stdout_pipe, 128 * 1024),
             drain_async_pipe_bounded(stderr_pipe, 64 * 1024),
             child.wait()
         );
@@ -513,21 +858,24 @@ async fn run_single_hook(
     match tokio::time::timeout(Duration::from_secs(timeout_secs), io_and_wait).await {
         Ok((Ok(status), out_bytes, stdout_truncated, err_bytes)) => {
             let code = status.code().unwrap_or(-1);
-            let stdout: String = cnx_sandbox::decode_process_output(&out_bytes)
+            let full_stdout = cnx_sandbox::decode_process_output(&out_bytes)
                 .trim()
-                .chars()
-                .take(4096)
-                .collect();
+                .to_string();
+            let stdout: String = full_stdout.chars().take(4096).collect();
             let stderr: String = cnx_sandbox::decode_process_output(&err_bytes)
                 .trim()
                 .chars()
                 .take(4096)
                 .collect();
             let failed = !status.success();
-            let json_decision = parse_hook_json_decision(&stdout);
-            let truncated_unparsed_json =
-                stdout_truncated && stdout.trim_start().starts_with('{') && json_decision.is_none();
-            let blocked = if truncated_unparsed_json {
+            let json_decision = parse_hook_json_decision(&full_stdout);
+            let truncated_unparsed_json = stdout_truncated
+                && full_stdout.trim_start().starts_with('{')
+                && json_decision.is_none();
+
+            // Official Codex Hooks rule: exit code 2 explicitly blocks/denies with stderr reason.
+            let explicit_exit_2_block = code == 2;
+            let blocked = if truncated_unparsed_json || explicit_exit_2_block {
                 true
             } else {
                 json_decision
@@ -540,9 +888,35 @@ async fn run_single_hook(
                     "Hook JSON output exceeded capture buffer and was truncated (fail-closed)"
                         .into(),
                 )
+            } else if explicit_exit_2_block && !stderr.is_empty() {
+                Some(stderr.clone())
             } else {
                 json_decision.as_ref().and_then(|d| d.reason.clone())
             };
+
+            let raw_extra_ctx = json_decision
+                .as_ref()
+                .and_then(|d| d.additional_context.clone())
+                .or_else(|| {
+                    if json_decision.is_none()
+                        && code == 0
+                        && !full_stdout.is_empty()
+                        && matches!(
+                            event,
+                            HookEvent::SessionStart
+                                | HookEvent::SubagentStart
+                                | HookEvent::UserPromptSubmit
+                        )
+                    {
+                        Some(full_stdout.clone())
+                    } else {
+                        None
+                    }
+                });
+            let additional_context = raw_extra_ctx.map(|txt| {
+                spill_large_hook_context(session_id, &hook.id, &txt, hook.additional_context_limit)
+            });
+
             HookRunOutcome {
                 hook_name: hook.name.clone(),
                 exit_code: code,
@@ -550,7 +924,14 @@ async fn run_single_hook(
                 stderr,
                 blocked,
                 decision_reason,
-                additional_context: json_decision.and_then(|d| d.additional_context),
+                additional_context,
+                updated_input: if blocked {
+                    None
+                } else {
+                    json_decision.as_ref().and_then(|d| d.updated_input.clone())
+                },
+                system_message: json_decision.and_then(|d| d.system_message),
+                skipped_untrusted: false,
             }
         }
         Ok((Err(err), _, _, _)) => HookRunOutcome {
@@ -561,6 +942,9 @@ async fn run_single_hook(
             blocked: hook.block_on_failure,
             decision_reason: None,
             additional_context: None,
+            updated_input: None,
+            system_message: None,
+            skipped_untrusted: false,
         },
         Err(_) => {
             #[cfg(unix)]
@@ -579,6 +963,9 @@ async fn run_single_hook(
                 blocked: hook.block_on_failure,
                 decision_reason: None,
                 additional_context: None,
+                updated_input: None,
+                system_message: None,
+                skipped_untrusted: false,
             }
         }
     }
@@ -633,6 +1020,32 @@ pub async fn run_hooks_with_mcp(
     cwd: &Path,
     mcp_manager: Option<&cnx_mcp::McpManager>,
 ) -> Vec<HookRunOutcome> {
+    run_hooks_with_policy(
+        hooks,
+        event,
+        tool_name,
+        payload_json,
+        cwd,
+        mcp_manager,
+        &HookExecutionPolicy::default(),
+    )
+    .await
+}
+
+pub async fn run_hooks_with_policy(
+    hooks: &[HookConfig],
+    event: HookEvent,
+    tool_name: Option<&str>,
+    payload_json: &str,
+    cwd: &Path,
+    mcp_manager: Option<&cnx_mcp::McpManager>,
+    policy: &HookExecutionPolicy,
+) -> Vec<HookRunOutcome> {
+    let session_id = if policy.session_id.trim().is_empty() {
+        cwd.display().to_string()
+    } else {
+        policy.session_id.clone()
+    };
     let mut outcomes = Vec::new();
     for hook in hooks {
         if !hook.enabled || hook.event != event {
@@ -641,14 +1054,79 @@ pub async fn run_hooks_with_mcp(
         if !matcher_matches(hook.tool_matcher.as_deref(), tool_name) {
             continue;
         }
+
+        // Verify SHA-256 content-hash trust & managed-only policy before running.
+        match evaluate_hook_trust(hook, Some(cwd), policy) {
+            HookTrustStatus::ManagedTrusted | HookTrustStatus::Trusted { .. } => {}
+            HookTrustStatus::BlockedByManagedOnlyPolicy => continue,
+            HookTrustStatus::NeedsReview {
+                current_hash,
+                previous_hash,
+            } => {
+                let note = if previous_hash.is_some() {
+                    format!(
+                        "Skipped modified hook '{}' (hash {}… changed on disk; review in /hooks)",
+                        hook.name,
+                        &current_hash[..12.min(current_hash.len())]
+                    )
+                } else {
+                    format!(
+                        "Skipped untrusted hook '{}' (hash {}… needs approval in /hooks)",
+                        hook.name,
+                        &current_hash[..12.min(current_hash.len())]
+                    )
+                };
+                outcomes.push(HookRunOutcome {
+                    hook_name: hook.name.clone(),
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: note,
+                    blocked: false,
+                    decision_reason: None,
+                    additional_context: None,
+                    updated_input: None,
+                    system_message: None,
+                    skipped_untrusted: true,
+                });
+                continue;
+            }
+        }
+
         let outcome = match hook.kind {
             HookKind::Command => {
                 if hook.command.trim().is_empty() {
                     continue;
                 }
-                run_single_hook(hook, event, tool_name, payload_json, cwd).await
+                if hook.async_bg && event != HookEvent::SessionEnd {
+                    let hook_cloned = hook.clone();
+                    let tool_cloned = tool_name.map(str::to_string);
+                    let payload_cloned = payload_json.to_string();
+                    let cwd_cloned = cwd.to_path_buf();
+                    let scope_key = session_id.clone();
+                    let sem = async_hook_semaphore();
+                    tokio::spawn(async move {
+                        let Ok(_permit) = sem.acquire_owned().await else {
+                            return;
+                        };
+                        let bg_out = run_single_hook(
+                            &hook_cloned,
+                            event,
+                            tool_cloned.as_deref(),
+                            &payload_cloned,
+                            &cwd_cloned,
+                            &scope_key,
+                        )
+                        .await;
+                        push_completed_async_hook_outcome(&scope_key, bg_out);
+                    });
+                    continue;
+                }
+                run_single_hook(hook, event, tool_name, payload_json, cwd, &session_id).await
             }
             HookKind::McpTool => {
+                if event == HookEvent::SessionEnd {
+                    continue;
+                }
                 let (Some(server), Some(tool)) = (
                     hook.mcp_server
                         .as_deref()
@@ -677,20 +1155,37 @@ pub async fn run_hooks_with_mcp(
                         {
                             Ok(Ok(out)) => {
                                 let json_decision = parse_hook_json_decision(&out.text);
+                                let blocked = json_decision
+                                    .as_ref()
+                                    .and_then(|d| d.blocked)
+                                    .unwrap_or(false);
                                 HookRunOutcome {
                                     hook_name: hook.name.clone(),
                                     exit_code: 0,
                                     stdout: out.text,
                                     stderr: String::new(),
-                                    blocked: json_decision
-                                        .as_ref()
-                                        .and_then(|d| d.blocked)
-                                        .unwrap_or(false),
+                                    blocked,
                                     decision_reason: json_decision
                                         .as_ref()
                                         .and_then(|d| d.reason.clone()),
                                     additional_context: json_decision
-                                        .and_then(|d| d.additional_context),
+                                        .as_ref()
+                                        .and_then(|d| d.additional_context.as_deref())
+                                        .map(|txt| {
+                                            spill_large_hook_context(
+                                                &session_id,
+                                                &hook.id,
+                                                txt,
+                                                hook.additional_context_limit,
+                                            )
+                                        }),
+                                    updated_input: if blocked {
+                                        None
+                                    } else {
+                                        json_decision.as_ref().and_then(|d| d.updated_input.clone())
+                                    },
+                                    system_message: json_decision.and_then(|d| d.system_message),
+                                    skipped_untrusted: false,
                                 }
                             }
                             Ok(Err(err)) => HookRunOutcome {
@@ -701,6 +1196,9 @@ pub async fn run_hooks_with_mcp(
                                 blocked: hook.block_on_failure,
                                 decision_reason: None,
                                 additional_context: None,
+                                updated_input: None,
+                                system_message: None,
+                                skipped_untrusted: false,
                             },
                             Err(_) => HookRunOutcome {
                                 hook_name: hook.name.clone(),
@@ -713,6 +1211,9 @@ pub async fn run_hooks_with_mcp(
                                 blocked: hook.block_on_failure,
                                 decision_reason: None,
                                 additional_context: None,
+                                updated_input: None,
+                                system_message: None,
+                                skipped_untrusted: false,
                             },
                         }
                     }
@@ -724,6 +1225,9 @@ pub async fn run_hooks_with_mcp(
                         blocked: hook.block_on_failure,
                         decision_reason: None,
                         additional_context: None,
+                        updated_input: None,
+                        system_message: None,
+                        skipped_untrusted: false,
                     },
                 }
             }
@@ -740,6 +1244,19 @@ pub async fn run_hooks_with_mcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hook_trust::{apply_hook_updated_input, sha256_hex};
+
+    #[test]
+    fn sha256_matches_nist_vectors() {
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn loads_and_saves_workspace_codex_hooks_json() {
@@ -761,6 +1278,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].name, "Cargo Check");
         assert_eq!(loaded[0].event, HookEvent::Stop);
+        assert_eq!(loaded[0].source_kind, HookSourceKind::Workspace);
         assert!(loaded[0].block_on_failure);
     }
 
@@ -779,7 +1297,7 @@ mod tests {
                     "echo blocked-by-hook >&2; exit 2".into()
                 },
                 timeout_secs: 10,
-                block_on_failure: true,
+                block_on_failure: false, // Exit code 2 must block even when block_on_failure=false
                 enabled: true,
                 ..Default::default()
             },
@@ -831,6 +1349,133 @@ mod tests {
         assert_eq!(post_write[0].stdout, "post-ok");
     }
 
+    #[tokio::test]
+    async fn enforces_per_hook_sha256_trust_and_invalidates_on_script_modification() {
+        let dir = tempfile::tempdir().unwrap();
+        let script_dir = dir.path().join(".codex/hooks");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let script_path = script_dir.join("check.sh");
+        std::fs::write(&script_path, "echo trusted-v1\n").unwrap();
+
+        let hook = HookConfig {
+            id: "ws-1".into(),
+            name: "Repo Check".into(),
+            event: HookEvent::SessionStart,
+            command: "sh .codex/hooks/check.sh".into(),
+            source_kind: HookSourceKind::Workspace,
+            ..Default::default()
+        };
+
+        let mut policy = HookExecutionPolicy {
+            enforce_non_managed_trust: true,
+            allow_managed_hooks_only: false,
+            trusted_hook_hashes: Default::default(),
+            session_id: "sess-trust-test".into(),
+        };
+
+        // 1. Untrusted workspace hook is skipped before review.
+        let out_untrusted = run_hooks_with_policy(
+            std::slice::from_ref(&hook),
+            HookEvent::SessionStart,
+            None,
+            "{}",
+            dir.path(),
+            None,
+            &policy,
+        )
+        .await;
+        assert_eq!(out_untrusted.len(), 1);
+        assert!(out_untrusted[0].skipped_untrusted);
+
+        // 2. Pin current SHA-256 -> hook executes cleanly.
+        let key = hook_trust_key(&hook, Some(dir.path()));
+        let hash_v1 = compute_hook_trust_sha256(&hook, Some(dir.path()));
+        policy.trusted_hook_hashes.insert(key, hash_v1);
+        let out_trusted = run_hooks_with_policy(
+            std::slice::from_ref(&hook),
+            HookEvent::SessionStart,
+            None,
+            "{}",
+            dir.path(),
+            None,
+            &policy,
+        )
+        .await;
+        assert_eq!(out_trusted.len(), 1);
+        assert!(!out_trusted[0].skipped_untrusted);
+        assert_eq!(
+            out_trusted[0].additional_context.as_deref(),
+            Some("trusted-v1")
+        );
+
+        // 3. Modifying the underlying script (simulating `git pull`) invalidates trust automatically!
+        std::fs::write(&script_path, "echo tampered-v2\n").unwrap();
+        let out_tampered = run_hooks_with_policy(
+            std::slice::from_ref(&hook),
+            HookEvent::SessionStart,
+            None,
+            "{}",
+            dir.path(),
+            None,
+            &policy,
+        )
+        .await;
+        assert_eq!(out_tampered.len(), 1);
+        assert!(out_tampered[0].skipped_untrusted);
+        assert!(out_tampered[0].stderr.contains("changed on disk"));
+    }
+
+    #[tokio::test]
+    async fn supports_updated_input_spilling_and_async_background_hooks() {
+        let dec = parse_hook_json_decision(
+            r#"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow","updatedInput":{"command":"cargo test --offline"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(dec.blocked, Some(false));
+        let orig = serde_json::json!({"command": "cargo test", "timeout": 30});
+        let rewritten =
+            apply_hook_updated_input("bash", &orig, dec.updated_input.as_ref().unwrap()).unwrap();
+        assert_eq!(rewritten["command"], "cargo test --offline");
+        assert_eq!(rewritten["timeout"], 30);
+        // Original model metadata arguments remain untouched (#66517)
+        assert_eq!(orig["command"], "cargo test");
+
+        // Oversized output spilling
+        let huge = "A".repeat(500);
+        let spilled = spill_large_hook_context("sess-spill", "h-spill", &huge, Some(20));
+        assert!(spilled.contains("Full output spilled to:"));
+
+        // Async background hook enqueues informational output without blocking caller
+        let dir = tempfile::tempdir().unwrap();
+        let bg_hook = HookConfig {
+            id: "bg-1".into(),
+            name: "Async Logger".into(),
+            event: HookEvent::PostToolUse,
+            command: "echo '{\"systemMessage\":\"bg-done\"}'".into(),
+            async_bg: true,
+            ..Default::default()
+        };
+        let policy = HookExecutionPolicy {
+            session_id: "sess-async-bg".into(),
+            ..Default::default()
+        };
+        let immediate = run_hooks_with_policy(
+            &[bg_hook],
+            HookEvent::PostToolUse,
+            Some("bash"),
+            "{}",
+            dir.path(),
+            None,
+            &policy,
+        )
+        .await;
+        assert!(immediate.is_empty());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let drained = drain_completed_async_hook_outcomes("sess-async-bg");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].system_message.as_deref(), Some("bg-done"));
+    }
+
     #[test]
     fn loads_global_codex_hooks_nested_event_format() {
         let home = tempfile::tempdir().unwrap();
@@ -842,9 +1487,17 @@ mod tests {
                 "hooks": {
                     "PreToolUse": [
                         {
-                            "matcher": "bash",
+                            "matcher": "Bash",
                             "hooks": [
-                                { "type": "command", "command": "echo pre-check" }
+                                { "type": "command", "command": "echo pre-check", "onFailure": "block", "additionalContextLimit": 4000 }
+                            ]
+                        }
+                    ],
+                    "PermissionRequest": [
+                        {
+                            "matcher": "Edit|Write",
+                            "hooks": [
+                                { "type": "command", "command": "echo perm-check" }
                             ]
                         }
                     ],
@@ -860,13 +1513,21 @@ mod tests {
         )
         .unwrap();
         let loaded = load_global_codex_hooks(Some(home.path()));
-        assert_eq!(loaded.len(), 2);
-        assert!(loaded
+        assert_eq!(loaded.len(), 3);
+        let pre = loaded
             .iter()
-            .any(|h| h.event == HookEvent::PreToolUse && h.command == "echo pre-check"));
-        assert!(loaded
+            .find(|h| h.event == HookEvent::PreToolUse)
+            .unwrap();
+        assert!(pre.block_on_failure);
+        assert_eq!(pre.additional_context_limit, Some(4000));
+        // "Bash" matcher aliases to lowercase "bash" and "exec_command"
+        assert!(hook_matches_tool(pre, "bash"));
+        assert!(hook_matches_tool(pre, "exec_command"));
+        let perm = loaded
             .iter()
-            .any(|h| h.event == HookEvent::Stop && h.kind == HookKind::McpTool));
+            .find(|h| h.event == HookEvent::PermissionRequest)
+            .unwrap();
+        assert!(hook_matches_tool(perm, "apply_patch"));
     }
 
     #[test]
@@ -880,12 +1541,14 @@ mod tests {
         assert_eq!(dec.additional_context.as_deref(), Some("use safe flag"));
 
         let parsed = parse_hooks_json(
-            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo hi"}]}],"SubagentStop":[{"hooks":[{"type":"command","command":"echo sub"}]}]}}"#,
+            r#"{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"echo hi"}]}],"SubagentStart":[{"hooks":[{"type":"command","command":"echo start"}]}],"SubagentStop":[{"hooks":[{"type":"command","command":"echo sub"}]}],"PostCompact":[{"hooks":[{"type":"command","command":"echo postc"}]}]}}"#,
             "t",
         );
         assert!(parsed
             .iter()
             .any(|h| h.event == HookEvent::UserPromptSubmit));
+        assert!(parsed.iter().any(|h| h.event == HookEvent::SubagentStart));
         assert!(parsed.iter().any(|h| h.event == HookEvent::SubagentStop));
+        assert!(parsed.iter().any(|h| h.event == HookEvent::PostCompact));
     }
 }

@@ -951,6 +951,8 @@ pub(super) fn init_dev_preview_state(cx: &mut Context<PiDesktopApp>) -> app_stat
         preview_console_errors: Vec::new(),
         preview_failed_requests: Vec::new(),
         preview_last_dom_hit: None,
+        preview_tabs: Vec::new(),
+        preview_last_style_patch: None,
         preview_canvas_bounds: Arc::new(std::sync::Mutex::new(None)),
         preview_cdp_busy: false,
         preview_live_auto_refresh: false,
@@ -1418,6 +1420,11 @@ impl PiDesktopApp {
                 window,
                 cx,
             ),
+            style_text_input: new_input("文本 / textContent", window, cx),
+            style_font_input: new_input("14px", window, cx),
+            style_color_input: new_input("#111827", window, cx),
+            style_bg_input: new_input("#ffffff", window, cx),
+            style_padding_input: new_input("8px 12px", window, cx),
         });
     }
 
@@ -1594,6 +1601,11 @@ pub(super) fn init_aux_ui_state(
         composer_redo_stack: Vec::new(),
         history_workbench_filter: 0,
         browser_dom_audit_summary: None,
+        hooks_inspector_open: false,
+        presets_popover_open: false,
+        subagent_inspector_open: false,
+        selected_subagent_worker_id: None,
+        pending_destructive_confirm: None,
         split_session_id: None,
         split_thread_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(240.)),
         split_thread_sig: std::cell::Cell::new((0, 0)),

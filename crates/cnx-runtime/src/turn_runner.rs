@@ -9,11 +9,12 @@ use crate::provider::LlmClient;
 use crate::provider_registry::{
     ProviderRegistryStore, ResolvedAccountCandidate, ResolvedModelTarget,
 };
-use crate::types::{AgentEvent, Message, ModelConfig, ReasoningEffort};
+use crate::types::{AgentEvent, Message, ModelConfig, ReasoningEffort, ReasoningSummaryMode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TurnClientSettings {
     pub reasoning_effort: ReasoningEffort,
+    pub reasoning_summary: ReasoningSummaryMode,
     pub web_search_enabled: bool,
     pub prompt_cache_retention: Option<String>,
     pub prompt_cache_key: Option<String>,
@@ -24,6 +25,7 @@ impl Default for TurnClientSettings {
     fn default() -> Self {
         Self {
             reasoning_effort: ReasoningEffort::Default,
+            reasoning_summary: ReasoningSummaryMode::Auto,
             web_search_enabled: false,
             prompt_cache_retention: None,
             prompt_cache_key: None,
@@ -36,6 +38,7 @@ impl TurnClientSettings {
     pub fn from_client(client: &LlmClient) -> Self {
         Self {
             reasoning_effort: client.reasoning_effort(),
+            reasoning_summary: client.reasoning_summary(),
             web_search_enabled: client.web_search_enabled(),
             prompt_cache_retention: client.prompt_cache_retention().map(str::to_string),
             prompt_cache_key: client.prompt_cache_key().map(str::to_string),
@@ -57,6 +60,7 @@ impl TurnClientSettings {
         base_client
             .with_extra_headers(extra_headers)
             .with_reasoning_effort(self.reasoning_effort)
+            .with_reasoning_summary(self.reasoning_summary)
             .with_web_search(self.web_search_enabled)
             .with_prompt_cache_retention(self.prompt_cache_retention.clone())
             .with_prompt_cache_key(self.prompt_cache_key.clone())
@@ -248,6 +252,12 @@ fn contains_http_status(msg: &str, code: &str) -> bool {
 
 pub fn is_retryable_auth_or_limit_error(err: &anyhow::Error) -> bool {
     let err_str = err.to_string();
+    let lower = err_str.to_ascii_lowercase();
+    if lower.contains("model_not_found")
+        || (lower.contains("model") && lower.contains("does not exist"))
+    {
+        return false;
+    }
     contains_http_status(&err_str, "401")
         || contains_http_status(&err_str, "403")
         || contains_http_status(&err_str, "429")
@@ -258,6 +268,8 @@ pub fn is_model_failover_error(err: &anyhow::Error) -> bool {
     ["429", "500", "502", "503", "504", "529"]
         .iter()
         .any(|code| contains_http_status(&err_str, code))
+        || err_str.contains("model_not_found")
+        || (err_str.contains("model") && err_str.contains("does not exist"))
         || err_str.contains("overloaded")
         || err_str.contains("timed out")
         || err_str.contains("rate limit")
@@ -463,6 +475,7 @@ mod tests {
     fn client_settings_configures_reasoning_and_service_tier_and_roundtrips() {
         let settings = TurnClientSettings {
             reasoning_effort: ReasoningEffort::High,
+            reasoning_summary: ReasoningSummaryMode::Detailed,
             web_search_enabled: true,
             prompt_cache_retention: Some("24h".into()),
             prompt_cache_key: Some("sess-1".into()),
@@ -470,6 +483,7 @@ mod tests {
         };
         let client = settings.build_client(vec![("x-test".into(), "1".into())]);
         assert_eq!(client.reasoning_effort(), ReasoningEffort::High);
+        assert_eq!(client.reasoning_summary(), ReasoningSummaryMode::Detailed);
         assert_eq!(client.service_tier(), Some("flex"));
         assert_eq!(TurnClientSettings::from_client(&client), settings);
     }

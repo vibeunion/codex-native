@@ -34,6 +34,7 @@ impl PiDesktopApp {
         let like_id = id.clone();
         let dislike_id = id.clone();
         let copy_clip_text = text.clone();
+        let aloud_source_text = text.to_string();
         let like_label = self.tr("赞同", "Helpful");
         let dislike_label = self.tr("不满意", "Unhelpful");
         let edit_label = self.tr("编辑", "Edit");
@@ -195,24 +196,42 @@ impl PiDesktopApp {
                     );
             }
             let regen_id = id.clone();
-            row = row.child(
-                Button::new(format!("regen-{message_id}"))
-                    .ghost()
-                    .w(px(24.))
-                    .h(px(24.))
-                    .p_0()
-                    .rounded(px(6.))
-                    .disabled(self.is_executing)
-                    .tooltip(self.tr("重新生成此回复", "Regenerate response"))
-                    .child(
-                        Icon::new(Glyph::RefreshCw)
-                            .size(px(13.))
-                            .text_color(rgba(c.foreground_subtle)),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.regenerate_assistant_message(&regen_id, cx);
-                    })),
-            );
+            let aloud_text = aloud_source_text;
+            let aloud_lbl = if self.preferences.voice_muted {
+                self.tr("朗读（已静音·按 F9 解除）", "Read Aloud (Muted · Press F9)")
+            } else {
+                self.tr("朗读此回复", "Read Aloud")
+            };
+            row = row
+                .child(
+                    Button::new(format!("read-aloud-{message_id}"))
+                        .ghost()
+                        .xsmall()
+                        .tooltip(aloud_lbl)
+                        .accessibility_label(aloud_lbl)
+                        .child(self.tr("朗读", "Read"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.read_aloud_message_action(aloud_text.clone(), cx);
+                        })),
+                )
+                .child(
+                    Button::new(format!("regen-{message_id}"))
+                        .ghost()
+                        .w(px(24.))
+                        .h(px(24.))
+                        .p_0()
+                        .rounded(px(6.))
+                        .disabled(self.is_executing)
+                        .tooltip(self.tr("重新生成此回复", "Regenerate response"))
+                        .child(
+                            Icon::new(Glyph::RefreshCw)
+                                .size(px(13.))
+                                .text_color(rgba(c.foreground_subtle)),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.regenerate_assistant_message(&regen_id, cx);
+                        })),
+                );
         } else {
             let edit_msg_id = id.clone();
             let fork_msg_id = id.clone();

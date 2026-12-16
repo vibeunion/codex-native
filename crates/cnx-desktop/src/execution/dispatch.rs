@@ -1422,6 +1422,32 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
+                crate::workbench::SlashCommand::OpenHooks { trust_all } => {
+                    if trust_all {
+                        self.trust_all_pending_hooks_action(cx);
+                    }
+                    self.aux_ui.hooks_inspector_open = true;
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenPresets { slot } => {
+                    if let Some(s) = slot {
+                        self.apply_prompt_preset_slot_action(s, window, cx);
+                    } else {
+                        self.aux_ui.presets_popover_open = !self.aux_ui.presets_popover_open;
+                        cx.notify();
+                    }
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenSubagents => {
+                    self.aux_ui.subagent_inspector_open = !self.aux_ui.subagent_inspector_open;
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::OpenKeymap => {
+                    self.toggle_shortcuts_modal(window, cx);
+                    return;
+                }
             }
         } else if let Some(rest_cmd) = prompt.trim_start().strip_prefix('/') {
             let (name_tok, args) = rest_cmd

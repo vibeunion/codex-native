@@ -52,6 +52,41 @@ impl WorkflowControls {
         })
     }
 
+    pub fn stop_all(&self) -> usize {
+        let mut stopped = 0usize;
+        {
+            let controls = self.workflows.lock().unwrap_or_else(|e| e.into_inner());
+            for sender in controls.values() {
+                if sender.send_if_modified(|s| {
+                    if *s {
+                        false
+                    } else {
+                        *s = true;
+                        true
+                    }
+                }) {
+                    stopped += 1;
+                }
+            }
+        }
+        {
+            let nodes = self.nodes.lock().unwrap_or_else(|e| e.into_inner());
+            for (cancel_tx, _) in nodes.values() {
+                if cancel_tx.send_if_modified(|s| {
+                    if *s {
+                        false
+                    } else {
+                        *s = true;
+                        true
+                    }
+                }) {
+                    stopped += 1;
+                }
+            }
+        }
+        stopped
+    }
+
     pub fn steer_node(&self, workflow_id: &str, node_id: &str, instruction: String) -> bool {
         let trimmed = instruction.trim();
         if trimmed.is_empty() {

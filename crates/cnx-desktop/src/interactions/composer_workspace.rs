@@ -1167,6 +1167,19 @@ impl PiDesktopApp {
             cx.notify();
             return true;
         }
+        if !self.is_session_executing(&self.session.id) {
+            if let Some((img_bytes, ext)) =
+                crate::interactions::parity_v12_actions::try_read_pasted_local_image_bytes(
+                    &text,
+                    &self.active_workspace_dir(),
+                )
+            {
+                if self.attach_image_bytes(&img_bytes, &ext, cx) {
+                    self.clear_attachment_notice(cx);
+                    return true;
+                }
+            }
+        }
         if crate::interactions::should_collapse_pasted_text(&text) {
             self.attach_pasted_text_chip(text, cx);
             return true;
@@ -1901,7 +1914,7 @@ impl PiDesktopApp {
     pub(crate) fn effective_draft_execution_target(&self) -> crate::ui_state::DraftExecutionTarget {
         if self.session.remote_sandbox_id.is_some() {
             crate::ui_state::DraftExecutionTarget::Cloud
-        } else if self.session.worktree_branch.is_some() {
+        } else if self.session.worktree_branch.is_some() || self.session.worktree_path.is_some() {
             crate::ui_state::DraftExecutionTarget::Worktree
         } else {
             self.project_nav.draft_execution_target
@@ -1967,7 +1980,7 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
-                if self.session.worktree_branch.is_some() {
+                if self.session.worktree_branch.is_some() || self.session.worktree_path.is_some() {
                     self.project_nav.draft_execution_target =
                         crate::ui_state::DraftExecutionTarget::Worktree;
                     self.notify_composer(cx);
@@ -2410,11 +2423,22 @@ impl PiDesktopApp {
         else {
             return;
         };
+        let sid = self.session.id.clone();
+        if let Some(skills) = msg.skills.filter(|v| !v.is_empty()) {
+            self.draft_state.draft_skills.insert(sid.clone(), skills);
+        }
+        if let Some(files) = msg.files.filter(|v| !v.is_empty()) {
+            self.draft_state.draft_files.insert(sid.clone(), files);
+        }
+        if let Some(images) = msg.images.filter(|v| !v.is_empty()) {
+            self.draft_state.draft_images.insert(sid, images);
+        }
         self.overlay_ui.editing_message_id = Some(msg.id);
         self.input_state.update(cx, |input, cx| {
             input.set_value(msg.content, window, cx);
             input.focus(window, cx);
         });
+        self.notify_composer(cx);
         cx.notify();
     }
 
@@ -2516,6 +2540,19 @@ impl PiDesktopApp {
                     "New Task"
                 },
                 active("new_task", primary_key!("n")),
+            ),
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "任务监控中心切换分组"
+                } else {
+                    "Activity Center Task Group Jump"
+                },
+                "shift-up / shift-down".into(),
             ),
             (
                 if is_zh {

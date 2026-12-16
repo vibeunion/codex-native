@@ -14,6 +14,7 @@ gpui_kit::actions!(
         Dismiss,
         FocusComposer,
         ToggleReview,
+        ToggleBrowserPreview,
         ToggleTerminal,
         EmergencyStop,
         PasteImage,
@@ -57,6 +58,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
         KeyBinding::new(primary_key!("l"), FocusComposer, Some("Desktop")),
         KeyBinding::new("escape", Dismiss, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-d"), ToggleReview, Some("Desktop")),
+        KeyBinding::new(
+            primary_key!("shift-b"),
+            ToggleBrowserPreview,
+            Some("Desktop"),
+        ),
         KeyBinding::new(primary_key!("j"), ToggleTerminal, Some("Desktop")),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-v"), PasteImage, Some("Desktop")),
@@ -518,6 +524,23 @@ pub(crate) fn conversation_composer_width(width: Pixels) -> Pixels {
         (width - px(96.)).clamp(px(0.), px(896.))
     } else {
         width
+    }
+}
+
+/// Applies optional `max_conversation_width_px` (`#65216`, `0` = responsive default).
+pub(crate) fn conversation_composer_width_with_max(width: Pixels, max_pref_px: u16) -> Pixels {
+    let base = conversation_composer_width(width);
+    if max_pref_px == 0 {
+        base
+    } else {
+        let cap = px(f32::from(max_pref_px.clamp(640, 2400)));
+        if cap <= px(1152.) {
+            base.min(cap)
+        } else if width >= px(864.) {
+            (width - px(96.)).clamp(px(0.), cap).min(width)
+        } else {
+            width.min(cap)
+        }
     }
 }
 

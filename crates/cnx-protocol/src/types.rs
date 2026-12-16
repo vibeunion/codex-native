@@ -183,6 +183,57 @@ impl ReasoningEffort {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ReasoningSummaryMode {
+    #[default]
+    Auto,
+    Concise,
+    Detailed,
+    None,
+}
+
+impl ReasoningSummaryMode {
+    pub const ALL: [Self; 4] = [Self::Auto, Self::Concise, Self::Detailed, Self::None];
+
+    pub const fn as_api_str(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some("auto"),
+            Self::Concise => Some("concise"),
+            Self::Detailed => Some("detailed"),
+            Self::None => None,
+        }
+    }
+
+    pub fn from_str_loose(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "default" | "自动" => Some(Self::Auto),
+            "concise" | "brief" | "short" | "精简" => Some(Self::Concise),
+            "detailed" | "full" | "verbose" | "详尽" => Some(Self::Detailed),
+            "none" | "off" | "disabled" | "hide" | "关闭" | "无" => Some(Self::None),
+            _ => None,
+        }
+    }
+
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::Auto => "自动 (Auto)",
+            Self::Concise => "精简 (Concise)",
+            Self::Detailed => "详尽 (Detailed)",
+            Self::None => "关闭摘要 (None)",
+        }
+    }
+
+    pub const fn label_en(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Concise => "Concise",
+            Self::Detailed => "Detailed",
+            Self::None => "None",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AgentPersonality {
     #[default]
     Pragmatic,

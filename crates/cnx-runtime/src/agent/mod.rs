@@ -5,6 +5,7 @@ mod prompt;
 mod tool_exec;
 
 pub use builder::{AgentBuilder, AgentModelTiers, AgentPolicyOptions, AgentPromptOptions};
+pub use middleware::budget::{RolloutBudgetVerdict, RolloutTokenBudget};
 pub use middleware::compaction::is_context_overflow_error;
 pub use middleware::{
     MiddlewareFlow, MiddlewarePipeline, ToolGateVerdict, TurnConfig, TurnContext, TurnMiddleware,
@@ -20,7 +21,9 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tracing::info;
 
-use crate::hooks::{load_global_codex_hooks, load_workspace_hooks, HookConfig};
+use crate::hooks::{
+    load_global_codex_hooks, load_system_managed_hooks, load_workspace_hooks, HookConfig,
+};
 use crate::provider::LlmClient;
 use crate::runtime::{ApprovalRule, PolicyProfile, ToolApprovalDecision};
 use crate::sandbox::SandboxConfig;
@@ -85,46 +88,27 @@ pub struct PiAgent {
     pub shell_env_policy: crate::codex_config::CodexShellEnvPolicy,
     /// Additional subagent profile directories (e.g. from enabled Codex plugins' `agents/`).
     pub extra_agent_dirs: Vec<PathBuf>,
-    /// Optional Codex long-term memory summary excerpt injected into system prompt.
     pub codex_memory_summary: Option<String>,
-    /// Optional local cross-session persistent memory appendix.
     pub local_memory_appendix: Option<String>,
-    /// Agent response style / personality preset.
     pub personality: crate::types::AgentPersonality,
-    /// Optional custom style instruction supplied by the user.
     pub custom_personality_note: Option<String>,
-    /// Intercepts destructive shell commands (`rm -rf`, `git push --force`, etc.) for explicit confirmation.
     pub enforce_dangerous_command_guard: bool,
-    /// Optional local JSONL path receiving append-only tool execution & policy decision entries.
     pub audit_log_path: Option<PathBuf>,
-    /// Session identifier recorded alongside audit log entries.
     pub audit_session_id: String,
-    /// Active workspace-relative/absolute file paths used for scoped `AGENTS.md` and `.mdc` globs.
     pub active_context_paths: Vec<PathBuf>,
-    /// Instruction labels unchecked in the Composer Context X-Ray inspector.
     pub disabled_instruction_labels: HashSet<String>,
-    /// Whether to inject the skills appendix into `default_system_prompt`.
     pub include_skills_in_prompt: bool,
-    /// Shared persistent PTY & background process manager for `exec_command`/`write_stdin`/`stop_process`.
     pub process_manager: Arc<crate::process_manager::ProcessManager>,
-    /// Outbound Secret & PII DLP filter applied right before LLM API transmission.
     pub dlp_config: crate::dlp::DlpConfig,
-    /// When `Some`, only `mcp__*` tools present in this set are sent in LLM tool schemas
-    /// until discovered and activated on demand via `mcp_search_tools`.
     pub deferred_mcp_active_tools: Option<Arc<Mutex<HashSet<String>>>>,
-    /// Optional lightweight model configuration used for LLM semantic compaction.
     pub summary_model_config: Option<ModelConfig>,
-    /// Optional hard USD spend limit for this session turn loop.
     pub session_budget_usd: Option<f64>,
-    /// Optional fast-tier model for `delegate_agents` (`model_tier: "fast"`).
+    pub rollout_token_budget: Option<Arc<RolloutTokenBudget>>,
+    pub hook_policy: crate::hook_trust::HookExecutionPolicy,
     pub fast_model_config: Option<ModelConfig>,
-    /// Optional strong-tier model for `delegate_agents` (`model_tier: "strong"`).
     pub strong_model_config: Option<ModelConfig>,
-    /// Optional JSON Schema enforced on the assistant's final response (up to 2 self-repair retries).
     pub output_schema: Option<serde_json::Value>,
-    /// Whether workspace-local hooks/setup scripts are trusted for automatic execution.
     pub workspace_trusted: bool,
-    /// Optional custom middlewares appended after `MiddlewarePipeline::standard`.
     pub extra_middlewares: Vec<Arc<dyn middleware::TurnMiddleware>>,
     effective_hooks_cache: EffectiveHooksCache,
 }
@@ -193,6 +177,8 @@ impl PiAgent {
             deferred_mcp_active_tools: None,
             summary_model_config: None,
             session_budget_usd: None,
+            rollout_token_budget: None,
+            hook_policy: crate::hook_trust::HookExecutionPolicy::default(),
             fast_model_config: None,
             strong_model_config: None,
             output_schema: None,
@@ -308,7 +294,12 @@ impl PiAgent {
                 }
             }
         }
-        let mut combined = self.hooks.lock().map(|g| g.clone()).unwrap_or_default();
+        let mut combined = load_system_managed_hooks();
+        for cfg_hook in self.hooks.lock().map(|g| g.clone()).unwrap_or_default() {
+            if !combined.iter().any(|h| h.id == cfg_hook.id) {
+                combined.push(cfg_hook);
+            }
+        }
         let home = crate::workspace_context::user_home_dir();
         for global_hook in load_global_codex_hooks(home.as_deref()) {
             if !combined.iter().any(|h| h.id == global_hook.id) {
@@ -426,6 +417,8 @@ impl PiAgent {
             }
             let pipeline = MiddlewarePipeline::standard(&self.extra_middlewares);
             let mut state = TurnState::new(self.preapproved_keys.clone());
+            state.hook_policy = self.hook_policy.clone();
+            state.rollout_token_budget = self.rollout_token_budget.clone();
             let mut turn_cfg = self.build_turn_config(self.effective_hooks(), allow_delegation);
             {
                 let mut ctx = TurnContext {

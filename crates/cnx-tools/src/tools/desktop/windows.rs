@@ -1,7 +1,7 @@
 use super::{
     normalize_absolute_mouse_coord, ClickRequest, DesktopBackend, DesktopPermissionsReport,
-    DesktopScreenshot, DesktopScreenshotOptions, MouseButton, PermissionItem, PermissionState,
-    ScreenshotRegion, UiNode, WindowInfo,
+    DesktopScreenshot, DesktopScreenshotOptions, DragRequest, HoverRequest, MouseButton,
+    PermissionItem, PermissionState, ScreenshotRegion, ScrollRequest, UiNode, WindowInfo,
 };
 use crate::tools::browser::discover_browser_binaries;
 use anyhow::{bail, Context, Result};
@@ -28,6 +28,8 @@ const MOUSEEVENTF_RIGHTDOWN: u32 = 0x0008;
 const MOUSEEVENTF_RIGHTUP: u32 = 0x0010;
 const MOUSEEVENTF_MIDDLEDOWN: u32 = 0x0020;
 const MOUSEEVENTF_MIDDLEUP: u32 = 0x0040;
+const MOUSEEVENTF_WHEEL: u32 = 0x0800;
+const MOUSEEVENTF_HWHEEL: u32 = 0x1000;
 const MOUSEEVENTF_VIRTUALDESK: u32 = 0x4000;
 const MOUSEEVENTF_ABSOLUTE: u32 = 0x8000;
 
@@ -775,6 +777,144 @@ impl DesktopBackend for WindowsDesktopBackend {
             Ok(format!("Sent hotkey {}", keys.join("+")))
         })
         .await?
+    }
+
+    async fn hover(&self, req: HoverRequest) -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            ensure_per_monitor_dpi();
+            ensure_uipi_allows_foreground_input()?;
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let dx = normalize_absolute_mouse_coord(req.x.round() as i32, vx, vw)?;
+            let dy = normalize_absolute_mouse_coord(req.y.round() as i32, vy, vh)?;
+            send_inputs(&[mouse_input(
+                dx,
+                dy,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            )])?;
+            Ok(format!("Hovered at ({:.1}, {:.1})", req.x, req.y))
+        })
+        .await?
+    }
+
+    async fn scroll(&self, req: ScrollRequest) -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            ensure_per_monitor_dpi();
+            ensure_uipi_allows_foreground_input()?;
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let dx = normalize_absolute_mouse_coord(req.x.round() as i32, vx, vw)?;
+            let dy = normalize_absolute_mouse_coord(req.y.round() as i32, vy, vh)?;
+            let mut inputs = vec![mouse_input(
+                dx,
+                dy,
+                MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            )];
+            let wheel_y = (-req.delta_y.round()) as i32;
+            if wheel_y != 0 {
+                inputs.push(mouse_wheel_input(dx, dy, wheel_y as u32, MOUSEEVENTF_WHEEL));
+            }
+            let wheel_x = req.delta_x.round() as i32;
+            if wheel_x != 0 {
+                inputs.push(mouse_wheel_input(
+                    dx,
+                    dy,
+                    wheel_x as u32,
+                    MOUSEEVENTF_HWHEEL,
+                ));
+            }
+            send_inputs(&inputs)?;
+            Ok(format!(
+                "Scrolled (dx={:.0}, dy={:.0}) at ({:.1}, {:.1})",
+                req.delta_x, req.delta_y, req.x, req.y
+            ))
+        })
+        .await?
+    }
+
+    async fn drag(&self, req: DragRequest) -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            ensure_per_monitor_dpi();
+            ensure_uipi_allows_foreground_input()?;
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                )
+            };
+            let sx = normalize_absolute_mouse_coord(req.from_x.round() as i32, vx, vw)?;
+            let sy = normalize_absolute_mouse_coord(req.from_y.round() as i32, vy, vh)?;
+            let ex = normalize_absolute_mouse_coord(req.to_x.round() as i32, vx, vw)?;
+            let ey = normalize_absolute_mouse_coord(req.to_y.round() as i32, vy, vh)?;
+            let (down_flag, up_flag) = match req.button {
+                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+            };
+            send_inputs(&[
+                mouse_input(
+                    sx,
+                    sy,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+                mouse_input(
+                    sx,
+                    sy,
+                    down_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                ),
+            ])?;
+            for i in 1..=10 {
+                let t = i as f64 / 10.0;
+                let mx = sx + ((ex - sx) as f64 * t).round() as i32;
+                let my = sy + ((ey - sy) as f64 * t).round() as i32;
+                send_inputs(&[mouse_input(
+                    mx,
+                    my,
+                    MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                )])?;
+                std::thread::sleep(std::time::Duration::from_millis(8));
+            }
+            send_inputs(&[mouse_input(
+                ex,
+                ey,
+                up_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+            )])?;
+            Ok(format!(
+                "Dragged {:?} from ({:.1}, {:.1}) to ({:.1}, {:.1})",
+                req.button, req.from_x, req.from_y, req.to_x, req.to_y
+            ))
+        })
+        .await?
+    }
+}
+
+fn mouse_wheel_input(dx: i32, dy: i32, wheel_data: u32, wheel_flag: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_MOUSE,
+        u: InputUnion {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouse_data: wheel_data,
+                dw_flags: wheel_flag | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dw_extra_info: 0,
+            },
+        },
     }
 }
 

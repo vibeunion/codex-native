@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #[cfg(not(any(feature = "codex-harness", feature = "cnx-native")))]
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 

@@ -2,8 +2,8 @@ use super::*;
 use crate::ui_primitives::{
     CycleModelQuick, Dismiss, EditPromptExternal, EmergencyStop, FindInThread, FocusComposer,
     NewTask, OpenProjectPicker, PasteImage, Settings, SettingsSection, ToggleActivityView,
-    TogglePlanMode, TogglePromptHistorySearch, ToggleQuickAsk, ToggleReview, ToggleSearch,
-    ToggleShortcutsModal, ToggleSidebar, ToggleTerminal, ZoomIn, ZoomOut, ZoomReset,
+    ToggleBrowserPreview, TogglePlanMode, TogglePromptHistorySearch, ToggleQuickAsk, ToggleReview,
+    ToggleSearch, ToggleShortcutsModal, ToggleSidebar, ToggleTerminal, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::StatefulInteractiveElement;
 use gpui_kit::assets::IconName as Glyph;
@@ -31,6 +31,7 @@ mod message;
 mod message_actions;
 mod message_content;
 mod message_parts;
+mod parity_v12_views;
 mod presentation;
 mod recovery;
 pub(crate) mod run_notice;
@@ -1543,6 +1544,9 @@ impl Render for PiDesktopApp {
             .on_action(
                 cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleBrowserPreview, window, cx| {
+                this.toggle_browser_preview_shortcut(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleTerminal, _, cx| this.toggle_terminal(cx)))
             .on_action(
                 cx.listener(|this, _: &PasteImage, _, cx| this.paste_image_from_clipboard(cx)),
@@ -1596,11 +1600,45 @@ impl Render for PiDesktopApp {
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 this.native_ui.last_user_activity_at = std::time::Instant::now();
+                if event.keystroke.key.eq_ignore_ascii_case("f9") {
+                    this.toggle_voice_mute_f9_action(cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.handle_numbered_nav_shortcut(event, window, cx) {
                     cx.stop_propagation();
                     return;
                 }
                 let mods = event.keystroke.modifiers;
+                if mods.shift
+                    && !mods.alt
+                    && !mods.control
+                    && !mods.platform
+                    && !this.settings_ui.show_settings
+                    && this.sidebar.selected_nav == "activity"
+                {
+                    match event.keystroke.key.as_str() {
+                        "up" => {
+                            this.activity.activity_status_filter =
+                                if this.activity.activity_status_filter == 0 {
+                                    4
+                                } else {
+                                    this.activity.activity_status_filter - 1
+                                };
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        "down" => {
+                            this.activity.activity_status_filter =
+                                (this.activity.activity_status_filter + 1) % 5;
+                            cx.notify();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if mods.alt
                     && !mods.control
                     && !mods.platform

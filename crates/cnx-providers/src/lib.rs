@@ -9,6 +9,7 @@ pub mod model_capabilities;
 pub mod provider;
 pub mod provider_registry;
 pub mod proxy;
+pub mod quota_otel;
 
 pub use auth::{
     AccountCredential, AuthProvider, CredentialStore, ParsedCodexAccount, StoredApiKey,
@@ -23,6 +24,10 @@ pub use model_capabilities::{
     builtin_model_capabilities, parse_reasoning_effort_token, resolve_model_capabilities,
     ModelCapabilities, VisionSupport,
 };
+pub use provider::wire::{
+    endpoint_is_amazon_bedrock, endpoint_is_google_vertex, endpoint_supports_openai_service_tier,
+    endpoint_supports_persistent_prompt_cache,
+};
 pub use provider::{
     resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, RetryPolicy,
     WireProvider, WireStreamDecoder,
@@ -31,3 +36,7 @@ pub use provider_registry::{
     ChannelProfile, ChannelSource, ProviderRegistry, ProviderRegistryStore, ResolvedModelTarget,
 };
 pub use proxy::ProxyConfig;
+pub use quota_otel::{
+    build_otlp_json_payload, build_otlp_traces_endpoint, classify_provider_quota_error,
+    export_otlp_turn_telemetry, OtlpTurnSpan, ProviderQuotaDiagnosis, ProviderQuotaLimitKind,
+};

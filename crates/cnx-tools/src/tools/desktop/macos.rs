@@ -1,7 +1,7 @@
 use super::{
     ClickRequest, DesktopBackend, DesktopPermissionsReport, DesktopScreenshot,
-    DesktopScreenshotOptions, MouseButton, PermissionItem, PermissionState, ScreenshotRegion,
-    UiNode, WindowInfo,
+    DesktopScreenshotOptions, DragRequest, HoverRequest, MouseButton, PermissionItem,
+    PermissionState, ScreenshotRegion, ScrollRequest, UiNode, WindowInfo,
 };
 use crate::tools::browser::discover_browser_binaries;
 use accessibility_sys::{
@@ -43,8 +43,12 @@ const K_CG_EVENT_LEFT_MOUSE_UP: u32 = 2;
 const K_CG_EVENT_RIGHT_MOUSE_DOWN: u32 = 3;
 const K_CG_EVENT_RIGHT_MOUSE_UP: u32 = 4;
 const K_CG_EVENT_MOUSE_MOVED: u32 = 5;
+const K_CG_EVENT_LEFT_MOUSE_DRAGGED: u32 = 6;
+const K_CG_EVENT_RIGHT_MOUSE_DRAGGED: u32 = 7;
 const K_CG_EVENT_OTHER_MOUSE_DOWN: u32 = 25;
 const K_CG_EVENT_OTHER_MOUSE_UP: u32 = 26;
+const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
+const K_CG_SCROLL_EVENT_UNIT_PIXEL: u32 = 0;
 
 const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 
@@ -76,6 +80,14 @@ extern "C" {
         mouse_type: u32,
         mouse_cursor_position: CGPoint,
         mouse_button: u32,
+    ) -> *mut c_void;
+    fn CGEventCreateScrollWheelEvent2(
+        source: *const c_void,
+        units: u32,
+        wheel_count: u32,
+        wheel1: i32,
+        wheel2: i32,
+        wheel3: i32,
     ) -> *mut c_void;
     fn CGEventCreateKeyboardEvent(
         source: *const c_void,
@@ -1070,6 +1082,195 @@ impl DesktopBackend for MacOsDesktopBackend {
                 CFRelease(up);
             }
             Ok(format!("Sent hotkey {}", keys.join("+")))
+        })
+        .await?
+    }
+
+    async fn hover(&self, req: HoverRequest) -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let pos = CGPoint { x: req.x, y: req.y };
+            if req.background {
+                let (pid, app_name) = resolve_target_pid(req.app.as_deref(), Some((req.x, req.y)))?;
+                unsafe {
+                    let ev = CGEventCreateMouseEvent(
+                        std::ptr::null(),
+                        K_CG_EVENT_MOUSE_MOVED,
+                        pos,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                    );
+                    if ev.is_null() {
+                        bail!("Failed to create background CoreGraphics mouse move event");
+                    }
+                    CGEventPostToPid(pid as i32, ev);
+                    CFRelease(ev);
+                }
+                return Ok(format!(
+                    "Background-hovered at ({:.1}, {:.1}) in '{}' (pid {})",
+                    req.x, req.y, app_name, pid
+                ));
+            }
+            unsafe {
+                let ev = CGEventCreateMouseEvent(
+                    std::ptr::null(),
+                    K_CG_EVENT_MOUSE_MOVED,
+                    pos,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                );
+                if ev.is_null() {
+                    bail!("Failed to create CoreGraphics mouse move event");
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, ev);
+                CFRelease(ev);
+            }
+            Ok(format!("Hovered at ({:.1}, {:.1})", req.x, req.y))
+        })
+        .await?
+    }
+
+    async fn scroll(&self, req: ScrollRequest) -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let wheel_y = (-req.delta_y.round()) as i32;
+            let wheel_x = (-req.delta_x.round()) as i32;
+            let pos = CGPoint { x: req.x, y: req.y };
+
+            if req.background {
+                let (pid, app_name) =
+                    resolve_target_pid(req.app.as_deref(), Some((req.x, req.y)))?;
+                unsafe {
+                    let move_ev = CGEventCreateMouseEvent(
+                        std::ptr::null(),
+                        K_CG_EVENT_MOUSE_MOVED,
+                        pos,
+                        K_CG_MOUSE_BUTTON_LEFT,
+                    );
+                    if !move_ev.is_null() {
+                        CGEventPostToPid(pid as i32, move_ev);
+                        CFRelease(move_ev);
+                    }
+                    let wheel = CGEventCreateScrollWheelEvent2(
+                        std::ptr::null(),
+                        K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                        2,
+                        wheel_y,
+                        wheel_x,
+                        0,
+                    );
+                    if wheel.is_null() {
+                        bail!("Failed to create background CoreGraphics scroll wheel event");
+                    }
+                    CGEventPostToPid(pid as i32, wheel);
+                    CFRelease(wheel);
+                }
+                return Ok(format!(
+                    "Background-scrolled (dx={:.0}, dy={:.0}) at ({:.1}, {:.1}) in '{}' (pid {}) without stealing focus",
+                    req.delta_x, req.delta_y, req.x, req.y, app_name, pid
+                ));
+            }
+
+            unsafe {
+                let move_ev = CGEventCreateMouseEvent(
+                    std::ptr::null(),
+                    K_CG_EVENT_MOUSE_MOVED,
+                    pos,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                );
+                if !move_ev.is_null() {
+                    CGEventPost(K_CG_HID_EVENT_TAP, move_ev);
+                    CFRelease(move_ev);
+                }
+                let wheel = CGEventCreateScrollWheelEvent2(
+                    std::ptr::null(),
+                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                    2,
+                    wheel_y,
+                    wheel_x,
+                    0,
+                );
+                if wheel.is_null() {
+                    bail!("Failed to create CoreGraphics scroll wheel event");
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, wheel);
+                CFRelease(wheel);
+            }
+            Ok(format!(
+                "Scrolled (dx={:.0}, dy={:.0}) at ({:.1}, {:.1})",
+                req.delta_x, req.delta_y, req.x, req.y
+            ))
+        })
+        .await?
+    }
+
+    async fn drag(&self, req: DragRequest) -> Result<String> {
+        tokio::task::spawn_blocking(move || -> Result<String> {
+            let (down_type, drag_type, up_type, btn) = match req.button {
+                MouseButton::Left => (
+                    K_CG_EVENT_LEFT_MOUSE_DOWN,
+                    K_CG_EVENT_LEFT_MOUSE_DRAGGED,
+                    K_CG_EVENT_LEFT_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_LEFT,
+                ),
+                MouseButton::Right => (
+                    K_CG_EVENT_RIGHT_MOUSE_DOWN,
+                    K_CG_EVENT_RIGHT_MOUSE_DRAGGED,
+                    K_CG_EVENT_RIGHT_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_RIGHT,
+                ),
+                MouseButton::Middle => (
+                    K_CG_EVENT_OTHER_MOUSE_DOWN,
+                    K_CG_EVENT_OTHER_MOUSE_DRAGGED,
+                    K_CG_EVENT_OTHER_MOUSE_UP,
+                    K_CG_MOUSE_BUTTON_CENTER,
+                ),
+            };
+            let start = CGPoint {
+                x: req.from_x,
+                y: req.from_y,
+            };
+            let end = CGPoint {
+                x: req.to_x,
+                y: req.to_y,
+            };
+            unsafe {
+                let mv =
+                    CGEventCreateMouseEvent(std::ptr::null(), K_CG_EVENT_MOUSE_MOVED, start, btn);
+                if !mv.is_null() {
+                    CGEventPost(K_CG_HID_EVENT_TAP, mv);
+                    CFRelease(mv);
+                }
+                let down = CGEventCreateMouseEvent(std::ptr::null(), down_type, start, btn);
+                if down.is_null() {
+                    bail!("Failed to create CoreGraphics drag mouseDown event");
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, down);
+                CFRelease(down);
+                std::thread::sleep(Duration::from_millis(12));
+
+                let steps = 10usize;
+                for i in 1..=steps {
+                    let t = i as f64 / steps as f64;
+                    let pt = CGPoint {
+                        x: req.from_x + (req.to_x - req.from_x) * t,
+                        y: req.from_y + (req.to_y - req.from_y) * t,
+                    };
+                    let dg = CGEventCreateMouseEvent(std::ptr::null(), drag_type, pt, btn);
+                    if !dg.is_null() {
+                        CGEventPost(K_CG_HID_EVENT_TAP, dg);
+                        CFRelease(dg);
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+
+                let up = CGEventCreateMouseEvent(std::ptr::null(), up_type, end, btn);
+                if up.is_null() {
+                    bail!("Failed to create CoreGraphics drag mouseUp event");
+                }
+                CGEventPost(K_CG_HID_EVENT_TAP, up);
+                CFRelease(up);
+            }
+            Ok(format!(
+                "Dragged {:?} from ({:.1}, {:.1}) to ({:.1}, {:.1})",
+                req.button, req.from_x, req.from_y, req.to_x, req.to_y
+            ))
         })
         .await?
     }

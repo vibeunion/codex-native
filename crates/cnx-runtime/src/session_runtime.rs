@@ -21,7 +21,9 @@ use crate::runtime::{PolicyProfile, ToolApprovalDecision};
 use crate::sandbox::{SandboxConfig, SandboxMode};
 use crate::skills::SkillRegistry;
 use crate::tools::ask_user::{UserQuestionItem, UserQuestionRequest, UserQuestionResponse};
-use crate::types::{AgentEvent, Message, ModelConfig, ReasoningEffort, ToolCall};
+use crate::types::{
+    AgentEvent, Message, ModelConfig, ReasoningEffort, ReasoningSummaryMode, ToolCall,
+};
 
 /// Resolves a `ModelConfig` from saved credentials, explicit CLI/UI overrides, and an
 /// optional Codex profile name. Explicit non-empty `model` overrides the profile's model.
@@ -218,6 +220,7 @@ pub struct AgentAssemblySpec {
     pub codex_memories: Option<(PathBuf, Option<String>)>,
     pub output_schema: Option<serde_json::Value>,
     pub reasoning_effort: Option<ReasoningEffort>,
+    pub reasoning_summary: Option<ReasoningSummaryMode>,
     pub web_search_enabled: bool,
     pub service_tier: Option<String>,
     pub tool_checkpoints: Option<mpsc::Sender<ToolCheckpoint>>,
@@ -298,6 +301,9 @@ impl AgentAssembler {
         }
         if let Some(effort) = spec.reasoning_effort {
             client = client.with_reasoning_effort(effort);
+        }
+        if let Some(summary) = spec.reasoning_summary {
+            client = client.with_reasoning_summary(summary);
         }
 
         let register_mcp_threshold = spec.register_mcp_deferred_threshold;

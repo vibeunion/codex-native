@@ -2327,14 +2327,30 @@ impl PiDesktopApp {
         let Some(dev) = self.dev_preview.inputs.as_ref() else {
             return;
         };
-        let note = dev
+        let mut note = dev
             .preview_pin_note_input
             .read(cx)
             .value()
             .trim()
             .to_string();
+        let style_summary = self
+            .dev_preview
+            .preview_last_style_patch
+            .as_ref()
+            .map(cnx_runtime::CdpStyleAdjustPatch::to_annotation_summary)
+            .filter(|s| !s.is_empty());
+        if let Some(ref sum) = style_summary {
+            if note.is_empty() {
+                note = sum.clone();
+            } else if !note.contains("[style-adjust:") {
+                note = format!("{note} {sum}");
+            }
+        }
         if note.is_empty() {
             return;
+        }
+        if style_summary.is_some() {
+            self.dev_preview.preview_last_style_patch = None;
         }
         let (x_norm, y_norm) =
             if let Some((px_norm, py_norm)) = self.dev_preview.preview_pending_pin {
@@ -2443,7 +2459,7 @@ impl PiDesktopApp {
                 .detected_url
                 .unwrap_or_else(|| "http://localhost:3000".into())
         };
-        let notes: Vec<String> = self
+        let mut notes: Vec<String> = self
             .dev_preview
             .preview_pins
             .iter()
@@ -2463,6 +2479,12 @@ impl PiDesktopApp {
                 )
             })
             .collect();
+        if let Some(patch) = self.dev_preview.preview_last_style_patch.take() {
+            let sum = patch.to_annotation_summary();
+            if !sum.is_empty() {
+                notes.push(format!("- [selector: `{}`] {sum}", patch.selector));
+            }
+        }
         let mut diag_tail = String::new();
         if !self.dev_preview.preview_console_errors.is_empty() {
             diag_tail.push_str(&format!(

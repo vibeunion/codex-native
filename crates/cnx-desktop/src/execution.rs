@@ -980,6 +980,42 @@ impl PiDesktopApp {
                     });
                     should_persist = true;
                 }
+                if pending.call.name == "desktop" {
+                    if let Some(raw_app) = pending
+                        .call
+                        .arguments
+                        .get("app")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let norm = cnx_runtime::normalize_desktop_app_id(raw_app);
+                        if !norm.is_empty()
+                            && !self
+                                .preferences
+                                .desktop_always_allowed_apps
+                                .iter()
+                                .any(|a| cnx_runtime::normalize_desktop_app_id(a) == norm)
+                        {
+                            self.preferences
+                                .desktop_always_allowed_apps
+                                .push(raw_app.to_string());
+                            should_persist = true;
+                        }
+                        if self.preferences.codex_auto_sync_enabled {
+                            if let Some(codex_dir) = cnx_runtime::codex_config::default_codex_dir()
+                            {
+                                let app_for_codex = raw_app.to_string();
+                                self.runtime.spawn_blocking(move || {
+                                    let _ = cnx_runtime::append_codex_always_allowed_app(
+                                        &codex_dir,
+                                        &app_for_codex,
+                                    );
+                                });
+                            }
+                        }
+                    }
+                }
             }
             cnx_runtime::ToolApprovalDecision::AllowOnce => {
                 self.aux_ui.last_blocked_action = None;

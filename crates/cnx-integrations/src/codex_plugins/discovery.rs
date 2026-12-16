@@ -410,18 +410,7 @@ fn parse_plugin_hooks(
     };
 
     for (event_name, entries_val) in hooks_obj {
-        let Some(event) = (match event_name.as_str() {
-            "PreToolUse" => Some(HookEvent::PreToolUse),
-            "PostToolUse" => Some(HookEvent::PostToolUse),
-            "Stop" | "Interrupt" => Some(HookEvent::Stop),
-            "WorktreeCreate" => Some(HookEvent::WorktreeCreate),
-            "SessionStart" => Some(HookEvent::SessionStart),
-            "UserPromptSubmit" => Some(HookEvent::UserPromptSubmit),
-            "PreCompact" => Some(HookEvent::PreCompact),
-            "SubagentStop" => Some(HookEvent::SubagentStop),
-            "Notification" => Some(HookEvent::Notification),
-            _ => None,
-        }) else {
+        let Some(event) = HookEvent::from_name(event_name) else {
             continue;
         };
         let Some(groups) = entries_val.as_array() else {
@@ -466,14 +455,14 @@ fn parse_plugin_hooks(
                             name: format!("{plugin_id} ({event_name}: {server}.{tool})"),
                             event,
                             tool_matcher: matcher.clone(),
-                            command: String::new(),
                             timeout_secs: 30,
-                            block_on_failure: false,
-                            enabled: true,
                             kind: HookKind::McpTool,
                             mcp_server: Some(server),
                             mcp_tool: Some(tool),
                             mcp_input_template: item.get("input").cloned(),
+                            source_kind: cnx_policy::HookSourceKind::Plugin,
+                            source_path: Some(root_dir.join("plugin.json")),
+                            ..Default::default()
                         });
                     }
                 } else if let Some(command) = item
@@ -484,7 +473,8 @@ fn parse_plugin_hooks(
                 {
                     let expanded_command = command
                         .replace("${CLAUDE_PLUGIN_ROOT}", root_str.as_ref())
-                        .replace("${CODEX_PLUGIN_ROOT}", root_str.as_ref());
+                        .replace("${CODEX_PLUGIN_ROOT}", root_str.as_ref())
+                        .replace("${PLUGIN_ROOT}", root_str.as_ref());
                     hooks.push(HookConfig {
                         id,
                         name: format!("{plugin_id} ({event_name})"),
@@ -492,12 +482,10 @@ fn parse_plugin_hooks(
                         tool_matcher: matcher.clone(),
                         command: expanded_command,
                         timeout_secs: 30,
-                        block_on_failure: false,
-                        enabled: true,
                         kind: HookKind::Command,
-                        mcp_server: None,
-                        mcp_tool: None,
-                        mcp_input_template: None,
+                        source_kind: cnx_policy::HookSourceKind::Plugin,
+                        source_path: Some(root_dir.join("plugin.json")),
+                        ..Default::default()
                     });
                 }
             }

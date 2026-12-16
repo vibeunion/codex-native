@@ -19,10 +19,11 @@ use cnx_runtime::Session;
 pub use preferences::check_budget_status;
 pub use preferences::{
     apply_safe_settings_bundle_json, check_budget_status_localized, commit_ui_font_size,
-    current_local_hour, export_safe_settings_bundle_json, is_in_quiet_hours,
-    record_recent_reviewed_pr, toggle_pinned_message_id, ui_text_px, BudgetConfig,
-    DesktopSettingsBundle, ModelRoutingConfig, NavNumberShortcutTarget, Preferences,
-    ProjectOverrides, RecentReviewedPr, SavedTerminalAction, SideChatThread, SidebarSortMode,
+    current_local_hour, default_prompt_presets, export_safe_settings_bundle_json,
+    is_in_quiet_hours, record_recent_reviewed_pr, toggle_pinned_message_id, ui_text_px,
+    BudgetConfig, DesktopSettingsBundle, ModelRoutingConfig, NavNumberShortcutTarget, Preferences,
+    ProjectOverrides, PromptPresetSlot, RecentReviewedPr, SavedTerminalAction, SideChatThread,
+    SidebarSortMode,
 };
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
@@ -402,17 +403,26 @@ mod tests {
     #[test]
     fn desktop_control_and_mcp_servers_default_safely_and_roundtrip() {
         let legacy: super::Preferences = serde_json::from_str("{}").unwrap();
-        assert!(!legacy.desktop_control_enabled);
+        assert!(legacy.desktop_control_enabled);
+        assert!(legacy.browser_full_cdp_enabled);
+        assert!(legacy.desktop_always_allowed_apps.is_empty());
         assert!(legacy.mcp_servers.is_empty());
 
         let updated = super::Preferences {
-            desktop_control_enabled: true,
+            desktop_control_enabled: false,
+            browser_full_cdp_enabled: false,
+            desktop_always_allowed_apps: vec!["google_chrome".into(), "notes".into()],
             mcp_servers: cnx_runtime::mcp::builtin_presets(),
             ..Default::default()
         };
         let encoded = serde_json::to_string(&updated).unwrap();
         let decoded: super::Preferences = serde_json::from_str(&encoded).unwrap();
-        assert!(decoded.desktop_control_enabled);
+        assert!(!decoded.desktop_control_enabled);
+        assert!(!decoded.browser_full_cdp_enabled);
+        assert_eq!(
+            decoded.desktop_always_allowed_apps,
+            vec!["google_chrome", "notes"]
+        );
         assert_eq!(decoded.mcp_servers.len(), 4);
     }
 

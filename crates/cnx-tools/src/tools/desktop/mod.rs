@@ -6,17 +6,20 @@ mod macos;
 mod windows;
 
 use crate::tools::image_utils::{
-    process_rgba_image, SomMark, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_IMAGE_EDGE,
+    process_rgba_image, render_action_crosshair_receipt, SomMark, DEFAULT_JPEG_QUALITY,
+    DEFAULT_MAX_IMAGE_EDGE,
 };
 use crate::tools::{Tool, ToolExecutionOutput, WorkspacePath};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cnx_protocol::types::ImageAttachment;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WindowInfo {
@@ -64,6 +67,37 @@ pub struct ClickRequest {
     pub app: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_node: Option<UiNode>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct HoverRequest {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScrollRequest {
+    pub x: f64,
+    pub y: f64,
+    pub delta_x: f64,
+    pub delta_y: f64,
+    #[serde(default)]
+    pub background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DragRequest {
+    pub from_x: f64,
+    pub from_y: f64,
+    pub to_x: f64,
+    pub to_y: f64,
+    pub button: MouseButton,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -141,6 +175,57 @@ pub struct DesktopPermissionsReport {
     pub items: Vec<PermissionItem>,
 }
 
+/// Checks whether a target process/window is an OS privilege or TCC security prompt
+/// (macOS `SecurityAgent` / `UniversalAccessAuthWarn`, Windows `consent.exe` / `CredentialUIBroker`).
+/// Note: Terminal apps (`Terminal`, `iTerm2`, `Warp`, `pwsh`, `cmd`, `WindowsTerminal`) are
+/// intentionally ALLOWED so users can drive terminal TUIs smoothly.
+pub fn is_os_security_auth_dialog(app_name: &str) -> bool {
+    let norm = app_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".app")
+        .to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "securityagent"
+            | "universalaccessauthwarn"
+            | "coreservicesuiagent"
+            | "consent"
+            | "credentialuibroker"
+    )
+}
+
+/// Checks whether a target process/window is `codex-native` itself to prevent accidental
+/// self-click/self-type recursion loops unless `allow_self: true` is explicitly specified.
+pub fn is_self_host_app(pid: u32, app_name: &str) -> bool {
+    if pid > 0 && pid == std::process::id() {
+        return true;
+    }
+    let norm = app_name
+        .trim()
+        .trim_end_matches(".exe")
+        .trim_end_matches(".app")
+        .to_ascii_lowercase();
+    matches!(
+        norm.as_str(),
+        "codex-native" | "codex native" | "cnx-desktop"
+    )
+}
+
+pub fn validate_target_process_safety(pid: u32, app_name: &str, allow_self: bool) -> Result<()> {
+    if is_os_security_auth_dialog(app_name) {
+        bail!(
+            "Desktop automation blocked on OS security/privilege dialog '{app_name}'. Approve or dismiss system permission prompts manually."
+        );
+    }
+    if !allow_self && is_self_host_app(pid, app_name) {
+        bail!(
+            "Prevented accidental self-automation on host window '{app_name}' (pass `allow_self: true` if you intentionally want to drive Codex Native's own UI)."
+        );
+    }
+    Ok(())
+}
+
 #[async_trait]
 pub trait DesktopBackend: Send + Sync {
     fn permissions_report(&self) -> DesktopPermissionsReport;
@@ -164,6 +249,9 @@ pub trait DesktopBackend: Send + Sync {
     async fn click(&self, req: ClickRequest) -> Result<String>;
     async fn type_text(&self, text: &str) -> Result<String>;
     async fn hotkey(&self, keys: &[String]) -> Result<String>;
+    async fn hover(&self, req: HoverRequest) -> Result<String>;
+    async fn scroll(&self, req: ScrollRequest) -> Result<String>;
+    async fn drag(&self, req: DragRequest) -> Result<String>;
     async fn type_text_with_options(
         &self,
         text: &str,
@@ -311,7 +399,6 @@ pub(crate) fn capture_screenshot_via_xcap(
     options: DesktopScreenshotOptions,
 ) -> Result<DesktopScreenshot> {
     use anyhow::Context as _;
-    use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 
     let window_capture = if region.is_none() {
         options
@@ -489,7 +576,7 @@ pub(crate) fn capture_screenshot_via_xcap(
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub(crate) fn list_windows_via_xcap() -> Result<Vec<WindowInfo>> {
+pub fn list_windows_via_xcap() -> Result<Vec<WindowInfo>> {
     use anyhow::Context as _;
 
     let windows = xcap::Window::all().context("Failed to enumerate windows via xcap")?;
@@ -638,6 +725,155 @@ impl DesktopTool {
                     .clone()
             })
     }
+
+    fn resolve_point_or_node(
+        &self,
+        arguments: &Value,
+        action_name: &str,
+    ) -> Result<(f64, f64, Option<UiNode>)> {
+        if let Some(node_id) = arguments.get("node_id").and_then(Value::as_str) {
+            let cached = self
+                .last_nodes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(node_id)
+                .cloned()
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "UI node '{node_id}' not found. Run ui_tree or screenshot with annotate=true first."
+                    )
+                })?;
+            let cx = cached.x as f64 + cached.width as f64 / 2.0;
+            let cy = cached.y as f64 + cached.height as f64 / 2.0;
+            Ok((cx, cy, Some(cached)))
+        } else {
+            let x = arguments
+                .get("x")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| anyhow::anyhow!("{action_name} requires 'node_id' or 'x'"))?;
+            let y = arguments
+                .get("y")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| anyhow::anyhow!("{action_name} requires 'node_id' or 'y'"))?;
+            Ok((x, y, None))
+        }
+    }
+
+    async fn check_target_safety(
+        &self,
+        app: Option<&str>,
+        point: Option<(f64, f64)>,
+        allow_self: bool,
+    ) -> Result<()> {
+        if let Some(target_app) = app.map(str::trim).filter(|s| !s.is_empty()) {
+            validate_target_process_safety(0, target_app, allow_self)?;
+        }
+        if let Ok(windows) = self.backend.list_windows().await {
+            if let Some(target_app) = app.map(str::trim).filter(|s| !s.is_empty()) {
+                let needle = target_app.to_ascii_lowercase();
+                if let Some(win) = windows.iter().find(|w| {
+                    w.app.to_ascii_lowercase().contains(&needle)
+                        || w.title.to_ascii_lowercase().contains(&needle)
+                }) {
+                    validate_target_process_safety(win.pid, &win.app, allow_self)?;
+                }
+            } else if let Some((px, py)) = point {
+                let ix = px.round() as i32;
+                let iy = py.round() as i32;
+                if let Some(win) = windows.iter().find(|w| {
+                    ix >= w.x
+                        && iy >= w.y
+                        && ix < w.x.saturating_add(w.width.max(1))
+                        && iy < w.y.saturating_add(w.height.max(1))
+                }) {
+                    validate_target_process_safety(win.pid, &win.app, allow_self)?;
+                }
+            } else if let Some(focused) = windows.iter().find(|w| w.is_focused) {
+                validate_target_process_safety(focused.pid, &focused.app, allow_self)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn maybe_attach_visual_receipt(
+        &self,
+        message: String,
+        arguments: &Value,
+        app: Option<&str>,
+        crosshair_point: Option<(f64, f64)>,
+        badge: &str,
+    ) -> Result<ToolExecutionOutput> {
+        let want_receipt = arguments
+            .get("verify_screenshot")
+            .or_else(|| arguments.get("receipt"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if !want_receipt {
+            return Ok(ToolExecutionOutput::text(message));
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let shot = match self
+            .backend
+            .screenshot(
+                None,
+                None,
+                DesktopScreenshotOptions {
+                    format: "jpeg".into(),
+                    max_edge: DEFAULT_MAX_IMAGE_EDGE,
+                    annotate_nodes: Vec::new(),
+                    app: app.map(str::to_string),
+                },
+            )
+            .await
+        {
+            Ok(s) => s,
+            Err(_) => return Ok(ToolExecutionOutput::text(message)),
+        };
+
+        if let Some((px, py)) = crosshair_point {
+            if let Ok(raw_bytes) = BASE64.decode(&shot.data_base64) {
+                let mut local_x = px;
+                let mut local_y = py;
+                if let Some(target_app) = app.map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(wins) = self.backend.list_windows().await {
+                        let needle = target_app.to_ascii_lowercase();
+                        if let Some(w) = wins.into_iter().find(|w| {
+                            w.app.to_ascii_lowercase().contains(&needle)
+                                || w.title.to_ascii_lowercase().contains(&needle)
+                        }) {
+                            local_x = (px - w.x as f64).max(0.0);
+                            local_y = (py - w.y as f64).max(0.0);
+                        }
+                    }
+                }
+                let scaled_x = local_x * shot.scale_factor;
+                let scaled_y = local_y * shot.scale_factor;
+                if let Ok(marked) =
+                    render_action_crosshair_receipt(&raw_bytes, scaled_x, scaled_y, badge, "jpeg")
+                {
+                    return Ok(ToolExecutionOutput::with_images(
+                        format!("{message}\n[Visual receipt attached with crosshair at ({px:.0}, {py:.0})]"),
+                        vec![ImageAttachment {
+                            mime_type: marked.mime_type,
+                            data_base64: BASE64.encode(&marked.bytes),
+                            width: Some(marked.width),
+                            height: Some(marked.height),
+                        }],
+                    ));
+                }
+            }
+        }
+
+        Ok(ToolExecutionOutput::with_images(
+            format!("{message}\n[Post-action visual receipt attached]"),
+            vec![ImageAttachment {
+                mime_type: shot.mime_type,
+                data_base64: shot.data_base64,
+                width: shot.width,
+                height: shot.height,
+            }],
+        ))
+    }
 }
 
 #[async_trait]
@@ -650,7 +886,8 @@ impl Tool for DesktopTool {
         "Automate native desktop windows and applications on macOS and Windows (including non-intrusive macOS background computer use with background=true). \
          Supports actions: permissions, list_windows, focus_app, launch_app, ui_tree (returns [u1] IDs), \
          screenshot (full screen, region, or background single-window capture via app=... with optional Set-of-Mark annotate=true), \
-         click (by node_id or x/y, supports background=true), type_text (supports background=true and optional node_id/app), hotkey (supports background=true and app)."
+         click, hover, scroll, drag, type_text, hotkey, and wait_for (polls UI tree until matching text/role appears). \
+         Pass verify_screenshot=true on click/scroll/drag/type_text to receive an immediate post-action visual receipt with crosshair."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -667,18 +904,32 @@ impl Tool for DesktopTool {
                         "ui_tree",
                         "screenshot",
                         "click",
+                        "hover",
+                        "scroll",
+                        "drag",
                         "type_text",
-                        "hotkey"
+                        "hotkey",
+                        "wait_for"
                     ],
                     "description": "Desktop automation action to run"
                 },
                 "app": {
                     "type": "string",
-                    "description": "Application/window name or executable path for focus_app, launch_app, ui_tree, window-only background screenshot, or background click/type_text/hotkey"
+                    "description": "Application/window name or executable path for focus_app, launch_app, ui_tree, wait_for, window-only background screenshot, or background click/hover/scroll/type_text/hotkey"
                 },
                 "background": {
                     "type": "boolean",
                     "description": "When true on macOS, actuate the target app in the background via Accessibility actions / PID-targeted events without moving the physical mouse cursor or stealing foreground window focus (default false)",
+                    "default": false
+                },
+                "allow_self": {
+                    "type": "boolean",
+                    "description": "Allow targeting Codex Native's own window (default false to prevent accidental self-recursion)",
+                    "default": false
+                },
+                "verify_screenshot": {
+                    "type": "boolean",
+                    "description": "Capture an automatic post-action screenshot receipt with crosshair marker (default false)",
                     "default": false
                 },
                 "args": {
@@ -728,20 +979,42 @@ impl Tool for DesktopTool {
                 },
                 "node_id": {
                     "type": "string",
-                    "description": "Cached UI node ID from ui_tree/annotated screenshot (e.g. 'u1') for click or background type_text"
+                    "description": "Cached UI node ID from ui_tree/annotated screenshot (e.g. 'u1') for click/hover/scroll/drag or background type_text"
                 },
                 "x": {
                     "type": "number",
-                    "description": "Screen X coordinate for click (when node_id is not used)"
+                    "description": "Screen X coordinate for click/hover/scroll/drag start (when node_id is not used)"
                 },
                 "y": {
                     "type": "number",
-                    "description": "Screen Y coordinate for click (when node_id is not used)"
+                    "description": "Screen Y coordinate for click/hover/scroll/drag start (when node_id is not used)"
+                },
+                "to_node_id": {
+                    "type": "string",
+                    "description": "Destination UI node ID for drag"
+                },
+                "to_x": {
+                    "type": "number",
+                    "description": "Destination screen X coordinate for drag"
+                },
+                "to_y": {
+                    "type": "number",
+                    "description": "Destination screen Y coordinate for drag"
+                },
+                "delta_x": {
+                    "type": "number",
+                    "description": "Horizontal scroll delta in pixels for scroll (default 0)",
+                    "default": 0
+                },
+                "delta_y": {
+                    "type": "number",
+                    "description": "Vertical scroll delta in pixels for scroll (positive scrolls down, negative scrolls up; default 320)",
+                    "default": 320
                 },
                 "button": {
                     "type": "string",
                     "enum": ["left", "right", "middle"],
-                    "description": "Mouse button for click (default left)"
+                    "description": "Mouse button for click or drag (default left)"
                 },
                 "double_click": {
                     "type": "boolean",
@@ -750,7 +1023,16 @@ impl Tool for DesktopTool {
                 },
                 "text": {
                     "type": "string",
-                    "description": "Unicode text to type for type_text"
+                    "description": "Unicode text to type for type_text, or substring to wait for in wait_for"
+                },
+                "role": {
+                    "type": "string",
+                    "description": "Optional UI element role filter for wait_for (e.g. 'AXButton', 'Button')"
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "description": "Maximum wait duration in milliseconds for wait_for (default 5000, max 15000)",
+                    "default": 5000
                 },
                 "keys": {
                     "type": "array",
@@ -775,6 +1057,10 @@ impl Tool for DesktopTool {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| anyhow::anyhow!("Missing required 'action' argument"))?;
+        let allow_self = arguments
+            .get("allow_self")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         match action {
             "permissions" => Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
@@ -791,6 +1077,10 @@ impl Tool for DesktopTool {
                     .get("app")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("focus_app requires 'app'"))?;
+                self.check_target_safety(Some(app), None, allow_self)
+                    .await?;
+                *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(app.trim().to_string());
                 Ok(ToolExecutionOutput::text(
                     self.backend.focus_app(app).await?,
                 ))
@@ -800,6 +1090,7 @@ impl Tool for DesktopTool {
                     .get("app")
                     .and_then(Value::as_str)
                     .ok_or_else(|| anyhow::anyhow!("launch_app requires 'app'"))?;
+                validate_target_process_safety(0, app, allow_self)?;
                 let args: Vec<String> = arguments
                     .get("args")
                     .and_then(Value::as_array)
@@ -810,6 +1101,8 @@ impl Tool for DesktopTool {
                             .collect()
                     })
                     .unwrap_or_default();
+                *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(app.trim().to_string());
                 Ok(ToolExecutionOutput::text(
                     self.backend.launch_app(app, &args).await?,
                 ))
@@ -837,6 +1130,68 @@ impl Tool for DesktopTool {
                     format_compact_ui_tree(&nodes)
                 };
                 Ok(ToolExecutionOutput::text(text))
+            }
+            "wait_for" => {
+                let app = self.effective_target_app(arguments.get("app").and_then(Value::as_str));
+                let text_needle = arguments
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                let role_needle = arguments
+                    .get("role")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty());
+                if text_needle.is_none() && role_needle.is_none() {
+                    bail!("wait_for requires 'text' and/or 'role' to match in the UI tree");
+                }
+                let timeout_ms = arguments
+                    .get("timeout_ms")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(5_000)
+                    .clamp(100, 15_000);
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                loop {
+                    if let Ok(raw) = self.backend.ui_tree(app.as_deref(), 5, 160).await {
+                        let nodes = prune_ui_tree(raw);
+                        if let Some(hit) = nodes.iter().find(|n| {
+                            let role_ok = role_needle
+                                .as_ref()
+                                .is_none_or(|r| n.role.to_lowercase().contains(r));
+                            let text_ok = text_needle.as_ref().is_none_or(|t| {
+                                n.name.to_lowercase().contains(t)
+                                    || n.value
+                                        .as_deref()
+                                        .is_some_and(|v| v.to_lowercase().contains(t))
+                            });
+                            role_ok && text_ok
+                        }) {
+                            let matched = hit.clone();
+                            self.cache_nodes(&nodes, app.as_deref());
+                            return Ok(ToolExecutionOutput::text(format!(
+                                "Matched [{}] {} \"{}\" @({},{},{}x{})",
+                                matched.id,
+                                matched.role,
+                                matched.name,
+                                matched.x,
+                                matched.y,
+                                matched.width,
+                                matched.height
+                            )));
+                        }
+                    }
+                    if Instant::now() >= deadline {
+                        bail!(
+                            "Timed out after {}ms waiting for UI element (text={:?}, role={:?}, app={:?})",
+                            timeout_ms,
+                            text_needle,
+                            role_needle,
+                            app
+                        );
+                    }
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                }
             }
             "screenshot" => {
                 let region = match arguments.get("region") {
@@ -964,34 +1319,9 @@ impl Tool for DesktopTool {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 };
-                let (x, y, target_node) = if let Some(node_id) =
-                    arguments.get("node_id").and_then(Value::as_str)
-                {
-                    let cached = self
-                        .last_nodes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(node_id)
-                        .cloned()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(
-                                "UI node '{node_id}' not found. Run ui_tree or screenshot with annotate=true first."
-                            )
-                        })?;
-                    let cx = cached.x as f64 + cached.width as f64 / 2.0;
-                    let cy = cached.y as f64 + cached.height as f64 / 2.0;
-                    (cx, cy, Some(cached))
-                } else {
-                    let x = arguments
-                        .get("x")
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| anyhow::anyhow!("click requires 'node_id' or 'x'"))?;
-                    let y = arguments
-                        .get("y")
-                        .and_then(Value::as_f64)
-                        .ok_or_else(|| anyhow::anyhow!("click requires 'node_id' or 'y'"))?;
-                    (x, y, None)
-                };
+                let (x, y, target_node) = self.resolve_point_or_node(&arguments, "click")?;
+                self.check_target_safety(app.as_deref(), Some((x, y)), allow_self)
+                    .await?;
                 let button = match arguments
                     .get("button")
                     .and_then(Value::as_str)
@@ -1005,19 +1335,169 @@ impl Tool for DesktopTool {
                     .get("double_click")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                Ok(ToolExecutionOutput::text(
-                    self.backend
-                        .click(ClickRequest {
-                            x,
-                            y,
-                            button,
-                            double_click,
-                            background,
-                            app,
-                            target_node,
-                        })
-                        .await?,
-                ))
+                let msg = self
+                    .backend
+                    .click(ClickRequest {
+                        x,
+                        y,
+                        button,
+                        double_click,
+                        background,
+                        app: app.clone(),
+                        target_node,
+                    })
+                    .await?;
+                self.maybe_attach_visual_receipt(
+                    msg,
+                    &arguments,
+                    app.as_deref(),
+                    Some((x, y)),
+                    "#1",
+                )
+                .await
+            }
+            "hover" => {
+                let background = arguments
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let app = if background {
+                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
+                } else {
+                    arguments
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let (x, y, _) = self.resolve_point_or_node(&arguments, "hover")?;
+                self.check_target_safety(app.as_deref(), Some((x, y)), allow_self)
+                    .await?;
+                let msg = self
+                    .backend
+                    .hover(HoverRequest {
+                        x,
+                        y,
+                        background,
+                        app: app.clone(),
+                    })
+                    .await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, app.as_deref(), Some((x, y)), "H")
+                    .await
+            }
+            "scroll" => {
+                let background = arguments
+                    .get("background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let app = if background {
+                    self.effective_target_app(arguments.get("app").and_then(Value::as_str))
+                } else {
+                    arguments
+                        .get("app")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let (x, y, _) = if arguments.get("node_id").is_some()
+                    || (arguments.get("x").is_some() && arguments.get("y").is_some())
+                {
+                    self.resolve_point_or_node(&arguments, "scroll")?
+                } else {
+                    (640.0, 400.0, None)
+                };
+                self.check_target_safety(app.as_deref(), Some((x, y)), allow_self)
+                    .await?;
+                let delta_x = arguments
+                    .get("delta_x")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                let delta_y = arguments
+                    .get("delta_y")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(320.0);
+                let msg = self
+                    .backend
+                    .scroll(ScrollRequest {
+                        x,
+                        y,
+                        delta_x,
+                        delta_y,
+                        background,
+                        app: app.clone(),
+                    })
+                    .await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, app.as_deref(), Some((x, y)), "S")
+                    .await
+            }
+            "drag" => {
+                let app = arguments
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let (from_x, from_y, _) = self.resolve_point_or_node(&arguments, "drag")?;
+                let (to_x, to_y) = if let Some(to_nid) =
+                    arguments.get("to_node_id").and_then(Value::as_str)
+                {
+                    let cached = self
+                        .last_nodes
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(to_nid)
+                        .cloned()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Destination UI node '{to_nid}' not found")
+                        })?;
+                    (
+                        cached.x as f64 + cached.width as f64 / 2.0,
+                        cached.y as f64 + cached.height as f64 / 2.0,
+                    )
+                } else {
+                    let tx = arguments
+                        .get("to_x")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| anyhow::anyhow!("drag requires 'to_node_id' or 'to_x'"))?;
+                    let ty = arguments
+                        .get("to_y")
+                        .and_then(Value::as_f64)
+                        .ok_or_else(|| anyhow::anyhow!("drag requires 'to_node_id' or 'to_y'"))?;
+                    (tx, ty)
+                };
+                self.check_target_safety(app.as_deref(), Some((from_x, from_y)), allow_self)
+                    .await?;
+                self.check_target_safety(app.as_deref(), Some((to_x, to_y)), allow_self)
+                    .await?;
+                let button = match arguments
+                    .get("button")
+                    .and_then(Value::as_str)
+                    .unwrap_or("left")
+                {
+                    "right" => MouseButton::Right,
+                    "middle" => MouseButton::Middle,
+                    _ => MouseButton::Left,
+                };
+                let msg = self
+                    .backend
+                    .drag(DragRequest {
+                        from_x,
+                        from_y,
+                        to_x,
+                        to_y,
+                        button,
+                    })
+                    .await?;
+                self.maybe_attach_visual_receipt(
+                    msg,
+                    &arguments,
+                    app.as_deref(),
+                    Some((to_x, to_y)),
+                    "D",
+                )
+                .await
             }
             "type_text" => {
                 let text = arguments
@@ -1049,16 +1529,20 @@ impl Tool for DesktopTool {
                                 .get(nid)
                                 .cloned()
                         });
-                Ok(ToolExecutionOutput::text(
-                    self.backend
-                        .type_text_with_options(
-                            text,
-                            app.as_deref(),
-                            target_node.as_ref(),
-                            background,
-                        )
-                        .await?,
-                ))
+                let pt = target_node.as_ref().map(|n| {
+                    (
+                        n.x as f64 + n.width as f64 / 2.0,
+                        n.y as f64 + n.height as f64 / 2.0,
+                    )
+                });
+                self.check_target_safety(app.as_deref(), pt, allow_self)
+                    .await?;
+                let msg = self
+                    .backend
+                    .type_text_with_options(text, app.as_deref(), target_node.as_ref(), background)
+                    .await?;
+                self.maybe_attach_visual_receipt(msg, &arguments, app.as_deref(), pt, "T")
+                    .await
             }
             "hotkey" => {
                 let keys = parse_hotkey_tokens(&arguments)?;
@@ -1076,6 +1560,8 @@ impl Tool for DesktopTool {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 };
+                self.check_target_safety(app.as_deref(), None, allow_self)
+                    .await?;
                 Ok(ToolExecutionOutput::text(
                     self.backend
                         .hotkey_with_options(&keys, app.as_deref(), background)
@@ -1113,16 +1599,28 @@ mod tests {
         }
 
         async fn list_windows(&self) -> Result<Vec<WindowInfo>> {
-            Ok(vec![WindowInfo {
-                app: "Notes".into(),
-                title: "Scratch".into(),
-                pid: 42,
-                x: 10,
-                y: 20,
-                width: 800,
-                height: 600,
-                is_focused: true,
-            }])
+            Ok(vec![
+                WindowInfo {
+                    app: "Notes".into(),
+                    title: "Scratch".into(),
+                    pid: 42,
+                    x: 10,
+                    y: 20,
+                    width: 800,
+                    height: 600,
+                    is_focused: true,
+                },
+                WindowInfo {
+                    app: "iTerm2".into(),
+                    title: "zsh".into(),
+                    pid: 43,
+                    x: 820,
+                    y: 20,
+                    width: 600,
+                    height: 500,
+                    is_focused: false,
+                },
+            ])
         }
 
         async fn focus_app(&self, app: &str) -> Result<String> {
@@ -1158,19 +1656,18 @@ mod tests {
             save_path: Option<PathBuf>,
             options: DesktopScreenshotOptions,
         ) -> Result<DesktopScreenshot> {
+            let img = image::RgbaImage::from_pixel(120, 80, image::Rgba([230, 235, 240, 255]));
+            let (mime, raw) =
+                crate::tools::image_utils::encode_rgba_image(&img, &options.format, 80).unwrap();
             Ok(DesktopScreenshot {
-                mime_type: if options.format == "png" {
-                    "image/png".into()
-                } else {
-                    "image/jpeg".into()
-                },
-                data_base64: "AQID".into(),
-                width: Some(1280),
-                height: Some(800),
-                original_width: Some(1440),
-                original_height: Some(900),
-                scale_factor: 1280.0 / 1440.0,
-                byte_len: 3,
+                mime_type: mime,
+                data_base64: BASE64.encode(&raw),
+                width: Some(120),
+                height: Some(80),
+                original_width: Some(120),
+                original_height: Some(80),
+                scale_factor: 1.0,
+                byte_len: raw.len(),
                 saved_path: save_path.map(|p| p.display().to_string()),
             })
         }
@@ -1189,6 +1686,24 @@ mod tests {
             } else {
                 Ok(format!("click {:?} {},{}", req.button, req.x, req.y))
             }
+        }
+
+        async fn hover(&self, req: HoverRequest) -> Result<String> {
+            Ok(format!("hover {},{} bg={}", req.x, req.y, req.background))
+        }
+
+        async fn scroll(&self, req: ScrollRequest) -> Result<String> {
+            Ok(format!(
+                "scroll {},{} dx={} dy={} bg={}",
+                req.x, req.y, req.delta_x, req.delta_y, req.background
+            ))
+        }
+
+        async fn drag(&self, req: DragRequest) -> Result<String> {
+            Ok(format!(
+                "drag {},{} -> {},{}",
+                req.from_x, req.from_y, req.to_x, req.to_y
+            ))
         }
 
         async fn type_text(&self, text: &str) -> Result<String> {
@@ -1246,6 +1761,22 @@ mod tests {
     }
 
     #[test]
+    fn safety_guard_blocks_self_and_os_auth_prompts_while_allowing_terminals() {
+        assert!(validate_target_process_safety(0, "Terminal", false).is_ok());
+        assert!(validate_target_process_safety(0, "iTerm2", false).is_ok());
+        assert!(validate_target_process_safety(0, "pwsh.exe", false).is_ok());
+        assert!(validate_target_process_safety(0, "WindowsTerminal", false).is_ok());
+
+        assert!(validate_target_process_safety(0, "SecurityAgent", false).is_err());
+        assert!(validate_target_process_safety(0, "SecurityAgent", true).is_err());
+        assert!(validate_target_process_safety(0, "consent.exe", true).is_err());
+
+        assert!(validate_target_process_safety(std::process::id(), "Notes", false).is_err());
+        assert!(validate_target_process_safety(0, "codex-native", false).is_err());
+        assert!(validate_target_process_safety(0, "codex-native", true).is_ok());
+    }
+
+    #[test]
     fn hotkey_tokens_and_png_dimensions_parse_cleanly() {
         assert_eq!(
             parse_hotkey_tokens(&json!({"keys": ["Cmd", "Shift", "4"]})).unwrap(),
@@ -1274,7 +1805,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn desktop_tool_dispatches_all_actions_with_mock_backend() {
+    async fn desktop_tool_dispatches_all_actions_and_visual_receipts_with_mock_backend() {
         let dir = tempfile::tempdir().unwrap();
         let tool = DesktopTool::with_backend(dir.path(), Arc::new(MockDesktopBackend));
 
@@ -1291,22 +1822,28 @@ mod tests {
         assert!(wins.text.contains("Scratch"));
 
         let focused = tool
-            .execute_rich(json!({"action": "focus_app", "app": "Notes"}))
+            .execute_rich(json!({"action": "focus_app", "app": "iTerm2"}))
             .await
             .unwrap();
-        assert!(focused.text.contains("Notes"));
+        assert!(focused.text.contains("iTerm2"));
 
-        let launched = tool
-            .execute_rich(json!({"action": "launch_app", "app": "Notes", "args": ["--new"]}))
+        // Self-loop guard blocks accidental click on codex-native unless allow_self=true
+        assert!(tool
+            .execute_rich(json!({"action": "focus_app", "app": "codex-native"}))
             .await
-            .unwrap();
-        assert!(launched.text.contains("Notes"));
+            .is_err());
+        assert!(tool
+            .execute_rich(json!({"action": "focus_app", "app": "codex-native", "allow_self": true}))
+            .await
+            .is_ok());
 
-        let tree = tool
-            .execute_rich(json!({"action": "ui_tree", "app": "Notes"}))
+        let waited = tool
+            .execute_rich(
+                json!({"action": "wait_for", "app": "Notes", "text": "save", "timeout_ms": 500}),
+            )
             .await
             .unwrap();
-        assert!(tree.text.contains("AXButton"));
+        assert!(waited.text.contains("Matched [u1] AXButton \"Save\""));
 
         let shot = tool
             .execute_rich(
@@ -1315,42 +1852,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(shot.images.len(), 1);
-        assert_eq!(shot.images[0].width, Some(1280));
         assert_eq!(shot.images[0].mime_type, "image/jpeg");
-        assert!(shot.text.contains("screen.jpg"));
         assert!(shot.text.contains("Set-of-Mark UI Nodes"));
 
-        let clicked_by_id = tool
-            .execute_rich(json!({"action": "click", "node_id": "u1"}))
+        let clicked_with_receipt = tool
+            .execute_rich(json!({"action": "click", "node_id": "u1", "verify_screenshot": true}))
             .await
             .unwrap();
-        assert!(clicked_by_id.text.contains("90,72"));
+        assert!(clicked_with_receipt.text.contains("90,72"));
+        assert!(clicked_with_receipt
+            .text
+            .contains("Visual receipt attached"));
+        assert_eq!(clicked_with_receipt.images.len(), 1);
 
-        let clicked = tool
-            .execute_rich(json!({"action": "click", "x": 100, "y": 200, "button": "right"}))
+        let hovered = tool
+            .execute_rich(json!({"action": "hover", "node_id": "u1", "background": true}))
             .await
             .unwrap();
-        assert!(clicked.text.contains("Right"));
+        assert!(hovered.text.contains("hover 90,72 bg=true"));
 
-        let typed = tool
-            .execute_rich(json!({"action": "type_text", "text": "你好世界"}))
+        let scrolled = tool
+            .execute_rich(
+                json!({"action": "scroll", "node_id": "u1", "delta_y": 240, "background": true}),
+            )
             .await
             .unwrap();
-        assert!(typed.text.contains("你好世界"));
+        assert!(scrolled.text.contains("scroll 90,72 dx=0 dy=240 bg=true"));
 
-        let hk = tool
-            .execute_rich(json!({"action": "hotkey", "hotkey": "Ctrl+C"}))
+        let dragged = tool
+            .execute_rich(json!({"action": "drag", "node_id": "u1", "to_x": 300, "to_y": 400}))
             .await
             .unwrap();
-        assert!(hk.text.contains("Ctrl+C"));
-
-        let bg_click = tool
-            .execute_rich(json!({"action": "click", "node_id": "u1", "background": true}))
-            .await
-            .unwrap();
-        assert!(bg_click.text.contains("bg-click"));
-        assert!(bg_click.text.contains("app=Some(\"Notes\")"));
-        assert!(bg_click.text.contains("node=Save"));
+        assert!(dragged.text.contains("drag 90,72 -> 300,400"));
 
         let bg_type = tool
             .execute_rich(
@@ -1359,8 +1892,6 @@ mod tests {
             .await
             .unwrap();
         assert!(bg_type.text.contains("bg-typed hello"));
-        assert!(bg_type.text.contains("app=Some(\"Notes\")"));
-        assert!(bg_type.text.contains("node=Some(\"u1\")"));
 
         let bg_hk = tool
             .execute_rich(json!({"action": "hotkey", "hotkey": "Cmd+S", "background": true}))

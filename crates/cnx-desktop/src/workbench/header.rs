@@ -305,7 +305,8 @@ impl PiDesktopApp {
                                 .unwrap_or_else(|| self.active_workspace_dir());
                             let header_ws_full = header_ws.display().to_string();
                             let header_branch = (!projects::is_standalone_workspace(&header_ws)
-                                && self.session.worktree_branch.is_none())
+                                && self.session.worktree_branch.is_none()
+                                && self.session.worktree_path.is_none())
                             .then(|| self.session.git_branch.clone())
                             .flatten()
                             .filter(|b| !b.trim().is_empty());
@@ -405,12 +406,21 @@ impl PiDesktopApp {
                                         )
                                     },
                                 )
-                                .when_some(
-                                    self.session
-                                        .worktree_branch
-                                        .clone()
-                                        .filter(|_| chrome.context_pills),
-                                    |row, wt_branch| {
+                                .when(
+                                    chrome.context_pills
+                                        && (self.session.worktree_branch.is_some()
+                                            || self.session.worktree_path.is_some()),
+                                    |row| {
+                                        let has_named_branch =
+                                            self.session.worktree_branch.is_some();
+                                        let wt_label = self
+                                            .session
+                                            .worktree_branch
+                                            .clone()
+                                            .unwrap_or_else(|| {
+                                                self.tr("独立 Worktree", "Detached Worktree")
+                                                    .to_string()
+                                            });
                                         let busy = self.is_executing;
                                         let clean_lbl = self.tr("清理此 Worktree", "Clean up worktree");
                                         row.child(
@@ -437,7 +447,7 @@ impl PiDesktopApp {
                                                         .truncate()
                                                         .text_size(px(11.))
                                                         .text_color(rgba(c.foreground_subtle))
-                                                        .child(wt_branch),
+                                                        .child(wt_label),
                                                 )
                                                 .child({
                                                     let app = cx.entity().downgrade();
@@ -449,8 +459,8 @@ impl PiDesktopApp {
                                                         .px(px(6.))
                                                         .disabled(busy)
                                                         .tooltip(self.tr(
-                                                            "移交 Worktree 修改回本地分支或清理",
-                                                            "Hand off worktree changes to base branch or clean up",
+                                                            "移交 Worktree 修改回本地工作区、创建分支或清理",
+                                                            "Hand off worktree changes to local checkout, create branch, or clean up",
                                                         ))
                                                         .child(
                                                             div()
@@ -460,53 +470,95 @@ impl PiDesktopApp {
                                                         .dropdown_menu_with_anchor(
                                                             Anchor::BottomLeft,
                                                             move |menu, _, _| {
-                                                                let strategies = [
-                                                                    (
-                                                                        cnx_runtime::worktree::WorktreeMergeStrategy::ApplyPatch,
-                                                                        if is_zh {
-                                                                            "补丁应用到本地工作区 (保留未提交)"
-                                                                        } else {
-                                                                            "Hand off as unstaged patch"
-                                                                        },
-                                                                    ),
-                                                                    (
-                                                                        cnx_runtime::worktree::WorktreeMergeStrategy::SquashCommit,
-                                                                        if is_zh {
-                                                                            "Squash 合并为单次提交"
-                                                                        } else {
-                                                                            "Squash & Commit"
-                                                                        },
-                                                                    ),
-                                                                    (
-                                                                        cnx_runtime::worktree::WorktreeMergeStrategy::MergeCommit,
-                                                                        if is_zh {
-                                                                            "Merge Commit 保留分支历史"
-                                                                        } else {
-                                                                            "Merge Commit (--no-ff)"
-                                                                        },
-                                                                    ),
-                                                                ];
-                                                                let mut m = menu;
-                                                                for (strategy, label) in strategies {
-                                                                    let app = app.clone();
-                                                                    m = m.item(
-                                                                        PopupMenuItem::new(label)
-                                                                            .on_click(
-                                                                                move |_, _, cx| {
-                                                                                    let _ = app
-                                                                                        .update(
-                                                                                            cx,
-                                                                                            |this,
-                                                                                             cx| {
-                                                                                                this.merge_active_worktree(
-                                                                                                    strategy,
-                                                                                                    cx,
-                                                                                                );
-                                                                                            },
-                                                                                        );
+                                                                let app_handoff = app.clone();
+                                                                let handoff_lbl = if is_zh {
+                                                                    "一键移交改动并切回本地工作区"
+                                                                } else {
+                                                                    "Hand off changes & switch to Local"
+                                                                };
+                                                                let mut m = menu.item(
+                                                                    PopupMenuItem::new(handoff_lbl)
+                                                                        .on_click(move |_, _, cx| {
+                                                                            let _ = app_handoff.update(
+                                                                                cx,
+                                                                                |this, cx| {
+                                                                                    this.handoff_active_worktree_to_local_action(
+                                                                                        cx,
+                                                                                    );
                                                                                 },
-                                                                            ),
+                                                                            );
+                                                                        }),
+                                                                );
+                                                                if !has_named_branch {
+                                                                    let app_branch = app.clone();
+                                                                    let br_lbl = if is_zh {
+                                                                        "在此 Worktree 创建并检出分支"
+                                                                    } else {
+                                                                        "Create branch in Worktree"
+                                                                    };
+                                                                    m = m.item(
+                                                                        PopupMenuItem::new(br_lbl)
+                                                                            .on_click(move |_, _, cx| {
+                                                                                let _ = app_branch.update(
+                                                                                    cx,
+                                                                                    |this, cx| {
+                                                                                        this.create_branch_in_active_worktree_action(
+                                                                                            None,
+                                                                                            cx,
+                                                                                        );
+                                                                                    },
+                                                                                );
+                                                                            }),
                                                                     );
+                                                                } else {
+                                                                    let strategies = [
+                                                                        (
+                                                                            cnx_runtime::worktree::WorktreeMergeStrategy::ApplyPatch,
+                                                                            if is_zh {
+                                                                                "补丁应用到本地工作区 (保留未提交)"
+                                                                            } else {
+                                                                                "Apply as unstaged patch"
+                                                                            },
+                                                                        ),
+                                                                        (
+                                                                            cnx_runtime::worktree::WorktreeMergeStrategy::SquashCommit,
+                                                                            if is_zh {
+                                                                                "Squash 合并为单次提交"
+                                                                            } else {
+                                                                                "Squash & Commit"
+                                                                            },
+                                                                        ),
+                                                                        (
+                                                                            cnx_runtime::worktree::WorktreeMergeStrategy::MergeCommit,
+                                                                            if is_zh {
+                                                                                "Merge Commit 保留分支历史"
+                                                                            } else {
+                                                                                "Merge Commit (--no-ff)"
+                                                                            },
+                                                                        ),
+                                                                    ];
+                                                                    m = m.separator();
+                                                                    for (strategy, label) in strategies {
+                                                                        let app = app.clone();
+                                                                        m = m.item(
+                                                                            PopupMenuItem::new(label)
+                                                                                .on_click(
+                                                                                    move |_, _, cx| {
+                                                                                        let _ = app
+                                                                                            .update(
+                                                                                                cx,
+                                                                                                |this,
+                                                                                                 cx| {
+                                                                                                    this.merge_active_worktree(
+                                                                                                        strategy,
+                                                                                                        cx,
+                                                                                                    );
+                                                                                                },
+                                                                                            );
+                                                                                    },
+                                                                                ),
+                                                                        );
+                                                                    }
                                                                 }
                                                                 let app_clean = app.clone();
                                                                 m.separator().item(

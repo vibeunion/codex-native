@@ -542,6 +542,17 @@ impl PiDesktopApp {
             .task_states
             .get(session_id)
             .and_then(|s| s.error.clone());
+        let otlp_start_secs = self
+            .auto_state
+            .automation_run_starts
+            .get(session_id)
+            .copied()
+            .unwrap_or_else(desktop_state::now);
+        self.maybe_export_otlp_turn_span_on_completion(
+            session_id,
+            otlp_start_secs,
+            existing_error.clone(),
+        );
         if !unconsumed_steers.is_empty() {
             let queue = self
                 .follow_up_queues
@@ -891,6 +902,7 @@ impl PiDesktopApp {
                 .count(),
         );
         if self.preferences.tts_on_completion
+            && !self.preferences.voice_muted
             && self
                 .task_states
                 .get(session_id)
@@ -905,6 +917,48 @@ impl PiDesktopApp {
                     .unwrap_or("Task")
             };
             crate::notifications::speak_completion_summary(&format!("Completed: {title}"));
+        }
+        if self.preferences.otlp_gateway_export_enabled {
+            let (base_opt, model_slug) = {
+                let m = self
+                    .session_ref(session_id)
+                    .and_then(|s| s.model.clone())
+                    .unwrap_or_else(|| self.effective_model_id());
+                let ep = if !self.preferences.otlp_endpoint_override.trim().is_empty() {
+                    Some(self.preferences.otlp_endpoint_override.trim().to_string())
+                } else if !self.api_base.trim().is_empty() {
+                    Some(self.api_base.clone())
+                } else {
+                    None
+                };
+                (ep, m)
+            };
+            if let Some(otlp_base) = base_opt {
+                let bearer = (!self.api_key.trim().is_empty()).then(|| self.api_key.clone());
+                let sid_owned = session_id.to_string();
+                let err_owned = existing_error.clone();
+                let end_ns = desktop_state::now().saturating_mul(1_000_000_000);
+                let span = cnx_runtime::quota_otel::OtlpTurnSpan {
+                    session_id: sid_owned,
+                    model: model_slug,
+                    provider: "codex-gateway".into(),
+                    start_unix_nano: end_ns.saturating_sub(1_000_000_000),
+                    end_unix_nano: end_ns,
+                    input_tokens: 0,
+                    output_tokens: 0,
+                    tool_calls: 0,
+                    ok: err_owned.is_none(),
+                    error_message: err_owned,
+                };
+                self.runtime.spawn(async move {
+                    let _ = cnx_runtime::quota_otel::export_otlp_turn_telemetry(
+                        &otlp_base,
+                        bearer.as_deref(),
+                        &span,
+                    )
+                    .await;
+                });
+            }
         }
         if self.preferences.gist_sync.enabled && self.preferences.gist_sync.auto_sync {
             self.sync_remote.gist_sync_dirty_at = Some(desktop_state::now());

@@ -723,6 +723,11 @@ pub(crate) struct DevPreviewInputs {
     pub(crate) preview_url_input: Entity<InputState>,
     pub(crate) preview_type_input: Entity<InputState>,
     pub(crate) agent_proc_stdin_input: Entity<InputState>,
+    pub(crate) style_text_input: Entity<InputState>,
+    pub(crate) style_font_input: Entity<InputState>,
+    pub(crate) style_color_input: Entity<InputState>,
+    pub(crate) style_bg_input: Entity<InputState>,
+    pub(crate) style_padding_input: Entity<InputState>,
 }
 
 pub(crate) struct DevPreviewState {
@@ -740,6 +745,8 @@ pub(crate) struct DevPreviewState {
     pub(crate) preview_console_errors: Vec<String>,
     pub(crate) preview_failed_requests: Vec<String>,
     pub(crate) preview_last_dom_hit: Option<cnx_runtime::CdpDomHit>,
+    pub(crate) preview_tabs: Vec<cnx_runtime::CdpTabInfo>,
+    pub(crate) preview_last_style_patch: Option<cnx_runtime::CdpStyleAdjustPatch>,
     pub(crate) preview_canvas_bounds: Arc<std::sync::Mutex<Option<gpui::Bounds<Pixels>>>>,
     pub(crate) preview_cdp_busy: bool,
     pub(crate) preview_live_auto_refresh: bool,
@@ -830,6 +837,11 @@ pub(crate) struct AuxUiState {
     pub(crate) composer_redo_stack: Vec<String>,
     pub(crate) history_workbench_filter: u8,
     pub(crate) browser_dom_audit_summary: Option<String>,
+    pub(crate) hooks_inspector_open: bool,
+    pub(crate) presets_popover_open: bool,
+    pub(crate) subagent_inspector_open: bool,
+    pub(crate) selected_subagent_worker_id: Option<String>,
+    pub(crate) pending_destructive_confirm: Option<(String, String, String)>,
     pub(crate) split_session_id: Option<String>,
     pub(crate) split_thread_list: gpui::ListState,
     pub(crate) split_thread_sig: std::cell::Cell<(u64, usize)>,

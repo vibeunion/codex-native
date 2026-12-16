@@ -308,8 +308,30 @@ impl PiDesktopApp {
                 (rgb(c.workflow_error), rgba(c.destructive_surface))
             }
         };
+        let desktop_target_app = (pending.call.name == "desktop")
+            .then(|| {
+                pending
+                    .call
+                    .arguments
+                    .get("app")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+            })
+            .flatten();
         let allow_once_label = self.tr("允许一次 ↵", "Allow once ↵");
-        let allow_session_label = self.tr("本会话总是允许", "Always allow in session");
+        let allow_session_label: String = if let Some(ref app) = desktop_target_app {
+            if is_zh {
+                format!("本会话允许 {app}")
+            } else {
+                format!("Allow {app} in session")
+            }
+        } else {
+            self.tr("本会话总是允许", "Always allow in session")
+                .to_string()
+        };
+        let is_scoped_app_approval = desktop_target_app.is_some();
         let deny_label = self.tr("拒绝 Esc", "Deny Esc");
 
         let rule_pattern = match pending.call.name.as_str() {
@@ -327,6 +349,12 @@ impl PiDesktopApp {
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_string)
+                .unwrap_or_else(|| "*".into()),
+            "desktop" => desktop_target_app
+                .as_deref()
+                .map(cnx_runtime::normalize_desktop_app_id)
+                .filter(|s| !s.is_empty())
+                .map(|norm| format!("app:{norm}"))
                 .unwrap_or_else(|| "*".into()),
             _ => "*".into(),
         };
@@ -537,11 +565,12 @@ impl PiDesktopApp {
                                                 ),
                                         )
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.resolve_tool_approval(
-                                                &sid_session,
-                                                ToolApprovalDecision::AllowAllForSession,
-                                                cx,
-                                            );
+                                            let decision = if is_scoped_app_approval {
+                                                ToolApprovalDecision::AllowForSession
+                                            } else {
+                                                ToolApprovalDecision::AllowAllForSession
+                                            };
+                                            this.resolve_tool_approval(&sid_session, decision, cx);
                                         })),
                                 )
                                 .child(

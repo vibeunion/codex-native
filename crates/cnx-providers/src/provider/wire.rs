@@ -11,7 +11,9 @@ fn apply_sse_stream_headers(headers: &mut HeaderMap) {
     );
 }
 
-use cnx_protocol::types::{AgentEvent, Message, ModelConfig, ReasoningEffort};
+use cnx_protocol::types::{
+    AgentEvent, Message, ModelConfig, ReasoningEffort, ReasoningSummaryMode,
+};
 
 use super::anthropic::{
     anthropic_headers, anthropic_request_body, anthropic_request_url, AnthropicStream,
@@ -26,6 +28,7 @@ pub struct ChatRequestContext<'a> {
     pub messages: &'a [Message],
     pub tools: Option<Value>,
     pub reasoning_effort: ReasoningEffort,
+    pub reasoning_summary: ReasoningSummaryMode,
     pub web_search_enabled: bool,
     pub prompt_cache_retention: Option<&'a str>,
     pub prompt_cache_key: Option<&'a str>,
@@ -138,17 +141,37 @@ impl WireStreamDecoder for GeminiStream {
     }
 }
 
-pub fn endpoint_supports_openai_service_tier(api_base: Option<&str>, model_id: &str) -> bool {
+pub fn endpoint_is_amazon_bedrock(api_base: Option<&str>, model_id: &str) -> bool {
     let base_lc = api_base.unwrap_or("").to_ascii_lowercase();
     let model_lc = model_id.to_ascii_lowercase();
-    let non_tier_host = base_lc.contains("amazonaws.com")
-        || base_lc.contains("aiplatform.googleapis.com")
-        || base_lc.contains("generativelanguage.googleapis.com")
-        || base_lc.contains("vertexai")
-        || base_lc.contains("api.anthropic.com")
+    base_lc.contains("amazonaws.com")
+        || base_lc.contains("bedrock")
         || model_lc.starts_with("anthropic.")
-        || model_lc.contains("bedrock");
-    !non_tier_host
+        || model_lc.starts_with("us.anthropic.")
+        || model_lc.starts_with("openai.gpt-")
+        || model_lc.contains("bedrock")
+}
+
+pub fn endpoint_is_google_vertex(api_base: Option<&str>, model_id: &str) -> bool {
+    let base_lc = api_base.unwrap_or("").to_ascii_lowercase();
+    let model_lc = model_id.to_ascii_lowercase();
+    base_lc.contains("aiplatform.googleapis.com")
+        || base_lc.contains("vertexai")
+        || model_lc.contains("vertex")
+}
+
+/// Bedrock and Vertex AI do not support OpenAI `24h` / `persistent` prompt-cache retention (`#67276`).
+pub fn endpoint_supports_persistent_prompt_cache(api_base: Option<&str>, model_id: &str) -> bool {
+    !endpoint_is_amazon_bedrock(api_base, model_id)
+        && !endpoint_is_google_vertex(api_base, model_id)
+}
+
+pub fn endpoint_supports_openai_service_tier(api_base: Option<&str>, model_id: &str) -> bool {
+    let base_lc = api_base.unwrap_or("").to_ascii_lowercase();
+    !endpoint_is_amazon_bedrock(api_base, model_id)
+        && !endpoint_is_google_vertex(api_base, model_id)
+        && !base_lc.contains("generativelanguage.googleapis.com")
+        && !base_lc.contains("api.anthropic.com")
 }
 
 pub struct OpenAiChatWireProvider;
@@ -228,9 +251,18 @@ impl WireProvider for OpenAiResponsesWireProvider {
             ctx.messages,
             ctx.tools.clone(),
             ctx.reasoning_effort,
+            ctx.reasoning_summary,
             ctx.web_search_enabled,
         )?;
-        if let Some(retention) = ctx.prompt_cache_retention {
+        if let Some(retention) = ctx.prompt_cache_retention.filter(|ret| {
+            let is_persistent =
+                ret.eq_ignore_ascii_case("24h") || ret.eq_ignore_ascii_case("persistent");
+            !is_persistent
+                || endpoint_supports_persistent_prompt_cache(
+                    ctx.config.api_base.as_deref(),
+                    &ctx.config.model,
+                )
+        }) {
             req["prompt_cache_retention"] = json!(retention);
         }
         if let Some(cache_key) = ctx.prompt_cache_key {
@@ -360,6 +392,7 @@ mod tests {
             messages,
             tools: None,
             reasoning_effort: ReasoningEffort::Medium,
+            reasoning_summary: ReasoningSummaryMode::Auto,
             web_search_enabled: true,
             prompt_cache_retention: Some("24h"),
             prompt_cache_key: Some("cache-key-1"),

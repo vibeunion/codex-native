@@ -34,6 +34,7 @@ pub enum MiddlewareFlow {
 #[derive(Debug)]
 pub enum ToolGateVerdict {
     Proceed,
+    RewriteArgs(serde_json::Value),
     Block(anyhow::Error),
 }
 
@@ -48,6 +49,8 @@ pub struct TurnState {
     pub last_llm_input_tokens: usize,
     pub cached_history_tokens: Option<usize>,
     pub compaction_prepared_this_iter: bool,
+    pub hook_policy: crate::hook_trust::HookExecutionPolicy,
+    pub rollout_token_budget: Option<Arc<budget::RolloutTokenBudget>>,
 }
 
 impl TurnState {
@@ -63,6 +66,8 @@ impl TurnState {
             last_llm_input_tokens: 0,
             cached_history_tokens: None,
             compaction_prepared_this_iter: false,
+            hook_policy: crate::hook_trust::HookExecutionPolicy::default(),
+            rollout_token_budget: None,
         }
     }
 }
@@ -272,13 +277,23 @@ impl MiddlewarePipeline {
         ctx: &mut TurnContext<'_>,
         tc: &ToolCall,
     ) -> Result<ToolGateVerdict> {
+        let mut effective_tc = tc.clone();
+        let mut rewritten = false;
         for mw in &self.middlewares {
-            match mw.before_tool(ctx, tc).await? {
+            match mw.before_tool(ctx, &effective_tc).await? {
                 ToolGateVerdict::Proceed => {}
+                ToolGateVerdict::RewriteArgs(new_args) => {
+                    effective_tc.arguments = new_args;
+                    rewritten = true;
+                }
                 block @ ToolGateVerdict::Block(_) => return Ok(block),
             }
         }
-        Ok(ToolGateVerdict::Proceed)
+        if rewritten {
+            Ok(ToolGateVerdict::RewriteArgs(effective_tc.arguments))
+        } else {
+            Ok(ToolGateVerdict::Proceed)
+        }
     }
 
     pub async fn run_on_tool_blocked(

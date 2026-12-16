@@ -656,6 +656,38 @@ impl PiDesktopApp {
                                 .detach();
                             })),
                     )
+                    .child(
+                        Button::new("ds-cdp-net-perf-audit-btn")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("CDP 网络/性能诊断", "CDP Network & Perf"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let worker = this.runtime.spawn(async move {
+                                    cnx_runtime::audit_live_cdp_network_and_perf().await
+                                });
+                                cx.spawn(async move |this, cx| {
+                                    let res = worker.await;
+                                    let _ = this.update(cx, |this, cx| {
+                                        match res {
+                                            Ok(Ok(summary)) => {
+                                                this.aux_ui.browser_dom_audit_summary =
+                                                    Some(summary);
+                                            }
+                                            Ok(Err(err)) => {
+                                                this.aux_ui.browser_dom_audit_summary =
+                                                    Some(format!("Net/Perf: {err}"));
+                                            }
+                                            Err(err) => {
+                                                this.aux_ui.browser_dom_audit_summary =
+                                                    Some(format!("Net/Perf error: {err}"));
+                                            }
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                            })),
+                    )
                     .when_some(audit_opt.clone(), |row, summary| {
                         row.child(
                             div()

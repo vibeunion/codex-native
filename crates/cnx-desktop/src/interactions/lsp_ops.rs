@@ -651,6 +651,259 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    /// `Cmd/Ctrl + Shift + B` cycle: Open Split Preview -> Expand Browser Canvas -> Collapse Panel.
+    pub fn toggle_browser_preview_shortcut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_dev_preview_inputs(window, cx);
+        if self.review_ui.review_visible
+            && self.overlay_ui.right_panel_tab == RightPanelTab::Preview
+        {
+            if !self.dev_preview.preview_canvas_expanded {
+                self.dev_preview.preview_canvas_expanded = true;
+                if !self.native_ui.browser_canvas.is_open() {
+                    self.toggle_browser_canvas_action(cx);
+                    return;
+                }
+            } else {
+                self.review_ui.review_visible = false;
+            }
+            cx.notify();
+            return;
+        }
+        self.review_ui.review_visible = true;
+        self.overlay_ui.right_panel_tab = RightPanelTab::Preview;
+        if !self.native_ui.browser_canvas.is_open()
+            && self.dev_preview.preview_snapshot_image.is_none()
+        {
+            self.toggle_browser_canvas_action(cx);
+        } else {
+            self.refresh_live_cdp_tabs_action(cx);
+            cx.notify();
+        }
+    }
+
+    pub fn refresh_live_cdp_tabs_action(&mut self, cx: &mut Context<Self>) {
+        let cdp_ep =
+            Some(self.preferences.browser_cdp_url.trim().to_string()).filter(|s| !s.is_empty());
+        let worker = self
+            .runtime
+            .spawn(async move { cnx_runtime::list_live_cdp_tabs(cdp_ep.as_deref()).await });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(tabs)) = worker.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.dev_preview.preview_tabs = tabs;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn new_live_cdp_tab_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_dev_preview_inputs(window, cx);
+        let raw_url = self.current_preview_target_url(cx);
+        let target_url = if raw_url.trim().is_empty() {
+            "about:blank".to_string()
+        } else {
+            raw_url
+        };
+        let viewport = self.dev_preview.preview_viewport;
+        let cdp_ep =
+            Some(self.preferences.browser_cdp_url.trim().to_string()).filter(|s| !s.is_empty());
+        let worker = self.runtime.spawn(async move {
+            cnx_runtime::new_live_cdp_tab(&target_url, viewport, cdp_ep.as_deref()).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(Ok((tabs, frame))) => {
+                        this.dev_preview.preview_tabs = tabs;
+                        if !frame.page_url.is_empty() && frame.page_url != "about:blank" {
+                            if let Some(ref dp) = this.dev_preview.inputs {
+                                let u = frame.page_url.clone();
+                                dp.preview_url_input
+                                    .update(cx, |inp, cx| inp.set_value(u, window, cx));
+                            }
+                        }
+                        this.dev_preview.preview_snapshot_image =
+                            Self::decode_preview_image("cdp-new-tab.png", frame.png_bytes.clone());
+                        this.dev_preview.preview_snapshot_bytes = Some(frame.png_bytes);
+                    }
+                    Ok(Err(err)) => {
+                        this.dev_preview.dev_server_notice = format!("New tab failed: {err:#}");
+                    }
+                    Err(err) => {
+                        this.dev_preview.dev_server_notice = format!("New tab error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn activate_live_cdp_tab_action(
+        &mut self,
+        tab_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_dev_preview_inputs(window, cx);
+        let viewport = self.dev_preview.preview_viewport;
+        let cdp_ep =
+            Some(self.preferences.browser_cdp_url.trim().to_string()).filter(|s| !s.is_empty());
+        let worker = self.runtime.spawn(async move {
+            cnx_runtime::activate_live_cdp_tab(&tab_id, viewport, cdp_ep.as_deref()).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(Ok((tabs, frame))) => {
+                        this.dev_preview.preview_tabs = tabs;
+                        if !frame.page_url.is_empty() {
+                            if let Some(ref dp) = this.dev_preview.inputs {
+                                let u = frame.page_url.clone();
+                                dp.preview_url_input
+                                    .update(cx, |inp, cx| inp.set_value(u, window, cx));
+                            }
+                        }
+                        this.dev_preview.preview_snapshot_image = Self::decode_preview_image(
+                            "cdp-active-tab.png",
+                            frame.png_bytes.clone(),
+                        );
+                        this.dev_preview.preview_snapshot_bytes = Some(frame.png_bytes);
+                    }
+                    Ok(Err(err)) => {
+                        this.dev_preview.dev_server_notice =
+                            format!("Activate tab failed: {err:#}");
+                    }
+                    Err(err) => {
+                        this.dev_preview.dev_server_notice = format!("Activate tab error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn close_live_cdp_tab_action(
+        &mut self,
+        tab_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_dev_preview_inputs(window, cx);
+        let viewport = self.dev_preview.preview_viewport;
+        let cdp_ep =
+            Some(self.preferences.browser_cdp_url.trim().to_string()).filter(|s| !s.is_empty());
+        let worker = self.runtime.spawn(async move {
+            cnx_runtime::close_live_cdp_tab(&tab_id, viewport, cdp_ep.as_deref()).await
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if let Ok(Ok((tabs, frame_opt))) = res {
+                    if let Some(active) = tabs.iter().find(|t| t.active) {
+                        if !active.url.is_empty() {
+                            if let Some(ref dp) = this.dev_preview.inputs {
+                                let u = active.url.clone();
+                                dp.preview_url_input
+                                    .update(cx, |inp, cx| inp.set_value(u, window, cx));
+                            }
+                        }
+                    }
+                    this.dev_preview.preview_tabs = tabs;
+                    if let Some(frame) = frame_opt {
+                        this.dev_preview.preview_snapshot_image = Self::decode_preview_image(
+                            "cdp-closed-tab.png",
+                            frame.png_bytes.clone(),
+                        );
+                        this.dev_preview.preview_snapshot_bytes = Some(frame.png_bytes);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn apply_live_cdp_style_adjust_action(&mut self, cx: &mut Context<Self>) {
+        let Some(selector) = self
+            .dev_preview
+            .preview_last_dom_hit
+            .as_ref()
+            .map(|h| h.selector.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let Some(ref dp) = self.dev_preview.inputs else {
+            return;
+        };
+        let opt_val = |inp: &Entity<InputState>| -> Option<String> {
+            let v = inp.read(cx).value().trim().to_string();
+            (!v.is_empty()).then_some(v)
+        };
+        let patch = cnx_runtime::CdpStyleAdjustPatch {
+            selector,
+            text_override: opt_val(&dp.style_text_input),
+            font_size: opt_val(&dp.style_font_input),
+            color: opt_val(&dp.style_color_input),
+            background_color: opt_val(&dp.style_bg_input),
+            padding: opt_val(&dp.style_padding_input),
+            border_radius: None,
+        };
+        let summary = patch.to_annotation_summary();
+        if summary.is_empty() {
+            return;
+        }
+        let viewport = self.dev_preview.preview_viewport;
+        let url = self.current_preview_target_url(cx);
+        let cdp_ep =
+            Some(self.preferences.browser_cdp_url.trim().to_string()).filter(|s| !s.is_empty());
+        let patch_for_worker = patch.clone();
+        self.dev_preview.preview_cdp_busy = true;
+        let worker = self.runtime.spawn(async move {
+            cnx_runtime::apply_live_cdp_style_adjust(
+                &url,
+                viewport,
+                patch_for_worker,
+                cdp_ep.as_deref(),
+            )
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.dev_preview.preview_cdp_busy = false;
+                match res {
+                    Ok(Ok(cap)) => {
+                        this.dev_preview.preview_snapshot_image = Self::decode_preview_image(
+                            "cdp-style-preview.png",
+                            cap.png_bytes.clone(),
+                        );
+                        this.dev_preview.preview_snapshot_bytes = Some(cap.png_bytes);
+                        this.dev_preview.preview_last_style_patch = Some(patch);
+                        this.dev_preview.dev_server_notice =
+                            format!("Live DOM style preview applied: {summary}");
+                    }
+                    Ok(Err(err)) => {
+                        this.dev_preview.dev_server_notice =
+                            format!("Style preview failed: {err:#}");
+                    }
+                    Err(err) => {
+                        this.dev_preview.dev_server_notice = format!("Style preview error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn toggle_native_tray_action(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.preferences.native_tray_enabled = enabled;
         self.schedule_save(cx);
