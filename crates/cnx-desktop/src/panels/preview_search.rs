@@ -1798,17 +1798,18 @@ impl PiDesktopApp {
                                     },
                                 ))
                                 .on_scroll(cx.listener(
-                                    move |this, ev: &gpui::ScrollEvent, _window, cx| {
+                                    move |this, ev: &gpui::ScrollEvent, window, cx| {
                                         if this.overlay_ui.preview_mode
                                             != PreviewInteractionMode::Interact
                                             || this.dev_preview.preview_cdp_busy
                                         {
                                             return;
                                         }
-                                        let dy = match ev.delta {
-                                            gpui::ScrollDelta::Pixels(pt) => -f32::from(pt.y),
-                                            gpui::ScrollDelta::Lines(pt) => -pt.y * 40.0,
-                                        };
+                                        let dy = -f32::from(
+                                            ev.delta
+                                                .pixel_delta_for_viewport(px(40.0), window.viewport_size())
+                                                .y,
+                                        );
                                         if dy.abs() < 4.0 {
                                             return;
                                         }
