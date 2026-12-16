@@ -692,8 +692,39 @@ async fn run_worker_wave(
     }
     drop(updates_tx);
 
+    struct ParentAbortReplyGuard<'a> {
+        steer_queue: Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        task_data: &'a [TaskSpec],
+        completed: Vec<Option<String>>,
+        armed: bool,
+    }
+
+    impl Drop for ParentAbortReplyGuard<'_> {
+        fn drop(&mut self) {
+            if !self.armed {
+                return;
+            }
+            if let Ok(mut queue) = self.steer_queue.lock() {
+                for (index, reply) in self.completed.iter().enumerate() {
+                    if let Some(text) = reply.as_deref().filter(|s| !s.trim().is_empty()) {
+                        queue.push_back(format!(
+                            "[Preserved Subagent Reply — {}]:\n{}",
+                            self.task_data[index].label, text
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     const SNAPSHOT_DELTA_THROTTLE: std::time::Duration = std::time::Duration::from_millis(80);
     let mut reports = vec![String::new(); task_data.len()];
+    let mut abort_guard = ParentAbortReplyGuard {
+        steer_queue: Arc::clone(&parent.steer_queue),
+        task_data,
+        completed: vec![None; task_data.len()],
+        armed: true,
+    };
     let mut failed = false;
     let mut interrupted = false;
     let mut last_delta_emit = std::time::Instant::now()
@@ -705,16 +736,12 @@ async fn run_worker_wave(
             biased;
             _ = cancellation.changed() => {
                 // Drop in-flight HTTP/tool futures before publishing interruption.
+                // Completed sibling reports remain in `reports` and are returned
+                // directly in `delegate_agents` tool output for parent synthesis.
                 children.clear();
                 snapshot.interrupt();
                 for (index, node) in snapshot.stages[0].nodes.iter().enumerate() {
-                    if node.status == Status::Completed && !reports[index].trim().is_empty() {
-                        // Preserve already-completed sibling child replies for the next turn (#62348).
-                        parent.push_steer(format!(
-                            "[Preserved Subagent Reply — {}]:\n{}",
-                            task_data[index].label, reports[index]
-                        ));
-                    } else if node.status == Status::Interrupted {
+                    if node.status == Status::Interrupted {
                         reports[index] = "Stopped by user; no final result was produced.".into();
                     }
                 }
@@ -783,6 +810,7 @@ async fn run_worker_wave(
         };
         match result {
             Ok(outcome) => {
+                abort_guard.completed[index] = Some(outcome.report.clone());
                 reports[index] = outcome.report.clone();
                 let node = &mut snapshot.stages[0].nodes[index];
                 node.status = Status::Completed;
@@ -814,6 +842,7 @@ async fn run_worker_wave(
         last_delta_emit = std::time::Instant::now();
         snapshot_dirty = false;
     }
+    abort_guard.armed = false;
 
     WaveResult {
         reports,

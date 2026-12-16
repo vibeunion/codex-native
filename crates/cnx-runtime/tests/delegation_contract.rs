@@ -486,3 +486,35 @@ async fn deadline_covers_missing_headers_and_continuous_heartbeats() {
         .expect("deadline should settle the stalled worker");
     }
 }
+
+#[tokio::test]
+async fn aborting_parent_after_sibling_completes_preserves_reply_in_steer_queue() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("evidence.txt"), "local evidence").unwrap();
+        let server = Server::start(Scenario::SlowHeaders).await;
+        let agent = agent(&server, root.path());
+        let shared_steers = agent.steer_queue.clone();
+        let (tx, mut rx) = mpsc::channel(128);
+        let run = tokio::spawn(async move {
+            agent
+                .run_turn(&mut vec![Message::user("inspect")], tx)
+                .await
+        });
+        loop {
+            if let Some(AgentEvent::WorkflowUpdated(state)) = rx.recv().await {
+                if state.stages[0].nodes[1].status == Status::Completed {
+                    break;
+                }
+            }
+        }
+        run.abort();
+        assert!(run.await.unwrap_err().is_cancelled());
+        let preserved: Vec<String> = shared_steers.lock().unwrap().iter().cloned().collect();
+        assert_eq!(preserved.len(), 1);
+        assert!(preserved[0].contains("[Preserved Subagent Reply — Beta]"));
+        assert!(preserved[0].contains("beta evidence"));
+    })
+    .await
+    .expect("parent abort must preserve completed sibling reply in steer_queue");
+}
