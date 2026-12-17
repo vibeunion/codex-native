@@ -41,8 +41,7 @@ fn write_win32_icon_res(ico_path: &Path, res_path: &Path) {
         buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
         buf.extend_from_slice(&res_id.to_le_bytes());
         buf.extend_from_slice(&0u32.to_le_bytes()); // DataVersion
-        // MemoryFlags (MOVEABLE | PURE | DISCARDABLE)
-        buf.extend_from_slice(&0x1030u16.to_le_bytes());
+        buf.extend_from_slice(&0x1030u16.to_le_bytes()); // MemoryFlags (MOVEABLE | PURE | DISCARDABLE)
         buf.extend_from_slice(&0x0409u16.to_le_bytes()); // LanguageId (en-US neutral)
         buf.extend_from_slice(&0u32.to_le_bytes()); // Version
         buf.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
