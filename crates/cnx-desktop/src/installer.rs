@@ -616,7 +616,7 @@ pub fn uninstall() -> Result<()> {
         windows::unregister_windows_agentconfig_protocol(&info.executable_path)?;
 
         println!("正在清理程序文件与目录...");
-        windows::schedule_self_delete(&info.install_dir, info.executable_name)?;
+        windows::schedule_self_delete(&info.install_dir, &info.executable_name)?;
         println!("✓ 系统集成已移除；程序文件删除任务已启动，退出后完成。");
     }
 
