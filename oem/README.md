@@ -34,11 +34,11 @@ Fork the repository and configure **Settings -> Secrets and variables -> Actions
 For local or offline builds, edit `oem/brand.toml` and optionally drop a single `1024x1024` PNG at `oem/logo.png`, then run:
 
 ```bash
-python3 scripts/oem-prepare.py
+cargo run --locked -p cnx-oem
 cargo build --locked --release
 ```
 
-`scripts/oem-prepare.py` uses only the Python 3 standard library (automatically accelerating with Pillow Lanczos resampling when installed) to generate:
+`cnx-oem` (`oem-prepare`) is a pure-Rust build tool with no Python dependency. It generates:
 - `scripts/macos/AppIcon.icns` (`16x16` through `1024x1024` Retina PNG chunks)
 - `scripts/windows/AppIcon.ico` (`16x16` through `256x256` multi-resolution frames, embedded directly into `codex-native.exe` by `crates/cnx-desktop/build.rs`)
 - `crates/cnx-desktop/assets/oem-logo.png` (embedded as the in-app empty-state watermark)
