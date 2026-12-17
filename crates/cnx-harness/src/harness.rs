@@ -297,6 +297,9 @@ impl HarnessServerCore {
             "mcpServer/list" => self.mcp_server_list(),
             "mcpServer/connect" => self.mcp_server_connect(&request.params).await,
             "mcpServer/disconnect" => self.mcp_server_disconnect(&request.params),
+            "workflow/journal" => self.workflow_journal(&request.params),
+            "workflow/export_fixture" => self.workflow_export_fixture(&request.params),
+            "workflow/verify_fixture" => self.workflow_verify_fixture(&request.params),
             "lsp/diagnostics" => self.lsp_diagnostics(&request.params).await,
             "review/start" => self.review_start(&request.params).await,
             "turn/diff" => self.turn_diff().await,
@@ -1485,6 +1488,7 @@ impl HarnessServerCore {
             .into_iter()
             .map(|s| {
                 let connected_info = connected_summaries.iter().find(|(id, _, _, _)| id == &s.id);
+                let valid = s.is_config_valid();
                 json!({
                     "id": s.id,
                     "name": s.name,
@@ -1492,6 +1496,8 @@ impl HarnessServerCore {
                     "command": s.command,
                     "url": s.url,
                     "enabled": s.enabled,
+                    "config_valid": valid,
+                    "config_issues": s.config_issues,
                     "connected": connected_info.is_some_and(|(_, _, _, ok)| *ok),
                     "tool_count": connected_info.map_or(0, |(_, _, count, _)| *count),
                 })
@@ -1509,6 +1515,8 @@ impl HarnessServerCore {
                     "command": "",
                     "url": "",
                     "enabled": true,
+                    "config_valid": true,
+                    "config_issues": [],
                     "connected": ok,
                     "tool_count": count,
                 }));
@@ -1542,6 +1550,58 @@ impl HarnessServerCore {
         let server_id = required_string(params, "id")?;
         self.mcp_manager.disconnect_server(server_id);
         Ok(json!({ "id": server_id, "connected": false }))
+    }
+
+    fn workflow_journal(&self, params: &Value) -> Result<Value> {
+        let run_id = required_string(params, "run_id")?;
+        let events = cnx_runtime::workflow::load_workflow_journal(run_id)?;
+        let reduced = cnx_runtime::workflow::reduce_workflow_journal(&events);
+        Ok(json!({
+            "run_id": run_id,
+            "events": events,
+            "snapshot": reduced.as_ref().map(|(s, _)| s),
+            "tool_traces": reduced.map(|(_, t)| t).unwrap_or_default(),
+        }))
+    }
+
+    fn workflow_export_fixture(&self, params: &Value) -> Result<Value> {
+        let fixture = if let Some(snap_val) = params.get("snapshot").filter(|v| !v.is_null()) {
+            let snap: cnx_runtime::workflow::WorkflowSnapshot =
+                serde_json::from_value(snap_val.clone()).context("invalid snapshot payload")?;
+            cnx_runtime::workflow::export_snapshot_replay_fixture(&snap, None)
+        } else {
+            let run_id = required_string(params, "run_id")?;
+            let events = cnx_runtime::workflow::load_workflow_journal(run_id)?;
+            cnx_runtime::workflow::export_workflow_replay_fixture(&events)?
+        };
+        let saved_path = if params.get("save").and_then(Value::as_bool).unwrap_or(false) {
+            Some(
+                cnx_runtime::workflow::save_replay_fixture_to_workspace(
+                    &self.workspace_dir,
+                    &fixture,
+                )?
+                .display()
+                .to_string(),
+            )
+        } else {
+            None
+        };
+        Ok(json!({
+            "fixture": fixture,
+            "saved_path": saved_path,
+        }))
+    }
+
+    fn workflow_verify_fixture(&self, params: &Value) -> Result<Value> {
+        let fixture_val = params
+            .get("fixture")
+            .filter(|v| !v.is_null())
+            .context("fixture object is required")?;
+        let fixture: cnx_runtime::workflow::WorkflowReplayFixture =
+            serde_json::from_value(fixture_val.clone())
+                .context("invalid WorkflowReplayFixture payload")?;
+        let report = cnx_runtime::workflow::verify_workflow_replay_fixture(&fixture)?;
+        Ok(serde_json::to_value(report)?)
     }
 
     async fn review_start(&self, params: &Value) -> Result<Value> {
@@ -2906,17 +2966,19 @@ mod tests {
                     created_at: 2,
                 },
             ],
-            models: vec![ManagedModel {
-                key: "pool:chatgpt::gpt-5.4".into(),
-                model_id: "gpt-5.4".into(),
-                display_name: "GPT-5.4".into(),
-                source: ModelSource::ProviderPool {
-                    provider: AuthProvider::ChatGpt,
-                },
-                enabled: true,
-                origin: ModelOrigin::Builtin,
-                supports_vision: Some(true),
-                detected_vision: None,
+            models: vec![{
+                let mut m = ManagedModel::new(
+                    "pool:chatgpt::gpt-5.4".into(),
+                    "gpt-5.4".into(),
+                    "GPT-5.4".into(),
+                    ModelSource::ProviderPool {
+                        provider: AuthProvider::ChatGpt,
+                    },
+                    true,
+                    ModelOrigin::Builtin,
+                );
+                m.supports_vision = Some(true);
+                m
             }],
             active_model_key: Some("pool:chatgpt::gpt-5.4".into()),
             ..ProviderRegistry::default()

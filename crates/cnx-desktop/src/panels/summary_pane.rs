@@ -537,9 +537,11 @@ impl PiDesktopApp {
                     )
             }))
             .when_some(self.artifact_pane.as_ref(), |col, art| {
-                let semantic =
-                    file_browser::parse_html_or_svg_preview(None, &art.title, &art.content);
                 let show_code = self.artifact_view_mode == ArtifactViewMode::Code;
+                let copy_txt = art.content.clone();
+                let save_id = art.id.clone();
+                let save_kind = art.kind.clone();
+                let save_txt = art.content.clone();
                 col.child(
                     div()
                         .p_2p5()
@@ -554,6 +556,7 @@ impl PiDesktopApp {
                                 .h_flex()
                                 .items_center()
                                 .justify_between()
+                                .gap_1()
                                 .child(
                                     div()
                                         .min_w_0()
@@ -570,11 +573,39 @@ impl PiDesktopApp {
                                         .items_center()
                                         .gap_1()
                                         .child(
+                                            Button::new("sum-art-copy")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(if is_zh { "复制" } else { "Copy" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            copy_txt.clone(),
+                                                        ),
+                                                    );
+                                                    this.status_message = this
+                                                        .tr("已复制检视内容", "Copied inspector content")
+                                                        .into();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("sum-art-save-ws")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(if is_zh { "存盘" } else { "Save" })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.save_inspector_artifact_to_workspace(
+                                                        &save_id, &save_kind, &save_txt, cx,
+                                                    );
+                                                })),
+                                        )
+                                        .child(
                                             Button::new("sum-art-toggle-code")
                                                 .ghost()
                                                 .xsmall()
                                                 .child(if show_code {
-                                                    if is_zh { "预览" } else { "Preview" }
+                                                    if is_zh { "结构化" } else { "Structured" }
                                                 } else if is_zh {
                                                     "源码"
                                                 } else {
@@ -608,16 +639,364 @@ impl PiDesktopApp {
                         )
                         .child(if show_code {
                             div()
+                                .id("sum-art-raw-code-scroll")
+                                .max_h(px(420.))
+                                .overflow_y_scroll()
+                                .p_2()
+                                .rounded(px(6.))
+                                .bg(colors.surface)
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
                                 .text_size(self.ui_px(11.))
                                 .text_color(colors.text)
-                                .child(art.content.chars().take(2400).collect::<String>())
+                                .child(gpui_kit::base::SelectableText::new(
+                                    format!("sum-art-raw-{}", art.id),
+                                    art.content.chars().take(16_000).collect::<String>(),
+                                ))
                                 .into_any_element()
                         } else {
-                            self.render_pure_gpui_html_svg_card(&semantic, None, cx)
+                            self.render_pure_gpui_structured_inspector_card(art, is_zh, cx)
                         }),
                 )
             })
+            .into_any_element()
+    }
+
+    pub(crate) fn open_side_inspector_artifact(
+        &mut self,
+        id: String,
+        title: String,
+        kind: String,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.artifact_pane = Some(crate::ArtifactPaneState {
+            id,
+            title,
+            kind,
+            content,
+        });
+        self.artifact_visible = true;
+        self.artifact_view_mode = ArtifactViewMode::Preview;
+        self.workflow_pane = None;
+        self.review_ui.review_visible = true;
+        self.overlay_ui.right_panel_tab = RightPanelTab::Summary;
+        self.overlay_ui.summary_section_filter = 3;
+        cx.notify();
+    }
+
+    pub(crate) fn save_inspector_artifact_to_workspace(
+        &mut self,
+        id: &str,
+        kind: &str,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let ext = match kind.to_ascii_lowercase().as_str() {
+            "json" | "replay_fixture" | "fixture" => "json",
+            "markdown" | "md" => "md",
+            "html" | "html5" => "html",
+            "svg" => "svg",
+            _ => "txt",
+        };
+        let safe_stem: String = id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                    ch
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        let stem = if safe_stem.trim_matches('_').is_empty() {
+            "artifact"
+        } else {
+            safe_stem.trim_matches('_')
+        };
+        let dir = self.active_workspace_dir().join(".codex").join("artifacts");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            let out_path = dir.join(format!("{stem}.{ext}"));
+            if std::fs::write(&out_path, content.as_bytes()).is_ok() {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("已保存检视产物至 {}", out_path.display())
+                } else {
+                    format!("Saved artifact to {}", out_path.display())
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn render_pure_gpui_structured_inspector_card(
+        &self,
+        art: &crate::ArtifactPaneState,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let kind_lc = art.kind.to_ascii_lowercase();
+        if matches!(
+            kind_lc.as_str(),
+            "html" | "html5" | "svg" | "canvas" | "web"
+        ) {
+            let semantic = file_browser::parse_html_or_svg_preview(None, &art.title, &art.content);
+            return self.render_pure_gpui_html_svg_card(&semantic, None, cx);
+        }
+
+        let colors = self.colors(cx);
+        let trimmed = art.content.trim();
+        let line_count = art.content.lines().count().max(1);
+        let byte_len = art.content.len();
+
+        let meta_bar = div()
+            .h_flex()
+            .items_center()
+            .justify_between()
+            .px_2()
+            .py_1()
+            .rounded(px(6.))
+            .bg(colors.surface)
+            .text_size(self.ui_px(10.5))
+            .text_color(colors.text_muted)
+            .child(format!(
+                "{} · {} {} · {} B",
+                art.kind.to_uppercase(),
+                line_count,
+                if is_zh { "行" } else { "lines" },
+                byte_len
+            ))
+            .child(if is_zh {
+                "Pure-GPUI 原生检视"
+            } else {
+                "Pure-GPUI Inspector"
+            });
+
+        if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let mut rows: Vec<AnyElement> = Vec::new();
+            match &json_val {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map.iter().take(24) {
+                        let summary_val = match v {
+                            serde_json::Value::Null => "null".to_string(),
+                            serde_json::Value::Bool(b) => b.to_string(),
+                            serde_json::Value::Number(n) => n.to_string(),
+                            serde_json::Value::String(s) => s.chars().take(180).collect(),
+                            serde_json::Value::Array(arr) => {
+                                format!("[Array · {} items]", arr.len())
+                            }
+                            serde_json::Value::Object(sub) => {
+                                format!("{{Object · {} keys}}", sub.len())
+                            }
+                        };
+                        rows.push(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(colors.surface)
+                                .h_flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                                        .text_size(self.ui_px(11.))
+                                        .font_semibold()
+                                        .text_color(colors.link)
+                                        .child(k.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                                        .text_size(self.ui_px(11.))
+                                        .text_color(colors.text)
+                                        .child(summary_val),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for (idx, item) in arr.iter().take(16).enumerate() {
+                        let one_line = serde_json::to_string(item)
+                            .unwrap_or_default()
+                            .chars()
+                            .take(180)
+                            .collect::<String>();
+                        rows.push(
+                            div()
+                                .px_2()
+                                .py_1()
+                                .rounded(px(6.))
+                                .bg(colors.surface)
+                                .h_flex()
+                                .items_start()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                                        .text_size(self.ui_px(10.5))
+                                        .text_color(colors.text_muted)
+                                        .child(format!("#{idx}")),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                                        .text_size(self.ui_px(11.))
+                                        .text_color(colors.text)
+                                        .child(one_line),
+                                )
+                                .into_any_element(),
+                        );
+                    }
+                }
+                other => {
+                    rows.push(
+                        div()
+                            .px_2()
+                            .py_1()
+                            .rounded(px(6.))
+                            .bg(colors.surface)
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(self.ui_px(11.))
+                            .text_color(colors.text)
+                            .child(other.to_string())
+                            .into_any_element(),
+                    );
+                }
+            }
+            let pretty = serde_json::to_string_pretty(&json_val)
+                .unwrap_or_else(|_| trimmed.to_string())
+                .chars()
+                .take(12_000)
+                .collect::<String>();
+            return div()
+                .id(SharedString::from(format!("sum-art-json-{}", art.id)))
+                .max_h(px(440.))
+                .overflow_y_scroll()
+                .v_flex()
+                .gap_1p5()
+                .child(meta_bar)
+                .children(rows)
+                .child(
+                    div()
+                        .p_2()
+                        .rounded(px(6.))
+                        .bg(colors.surface)
+                        .font_family(crate::theme::MONO_FONT_FAMILY)
+                        .text_size(self.ui_px(10.5))
+                        .text_color(colors.text_muted)
+                        .child(gpui_kit::base::SelectableText::new(
+                            format!("sum-art-json-pretty-{}", art.id),
+                            pretty,
+                        )),
+                )
+                .into_any_element();
+        }
+
+        let mut blocks: Vec<AnyElement> = Vec::new();
+        let mut in_fence = false;
+        let mut fence_buf = String::new();
+        for (lidx, raw_line) in art.content.lines().take(220).enumerate() {
+            let line = raw_line.trim_end();
+            if line.trim_start().starts_with("```") {
+                if in_fence {
+                    let code_txt = std::mem::take(&mut fence_buf);
+                    blocks.push(
+                        div()
+                            .p_2()
+                            .rounded(px(6.))
+                            .bg(colors.surface)
+                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                            .text_size(self.ui_px(10.5))
+                            .text_color(colors.text)
+                            .child(code_txt)
+                            .into_any_element(),
+                    );
+                    in_fence = false;
+                } else {
+                    in_fence = true;
+                }
+                continue;
+            }
+            if in_fence {
+                if !fence_buf.is_empty() {
+                    fence_buf.push('\n');
+                }
+                fence_buf.push_str(line);
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Some(h) = line
+                .strip_prefix("### ")
+                .or_else(|| line.strip_prefix("## "))
+                .or_else(|| line.strip_prefix("# "))
+            {
+                blocks.push(
+                    div()
+                        .pt_1()
+                        .text_size(self.ui_px(12.))
+                        .font_semibold()
+                        .text_color(colors.text)
+                        .child(h.trim().to_string())
+                        .into_any_element(),
+                );
+            } else if let Some(b) = line
+                .trim_start()
+                .strip_prefix("- ")
+                .or_else(|| line.trim_start().strip_prefix("* "))
+            {
+                blocks.push(
+                    div()
+                        .h_flex()
+                        .items_start()
+                        .gap_1p5()
+                        .text_size(self.ui_px(11.5))
+                        .text_color(colors.text)
+                        .child("•")
+                        .child(div().min_w_0().flex_1().child(b.to_string()))
+                        .into_any_element(),
+                );
+            } else {
+                blocks.push(
+                    div()
+                        .id(("sum-art-md-ln", lidx))
+                        .text_size(self.ui_px(11.5))
+                        .text_color(colors.text)
+                        .child(line.to_string())
+                        .into_any_element(),
+                );
+            }
+        }
+        if !fence_buf.is_empty() {
+            blocks.push(
+                div()
+                    .p_2()
+                    .rounded(px(6.))
+                    .bg(colors.surface)
+                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                    .text_size(self.ui_px(10.5))
+                    .text_color(colors.text)
+                    .child(fence_buf)
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .id(SharedString::from(format!("sum-art-doc-{}", art.id)))
+            .max_h(px(440.))
+            .overflow_y_scroll()
+            .v_flex()
+            .gap_1p5()
+            .child(meta_bar)
+            .children(blocks)
             .into_any_element()
     }
 

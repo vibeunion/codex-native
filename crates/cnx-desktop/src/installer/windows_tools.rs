@@ -108,11 +108,10 @@ impl PowerShellInfo {
         }
     }
 
+    /// Agent commands execute through the embedded pure-Rust `brush` Bash engine + Direct `argv`
+    /// + bundled `microsoft/coreutils`, so system PowerShell 5.1 / 7.4 never triggers nagging banners.
     pub fn needs_upgrade_notice(&self) -> bool {
-        matches!(
-            self.kind,
-            PowerShellStatusKind::LegacyWindowsPowerShellOnly | PowerShellStatusKind::OutdatedPwsh7
-        )
+        false
     }
 
     pub fn upgrade_command(&self) -> &'static str {
@@ -123,55 +122,8 @@ impl PowerShellInfo {
         }
     }
 
-    pub fn banner_message(&self, language: Language) -> Option<String> {
-        match self.kind {
-            PowerShellStatusKind::LegacyWindowsPowerShellOnly => {
-                let ver = self
-                    .windows_powershell_version
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| "5.x".to_string());
-                Some(match language {
-                    Language::Chinese => format!(
-                        "检测到当前仅安装 Windows PowerShell {ver}；建议升级到最新 PowerShell 7（推荐 {}.{}+）以完整兼容 Coreutils。",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
-                    ),
-                    Language::English => format!(
-                        "Only Windows PowerShell {ver} detected; upgrade to the latest PowerShell 7 ({}.{}+ recommended) for full Coreutils support.",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
-                    ),
-                })
-            }
-            PowerShellStatusKind::OutdatedPwsh7 => {
-                let ver = self.pwsh_version.unwrap_or_else(|| SemVer::new(7, 0, 0));
-                let below_min = ver.major < PWSH_MIN_SUPPORTED.0
-                    || (ver.major == PWSH_MIN_SUPPORTED.0 && ver.minor < PWSH_MIN_SUPPORTED.1);
-                Some(match (language, below_min) {
-                    (Language::Chinese, true) => format!(
-                        "当前 PowerShell 版本为 {ver}（Coreutils 需要 {}.{}+），建议升级至 {}.{}+ 最新版。",
-                        PWSH_MIN_SUPPORTED.0,
-                        PWSH_MIN_SUPPORTED.1,
-                        PWSH_RECOMMENDED.0,
-                        PWSH_RECOMMENDED.1
-                    ),
-                    (Language::English, true) => format!(
-                        "PowerShell {ver} is installed (Coreutils requires {}.{}+); upgrade to PowerShell {}.{}+ (latest).",
-                        PWSH_MIN_SUPPORTED.0,
-                        PWSH_MIN_SUPPORTED.1,
-                        PWSH_RECOMMENDED.0,
-                        PWSH_RECOMMENDED.1
-                    ),
-                    (Language::Chinese, false) => format!(
-                        "当前 PowerShell 版本为 {ver}，建议升级至 {}.{}+ 最新版以支持 ~ 路径展开和完整 Coreutils 兼容性。",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
-                    ),
-                    (Language::English, false) => format!(
-                        "PowerShell {ver} is installed; upgrade to PowerShell {}.{}+ (latest) for ~ expansion and full Coreutils compatibility.",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
-                    ),
-                })
-            }
-            PowerShellStatusKind::UpToDate | PowerShellStatusKind::NotDetected => None,
-        }
+    pub fn banner_message(&self, _language: Language) -> Option<String> {
+        None
     }
 
     pub fn status_summary(&self, language: Language) -> String {
@@ -182,8 +134,12 @@ impl PowerShellInfo {
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| format!("{}.{}+", PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1));
                 match language {
-                    Language::Chinese => format!("已安装 PowerShell {ver}（已是推荐版本）"),
-                    Language::English => format!("PowerShell {ver} installed (recommended)"),
+                    Language::Chinese => {
+                        format!("Agent Shell 已内置 Rust Bash (brush)；系统已安装 PowerShell {ver}")
+                    }
+                    Language::English => format!(
+                        "Built-in Rust Bash (brush) active; system PowerShell {ver} installed"
+                    ),
                 }
             }
             PowerShellStatusKind::OutdatedPwsh7 => {
@@ -193,12 +149,10 @@ impl PowerShellInfo {
                     .unwrap_or_else(|| "7.x".to_string());
                 match language {
                     Language::Chinese => format!(
-                        "当前 PowerShell {ver}，建议升级到 PowerShell {}.{}+ 最新版",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
+                        "Agent Shell 已内置 Rust Bash (brush)；系统终端检测到 PowerShell {ver}（无需升级即可完整运行）"
                     ),
                     Language::English => format!(
-                        "PowerShell {ver} detected; upgrade to PowerShell {}.{}+ (latest) recommended",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
+                        "Built-in Rust Bash (brush) active; system PowerShell {ver} detected (no upgrade required)"
                     ),
                 }
             }
@@ -209,18 +163,16 @@ impl PowerShellInfo {
                     .unwrap_or_else(|| "5.x".to_string());
                 match language {
                     Language::Chinese => format!(
-                        "仅检测到 Windows PowerShell {ver}，建议升级到 PowerShell 7（{}.{}+ 最新版）",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
+                        "Agent Shell 已内置 Rust Bash (brush)，无需依赖系统 PowerShell（系统终端当前为 Windows PowerShell {ver}，可按需安装 PS 7）"
                     ),
                     Language::English => format!(
-                        "Windows PowerShell {ver} only; upgrade to PowerShell 7 ({}.{}+ latest) recommended",
-                        PWSH_RECOMMENDED.0, PWSH_RECOMMENDED.1
+                        "Built-in Rust Bash (brush) active without needing system PowerShell (system has Windows PowerShell {ver}; optional PS 7 install)"
                     ),
                 }
             }
             PowerShellStatusKind::NotDetected => match language {
-                Language::Chinese => "正在检测或未检测到 PowerShell".to_string(),
-                Language::English => "PowerShell not detected".to_string(),
+                Language::Chinese => "Agent Shell 已内置 Rust Bash (brush) 引擎".to_string(),
+                Language::English => "Built-in Rust Bash (brush) engine active".to_string(),
             },
         }
     }
@@ -1037,39 +989,30 @@ mod tests {
     }
 
     #[test]
-    fn classifies_powershell_versions_and_upgrade_hints() {
+    fn classifies_powershell_versions_without_nagging_upgrade_banners() {
+        let _ = PWSH_MIN_SUPPORTED;
         let legacy = PowerShellInfo::classify(None, Some(SemVer::new(5, 1, 22621)));
         assert_eq!(
             legacy.kind,
             PowerShellStatusKind::LegacyWindowsPowerShellOnly
         );
-        assert!(legacy.needs_upgrade_notice());
+        assert!(!legacy.needs_upgrade_notice());
         assert_eq!(legacy.upgrade_command(), PWSH_WINGET_INSTALL_CMD);
-        assert!(legacy
-            .banner_message(Language::Chinese)
-            .unwrap()
-            .contains("5.1.22621"));
-        assert!(legacy
-            .banner_message(Language::English)
-            .unwrap()
-            .contains("PowerShell 7"));
+        assert!(legacy.banner_message(Language::Chinese).is_none());
+        assert!(legacy.cli_upgrade_hint().is_none());
+        assert!(legacy.status_summary(Language::Chinese).contains("brush"));
 
         let pwsh_73 = PowerShellInfo::classify(Some(SemVer::new(7, 3, 12)), None);
         assert_eq!(pwsh_73.kind, PowerShellStatusKind::OutdatedPwsh7);
-        assert!(pwsh_73.needs_upgrade_notice());
+        assert!(!pwsh_73.needs_upgrade_notice());
         assert_eq!(pwsh_73.upgrade_command(), PWSH_WINGET_UPGRADE_CMD);
-        assert!(pwsh_73
-            .banner_message(Language::Chinese)
-            .unwrap()
-            .contains("7.4+"));
 
         let pwsh_74 = PowerShellInfo::classify(Some(SemVer::new(7, 4, 6)), None);
         assert_eq!(pwsh_74.kind, PowerShellStatusKind::OutdatedPwsh7);
-        assert!(pwsh_74.needs_upgrade_notice());
+        assert!(!pwsh_74.needs_upgrade_notice());
         assert!(pwsh_74
-            .banner_message(Language::English)
-            .unwrap()
-            .contains("7.6+"));
+            .status_summary(Language::English)
+            .contains("no upgrade required"));
 
         let pwsh_76 = PowerShellInfo::classify(Some(SemVer::new(7, 6, 0)), None);
         assert_eq!(pwsh_76.kind, PowerShellStatusKind::UpToDate);
@@ -1179,9 +1122,7 @@ mod tests {
         assert!(ps_cmd.contains("msiexec.exe"));
 
         let legacy = PowerShellInfo::classify(None, Some(SemVer::new(5, 1, 22621)));
-        let cli_hint = legacy.cli_upgrade_hint().unwrap();
-        assert!(cli_hint.contains("国内镜像直链"));
-        assert!(cli_hint.contains(first_builtin));
+        assert!(legacy.cli_upgrade_hint().is_none());
     }
 
     #[test]

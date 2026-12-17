@@ -308,16 +308,14 @@ impl ProviderRegistry {
         };
         for (name, id) in builtin_models {
             let key = model_key_for(&channel_source, id);
-            self.models.push(ManagedModel {
+            self.models.push(ManagedModel::new(
                 key,
-                model_id: (*id).to_string(),
-                display_name: (*name).to_string(),
-                source: channel_source.clone(),
-                enabled: true,
-                origin: ModelOrigin::Builtin,
-                supports_vision: None,
-                detected_vision: None,
-            });
+                (*id).to_string(),
+                (*name).to_string(),
+                channel_source.clone(),
+                true,
+                ModelOrigin::Builtin,
+            ));
         }
         if !trimmed_model.is_empty() {
             if let Some(provider) = legacy_auth_provider.filter(|p| p.supplies_model_credential()) {

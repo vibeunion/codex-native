@@ -1,11 +1,56 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalState {
     pub objective: String,
     pub status: String,
     pub iteration: u32,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub accumulated_ms: u64,
+}
+
+impl GoalState {
+    pub fn is_paused(&self) -> bool {
+        self.status.eq_ignore_ascii_case("paused")
+    }
+
+    pub fn is_completed(&self) -> bool {
+        self.status.eq_ignore_ascii_case("completed")
+    }
+
+    pub fn elapsed_ms(&self, now_ms: u64) -> u64 {
+        if self.is_paused() || self.is_completed() || self.started_at_ms == 0 {
+            self.accumulated_ms
+        } else {
+            self.accumulated_ms
+                .saturating_add(now_ms.saturating_sub(self.started_at_ms))
+        }
+    }
+
+    pub fn format_elapsed_now(&self) -> String {
+        Self::format_duration_ms(self.elapsed_ms(now_epoch_ms()))
+    }
+
+    pub fn format_duration_ms(ms: u64) -> String {
+        let total_secs = ms / 1000;
+        if total_secs < 60 {
+            format!("{total_secs}s")
+        } else if total_secs < 3600 {
+            format!("{}m {:02}s", total_secs / 60, total_secs % 60)
+        } else {
+            format!("{}h {:02}m", total_secs / 3600, (total_secs % 3600) / 60)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,15 +130,62 @@ impl TaskState {
         self.queue_paused = true;
     }
     pub fn set_goal(&mut self, objective: String) {
+        self.set_goal_at(objective, now_epoch_ms());
+    }
+    pub fn set_goal_at(&mut self, objective: String, now_ms: u64) {
         self.goal = Some(GoalState {
             objective,
             status: "running".into(),
             iteration: 1,
+            started_at_ms: now_ms,
+            accumulated_ms: 0,
         });
     }
-    pub fn resume_goal(&mut self) -> bool {
+    pub fn pause_goal(&mut self) -> bool {
+        self.pause_goal_at(now_epoch_ms())
+    }
+    pub fn pause_goal_at(&mut self, now_ms: u64) -> bool {
         if let Some(goal) = &mut self.goal {
+            if !goal.is_paused() && !goal.is_completed() {
+                if goal.started_at_ms > 0 {
+                    goal.accumulated_ms = goal
+                        .accumulated_ms
+                        .saturating_add(now_ms.saturating_sub(goal.started_at_ms));
+                }
+                goal.started_at_ms = 0;
+                goal.status = "paused".into();
+            }
+            true
+        } else {
+            false
+        }
+    }
+    pub fn resume_goal(&mut self) -> bool {
+        self.resume_goal_at(now_epoch_ms())
+    }
+    pub fn resume_goal_at(&mut self, now_ms: u64) -> bool {
+        if let Some(goal) = &mut self.goal {
+            if goal.is_paused() || goal.is_completed() || goal.started_at_ms == 0 {
+                goal.started_at_ms = now_ms;
+            }
             goal.status = "running".into();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn complete_goal(&mut self) -> bool {
+        self.complete_goal_at(now_epoch_ms())
+    }
+    pub fn complete_goal_at(&mut self, now_ms: u64) -> bool {
+        if let Some(goal) = &mut self.goal {
+            if !goal.is_paused() && !goal.is_completed() && goal.started_at_ms > 0 {
+                goal.accumulated_ms = goal
+                    .accumulated_ms
+                    .saturating_add(now_ms.saturating_sub(goal.started_at_ms));
+            }
+            goal.started_at_ms = 0;
+            goal.status = "completed".into();
             true
         } else {
             false
@@ -197,21 +289,31 @@ mod tests {
         assert!(state.next_prompt().is_none());
     }
     #[test]
-    fn goal_state_round_trip_and_transitions() {
+    fn goal_state_round_trip_pause_resume_and_elapsed_timer() {
         let mut state = TaskState::default();
         assert!(state.goal.is_none());
-        state.set_goal("Ship feature".into());
+        state.set_goal_at("Ship feature".into(), 10_000);
         assert_eq!(
             state.goal,
             Some(GoalState {
                 objective: "Ship feature".into(),
                 status: "running".into(),
                 iteration: 1,
+                started_at_ms: 10_000,
+                accumulated_ms: 0,
             })
         );
-        state.goal.as_mut().unwrap().status = "paused".into();
-        assert!(state.resume_goal());
+        assert_eq!(state.goal.as_ref().unwrap().elapsed_ms(25_000), 15_000);
+        assert!(state.pause_goal_at(25_000));
+        assert!(state.goal.as_ref().unwrap().is_paused());
+        // Elapsed freezes while paused
+        assert_eq!(state.goal.as_ref().unwrap().elapsed_ms(90_000), 15_000);
+        assert!(state.resume_goal_at(100_000));
         assert_eq!(state.goal.as_ref().unwrap().status, "running");
+        assert_eq!(state.goal.as_ref().unwrap().elapsed_ms(148_000), 63_000);
+        assert_eq!(GoalState::format_duration_ms(63_000), "1m 03s");
+        assert!(state.complete_goal_at(148_000));
+        assert_eq!(state.goal.as_ref().unwrap().elapsed_ms(200_000), 63_000);
         state.clear_goal();
         assert!(state.goal.is_none());
         assert!(!state.resume_goal());
@@ -266,6 +368,7 @@ mod workflow_tests {
             status: Status::Running,
             delivery: String::new(),
             changes: Vec::new(),
+            meta: None,
             stages: vec![Stage {
                 progress: None,
                 id: "s1".into(),

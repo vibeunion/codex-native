@@ -463,6 +463,7 @@ pub fn build_macos_seatbelt_profile_with_proxy(
     rules.join("\n") + "\n"
 }
 
+#[cfg(not(target_os = "windows"))]
 fn has_command_in_path(bin: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
@@ -528,6 +529,64 @@ pub fn build_ephemeral_container_command(
     cmd
 }
 
+pub fn build_ephemeral_container_direct_command(
+    workspace_dir: &Path,
+    direct: &crate::brush_shell::DirectCommandSpec,
+    config: &SandboxConfig,
+    runtime: &str,
+    image: &str,
+) -> Command {
+    let safe_image =
+        if crate::ssh_bridge::validate_safe_cli_value(image.trim(), "container_image", false)
+            .is_ok()
+            && !image.trim().is_empty()
+        {
+            image.trim()
+        } else {
+            DEFAULT_SANDBOX_IMAGE
+        };
+    let ws = canonical_or_raw(workspace_dir);
+    let mode_flag = if config.mode == SandboxMode::ReadOnly {
+        "ro"
+    } else {
+        "rw"
+    };
+    let mut cmd = Command::new(runtime);
+    cmd.args([
+        "run",
+        "--rm",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--pids-limit=256",
+        "--memory=2g",
+        "-v",
+        &format!("{}:{}:{}", ws.display(), ws.display(), mode_flag),
+    ]);
+    for root in &config.writable_roots {
+        let rc = canonical_or_raw(root);
+        if rc.exists() {
+            cmd.args([
+                "-v",
+                &format!("{}:{}:{}", rc.display(), rc.display(), mode_flag),
+            ]);
+        }
+    }
+    if config.mode == SandboxMode::WorkspaceWrite {
+        for meta_path in collect_all_protected_metadata_subpaths(workspace_dir, config) {
+            if meta_path.exists() {
+                let mc = canonical_or_raw(&meta_path);
+                cmd.args(["-v", &format!("{}:{}:ro", mc.display(), mc.display())]);
+            }
+        }
+    }
+    cmd.args(["-w", &ws.to_string_lossy()]);
+    if !config.allow_network {
+        cmd.args(["--network", "none"]);
+    }
+    cmd.arg(safe_image).arg(&direct.program).args(&direct.args);
+    cmd
+}
+
 pub fn build_sandboxed_shell_command(
     workspace_dir: &Path,
     command_str: &str,
@@ -536,8 +595,19 @@ pub fn build_sandboxed_shell_command(
     build_sandboxed_shell_command_with_proxy(workspace_dir, command_str, config, None)
 }
 
+pub fn build_sandboxed_direct_command(
+    workspace_dir: &Path,
+    direct: &crate::brush_shell::DirectCommandSpec,
+    config: SandboxConfig,
+) -> Command {
+    build_sandboxed_direct_command_with_proxy(workspace_dir, direct, config, None)
+}
+
 #[cfg(target_os = "windows")]
-pub use crate::windows_sandbox::{apply_windows_cmd_invocation, build_windows_cmd_command};
+pub use crate::windows_sandbox::{
+    apply_windows_cmd_invocation, build_windows_brush_shell_command, build_windows_cmd_command,
+    build_windows_direct_command,
+};
 pub use crate::windows_sandbox::{windows_cmd_invocation_tail, windows_cmd_raw_command_arg};
 
 pub fn build_sandboxed_shell_command_with_proxy(
@@ -555,14 +625,10 @@ pub fn build_sandboxed_shell_command_with_proxy(
         }
         #[cfg(target_os = "windows")]
         {
-            let mut cmd = build_windows_cmd_command(command_str);
-            cmd.current_dir(workspace_dir)
-                .env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8")
-                .env("PYTHONUNBUFFERED", "1")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GCM_INTERACTIVE", "never");
-            return cmd;
+            return crate::windows_sandbox::build_windows_brush_shell_command(
+                workspace_dir,
+                command_str,
+            );
         }
         #[cfg(not(any(unix, target_os = "windows")))]
         {
@@ -699,14 +765,14 @@ pub fn build_sandboxed_shell_command_with_proxy(
             }
             SandboxMode::FullAccess => crate::windows_sandbox::WindowsRestrictionLevel::FullAccess,
         };
-        return crate::windows_sandbox::build_windows_restricted_command(
+        crate::windows_sandbox::build_windows_restricted_command(
             workspace_dir,
             command_str,
             level,
             config.allow_network,
             &config.writable_roots,
             proxy_port,
-        );
+        )
     }
 
     #[cfg(not(target_os = "windows"))]
@@ -714,6 +780,180 @@ pub fn build_sandboxed_shell_command_with_proxy(
         let _ = (has_command_in_path, proxy_port);
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command_str).current_dir(workspace_dir);
+        cmd
+    }
+}
+
+pub fn build_sandboxed_direct_command_with_proxy(
+    workspace_dir: &Path,
+    direct: &crate::brush_shell::DirectCommandSpec,
+    config: SandboxConfig,
+    proxy_port: Option<u16>,
+) -> Command {
+    if config.mode == SandboxMode::FullAccess {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new(&direct.program);
+            cmd.args(&direct.args).current_dir(workspace_dir);
+            return cmd;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            return crate::windows_sandbox::build_windows_direct_command(workspace_dir, direct);
+        }
+        #[cfg(not(any(unix, target_os = "windows")))]
+        {
+            let mut cmd = Command::new(&direct.program);
+            cmd.args(&direct.args).current_dir(workspace_dir);
+            return cmd;
+        }
+    }
+
+    if let SandboxEnforcement::EphemeralContainer {
+        ref runtime,
+        ref image,
+    } = detect_sandbox_enforcement(config.clone())
+    {
+        return build_ephemeral_container_direct_command(
+            workspace_dir,
+            direct,
+            &config,
+            runtime,
+            image,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    if Path::new("/usr/bin/sandbox-exec").exists() {
+        let profile = build_macos_seatbelt_profile_with_proxy(workspace_dir, &config, proxy_port);
+        let mut cmd = Command::new("/usr/bin/sandbox-exec");
+        cmd.arg("-p").arg(profile);
+        if direct.program.starts_with('-') {
+            cmd.arg("--");
+        }
+        cmd.arg(&direct.program)
+            .args(&direct.args)
+            .current_dir(workspace_dir);
+        if config.mode == SandboxMode::WorkspaceWrite {
+            cmd.env("TMPDIR", "/tmp");
+        }
+        return cmd;
+    }
+
+    #[cfg(target_os = "linux")]
+    if linux_bwrap_usable() {
+        let ws = canonical_or_raw(workspace_dir);
+        let ws_str = ws.to_string_lossy().to_string();
+        let mut cmd = Command::new("bwrap");
+        cmd.args([
+            "--die-with-parent",
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+        ]);
+        if config.mode == SandboxMode::WorkspaceWrite {
+            cmd.args(["--bind", &ws_str, &ws_str]);
+            for root in &config.writable_roots {
+                let rc = canonical_or_raw(root);
+                if rc.exists() {
+                    let rs = rc.to_string_lossy().to_string();
+                    cmd.args(["--bind", &rs, &rs]);
+                }
+            }
+            for meta_path in collect_all_protected_metadata_subpaths(workspace_dir, &config) {
+                if meta_path.exists() {
+                    let ms = canonical_or_raw(&meta_path).to_string_lossy().to_string();
+                    cmd.args(["--ro-bind", &ms, &ms]);
+                }
+            }
+        }
+        if !config.allow_network {
+            cmd.arg("--unshare-net");
+        }
+        if let Some(port) = proxy_port {
+            let proxy_url = format!("http://127.0.0.1:{port}");
+            cmd.env("HTTP_PROXY", &proxy_url)
+                .env("HTTPS_PROXY", &proxy_url)
+                .env("ALL_PROXY", &proxy_url)
+                .env("http_proxy", &proxy_url)
+                .env("https_proxy", &proxy_url)
+                .env("all_proxy", &proxy_url);
+        }
+        cmd.arg("--")
+            .arg(&direct.program)
+            .args(&direct.args)
+            .current_dir(workspace_dir);
+        return cmd;
+    }
+
+    #[cfg(target_os = "linux")]
+    if linux_kernel_supports_landlock() {
+        let ws = canonical_or_raw(workspace_dir);
+        let writable = config.mode == SandboxMode::WorkspaceWrite;
+        let mut cmd = Command::new(&direct.program);
+        cmd.args(&direct.args).current_dir(workspace_dir);
+        #[cfg(any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "loongarch64",
+            target_arch = "riscv64"
+        ))]
+        unsafe {
+            use std::os::unix::ffi::OsStrExt as _;
+            let ws_cstr = std::ffi::CString::new(ws.as_os_str().as_bytes()).ok();
+            let root_cstr = std::ffi::CString::new("/").ok();
+            let tmp_cstr = std::ffi::CString::new("/tmp").ok();
+            let extra_cstrs: Vec<std::ffi::CString> = config
+                .writable_roots
+                .iter()
+                .filter_map(|r| {
+                    let rc = canonical_or_raw(r);
+                    std::ffi::CString::new(rc.as_os_str().as_bytes()).ok()
+                })
+                .collect();
+            cmd.pre_exec(move || {
+                apply_linux_landlock(
+                    root_cstr.as_deref(),
+                    ws_cstr.as_deref(),
+                    tmp_cstr.as_deref(),
+                    &extra_cstrs,
+                    writable,
+                )
+            });
+        }
+        return cmd;
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let level = match config.mode {
+            SandboxMode::ReadOnly => crate::windows_sandbox::WindowsRestrictionLevel::ReadOnly,
+            SandboxMode::WorkspaceWrite => {
+                crate::windows_sandbox::WindowsRestrictionLevel::WorkspaceWrite
+            }
+            SandboxMode::FullAccess => crate::windows_sandbox::WindowsRestrictionLevel::FullAccess,
+        };
+        crate::windows_sandbox::build_windows_restricted_direct_command(
+            workspace_dir,
+            direct,
+            level,
+            config.allow_network,
+            &config.writable_roots,
+            proxy_port,
+        )
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (has_command_in_path, proxy_port);
+        let mut cmd = Command::new(&direct.program);
+        cmd.args(&direct.args).current_dir(workspace_dir);
         cmd
     }
 }
@@ -1144,19 +1384,62 @@ mod tests {
         assert!(!quoted.contains(r#"\""#));
     }
 
+    #[tokio::test]
+    async fn direct_command_spawns_without_shell_expansion() {
+        let ws = tempfile::tempdir().unwrap();
+        let spec = if cfg!(windows) {
+            crate::brush_shell::DirectCommandSpec::new(
+                "cmd.exe",
+                vec![
+                    "/d".into(),
+                    "/c".into(),
+                    "echo".into(),
+                    "literal && $NOT_EXPANDED".into(),
+                ],
+            )
+            .unwrap()
+        } else {
+            crate::brush_shell::DirectCommandSpec::new(
+                "printf",
+                vec!["%s".into(), "literal && $NOT_EXPANDED".into()],
+            )
+            .unwrap()
+        };
+        let mut cmd = build_sandboxed_direct_command(
+            ws.path(),
+            &spec,
+            SandboxConfig {
+                mode: SandboxMode::FullAccess,
+                allow_network: false,
+                ..Default::default()
+            },
+        );
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("literal && $NOT_EXPANDED"),
+            "stdout={stdout}"
+        );
+    }
+
     #[cfg(target_os = "windows")]
     #[tokio::test]
-    async fn windows_cmd_executes_quoted_path_with_spaces() {
+    async fn windows_direct_and_shell_execute_quoted_path_with_spaces() {
         let root = tempfile::tempdir().unwrap();
         let spaced_dir = root.path().join("Codex Native");
         std::fs::create_dir_all(&spaced_dir).unwrap();
         let script = spaced_dir.join("hello.cmd");
         std::fs::write(&script, "@echo off\r\necho space-path-ok\r\n").unwrap();
 
-        let command_str = format!("call \"{}\"", script.display());
-        let mut cmd = build_sandboxed_shell_command(
+        let direct = crate::brush_shell::DirectCommandSpec::new(
+            script.to_string_lossy().into_owned(),
+            Vec::new(),
+        )
+        .unwrap();
+        let mut cmd = build_sandboxed_direct_command(
             root.path(),
-            &command_str,
+            &direct,
             SandboxConfig {
                 mode: SandboxMode::WorkspaceWrite,
                 allow_network: false,

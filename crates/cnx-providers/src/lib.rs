@@ -27,16 +27,17 @@ pub use control_plane::{
 pub use keychain::CredentialProtectionLevel;
 pub use local_llm::{DiscoveredLocalModel, DiscoveredLocalProvider};
 pub use model_capabilities::{
-    builtin_model_capabilities, parse_reasoning_effort_token, resolve_model_capabilities,
-    ModelCapabilities, VisionSupport,
+    builtin_model_capabilities, format_token_count_badge, parse_reasoning_effort_token,
+    resolve_model_capabilities, resolve_model_capabilities_with_layer, ModelCapabilities,
+    ModelMetadataLayer, VisionSupport,
 };
 pub use provider::wire::{
     endpoint_is_amazon_bedrock, endpoint_is_google_vertex, endpoint_supports_openai_service_tier,
     endpoint_supports_persistent_prompt_cache,
 };
 pub use provider::{
-    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, RetryPolicy,
-    WireProvider, WireStreamDecoder,
+    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, ModelProbeErrorKind,
+    ModelProbeResult, RetryPolicy, WireProvider, WireStreamDecoder,
 };
 pub use provider_registry::{
     ChannelProfile, ChannelSource, ProviderRegistry, ProviderRegistryStore, ResolvedModelTarget,

@@ -1,0 +1,42 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|apply_patch",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/scripts/pre-write-guard.sh\"",
+            "timeout": 10,
+            "onFailure": "block",
+            "statusMessage": "Mimosa pre-write path & secret guard"
+          }
+        ]
+      },
+      {
+        "matcher": "bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/scripts/git-gate.sh\"",
+            "timeout": 15,
+            "onFailure": "block",
+            "statusMessage": "Mimosa Git commit & force-push gate"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh \"${PLUGIN_ROOT}/scripts/prompt-redaction-check.sh\"",
+            "timeout": 5,
+            "statusMessage": "Mimosa outbound prompt credential check"
+          }
+        ]
+      }
+    ]
+  }
+}

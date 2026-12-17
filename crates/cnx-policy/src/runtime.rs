@@ -212,12 +212,9 @@ pub fn assess_tool_approval_risk(
     }
     match call.name.as_str() {
         "bash" | "exec_command" | "execute" | "shell" => {
-            let cmd = call
-                .arguments
-                .get("command")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
+            let cmd_owned =
+                cnx_sandbox::extract_command_display_string(&call.arguments).unwrap_or_default();
+            let cmd = cmd_owned.trim();
             let lower = cmd.to_ascii_lowercase();
             if lower.contains("rm -rf")
                 || lower.contains("git reset --hard")
@@ -418,12 +415,9 @@ pub fn suggest_command_prefix(command: &str) -> String {
 
 pub fn extract_tool_target_string(tool_name: &str, arguments: &serde_json::Value) -> String {
     match tool_name {
-        "bash" | "exec_command" | "execute" | "shell" => arguments
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string(),
+        "bash" | "exec_command" | "execute" | "shell" => {
+            cnx_sandbox::extract_command_display_string(arguments).unwrap_or_default()
+        }
         "write_file" | "edit_file" | "read_file" | "doc_inspect_pages" => arguments
             .get("path")
             .and_then(|v| v.as_str())
@@ -908,7 +902,10 @@ pub fn evaluate_tool_policy_with_options(
     }
 
     if matches!(tool_name, "bash" | "exec_command") {
-        if let Some(command) = arguments.get("command").and_then(|v| v.as_str()) {
+        if let Some(command_owned) = cnx_sandbox::extract_command_display_string(arguments) {
+            let command = command_owned.as_str();
+            let is_direct_argv =
+                arguments.get("program").is_some() || arguments.get("argv").is_some();
             let normalized = command
                 .to_ascii_lowercase()
                 .split_whitespace()
@@ -961,7 +958,7 @@ pub fn evaluate_tool_policy_with_options(
             }
 
             if profile == PolicyProfile::CodexStrict {
-                if is_safe_readonly_bash(command, &normalized) {
+                if is_safe_readonly_bash_or_direct(command, &normalized, is_direct_argv) {
                     return ToolPolicyVerdict::Allow;
                 }
                 let cmd_head = normalized
@@ -1105,19 +1102,23 @@ fn strip_benign_fd_merges(s: &str) -> String {
         .join(" ")
 }
 
-fn is_safe_readonly_bash(raw: &str, normalized: &str) -> bool {
-    if raw.contains('\n') || raw.contains('\r') || raw.contains('\0') || normalized.is_empty() {
+fn is_safe_readonly_bash_or_direct(raw: &str, normalized: &str, is_direct_argv: bool) -> bool {
+    if (!is_direct_argv && (raw.contains('\n') || raw.contains('\r')))
+        || raw.contains('\0')
+        || normalized.is_empty()
+    {
         return false;
     }
     let cleaned = strip_benign_fd_merges(normalized);
     if cleaned.is_empty()
-        || cleaned.contains(';')
-        || cleaned.contains('&')
-        || cleaned.contains('|')
-        || cleaned.contains('>')
-        || cleaned.contains('<')
-        || cleaned.contains("$(")
-        || cleaned.contains('`')
+        || (!is_direct_argv
+            && (cleaned.contains(';')
+                || cleaned.contains('&')
+                || cleaned.contains('|')
+                || cleaned.contains('>')
+                || cleaned.contains('<')
+                || cleaned.contains("$(")
+                || cleaned.contains('`')))
     {
         return false;
     }
@@ -1136,6 +1137,7 @@ fn is_safe_readonly_bash(raw: &str, normalized: &str) -> bool {
         "echo",
         "printf",
         "rg",
+        "grep",
         "find",
     ];
 
@@ -1198,7 +1200,7 @@ pub fn check_tool_policy(
     if !matches!(tool_name, "bash" | "exec_command" | "execute" | "shell") {
         return Ok(());
     }
-    let Some(command) = arguments.get("command").and_then(|v| v.as_str()) else {
+    let Some(command) = cnx_sandbox::extract_command_display_string(arguments) else {
         return Ok(());
     };
     let lower = command.to_ascii_lowercase();
@@ -1903,5 +1905,57 @@ mod tests {
                 ToolPolicyVerdict::Allow
             );
         }
+    }
+
+    #[test]
+    fn direct_argv_commands_enforce_same_policy_and_approval_rules_as_shell() {
+        assert_eq!(
+            evaluate_tool_policy(
+                PolicyProfile::CodexStrict,
+                "bash",
+                &json!({"program": "rg", "args": ["foo|bar", "src"]}),
+            ),
+            ToolPolicyVerdict::Allow
+        );
+
+        let cargo_direct = json!({"program": "cargo", "args": ["test", "--lib"]});
+        assert!(matches!(
+            evaluate_tool_policy(PolicyProfile::CodexStrict, "bash", &cargo_direct),
+            ToolPolicyVerdict::RequireApproval { ref approval_key, .. } if approval_key == "bash:cargo"
+        ));
+        let allow_rules = vec![ApprovalRule {
+            id: "allow-cargo-test".into(),
+            tool: "bash".into(),
+            pattern: "cargo test *".into(),
+            action: ApprovalRuleAction::Allow,
+            scope: ApprovalRuleScope::Project,
+            enabled: true,
+            source: ApprovalRuleSource::Local,
+        }];
+        assert_eq!(
+            evaluate_tool_policy_with_rules(
+                PolicyProfile::CodexStrict,
+                "bash",
+                &cargo_direct,
+                true,
+                cnx_sandbox::sandbox::SandboxMode::WorkspaceWrite,
+                &allow_rules,
+            ),
+            ToolPolicyVerdict::Allow
+        );
+
+        let force_push = json!({"program": "git", "args": ["push", "--force", "origin", "main"]});
+        assert!(check_tool_policy(PolicyProfile::CodexStrict, "bash", &force_push).is_err());
+        assert!(matches!(
+            evaluate_tool_policy(PolicyProfile::PiBalanced, "bash", &force_push),
+            ToolPolicyVerdict::RequireApproval { .. }
+        ));
+
+        let nuke = json!({"argv": ["rm", "-rf", "/"]});
+        assert!(check_tool_policy(PolicyProfile::PiBalanced, "bash", &nuke).is_err());
+        assert!(matches!(
+            evaluate_tool_policy(PolicyProfile::PiBalanced, "bash", &nuke),
+            ToolPolicyVerdict::Deny { .. }
+        ));
     }
 }

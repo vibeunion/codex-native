@@ -1,8 +1,20 @@
 use super::*;
 use cnx_runtime::auth::{parse_codex_auth_json, AuthProvider, CredentialStore, StoredApiKey};
 use cnx_runtime::provider_registry::{
-    normalize_base_url, ChannelPreset, ChannelProfile, ChannelSource, ModelSource, WireApi,
+    model_key_for, normalize_base_url, ChannelPreset, ChannelProfile, ChannelSource, ModelOrigin,
+    ModelSource, WireApi,
 };
+
+const AUTO_IMPORT_REMOTE_MODELS_THRESHOLD: usize = 12;
+
+fn is_local_keyless_endpoint(base_url: &str) -> bool {
+    let lower = base_url.trim().to_ascii_lowercase();
+    lower.contains("://localhost")
+        || lower.contains("://127.0.0.1")
+        || lower.contains("://[::1]")
+        || lower.contains(":11434")
+        || lower.contains(":1234")
+}
 
 impl PiDesktopApp {
     pub(crate) fn has_active_model_credential(&self) -> bool {
@@ -52,6 +64,381 @@ impl PiDesktopApp {
         {
             self.settings_ui.settings_error =
                 format!("{}: {err:#}", self.tr("保存配置失败", "Save failed"));
+        }
+    }
+
+    pub(crate) fn load_channel_into_editor(
+        &mut self,
+        channel_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(channel) = self
+            .provider_ui
+            .provider_registry
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .cloned()
+        else {
+            self.provider_ui.loaded_channel_id = None;
+            return;
+        };
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let saved_key = creds
+            .get_channel_key(&channel.id)
+            .ok()
+            .flatten()
+            .map(|k| k.api_key)
+            .unwrap_or_default();
+
+        self.provider_ui.loaded_channel_id = Some(channel.id);
+        self.provider_ui.channel_wire_api = channel.wire_api;
+        self.provider_ui.channel_name_input.update(cx, |input, cx| {
+            input.set_value(channel.name, window, cx);
+        });
+        self.provider_ui.channel_base_input.update(cx, |input, cx| {
+            input.set_value(channel.base_url, window, cx);
+        });
+        self.provider_ui.channel_key_input.update(cx, |input, cx| {
+            input.set_value(saved_key, window, cx);
+        });
+    }
+
+    pub(crate) fn select_provider_nav_node(
+        &mut self,
+        node: settings::ProviderNavSelection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider_ui.selected_node == node {
+            if let settings::ProviderNavSelection::Channel(ref cid) = node {
+                if self.provider_ui.loaded_channel_id.as_deref() != Some(cid.as_str()) {
+                    let cid_owned = cid.clone();
+                    self.load_channel_into_editor(&cid_owned, window, cx);
+                }
+            }
+            return;
+        }
+        // Commit any pending inline edits on the previous channel before switching away.
+        if self.provider_ui.loaded_channel_id.is_some() {
+            self.commit_selected_channel_inline(window, cx);
+        }
+        self.provider_ui.editing_metadata_model_key = None;
+        self.settings_ui.settings_error.clear();
+
+        if let settings::ProviderNavSelection::Channel(ref cid) = node {
+            if self.provider_ui.discovery_channel_id.as_deref() != Some(cid.as_str()) {
+                self.provider_ui.discovery_open = false;
+            }
+            let cid_owned = cid.clone();
+            self.provider_ui.selected_node = node;
+            self.load_channel_into_editor(&cid_owned, window, cx);
+        } else {
+            self.provider_ui.discovery_open = false;
+            self.provider_ui.loaded_channel_id = None;
+            if matches!(node, settings::ProviderNavSelection::CodexSync)
+                && self.codex_import.codex_import_discovery.is_none()
+                && !self.codex_import.codex_import_scanning
+            {
+                self.provider_ui.selected_node = node;
+                self.scan_codex_home(None, window, cx);
+                return;
+            }
+            self.provider_ui.selected_node = node;
+        }
+        cx.notify();
+    }
+
+    fn fallback_provider_nav_node(&self) -> settings::ProviderNavSelection {
+        self.provider_ui
+            .provider_registry
+            .channels
+            .first()
+            .map(|c| settings::ProviderNavSelection::Channel(c.id.clone()))
+            .or_else(|| {
+                self.provider_ui
+                    .provider_registry
+                    .accounts
+                    .first()
+                    .map(|a| settings::ProviderNavSelection::OAuthPool(a.provider))
+            })
+            .unwrap_or(settings::ProviderNavSelection::AddTemplatePicker)
+    }
+
+    pub(crate) fn create_provider_from_preset(
+        &mut self,
+        preset: Option<&ChannelPreset>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider_ui.loaded_channel_id.is_some() {
+            self.commit_selected_channel_inline(window, cx);
+        }
+        self.settings_ui.settings_error.clear();
+        self.provider_ui.editing_metadata_model_key = None;
+        self.provider_ui.discovery_open = false;
+
+        let channel_id = if let Some(p) = preset {
+            if let Some(existing_id) = self
+                .provider_ui
+                .provider_registry
+                .find_matching_channel_id(p.name, p.base_url, p.wire_api)
+            {
+                existing_id
+            } else {
+                self.provider_ui.provider_registry.add_channel(
+                    ChannelProfile {
+                        id: String::new(),
+                        name: p.name.to_string(),
+                        base_url: p.base_url.to_string(),
+                        wire_api: p.wire_api,
+                        enabled: true,
+                        source: ChannelSource::Preset,
+                        created_at: desktop_state::now(),
+                    },
+                    p.default_models,
+                )
+            }
+        } else {
+            let idx = self.provider_ui.provider_registry.channels.len() + 1;
+            let default_name = match self.language {
+                Language::Chinese => format!("自定义供应商 {idx}"),
+                Language::English => format!("Custom Provider {idx}"),
+            };
+            self.provider_ui.provider_registry.add_channel(
+                ChannelProfile {
+                    id: String::new(),
+                    name: default_name,
+                    base_url: "https://api.openai.com/v1".into(),
+                    wire_api: WireApi::ChatCompletions,
+                    enabled: true,
+                    source: ChannelSource::Manual,
+                    created_at: desktop_state::now(),
+                },
+                &[],
+            )
+        };
+
+        self.save_provider_registry();
+        self.sync_active_target_to_fields(window, cx);
+        self.provider_ui.selected_node =
+            settings::ProviderNavSelection::Channel(channel_id.clone());
+        self.load_channel_into_editor(&channel_id, window, cx);
+
+        if preset.is_some() {
+            self.provider_ui
+                .channel_key_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+            if preset.is_some_and(|p| is_local_keyless_endpoint(p.base_url)) {
+                self.fetch_channel_models(channel_id, true, window, cx);
+                return;
+            }
+        } else {
+            self.provider_ui
+                .channel_name_input
+                .update(cx, |inp, cx| inp.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn commit_selected_channel_inline(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(channel_id) = self.provider_ui.loaded_channel_id.clone() else {
+            return;
+        };
+        let Some(prev_channel) = self
+            .provider_ui
+            .provider_registry
+            .channels
+            .iter()
+            .find(|c| c.id == channel_id)
+            .cloned()
+        else {
+            return;
+        };
+
+        let raw_name = self
+            .provider_ui
+            .channel_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let name = if raw_name.is_empty() {
+            prev_channel.name.clone()
+        } else {
+            raw_name
+        };
+        let raw_base = self
+            .provider_ui
+            .channel_base_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let base_url = if raw_base.is_empty() {
+            prev_channel.base_url.clone()
+        } else {
+            normalize_base_url(&raw_base)
+        };
+        if !desktop_state::validate_endpoint(&base_url) {
+            self.settings_ui.settings_error = self
+                .tr(
+                    "请输入有效的 HTTP(S) Base URL（如 https://api.example.com/v1）。",
+                    "Enter a valid HTTP(S) Base URL (e.g. https://api.example.com/v1).",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let wire_api = self.provider_ui.channel_wire_api;
+        let api_key = self
+            .provider_ui
+            .channel_key_input
+            .read(cx)
+            .unmask_value()
+            .trim()
+            .to_string();
+
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let prev_key = creds
+            .get_channel_key(&channel_id)
+            .ok()
+            .flatten()
+            .map(|k| k.api_key)
+            .unwrap_or_default();
+
+        let metadata_changed = prev_channel.name != name
+            || prev_channel.base_url != base_url
+            || prev_channel.wire_api != wire_api;
+        let key_changed = prev_key != api_key;
+        if !metadata_changed && !key_changed {
+            return;
+        }
+
+        self.provider_ui.provider_registry.update_channel(
+            &channel_id,
+            name.clone(),
+            base_url.clone(),
+            wire_api,
+        );
+        if base_url != raw_base {
+            self.provider_ui.channel_base_input.update(cx, |inp, cx| {
+                inp.set_value(base_url.clone(), window, cx);
+            });
+        }
+
+        if key_changed {
+            if api_key.is_empty() {
+                let _ = creds.remove_channel_key(&channel_id);
+            } else if let Err(err) = creds.save_channel_key(
+                &channel_id,
+                StoredApiKey {
+                    api_key: api_key.clone(),
+                    api_base: Some(base_url.clone()),
+                },
+            ) {
+                self.settings_ui.settings_error = format!("{err:#}");
+                cx.notify();
+                return;
+            } else {
+                self.native_ui.show_onboard_banner = false;
+            }
+        }
+
+        if (!api_key.is_empty() || is_local_keyless_endpoint(&base_url))
+            && (self.provider_ui.provider_registry.active_model().is_none()
+                || !self.has_active_model_credential())
+        {
+            if let Some(first_key) = self
+                .provider_ui
+                .provider_registry
+                .models
+                .iter()
+                .find(|m| {
+                    m.enabled
+                        && matches!(&m.source, ModelSource::Channel { channel_id: cid } if cid == &channel_id)
+                })
+                .map(|m| m.key.clone())
+            {
+                let _ = self
+                    .provider_ui
+                    .provider_registry
+                    .set_active_model_by_key(&first_key);
+            }
+        }
+
+        self.save_provider_registry();
+        self.sync_active_target_to_fields(window, cx);
+        self.persist_active_session();
+        self.settings_ui.settings_error.clear();
+        self.status_message = match self.language {
+            Language::Chinese => format!("已自动保存「{name}」配置"),
+            Language::English => format!("Auto-saved \"{name}\""),
+        };
+
+        // Automatic remote model discovery right after configuring a valid API Key (or local endpoint)
+        // when this provider has no remotely fetched models yet.
+        let has_fetched_models = self.provider_ui.provider_registry.models.iter().any(|m| {
+            m.origin == ModelOrigin::Fetched
+                && matches!(&m.source, ModelSource::Channel { channel_id: cid } if cid == &channel_id)
+        });
+        let can_auto_probe = (!api_key.is_empty() && (key_changed || metadata_changed))
+            || (is_local_keyless_endpoint(&base_url) && metadata_changed);
+        if can_auto_probe && !has_fetched_models && !base_url.contains("YOUR-RESOURCE") {
+            self.fetch_channel_models(channel_id, true, window, cx);
+            return;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_selected_channel_wire_api(
+        &mut self,
+        wire_api: WireApi,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider_ui.channel_wire_api == wire_api {
+            return;
+        }
+        self.provider_ui.channel_wire_api = wire_api;
+        self.commit_selected_channel_inline(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn move_channel_order(
+        &mut self,
+        channel_id: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .provider_ui
+            .provider_registry
+            .move_channel(channel_id, delta)
+        {
+            self.save_provider_registry();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn move_managed_model_order(
+        &mut self,
+        key: &str,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .provider_ui
+            .provider_registry
+            .move_model_within_source(key, delta)
+        {
+            self.save_provider_registry();
+            cx.notify();
         }
     }
 
@@ -123,10 +510,9 @@ impl PiDesktopApp {
             .codex_model_catalog
             .iter()
             .find(|e| e.slug.eq_ignore_ascii_case(model_id.trim()));
-        cnx_runtime::resolve_model_capabilities(
+        cnx_runtime::resolve_model_capabilities_with_layer(
             model_id,
-            managed.and_then(|m| m.supports_vision),
-            managed.and_then(|m| m.detected_vision),
+            managed.map(|m| m.metadata_layer()).unwrap_or_default(),
             catalog_entry,
         )
     }
@@ -203,6 +589,179 @@ impl PiDesktopApp {
         }
     }
 
+    pub(crate) fn open_model_metadata_editor(
+        &mut self,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider_ui.editing_metadata_model_key.as_deref() == Some(key) {
+            self.provider_ui.editing_metadata_model_key = None;
+            cx.notify();
+            return;
+        }
+        let Some(model) = self
+            .provider_ui
+            .provider_registry
+            .models
+            .iter()
+            .find(|m| m.key == key)
+            .cloned()
+        else {
+            return;
+        };
+        self.provider_ui.editing_metadata_model_key = Some(model.key.clone());
+        self.provider_ui.meta_vision_override = model.supports_vision;
+
+        let disp = if model.display_name == model.model_id {
+            String::new()
+        } else {
+            model.display_name.clone()
+        };
+        let ctx_val = model
+            .context_window
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+        let out_val = model
+            .max_output_tokens
+            .map(|n| n.to_string())
+            .unwrap_or_default();
+
+        self.provider_ui
+            .meta_display_name_input
+            .update(cx, |inp, cx| inp.set_value(disp, window, cx));
+        self.provider_ui
+            .meta_context_window_input
+            .update(cx, |inp, cx| inp.set_value(ctx_val, window, cx));
+        self.provider_ui
+            .meta_max_output_input
+            .update(cx, |inp, cx| inp.set_value(out_val, window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn commit_editing_model_metadata(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.provider_ui.editing_metadata_model_key.clone() else {
+            return;
+        };
+        let disp_raw = self
+            .provider_ui
+            .meta_display_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let ctx_raw = self
+            .provider_ui
+            .meta_context_window_input
+            .read(cx)
+            .value()
+            .trim()
+            .replace(['_', ','], "");
+        let out_raw = self
+            .provider_ui
+            .meta_max_output_input
+            .read(cx)
+            .value()
+            .trim()
+            .replace(['_', ','], "");
+
+        let parsed_ctx = if ctx_raw.is_empty() {
+            None
+        } else {
+            match ctx_raw.parse::<usize>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    self.settings_ui.settings_error = self
+                        .tr(
+                            "上下文窗口需填写正整数 Token 数（留空则使用智能推荐值）。",
+                            "Context window must be a positive integer (leave blank for smart default).",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let parsed_out = if out_raw.is_empty() {
+            None
+        } else {
+            match out_raw.parse::<usize>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    self.settings_ui.settings_error = self
+                        .tr(
+                            "最大输出需填写正整数 Token 数（留空则使用智能推荐值）。",
+                            "Max output tokens must be a positive integer (leave blank for smart default).",
+                        )
+                        .into();
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        if self
+            .provider_ui
+            .provider_registry
+            .update_model_personal_metadata(
+                &key,
+                Some(disp_raw),
+                self.provider_ui.meta_vision_override,
+                parsed_ctx,
+                parsed_out,
+            )
+        {
+            self.save_provider_registry();
+            self.sync_active_target_to_fields(window, cx);
+            self.provider_ui.editing_metadata_model_key = None;
+            self.settings_ui.settings_error.clear();
+            self.status_message = self
+                .tr("已更新模型参数配置", "Updated model metadata")
+                .into();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn restore_editing_model_smart_defaults(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.provider_ui.editing_metadata_model_key.clone() else {
+            return;
+        };
+        if self
+            .provider_ui
+            .provider_registry
+            .clear_model_personal_overrides(&key)
+        {
+            self.save_provider_registry();
+            self.sync_active_target_to_fields(window, cx);
+            self.provider_ui.meta_vision_override = None;
+            self.provider_ui
+                .meta_display_name_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.provider_ui
+                .meta_context_window_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.provider_ui
+                .meta_max_output_input
+                .update(cx, |inp, cx| inp.set_value("", window, cx));
+            self.settings_ui.settings_error.clear();
+            self.status_message = self
+                .tr(
+                    "已恢复为智能推荐参数（清空个人覆盖）",
+                    "Restored smart recommended defaults",
+                )
+                .into();
+            cx.notify();
+        }
+    }
+
     pub(crate) fn first_enabled_vision_model_key(&self) -> Option<(String, String)> {
         self.provider_ui
             .provider_registry
@@ -274,6 +833,13 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let removed_provider = self
+            .provider_ui
+            .provider_registry
+            .accounts
+            .iter()
+            .find(|a| a.id == account_id)
+            .map(|a| a.provider);
         if self
             .provider_ui
             .provider_registry
@@ -283,6 +849,22 @@ impl PiDesktopApp {
             let _ = store.remove_account_token(account_id);
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
+            if let Some(prov) = removed_provider {
+                let still_has = self
+                    .provider_ui
+                    .provider_registry
+                    .accounts
+                    .iter()
+                    .any(|a| a.provider == prov);
+                if !still_has
+                    && self.provider_ui.selected_node
+                        == settings::ProviderNavSelection::OAuthPool(prov)
+                {
+                    let next = self.fallback_provider_nav_node();
+                    self.select_provider_nav_node(next, window, cx);
+                    return;
+                }
+            }
             cx.notify();
         }
     }
@@ -335,6 +917,7 @@ impl PiDesktopApp {
                 let mut added = 0usize;
                 let mut updated = 0usize;
                 let mut errors = Vec::new();
+                let mut last_node: Option<settings::ProviderNavSelection> = None;
                 for item in parsed_items {
                     match item {
                         Ok((file_label, parsed)) => {
@@ -344,8 +927,20 @@ impl PiDesktopApp {
                                     file_label.as_deref(),
                                     &creds,
                                 ) {
-                                    Ok((_, true)) => added += 1,
-                                    Ok((_, false)) => updated += 1,
+                                    Ok((_, true)) => {
+                                        added += 1;
+                                        last_node =
+                                            Some(settings::ProviderNavSelection::OAuthPool(
+                                                AuthProvider::ChatGpt,
+                                            ));
+                                    }
+                                    Ok((_, false)) => {
+                                        updated += 1;
+                                        last_node =
+                                            Some(settings::ProviderNavSelection::OAuthPool(
+                                                AuthProvider::ChatGpt,
+                                            ));
+                                    }
                                     Err(err) => errors.push(err.to_string()),
                                 }
                             } else if let Some(key) = parsed.api_key {
@@ -372,6 +967,7 @@ impl PiDesktopApp {
                                         api_base: Some("https://api.openai.com/v1".into()),
                                     },
                                 );
+                                last_node = Some(settings::ProviderNavSelection::Channel(ch_id));
                                 if is_new {
                                     added += 1;
                                 } else {
@@ -392,6 +988,9 @@ impl PiDesktopApp {
                 }
                 this.save_provider_registry();
                 this.sync_active_target_to_fields(window, cx);
+                if let Some(node) = last_node {
+                    this.select_provider_nav_node(node, window, cx);
+                }
                 if added > 0 || updated > 0 {
                     this.native_ui.show_onboard_banner = false;
                     this.status_message = match this.language {
@@ -467,12 +1066,18 @@ impl PiDesktopApp {
                 }
                 let creds = CredentialStore::new(CredentialStore::default_path());
                 match this
-                    .provider_ui.provider_registry
+                    .provider_ui
+                    .provider_registry
                     .upsert_codex_account(&parsed, None, &creds)
                 {
                     Ok((_, is_new)) => {
                         this.save_provider_registry();
                         this.sync_active_target_to_fields(window, cx);
+                        this.select_provider_nav_node(
+                            settings::ProviderNavSelection::OAuthPool(AuthProvider::ChatGpt),
+                            window,
+                            cx,
+                        );
                         this.native_ui.show_onboard_banner = false;
                         this.settings_ui.settings_error.clear();
                         this.status_message = if is_new {
@@ -496,251 +1101,6 @@ impl PiDesktopApp {
             });
         })
         .detach();
-    }
-
-    pub(crate) fn open_new_channel_form(
-        &mut self,
-        preset: Option<&ChannelPreset>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.provider_ui.channel_form_open = true;
-        self.provider_ui.channel_editing_id = preset.and_then(|p| {
-            self.provider_ui
-                .provider_registry
-                .find_matching_channel_id(p.name, p.base_url, p.wire_api)
-        });
-        self.settings_ui.channel_advanced_open = preset.is_none();
-        self.settings_ui.oauth_panel_open = false;
-        self.settings_ui.settings_error.clear();
-        if let Some(preset) = preset {
-            self.provider_ui.channel_name_input.update(cx, |input, cx| {
-                input.set_value(preset.name, window, cx);
-            });
-            self.provider_ui.channel_base_input.update(cx, |input, cx| {
-                input.set_value(preset.base_url, window, cx);
-            });
-            self.provider_ui.channel_wire_api = preset.wire_api;
-            let models_csv = preset
-                .default_models
-                .iter()
-                .map(|(_, id)| *id)
-                .collect::<Vec<_>>()
-                .join(", ");
-            self.provider_ui
-                .channel_models_input
-                .update(cx, |input, cx| {
-                    input.set_value(models_csv, window, cx);
-                });
-        } else {
-            self.provider_ui
-                .channel_name_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.provider_ui
-                .channel_base_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.provider_ui
-                .channel_models_input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-            self.provider_ui.channel_wire_api = WireApi::ChatCompletions;
-        }
-        self.provider_ui
-            .channel_key_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
-    }
-
-    pub(crate) fn open_edit_channel_form(
-        &mut self,
-        channel_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(channel) = self
-            .provider_ui
-            .provider_registry
-            .channels
-            .iter()
-            .find(|c| c.id == channel_id)
-            .cloned()
-        else {
-            return;
-        };
-        self.provider_ui.channel_form_open = true;
-        self.provider_ui.channel_editing_id = Some(channel.id);
-        self.settings_ui.channel_advanced_open = true;
-        self.settings_ui.oauth_panel_open = false;
-        self.provider_ui.channel_wire_api = channel.wire_api;
-        self.provider_ui.channel_name_input.update(cx, |input, cx| {
-            input.set_value(channel.name, window, cx);
-        });
-        self.provider_ui.channel_base_input.update(cx, |input, cx| {
-            input.set_value(channel.base_url, window, cx);
-        });
-        self.provider_ui
-            .channel_key_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.provider_ui
-            .channel_models_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.settings_ui.settings_error.clear();
-        cx.notify();
-    }
-
-    pub(crate) fn close_channel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.provider_ui.channel_form_open = false;
-        self.provider_ui.channel_editing_id = None;
-        self.settings_ui.channel_advanced_open = false;
-        self.provider_ui
-            .channel_name_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.provider_ui
-            .channel_base_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.provider_ui
-            .channel_models_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        self.provider_ui
-            .channel_key_input
-            .update(cx, |input, cx| input.set_value("", window, cx));
-    }
-
-    pub(crate) fn save_channel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.provider_ui.channel_form_open {
-            return;
-        }
-        let name = self
-            .provider_ui
-            .channel_name_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        let base_url = normalize_base_url(&self.provider_ui.channel_base_input.read(cx).value());
-        let api_key = self
-            .provider_ui
-            .channel_key_input
-            .read(cx)
-            .unmask_value()
-            .trim()
-            .to_string();
-        let models_raw = self
-            .provider_ui
-            .channel_models_input
-            .read(cx)
-            .value()
-            .to_string();
-
-        if name.is_empty() || !desktop_state::validate_endpoint(&base_url) {
-            self.settings_ui.settings_error = self
-                .tr(
-                    "请输入渠道名称与有效的 HTTP(S) Base URL。",
-                    "Enter a channel name and a valid HTTP(S) Base URL.",
-                )
-                .into();
-            cx.notify();
-            return;
-        }
-
-        let creds = CredentialStore::new(CredentialStore::default_path());
-        let was_editing = self.provider_ui.channel_editing_id.is_some();
-        let (channel_id, created_new_channel) =
-            if let Some(editing_id) = self.provider_ui.channel_editing_id.clone() {
-                self.provider_ui.provider_registry.update_channel(
-                    &editing_id,
-                    name,
-                    base_url.clone(),
-                    self.provider_ui.channel_wire_api,
-                );
-                (editing_id, false)
-            } else {
-                let model_ids: Vec<(String, String)> = models_raw
-                    .split([',', '\n', '，'])
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|id| (id.to_string(), id.to_string()))
-                    .collect();
-                let model_refs: Vec<(&str, &str)> = model_ids
-                    .iter()
-                    .map(|(a, b)| (a.as_str(), b.as_str()))
-                    .collect();
-                self.provider_ui.provider_registry.upsert_channel(
-                    ChannelProfile {
-                        id: String::new(),
-                        name,
-                        base_url: base_url.clone(),
-                        wire_api: self.provider_ui.channel_wire_api,
-                        enabled: true,
-                        source: ChannelSource::Manual,
-                        created_at: desktop_state::now(),
-                    },
-                    &model_refs,
-                )
-            };
-
-        if !api_key.is_empty() {
-            if let Err(err) = creds.save_channel_key(
-                &channel_id,
-                StoredApiKey {
-                    api_key: api_key.clone(),
-                    api_base: Some(base_url),
-                },
-            ) {
-                if created_new_channel {
-                    self.provider_ui
-                        .provider_registry
-                        .remove_channel(&channel_id);
-                }
-                self.settings_ui.settings_error = format!("{err:#}");
-                cx.notify();
-                return;
-            }
-            self.native_ui.show_onboard_banner = false;
-        }
-
-        let extra_models: Vec<String> = models_raw
-            .split([',', '\n', '，'])
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .collect();
-        if !extra_models.is_empty() && (was_editing || !created_new_channel) {
-            self.provider_ui.provider_registry.merge_fetched_models(
-                ModelSource::Channel {
-                    channel_id: channel_id.clone(),
-                },
-                &extra_models,
-                true,
-            );
-        }
-
-        if (created_new_channel || !api_key.is_empty())
-            && (self.provider_ui.provider_registry.active_model().is_none()
-                || !self.has_active_model_credential())
-        {
-            if let Some(first_key) = self
-                .provider_ui.provider_registry
-                .models
-                .iter()
-                .find(|m| {
-                    m.enabled
-                        && matches!(&m.source, ModelSource::Channel { channel_id: cid } if cid == &channel_id)
-                })
-                .map(|m| m.key.clone())
-            {
-                let _ = self.provider_ui.provider_registry.set_active_model_by_key(&first_key);
-            }
-        }
-        if self.provider_ui.custom_model_target.is_none() {
-            self.provider_ui.custom_model_target = Some(ModelSource::Channel { channel_id });
-        }
-        self.save_provider_registry();
-        self.sync_active_target_to_fields(window, cx);
-        self.persist_active_session();
-        self.close_channel_form(window, cx);
-        self.settings_ui.settings_error.clear();
-        self.status_message = self.tr("渠道已保存", "Channel saved").into();
-        cx.notify();
     }
 
     pub(crate) fn toggle_channel_enabled(
@@ -774,8 +1134,24 @@ impl PiDesktopApp {
         {
             let creds = CredentialStore::new(CredentialStore::default_path());
             let _ = creds.remove_channel_key(channel_id);
+            if self.provider_ui.loaded_channel_id.as_deref() == Some(channel_id) {
+                self.provider_ui.loaded_channel_id = None;
+            }
+            if self.provider_ui.discovery_channel_id.as_deref() == Some(channel_id) {
+                self.provider_ui.discovery_open = false;
+                self.provider_ui.discovery_channel_id = None;
+                self.provider_ui.discovered_models.clear();
+                self.provider_ui.discovery_selected_ids.clear();
+            }
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
+            if self.provider_ui.selected_node
+                == settings::ProviderNavSelection::Channel(channel_id.to_string())
+            {
+                let next = self.fallback_provider_nav_node();
+                self.select_provider_nav_node(next, window, cx);
+                return;
+            }
             cx.notify();
         }
     }
@@ -783,12 +1159,63 @@ impl PiDesktopApp {
     pub(crate) fn fetch_channel_models(
         &mut self,
         channel_id: String,
+        auto_triggered: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.provider_ui.channel_fetching_id.is_some() {
             return;
         }
+        if self.provider_ui.loaded_channel_id.as_deref() == Some(channel_id.as_str()) {
+            // Ensure latest edited Base URL / Key in input fields are persisted before probing.
+            let raw_base =
+                normalize_base_url(&self.provider_ui.channel_base_input.read(cx).value());
+            let raw_name = self
+                .provider_ui
+                .channel_name_input
+                .read(cx)
+                .value()
+                .trim()
+                .to_string();
+            let raw_key = self
+                .provider_ui
+                .channel_key_input
+                .read(cx)
+                .unmask_value()
+                .trim()
+                .to_string();
+            if desktop_state::validate_endpoint(&raw_base) {
+                let effective_name = if raw_name.is_empty() {
+                    self.provider_ui
+                        .provider_registry
+                        .channels
+                        .iter()
+                        .find(|c| c.id == channel_id)
+                        .map(|c| c.name.clone())
+                        .unwrap_or_else(|| "Custom".into())
+                } else {
+                    raw_name
+                };
+                self.provider_ui.provider_registry.update_channel(
+                    &channel_id,
+                    effective_name,
+                    raw_base.clone(),
+                    self.provider_ui.channel_wire_api,
+                );
+                if !raw_key.is_empty() {
+                    let creds = CredentialStore::new(CredentialStore::default_path());
+                    let _ = creds.save_channel_key(
+                        &channel_id,
+                        StoredApiKey {
+                            api_key: raw_key,
+                            api_base: Some(raw_base),
+                        },
+                    );
+                }
+                self.save_provider_registry();
+            }
+        }
+
         let Some(channel) = self
             .provider_ui
             .provider_registry
@@ -806,12 +1233,16 @@ impl PiDesktopApp {
             .flatten()
             .map(|k| k.api_key);
         self.provider_ui.channel_fetching_id = Some(channel_id.clone());
-        self.settings_ui.settings_error.clear();
+        if !auto_triggered {
+            self.settings_ui.settings_error.clear();
+        }
         cx.notify();
 
+        let wire_api = channel.wire_api;
+        let base_url = channel.base_url.clone();
         let worker = self.runtime.spawn(async move {
             cnx_runtime::LlmClient::new()
-                .fetch_models_with_metadata(&channel.base_url, key.as_deref())
+                .fetch_models_for_wire_api(&base_url, key.as_deref(), wire_api)
                 .await
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -821,41 +1252,301 @@ impl PiDesktopApp {
                 match result {
                     Ok(Ok(models)) => {
                         let total = models.len();
-                        let added = this
+                        let source = ModelSource::Channel {
+                            channel_id: channel_id.clone(),
+                        };
+
+                        // Refresh detected metadata on any models already belonging to this channel.
+                        let existing_ids: HashSet<String> = this
                             .provider_ui
                             .provider_registry
-                            .merge_fetched_models_with_metadata(
-                                ModelSource::Channel {
-                                    channel_id: channel_id.clone(),
-                                },
-                                &models,
-                                true,
-                            );
-                        this.save_provider_registry();
-                        this.sync_active_target_to_fields(window, cx);
-                        this.status_message = match this.language {
-                            Language::Chinese => {
-                                format!("拉取到 {total} 个模型（新增 {added} 个）")
-                            }
-                            Language::English => {
-                                format!("Fetched {total} model(s) ({added} new)")
-                            }
-                        };
+                            .models
+                            .iter()
+                            .filter(|m| m.source == source)
+                            .map(|m| m.model_id.clone())
+                            .collect();
+                        let already_present: Vec<_> = models
+                            .iter()
+                            .filter(|m| existing_ids.contains(&m.id))
+                            .cloned()
+                            .collect();
+                        if !already_present.is_empty() {
+                            this.provider_ui
+                                .provider_registry
+                                .merge_fetched_models_with_metadata(
+                                    source.clone(),
+                                    &already_present,
+                                    true,
+                                );
+                        }
+
+                        let unadded_count = models
+                            .iter()
+                            .filter(|m| !existing_ids.contains(&m.id))
+                            .count();
+
+                        this.provider_ui.discovery_channel_id = Some(channel_id.clone());
+                        this.provider_ui.discovered_models = models.clone();
+                        this.provider_ui.discovery_vendor_filter = None;
+                        this.provider_ui.discovery_selected_ids.clear();
+
+                        if total == 0 {
+                            this.status_message = this
+                                .tr(
+                                    "远端接口未返回可用模型列表，可手动输入模型 ID 添加。",
+                                    "Endpoint returned 0 models; you can add model IDs manually.",
+                                )
+                                .into();
+                        } else if total <= AUTO_IMPORT_REMOTE_MODELS_THRESHOLD {
+                            let added = this
+                                .provider_ui
+                                .provider_registry
+                                .merge_fetched_models_with_metadata(source, &models, true);
+                            this.provider_ui.discovery_open = false;
+                            this.save_provider_registry();
+                            this.sync_active_target_to_fields(window, cx);
+                            this.status_message = match this.language {
+                                Language::Chinese => {
+                                    format!("已自动获取 {total} 个模型（新增 {added} 个）")
+                                }
+                                Language::English => {
+                                    format!("Auto-fetched {total} model(s) ({added} new)")
+                                }
+                            };
+                        } else {
+                            // Large catalog (e.g. OpenRouter / NewAPI / CliRelay): open interactive picker!
+                            this.provider_ui.discovery_open = true;
+                            this.provider_ui.discovery_unadded_only = unadded_count > 0;
+                            this.provider_ui
+                                .discovery_search_input
+                                .update(cx, |inp, cx| inp.set_value("", window, cx));
+                            this.save_provider_registry();
+                            this.sync_active_target_to_fields(window, cx);
+                            this.status_message = match this.language {
+                                Language::Chinese => format!(
+                                    "发现远端 {total} 个模型（{unadded_count} 个未添加），请搜索并勾选需要启用的模型"
+                                ),
+                                Language::English => format!(
+                                    "Discovered {total} remote models ({unadded_count} unadded); filter and pick models below"
+                                ),
+                            };
+                        }
                     }
                     Ok(Err(err)) => {
-                        this.settings_ui.settings_error = format!(
-                            "{}: {err:#}",
-                            this.tr("拉取模型列表失败", "Failed to fetch models")
-                        );
+                        if !auto_triggered {
+                            this.settings_ui.settings_error = format!(
+                                "{}: {err:#}",
+                                this.tr("自动获取模型列表失败", "Failed to fetch models")
+                            );
+                        }
                     }
                     Err(err) => {
-                        this.settings_ui.settings_error = format!("Model fetch task failed: {err}");
+                        if !auto_triggered {
+                            this.settings_ui.settings_error =
+                                format!("Model fetch task failed: {err}");
+                        }
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(crate) fn toggle_discovered_model_selection(
+        &mut self,
+        model_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.provider_ui.discovery_selected_ids.remove(model_id) {
+            self.provider_ui
+                .discovery_selected_ids
+                .insert(model_id.to_string());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_all_filtered_discovered_models(
+        &mut self,
+        ids: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        for id in ids {
+            self.provider_ui.discovery_selected_ids.insert(id);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn clear_discovered_model_selection(&mut self, cx: &mut Context<Self>) {
+        self.provider_ui.discovery_selected_ids.clear();
+        cx.notify();
+    }
+
+    pub(crate) fn import_selected_discovered_models(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(channel_id) = self.provider_ui.discovery_channel_id.clone() else {
+            return;
+        };
+        if self.provider_ui.discovery_selected_ids.is_empty() {
+            return;
+        }
+        let chosen: Vec<_> = self
+            .provider_ui
+            .discovered_models
+            .iter()
+            .filter(|m| self.provider_ui.discovery_selected_ids.contains(&m.id))
+            .cloned()
+            .collect();
+        let added = self
+            .provider_ui
+            .provider_registry
+            .merge_fetched_models_with_metadata(ModelSource::Channel { channel_id }, &chosen, true);
+        self.provider_ui.discovery_selected_ids.clear();
+        self.provider_ui.discovery_open = false;
+        self.save_provider_registry();
+        self.sync_active_target_to_fields(window, cx);
+        self.status_message = match self.language {
+            Language::Chinese => format!("已导入并启用 {added} 个所选模型"),
+            Language::English => format!("Imported and enabled {added} selected model(s)"),
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn probe_managed_model(
+        &mut self,
+        key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.provider_ui.probing_model_key.is_some() {
+            return;
+        }
+        // Flush any uncommitted URL/Key edits if probing a model of the currently loaded channel.
+        if self.provider_ui.loaded_channel_id.is_some() {
+            self.commit_selected_channel_inline(window, cx);
+        }
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let Some(target) =
+            self.provider_ui
+                .provider_registry
+                .resolve_target(&key, &creds, env_fallback)
+        else {
+            self.settings_ui.settings_error = self
+                .tr(
+                    "未找到该模型的有效目标渠道或账户。",
+                    "Could not resolve model target.",
+                )
+                .into();
+            cx.notify();
+            return;
+        };
+
+        self.provider_ui.probing_model_key = Some(key.clone());
+        self.settings_ui.settings_error.clear();
+        cx.notify();
+
+        let base_url = target.base_url;
+        let wire_api = target.wire_api;
+        let token = target.bearer_token;
+        let model_id = target.model_id.clone();
+        let source_label = target.source_label.clone();
+        let extra_headers = match target.account_id_header {
+            Some(acct) if !acct.trim().is_empty() => {
+                vec![("chatgpt-account-id".to_string(), acct)]
+            }
+            _ => Vec::new(),
+        };
+
+        let probe_model_id = model_id.clone();
+        let worker = self.runtime.spawn(async move {
+            cnx_runtime::LlmClient::new()
+                .with_extra_headers(extra_headers)
+                .probe_model_connectivity(&base_url, token.as_deref(), wire_api, &probe_model_id)
+                .await
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let outcome = worker.await;
+            let _ = this.update(cx, |this, cx| {
+                this.provider_ui.probing_model_key = None;
+                match outcome {
+                    Ok(probe) => {
+                        if probe.ok {
+                            this.settings_ui.settings_error.clear();
+                            this.status_message = match this.language {
+                                Language::Chinese => format!(
+                                    "连通性测试通过：{source_label} / {model_id}（耗时 {} ms）",
+                                    probe.latency_ms
+                                ),
+                                Language::English => format!(
+                                    "Connectivity OK: {source_label} / {model_id} ({} ms)",
+                                    probe.latency_ms
+                                ),
+                            };
+                        } else {
+                            this.settings_ui.settings_error = match this.language {
+                                Language::Chinese => format!(
+                                    "连通性测试失败（{source_label} / {model_id}）：{}",
+                                    probe.message
+                                ),
+                                Language::English => format!(
+                                    "Connectivity failed ({source_label} / {model_id}): {}",
+                                    probe.message
+                                ),
+                            };
+                        }
+                        this.provider_ui.model_probe_results.insert(key, probe);
+                    }
+                    Err(err) => {
+                        this.settings_ui.settings_error = format!("Probe task error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn probe_channel_quick(
+        &mut self,
+        channel_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_key = self
+            .provider_ui
+            .provider_registry
+            .active_model()
+            .filter(|m| matches!(&m.source, ModelSource::Channel { channel_id: cid } if cid == channel_id))
+            .map(|m| m.key.clone())
+            .or_else(|| {
+                self.provider_ui
+                    .provider_registry
+                    .models
+                    .iter()
+                    .find(|m| {
+                        m.enabled
+                            && matches!(&m.source, ModelSource::Channel { channel_id: cid } if cid == channel_id)
+                    })
+                    .map(|m| m.key.clone())
+            })
+            .or_else(|| {
+                self.provider_ui
+                    .provider_registry
+                    .models
+                    .iter()
+                    .find(|m| matches!(&m.source, ModelSource::Channel { channel_id: cid } if cid == channel_id))
+                    .map(|m| m.key.clone())
+            });
+        if let Some(model_key) = active_key {
+            self.probe_managed_model(model_key, window, cx);
+        } else {
+            self.fetch_channel_models(channel_id.to_string(), false, window, cx);
+        }
     }
 
     pub(crate) fn toggle_managed_model(
@@ -896,62 +1587,103 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn add_custom_managed_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let model_id = self
+        let raw_input = self
             .provider_ui
             .custom_model_input
             .read(cx)
             .value()
             .trim()
             .to_string();
-        if model_id.is_empty() {
+        if raw_input.is_empty() {
             return;
         }
-        let target = self
-            .provider_ui
-            .custom_model_target
-            .clone()
-            .or_else(|| {
-                self.provider_ui
-                    .provider_registry
-                    .channels
-                    .first()
-                    .map(|c| ModelSource::Channel {
-                        channel_id: c.id.clone(),
-                    })
-            })
-            .or_else(|| {
-                self.provider_ui
-                    .provider_registry
-                    .accounts
-                    .first()
-                    .map(|a| ModelSource::ProviderPool {
-                        provider: a.provider,
-                    })
-            });
+        let target = match &self.provider_ui.selected_node {
+            settings::ProviderNavSelection::Channel(cid) => Some(ModelSource::Channel {
+                channel_id: cid.clone(),
+            }),
+            settings::ProviderNavSelection::OAuthPool(provider) => {
+                Some(ModelSource::ProviderPool {
+                    provider: *provider,
+                })
+            }
+            _ => self
+                .provider_ui
+                .provider_registry
+                .channels
+                .first()
+                .map(|c| ModelSource::Channel {
+                    channel_id: c.id.clone(),
+                })
+                .or_else(|| {
+                    self.provider_ui
+                        .provider_registry
+                        .accounts
+                        .first()
+                        .map(|a| ModelSource::ProviderPool {
+                            provider: a.provider,
+                        })
+                }),
+        };
         let Some(source) = target else {
             self.settings_ui.settings_error = self
                 .tr(
-                    "请先添加一个账户或渠道，再添加模型。",
-                    "Add an account or channel before adding custom models.",
+                    "请先在左侧选择或添加一个供应商，再添加模型。",
+                    "Select or add a provider on the left before adding models.",
                 )
                 .into();
             cx.notify();
             return;
         };
-        if let Some(key) = self
-            .provider_ui
-            .provider_registry
-            .add_custom_model(source, &model_id, None)
+
+        let mut last_added_key = None;
+        let mut added_count = 0usize;
+        for model_id in raw_input
+            .split([',', '\n', '，'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            self.provider_ui
-                .provider_registry
-                .set_active_model_by_key(&key);
+            if let Some(key) =
+                self.provider_ui
+                    .provider_registry
+                    .add_custom_model(source.clone(), model_id, None)
+            {
+                // Check if remote discovery cache already holds metadata for this exact ID!
+                if let Some(discovered) = self
+                    .provider_ui
+                    .discovered_models
+                    .iter()
+                    .find(|d| d.id.eq_ignore_ascii_case(model_id))
+                {
+                    if let Some(m) = self
+                        .provider_ui
+                        .provider_registry
+                        .models
+                        .iter_mut()
+                        .find(|m| m.key == key)
+                    {
+                        m.detected_vision = discovered.supports_vision;
+                        m.detected_context_window = discovered.context_window;
+                        m.detected_max_output_tokens = discovered.max_output_tokens;
+                    }
+                }
+                last_added_key = Some(key);
+                added_count += 1;
+            }
+        }
+
+        if let Some(key) = last_added_key {
+            if added_count == 1 {
+                self.provider_ui
+                    .provider_registry
+                    .set_active_model_by_key(&key);
+            }
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             self.provider_ui
                 .custom_model_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
             self.settings_ui.settings_error.clear();
+            let _ = model_key_for;
             cx.notify();
         }
     }
@@ -963,7 +1695,7 @@ impl PiDesktopApp {
     ) {
         let discovered = cnx_runtime::auth::discover_external_cli_credentials();
         if discovered.is_empty() {
-            self.codex_eco.local_llm_notice = self
+            self.status_message = self
                 .tr(
                     "未检测到 ANTHROPIC/GEMINI/AZURE/BEDROCK 环境变量或 ~/.claude / ~/.gemini 本地凭证。",
                     "No local Anthropic/Gemini/Azure/Bedrock env vars or ~/.claude / ~/.gemini credentials found.",
@@ -974,11 +1706,12 @@ impl PiDesktopApp {
         }
         let store = CredentialStore::new(CredentialStore::default_path());
         let mut imported = 0usize;
+        let mut first_channel_id: Option<String> = None;
         for cred in &discovered {
             let Some(secret) = cred.api_key_or_token.as_deref() else {
                 continue;
             };
-            let (default_url, default_wire) =
+            let (default_url, _) =
                 cnx_runtime::provider_registry::default_endpoint_for_provider(cred.provider);
             let resolved_base = cred
                 .base_url
@@ -1003,7 +1736,7 @@ impl PiDesktopApp {
                         base_url: resolved_base.clone(),
                         wire_api: cred.wire_api,
                         enabled: true,
-                        source: cnx_runtime::provider_registry::ChannelSource::CodexConfig,
+                        source: ChannelSource::CodexConfig,
                         created_at: desktop_state::now(),
                     },
                     model_refs,
@@ -1011,20 +1744,25 @@ impl PiDesktopApp {
             };
             let _ = store.save_channel_key(
                 &ch_id,
-                cnx_runtime::auth::StoredApiKey {
+                StoredApiKey {
                     api_key: secret.to_string(),
                     api_base: Some(resolved_base),
                 },
             );
-            let _ = default_wire;
+            if first_channel_id.is_none() {
+                first_channel_id = Some(ch_id);
+            }
             imported += 1;
         }
         self.save_provider_registry();
         self.sync_active_target_to_fields(window, cx);
-        self.codex_eco.local_llm_notice = if self.language == Language::Chinese {
-            format!("已发现并导入 {imported} 个本地 CLI/环境变量提供商渠道")
+        if let Some(cid) = first_channel_id {
+            self.select_provider_nav_node(settings::ProviderNavSelection::Channel(cid), window, cx);
+        }
+        self.status_message = if self.language == Language::Chinese {
+            format!("已发现并导入 {imported} 个本地 CLI/环境变量供应商")
         } else {
-            format!("Discovered & imported {imported} local CLI/env provider channel(s)")
+            format!("Discovered & imported {imported} local CLI/env provider(s)")
         };
         cx.notify();
     }
@@ -1036,6 +1774,10 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         if self.provider_ui.provider_registry.remove_model(key) {
+            if self.provider_ui.editing_metadata_model_key.as_deref() == Some(key) {
+                self.provider_ui.editing_metadata_model_key = None;
+            }
+            self.provider_ui.model_probe_results.remove(key);
             self.save_provider_registry();
             self.sync_active_target_to_fields(window, cx);
             cx.notify();

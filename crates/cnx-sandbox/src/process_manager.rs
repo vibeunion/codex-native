@@ -135,6 +135,48 @@ impl ProcessManager {
         if trimmed.is_empty() {
             bail!("Command must not be empty");
         }
+        self.exec_spec_streaming(
+            cwd,
+            &crate::brush_shell::ShellOrDirectCommand::Shell(trimmed.to_string()),
+            tty,
+            background,
+            yield_time_ms,
+            sandbox,
+            env_policy,
+            stream_tx,
+        )
+        .await
+    }
+
+    /// Starts either a Bash shell script or a Direct `argv` process in `cwd`, streaming incremental
+    /// UTF-8 output chunks to `stream_tx` as they arrive.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec_spec_streaming(
+        &self,
+        cwd: &Path,
+        spec: &crate::brush_shell::ShellOrDirectCommand,
+        tty: bool,
+        background: bool,
+        yield_time_ms: Option<u64>,
+        sandbox: Option<&SandboxConfig>,
+        env_policy: Option<&CodexShellEnvPolicy>,
+        stream_tx: Option<tokio::sync::mpsc::Sender<String>>,
+    ) -> Result<ExecCommandOutput> {
+        let display_cmd = match spec {
+            crate::brush_shell::ShellOrDirectCommand::Shell(s) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    bail!("Command must not be empty");
+                }
+                t.to_string()
+            }
+            crate::brush_shell::ShellOrDirectCommand::Direct(d) => {
+                if d.program.trim().is_empty() {
+                    bail!("Direct `program` must not be empty");
+                }
+                d.format_for_policy_and_display()
+            }
+        };
         let session_id = self.allocate_id();
         let wait_ms = yield_time_ms
             .unwrap_or(if background { 1_500 } else { 10_000 })
@@ -156,9 +198,9 @@ impl ProcessManager {
             None
         };
 
-        let mut cmd = build_process_command(
+        let mut cmd = build_process_command_from_spec(
             cwd,
-            trimmed,
+            spec,
             tty,
             sandbox,
             env_policy,
@@ -174,6 +216,7 @@ impl ProcessManager {
                 .env("NO_PROXY", "localhost,127.0.0.1")
                 .env("no_proxy", "localhost,127.0.0.1");
         }
+        cnx_protocol::process::hide_std_console_window(cmd.as_std_mut());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -183,7 +226,7 @@ impl ProcessManager {
 
         let mut child = cmd
             .spawn()
-            .with_context(|| format!("Failed to spawn process for `{trimmed}`"))?;
+            .with_context(|| format!("Failed to spawn process for `{display_cmd}`"))?;
         let stdin = child.stdin.take();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -214,7 +257,7 @@ impl ProcessManager {
         let child_pid = child.id().unwrap_or(0);
         let proc = Arc::new(ManagedProcess {
             id: session_id.clone(),
-            command: trimmed.to_string(),
+            command: display_cmd,
             cwd: cwd.to_path_buf(),
             tty,
             started_at_ms: now_ms(),
@@ -400,6 +443,7 @@ impl ProcessManager {
             if let Ok(mut flag) = proc.stopped.lock() {
                 *flag = true;
             }
+            #[cfg_attr(not(unix), allow(unused_variables))]
             let pid = proc.pid.swap(0, Ordering::AcqRel);
             #[cfg(unix)]
             if pid > 0 && pid <= i32::MAX as u32 {
@@ -415,6 +459,7 @@ impl ProcessManager {
     }
 }
 
+#[cfg(test)]
 fn build_process_command(
     cwd: &Path,
     command_str: &str,
@@ -423,100 +468,142 @@ fn build_process_command(
     env_policy: Option<&CodexShellEnvPolicy>,
     proxy_port: Option<u16>,
 ) -> Command {
-    let mut cmd = if let Some(cfg) = sandbox.filter(|cfg| {
-        !tty || cfg.mode != crate::sandbox::SandboxMode::FullAccess || !cfg.allow_network
-    }) {
-        let effective_cmd = if tty {
-            #[cfg(target_os = "macos")]
-            {
-                std::borrow::Cow::Owned(format!(
-                    "script -q /dev/null sh -c {}",
-                    crate::ssh_bridge::shell_single_quote(command_str)
-                ))
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                std::borrow::Cow::Owned(format!(
-                    "script -q -e -c {} /dev/null",
-                    crate::ssh_bridge::shell_single_quote(command_str)
-                ))
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = tty;
-                std::borrow::Cow::Borrowed(command_str)
-            }
-        } else {
-            std::borrow::Cow::Borrowed(command_str)
-        };
-        crate::sandbox::build_sandboxed_shell_command_with_proxy(
-            cwd,
-            &effective_cmd,
-            cfg.clone(),
-            proxy_port,
-        )
-    } else if tty {
-        #[cfg(target_os = "macos")]
-        {
-            let mut c = Command::new("script");
-            c.arg("-q")
-                .arg("/dev/null")
-                .arg("sh")
-                .arg("-c")
-                .arg(command_str);
-            c.current_dir(cwd);
-            c
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            let mut c = Command::new("script");
-            c.arg("-q")
-                .arg("-e")
-                .arg("-c")
-                .arg(command_str)
-                .arg("/dev/null");
-            c.current_dir(cwd);
-            c
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = tty;
-            let cfg = SandboxConfig {
+    build_process_command_from_spec(
+        cwd,
+        &crate::brush_shell::ShellOrDirectCommand::Shell(command_str.to_string()),
+        tty,
+        sandbox,
+        env_policy,
+        proxy_port,
+    )
+}
+
+fn build_process_command_from_spec(
+    cwd: &Path,
+    spec: &crate::brush_shell::ShellOrDirectCommand,
+    tty: bool,
+    sandbox: Option<&SandboxConfig>,
+    env_policy: Option<&CodexShellEnvPolicy>,
+    proxy_port: Option<u16>,
+) -> Command {
+    let mut cmd = match spec {
+        crate::brush_shell::ShellOrDirectCommand::Direct(direct) if !tty => {
+            let effective_cfg = sandbox.cloned().unwrap_or(SandboxConfig {
                 mode: crate::sandbox::SandboxMode::FullAccess,
                 allow_network: true,
                 ..Default::default()
-            };
-            crate::sandbox::build_sandboxed_shell_command_with_proxy(
+            });
+            crate::sandbox::build_sandboxed_direct_command_with_proxy(
                 cwd,
-                command_str,
-                cfg,
+                direct,
+                effective_cfg,
                 proxy_port,
             )
         }
-    } else {
-        let _ = proxy_port;
-        #[cfg(unix)]
-        {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(command_str).current_dir(cwd);
-            c
-        }
-        #[cfg(target_os = "windows")]
-        {
-            let mut c = crate::sandbox::build_windows_cmd_command(command_str);
-            c.current_dir(cwd)
-                .env("PYTHONUTF8", "1")
-                .env("PYTHONIOENCODING", "utf-8")
-                .env("PYTHONUNBUFFERED", "1")
-                .env("GIT_TERMINAL_PROMPT", "0")
-                .env("GCM_INTERACTIVE", "never");
-            c
-        }
-        #[cfg(not(any(unix, target_os = "windows")))]
-        {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(command_str).current_dir(cwd);
-            c
+        _ => {
+            let shell_body: std::borrow::Cow<'_, str> = match spec {
+                crate::brush_shell::ShellOrDirectCommand::Shell(s) => {
+                    std::borrow::Cow::Borrowed(s.trim())
+                }
+                crate::brush_shell::ShellOrDirectCommand::Direct(d) => {
+                    let mut quoted = Vec::with_capacity(1 + d.args.len());
+                    quoted.push(crate::ssh_bridge::shell_single_quote(&d.program));
+                    for a in &d.args {
+                        quoted.push(crate::ssh_bridge::shell_single_quote(a));
+                    }
+                    std::borrow::Cow::Owned(quoted.join(" "))
+                }
+            };
+            let command_str = shell_body.as_ref();
+            if let Some(cfg) = sandbox.filter(|cfg| {
+                !tty || cfg.mode != crate::sandbox::SandboxMode::FullAccess || !cfg.allow_network
+            }) {
+                let effective_cmd = if tty {
+                    #[cfg(target_os = "macos")]
+                    {
+                        std::borrow::Cow::Owned(format!(
+                            "script -q /dev/null sh -c {}",
+                            crate::ssh_bridge::shell_single_quote(command_str)
+                        ))
+                    }
+                    #[cfg(all(unix, not(target_os = "macos")))]
+                    {
+                        std::borrow::Cow::Owned(format!(
+                            "script -q -e -c {} /dev/null",
+                            crate::ssh_bridge::shell_single_quote(command_str)
+                        ))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = tty;
+                        std::borrow::Cow::Borrowed(command_str)
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(command_str)
+                };
+                crate::sandbox::build_sandboxed_shell_command_with_proxy(
+                    cwd,
+                    &effective_cmd,
+                    cfg.clone(),
+                    proxy_port,
+                )
+            } else if tty {
+                #[cfg(target_os = "macos")]
+                {
+                    let mut c = Command::new("script");
+                    c.arg("-q")
+                        .arg("/dev/null")
+                        .arg("sh")
+                        .arg("-c")
+                        .arg(command_str);
+                    c.current_dir(cwd);
+                    c
+                }
+                #[cfg(all(unix, not(target_os = "macos")))]
+                {
+                    let mut c = Command::new("script");
+                    c.arg("-q")
+                        .arg("-e")
+                        .arg("-c")
+                        .arg(command_str)
+                        .arg("/dev/null");
+                    c.current_dir(cwd);
+                    c
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tty;
+                    let cfg = SandboxConfig {
+                        mode: crate::sandbox::SandboxMode::FullAccess,
+                        allow_network: true,
+                        ..Default::default()
+                    };
+                    crate::sandbox::build_sandboxed_shell_command_with_proxy(
+                        cwd,
+                        command_str,
+                        cfg,
+                        proxy_port,
+                    )
+                }
+            } else {
+                let _ = proxy_port;
+                #[cfg(unix)]
+                {
+                    let mut c = Command::new("sh");
+                    c.arg("-c").arg(command_str).current_dir(cwd);
+                    c
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    crate::windows_sandbox::build_windows_brush_shell_command(cwd, command_str)
+                }
+                #[cfg(not(any(unix, target_os = "windows")))]
+                {
+                    let mut c = Command::new("sh");
+                    c.arg("-c").arg(command_str).current_dir(cwd);
+                    c
+                }
+            }
         }
     };
 
@@ -834,7 +921,7 @@ mod tests {
     async fn exited_sessions_are_pruned_above_cap() {
         let pm = ProcessManager::new();
         let cwd = std::env::temp_dir();
-        let cmd = if cfg!(windows) { "exit /b 0" } else { "true" };
+        let cmd = if cfg!(windows) { "exit 0" } else { "true" };
         for _ in 0..25 {
             let out = pm
                 .exec_command(&cwd, cmd, false, false, Some(500), None, None)
@@ -846,6 +933,45 @@ mod tests {
         assert!(
             retained <= MAX_RETAINED_EXITED_SESSIONS,
             "retained={retained}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_spec_streaming_supports_direct_argv_without_shell() {
+        let pm = ProcessManager::new();
+        let cwd = std::env::temp_dir();
+        let spec = if cfg!(windows) {
+            crate::brush_shell::ShellOrDirectCommand::Direct(
+                crate::brush_shell::DirectCommandSpec::new(
+                    "cmd.exe",
+                    vec![
+                        "/d".into(),
+                        "/c".into(),
+                        "echo".into(),
+                        "direct_pm_ok".into(),
+                    ],
+                )
+                .unwrap(),
+            )
+        } else {
+            crate::brush_shell::ShellOrDirectCommand::Direct(
+                crate::brush_shell::DirectCommandSpec::new(
+                    "printf",
+                    vec!["%s\n".into(), "direct_pm_ok".into()],
+                )
+                .unwrap(),
+            )
+        };
+        let out = pm
+            .exec_spec_streaming(&cwd, &spec, false, false, Some(2000), None, None, None)
+            .await
+            .expect("exec_spec_streaming");
+        assert!(!out.running);
+        assert_eq!(out.exit_code, Some(0));
+        assert!(
+            out.output.contains("direct_pm_ok"),
+            "output={:?}",
+            out.output
         );
     }
 }

@@ -90,20 +90,18 @@ impl ProviderRegistry {
         }
 
         let clean_name = display_name.trim();
-        self.models.push(ManagedModel {
-            key: key.clone(),
-            model_id: clean_id.to_string(),
-            display_name: if clean_name.is_empty() {
+        self.models.push(ManagedModel::new(
+            key.clone(),
+            clean_id.to_string(),
+            if clean_name.is_empty() {
                 clean_id.to_string()
             } else {
                 clean_name.to_string()
             },
             source,
-            enabled: true,
-            origin: ModelOrigin::Imported,
-            supports_vision: None,
-            detected_vision: None,
-        });
+            true,
+            ModelOrigin::Imported,
+        ));
         self.active_model_key = Some(key.clone());
         Some(key)
     }

@@ -70,10 +70,7 @@ impl ExecCommandTool {
         arguments: Value,
         stream_tx: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Result<String> {
-        let command = arguments
-            .get("command")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Missing required 'command' argument"))?;
+        let spec = cnx_sandbox::parse_shell_or_direct_arguments(&arguments)?;
         let tty = arguments
             .get("tty")
             .and_then(|v| v.as_bool())
@@ -95,9 +92,9 @@ impl ExecCommandTool {
 
         let out = self
             .manager
-            .exec_command_streaming(
+            .exec_spec_streaming(
                 &cwd,
-                command,
+                &spec,
                 tty,
                 background,
                 yield_time_ms,
@@ -121,7 +118,7 @@ impl Tool for ExecCommandTool {
     }
 
     fn description(&self) -> &str {
-        "Run a command inside a persistent PTY or background session and return incremental output plus a session_id for follow-up interaction via `write_stdin` or termination via `stop_process`."
+        "Run an external program (`program` + `args` Direct argv) or Bash command (`command`) inside a persistent PTY or background session and return incremental output plus a session_id for follow-up interaction via `write_stdin` or termination via `stop_process`."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -130,7 +127,16 @@ impl Tool for ExecCommandTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "Shell command to run"
+                    "description": "Bash command string to run (optional when `program` is provided)"
+                },
+                "program": {
+                    "type": "string",
+                    "description": "Executable name or path to spawn directly without shell escaping"
+                },
+                "args": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Literal argument vector passed to `program`"
                 },
                 "tty": {
                     "type": "boolean",
@@ -148,8 +154,7 @@ impl Tool for ExecCommandTool {
                     "type": "string",
                     "description": "Optional working directory relative to workspace root"
                 }
-            },
-            "required": ["command"]
+            }
         })
     }
 

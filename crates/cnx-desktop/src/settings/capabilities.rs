@@ -1,6 +1,44 @@
 use super::*;
 
 impl PiDesktopApp {
+    pub(crate) fn toggle_mimosa_security_pack(&mut self, cx: &mut Context<Self>) {
+        let active = cnx_runtime::has_mimosa_security_hooks(&self.policy_hooks.lifecycle_hooks);
+        self.policy_hooks
+            .lifecycle_hooks
+            .retain(|h| !h.id.starts_with(cnx_runtime::MIMOSA_HOOK_ID_PREFIX));
+        if !active {
+            let ws = self.active_workspace_dir();
+            let plugin_root = ws
+                .join("plugins")
+                .join(cnx_runtime::MIMOSA_SECURITY_PLUGIN_ID);
+            let mut builtin_hooks = cnx_runtime::builtin_mimosa_security_hooks();
+            if plugin_root.is_dir() {
+                for hook in &mut builtin_hooks {
+                    hook.command = hook.command.replace(
+                        "plugins/mimosa-security-guard/",
+                        &format!("{}/", plugin_root.display()),
+                    );
+                }
+            }
+            self.policy_hooks.lifecycle_hooks.extend(builtin_hooks);
+            self.status_message = self
+                .tr(
+                    "已启用 Mimosa 本地安全护栏包（写前检查 + 出站脱敏审计 + Git 门禁）",
+                    "Enabled Mimosa Local Security Guard Pack (pre-write + DLP + Git gate)",
+                )
+                .into();
+        } else {
+            self.status_message = self
+                .tr(
+                    "已停用 Mimosa 本地安全护栏包",
+                    "Disabled Mimosa Local Security Guard Pack",
+                )
+                .into();
+        }
+        self.persist_active_session();
+        cx.notify();
+    }
+
     pub(super) fn agent_capabilities_settings(
         &self,
         narrow: bool,
@@ -31,7 +69,10 @@ impl PiDesktopApp {
 
             card(c)
                 .child(setting_row(
-                    self.tr("审批信任规则 (Allowlist / Denylist)", "Approval Rules (Allowlist / Denylist)"),
+                    self.tr(
+                        "审批信任规则 (Allowlist / Denylist)",
+                        "Approval Rules (Allowlist / Denylist)",
+                    ),
                     self.tr(
                         "支持前缀（cargo test *）与正则（re:...）；Denylist 黑名单优先级最高。",
                         "Supports prefix (cargo test *) and regex (re:...); Denylist always overrides Allowlist.",
@@ -49,7 +90,8 @@ impl PiDesktopApp {
                                     self.tr("+ 添加规则", "+ Add Rule")
                                 })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings_ui.rule_form_open = !this.settings_ui.rule_form_open;
+                                    this.settings_ui.rule_form_open =
+                                        !this.settings_ui.rule_form_open;
                                     cx.notify();
                                 })),
                         )
@@ -72,7 +114,8 @@ impl PiDesktopApp {
                                         .child(
                                             chip_button(
                                                 "rule-act-toggle",
-                                                self.policy_hooks.rule_action == cnx_runtime::ApprovalRuleAction::Allow,
+                                                self.policy_hooks.rule_action
+                                                    == cnx_runtime::ApprovalRuleAction::Allow,
                                                 match self.policy_hooks.rule_action {
                                                     cnx_runtime::ApprovalRuleAction::Allow => {
                                                         self.tr("允许 Allow", "Allow")
@@ -86,21 +129,23 @@ impl PiDesktopApp {
                                                 c,
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.policy_hooks.rule_action = match this.policy_hooks.rule_action {
-                                                    cnx_runtime::ApprovalRuleAction::Allow => {
-                                                        cnx_runtime::ApprovalRuleAction::Deny
-                                                    }
-                                                    cnx_runtime::ApprovalRuleAction::Deny => {
-                                                        cnx_runtime::ApprovalRuleAction::Allow
-                                                    }
-                                                };
+                                                this.policy_hooks.rule_action =
+                                                    match this.policy_hooks.rule_action {
+                                                        cnx_runtime::ApprovalRuleAction::Allow => {
+                                                            cnx_runtime::ApprovalRuleAction::Deny
+                                                        }
+                                                        cnx_runtime::ApprovalRuleAction::Deny => {
+                                                            cnx_runtime::ApprovalRuleAction::Allow
+                                                        }
+                                                    };
                                                 cx.notify();
                                             })),
                                         )
                                         .child(
                                             chip_button(
                                                 "rule-scope-toggle",
-                                                self.policy_hooks.rule_scope == cnx_runtime::ApprovalRuleScope::Project,
+                                                self.policy_hooks.rule_scope
+                                                    == cnx_runtime::ApprovalRuleScope::Project,
                                                 match self.policy_hooks.rule_scope {
                                                     cnx_runtime::ApprovalRuleScope::Project => {
                                                         self.tr("作用域: 项目", "Scope: Project")
@@ -114,14 +159,15 @@ impl PiDesktopApp {
                                                 c,
                                             )
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.policy_hooks.rule_scope = match this.policy_hooks.rule_scope {
-                                                    cnx_runtime::ApprovalRuleScope::Project => {
-                                                        cnx_runtime::ApprovalRuleScope::Global
-                                                    }
-                                                    cnx_runtime::ApprovalRuleScope::Global => {
-                                                        cnx_runtime::ApprovalRuleScope::Project
-                                                    }
-                                                };
+                                                this.policy_hooks.rule_scope =
+                                                    match this.policy_hooks.rule_scope {
+                                                        cnx_runtime::ApprovalRuleScope::Project => {
+                                                            cnx_runtime::ApprovalRuleScope::Global
+                                                        }
+                                                        cnx_runtime::ApprovalRuleScope::Global => {
+                                                            cnx_runtime::ApprovalRuleScope::Project
+                                                        }
+                                                    };
                                                 cx.notify();
                                             })),
                                         ),
@@ -154,9 +200,13 @@ impl PiDesktopApp {
                                                     .small()
                                                     .h(px(32.))
                                                     .child(self.tr("保存规则", "Save Rule"))
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.add_approval_rule_from_form(window, cx);
-                                                    })),
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.add_approval_rule_from_form(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
                                             ),
                                     )
                                 }),
@@ -206,7 +256,11 @@ impl PiDesktopApp {
                                                         } else {
                                                             c.accent_green
                                                         }))
-                                                        .child(if is_deny { "DENY" } else { "ALLOW" }),
+                                                        .child(if is_deny {
+                                                            "DENY"
+                                                        } else {
+                                                            "ALLOW"
+                                                        }),
                                                 )
                                                 .child(
                                                     div()
@@ -241,7 +295,10 @@ impl PiDesktopApp {
                                                     div()
                                                         .text_size(self.ui_text(12.))
                                                         .truncate()
-                                                        .child(format!("{}: {}", rule.tool, rule.pattern)),
+                                                        .child(format!(
+                                                            "{}: {}",
+                                                            rule.tool, rule.pattern
+                                                        )),
                                                 ),
                                         )
                                         .child(
@@ -262,10 +319,16 @@ impl PiDesktopApp {
                                                     Button::new(format!("del-rule-{}", rule.id))
                                                         .ghost()
                                                         .small()
-                                                        .child(Icon::new(Glyph::Trash).size(px(13.)))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.remove_approval_rule(scope, &rid_del, cx);
-                                                        })),
+                                                        .child(
+                                                            Icon::new(Glyph::Trash).size(px(13.)),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.remove_approval_rule(
+                                                                    scope, &rid_del, cx,
+                                                                );
+                                                            },
+                                                        )),
                                                 ),
                                         )
                                 })),
@@ -275,7 +338,10 @@ impl PiDesktopApp {
 
         let hooks_card = card(c)
             .child(setting_row(
-                self.tr("生命周期钩子 (Lifecycle Hooks)", "Lifecycle Hooks (.codex/hooks.json)"),
+                self.tr(
+                    "生命周期钩子 (Lifecycle Hooks)",
+                    "Lifecycle Hooks (.codex/hooks.json)",
+                ),
                 self.tr(
                     "支持 PreToolUse / PostToolUse / Stop 自动验证钩子（Stop 失败时可自动驱动修复）。",
                     "Run shell hooks on PreToolUse, PostToolUse, or Stop; blocking Stop hooks auto-feed failures to Agent.",
@@ -315,11 +381,19 @@ impl PiDesktopApp {
                 let entries = self.collect_hook_trust_entries();
                 let pending_count = entries
                     .iter()
-                    .filter(|e| matches!(e.status, cnx_runtime::HookTrustStatus::NeedsReview { .. }))
+                    .filter(|e| {
+                        matches!(e.status, cnx_runtime::HookTrustStatus::NeedsReview { .. })
+                    })
                     .count();
                 let trusted_count = entries
                     .iter()
-                    .filter(|e| matches!(e.status, cnx_runtime::HookTrustStatus::Trusted { .. } | cnx_runtime::HookTrustStatus::ManagedTrusted))
+                    .filter(|e| {
+                        matches!(
+                            e.status,
+                            cnx_runtime::HookTrustStatus::Trusted { .. }
+                                | cnx_runtime::HookTrustStatus::ManagedTrusted
+                        )
+                    })
                     .count();
                 div()
                     .px(px(16.))
@@ -543,10 +617,12 @@ impl PiDesktopApp {
                                                     menu = menu.item(
                                                         PopupMenuItem::new(lbl).on_click(
                                                             move |_, _, cx| {
-                                                                let _ = app.update(cx, |this, cx| {
-                                                                    this.policy_hooks.hook_event = ev;
-                                                                    cx.notify();
-                                                                });
+                                                                let _ =
+                                                                    app.update(cx, |this, cx| {
+                                                                        this.policy_hooks
+                                                                            .hook_event = ev;
+                                                                        cx.notify();
+                                                                    });
                                                             },
                                                         ),
                                                     );
@@ -564,7 +640,8 @@ impl PiDesktopApp {
                                             c,
                                         )
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.policy_hooks.hook_block_on_failure = !this.policy_hooks.hook_block_on_failure;
+                                            this.policy_hooks.hook_block_on_failure =
+                                                !this.policy_hooks.hook_block_on_failure;
                                             cx.notify();
                                         })),
                                     ),
@@ -592,14 +669,16 @@ impl PiDesktopApp {
                                             c,
                                             self.preferences.reduced_motion,
                                         )))
-                                        .child(div().flex_1().min_w(px(180.)).child(labeled_input(
-                                            self.tr("执行命令", "Command"),
-                                            &ph_inputs.hook_command_input,
-                                            font_size,
-                                            small_text,
-                                            c,
-                                            self.preferences.reduced_motion,
-                                        )))
+                                        .child(div().flex_1().min_w(px(180.)).child(
+                                            labeled_input(
+                                                self.tr("执行命令", "Command"),
+                                                &ph_inputs.hook_command_input,
+                                                font_size,
+                                                small_text,
+                                                c,
+                                                self.preferences.reduced_motion,
+                                            ),
+                                        ))
                                         .child(
                                             Button::new("add-hook-btn")
                                                 .primary()
@@ -614,93 +693,111 @@ impl PiDesktopApp {
                             }),
                     )
             })
-            .when(!self.policy_hooks.lifecycle_hooks.is_empty() || !ws_hooks.is_empty(), |col| {
-                col.child(div().h(px(1.)).bg(rgba(c.settings_border)))
-                    .child(
-                        div()
-                            .px(px(16.))
-                            .py(px(10.))
-                            .v_flex()
-                            .gap(px(6.))
-                            .children(self.policy_hooks.lifecycle_hooks.iter().map(|h| {
-                                let hid = h.id.clone();
-                                let hid_del = h.id.clone();
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(8.))
-                                    .px(px(10.))
-                                    .py(px(6.))
-                                    .rounded(px(8.))
-                                    .bg(rgba(c.card_user_bg))
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .v_flex()
-                                            .child(
-                                                div()
-                                                    .text_size(self.ui_text(12.))
-                                                    .font_medium()
-                                                    .child(format!(
-                                                        "[{}] {} {}",
-                                                        h.event.as_str(),
-                                                        h.name,
-                                                        if h.block_on_failure { "• blocking" } else { "" }
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgba(c.foreground_subtle))
-                                                    .truncate()
-                                                    .child(format!(
-                                                        "{}  ({})",
-                                                        h.command,
-                                                        h.tool_matcher.as_deref().unwrap_or("*")
-                                                    )),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap(px(6.))
-                                            .child(SettingsSwitch::new(
-                                                format!("toggle-hook-{}", h.id),
-                                                h.enabled,
-                                                self.preferences.reduced_motion,
-                                                h.name.clone().into(),
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_lifecycle_hook(&hid, cx);
-                                                }),
-                                            ))
-                                            .child(
-                                                Button::new(format!("del-hook-{}", h.id))
-                                                    .ghost()
-                                                    .small()
-                                                    .child(Icon::new(Glyph::Trash).size(px(13.)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.remove_lifecycle_hook(&hid_del, cx);
-                                                    })),
-                                            ),
-                                    )
-                            }))
-                            .when(!ws_hooks.is_empty(), |inner| {
-                                inner.child(
+            .when(
+                !self.policy_hooks.lifecycle_hooks.is_empty() || !ws_hooks.is_empty(),
+                |col| {
+                    col.child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                        .child(
+                            div()
+                                .px(px(16.))
+                                .py(px(10.))
+                                .v_flex()
+                                .gap(px(6.))
+                                .children(self.policy_hooks.lifecycle_hooks.iter().map(|h| {
+                                    let hid = h.id.clone();
+                                    let hid_del = h.id.clone();
                                     div()
-                                        .text_size(px(11.))
-                                        .text_color(rgba(c.foreground_subtle))
-                                        .child(format!(
-                                            "{}: {}",
-                                            self.tr("已从工作区 .codex/hooks.json 发现", "Detected in .codex/hooks.json"),
-                                            ws_hooks.len()
-                                        )),
-                                )
-                            }),
-                    )
-            });
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(8.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .v_flex()
+                                                .child(
+                                                    div()
+                                                        .text_size(self.ui_text(12.))
+                                                        .font_medium()
+                                                        .child(format!(
+                                                            "[{}] {} {}",
+                                                            h.event.as_str(),
+                                                            h.name,
+                                                            if h.block_on_failure {
+                                                                "• blocking"
+                                                            } else {
+                                                                ""
+                                                            }
+                                                        )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "{}  ({})",
+                                                            h.command,
+                                                            h.tool_matcher
+                                                                .as_deref()
+                                                                .unwrap_or("*")
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(SettingsSwitch::new(
+                                                    format!("toggle-hook-{}", h.id),
+                                                    h.enabled,
+                                                    self.preferences.reduced_motion,
+                                                    h.name.clone().into(),
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_lifecycle_hook(&hid, cx);
+                                                    }),
+                                                ))
+                                                .child(
+                                                    Button::new(format!("del-hook-{}", h.id))
+                                                        .ghost()
+                                                        .small()
+                                                        .child(
+                                                            Icon::new(Glyph::Trash).size(px(13.)),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.remove_lifecycle_hook(
+                                                                    &hid_del, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                }))
+                                .when(!ws_hooks.is_empty(), |inner| {
+                                    inner.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(format!(
+                                                "{}: {}",
+                                                self.tr(
+                                                    "已从工作区 .codex/hooks.json 发现",
+                                                    "Detected in .codex/hooks.json",
+                                                ),
+                                                ws_hooks.len()
+                                            )),
+                                    )
+                                }),
+                        )
+                },
+            );
 
         let tabs = [
             (
@@ -710,13 +807,18 @@ impl PiDesktopApp {
             ),
             (
                 1usize,
-                "ext-tab-rules",
-                self.tr("规则与钩子", "Rules & Hooks"),
+                "ext-tab-security",
+                self.tr("安全与钩子", "Security & Hooks"),
             ),
             (
                 2usize,
+                "ext-tab-workspace",
+                self.tr("工作区与配置", "Workspace & Config"),
+            ),
+            (
+                3usize,
                 "ext-tab-memory",
-                self.tr("记忆与个性", "Memory & Style"),
+                self.tr("记忆与迁移", "Memory & Migration"),
             ),
         ];
         let tab_bar =
@@ -749,7 +851,8 @@ impl PiDesktopApp {
             1 => div()
                 .v_flex()
                 .gap(px(16.))
-                .child(self.dangerous_command_guard_card(c, cx))
+                .child(self.mimosa_security_pack_card(c, cx))
+                .child(self.security_and_dlp_card(c, cx))
                 .child(rules_card)
                 .child(hooks_card)
                 .child(self.local_git_hooks_card(c, cx))
@@ -757,11 +860,16 @@ impl PiDesktopApp {
             2 => div()
                 .v_flex()
                 .gap(px(16.))
+                .child(self.workspace_and_config_card(c, cx))
+                .child(self.team_config_card(c, cx))
+                .into_any_element(),
+            3 => div()
+                .v_flex()
+                .gap(px(16.))
                 .child(self.personality_card(c, cx))
                 .child(self.local_memory_card(c, cx))
                 .child(self.local_llm_discovery_card(c, cx))
                 .child(self.cross_tool_import_card(c, cx))
-                .child(self.team_config_card(c, cx))
                 .into_any_element(),
             _ => div()
                 .v_flex()
@@ -810,7 +918,146 @@ impl PiDesktopApp {
             .into_any_element()
     }
 
-    fn dangerous_command_guard_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+    fn mimosa_security_pack_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let active = cnx_runtime::has_mimosa_security_hooks(&self.policy_hooks.lifecycle_hooks);
+        let pillars = [
+            self.tr(
+                "PreToolUse 写前敏感路径与硬编码密钥阻断",
+                "PreToolUse Sensitive Path & Secret Write Guard",
+            ),
+            self.tr(
+                "UserPromptSubmit 出站凭据脱敏审计提示",
+                "UserPromptSubmit Outbound Credential Audit",
+            ),
+            self.tr(
+                "PreToolUse Git --no-verify / 强推 / 暂存区密钥门禁",
+                "PreToolUse Git --no-verify / Force-Push / Staged Secret Gate",
+            ),
+        ];
+        card(c)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(12.))
+                    .v_flex()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .v_flex()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .text_size(self.ui_text(14.))
+                                                    .font_semibold()
+                                                    .text_color(rgb(c.text_primary))
+                                                    .child(self.tr(
+                                                        "Mimosa 本地安全护栏包 (可选工作流软护栏)",
+                                                        "Mimosa Local Security Guard Pack (Soft Guardrails)",
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(6.))
+                                                    .bg(rgba(if active {
+                                                        c.card_user_bg
+                                                    } else {
+                                                        c.shortcut_bg
+                                                    }))
+                                                    .text_size(px(10.5))
+                                                    .text_color(if active {
+                                                        rgb(c.accent_green)
+                                                    } else {
+                                                        rgba(c.foreground_subtle)
+                                                    })
+                                                    .child(if active {
+                                                        self.tr("✓ 已激活 3 条护栏", "✓ 3 Guards Active")
+                                                    } else {
+                                                        self.tr("可选插件包", "Optional Pack")
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(12.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(self.tr(
+                                                "与 cnx-sandboxd 硬隔离互补：在本地工具执行与 Git 提交链路提供零侵入的写前拦截、脱敏提示与提交门禁。",
+                                                "Complements cnx-sandboxd hard isolation with pre-write path/secret checks, outbound DLP reminders, and Git commit/push gates.",
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .when(active, |row| {
+                                        row.child(
+                                            Button::new("mimosa-sync-ws-hooks")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr(
+                                                    "同步到 .codex/hooks.json",
+                                                    "Sync .codex/hooks.json",
+                                                ))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_hooks_to_workspace_file(cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(SettingsSwitch::new(
+                                        "mimosa-security-pack-switch",
+                                        active,
+                                        self.preferences.reduced_motion,
+                                        "Mimosa Security Guard Pack".into(),
+                                        cx.listener(|this, _, _, cx| {
+                                            this.toggle_mimosa_security_pack(cx);
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .children(pillars.into_iter().map(|lbl| {
+                                div()
+                                    .px(px(8.))
+                                    .py(px(3.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgba(c.card_border))
+                                    .bg(rgba(c.card_user_bg))
+                                    .text_size(px(11.))
+                                    .text_color(if active {
+                                        rgb(c.text_primary)
+                                    } else {
+                                        rgba(c.foreground_subtle)
+                                    })
+                                    .child(lbl)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn security_and_dlp_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         card(c)
             .child(
                 div()
@@ -888,8 +1135,8 @@ impl PiDesktopApp {
                                     .text_size(self.ui_text(11.))
                                     .text_color(rgba(c.foreground_subtle))
                                     .child(self.tr(
-                                        "默认“无限制”（对齐 Codex Desktop：自然收敛 + 80% 上下文自动压缩 + 死循环检测）；也可按需设步数或美元预算上限。",
-                                        "Unlimited by default (Codex Desktop behavior: natural convergence + 80% auto-compaction + doom-loop guard), or set an optional step/USD cap.",
+                                        "默认“无限制”（自然收敛 + 80% 上下文自动压缩 + 死循环检测）；也可按需设步数或美元预算上限。",
+                                        "Unlimited by default (natural convergence + 80% auto-compaction + doom-loop guard), or set an optional step/USD cap.",
                                     )),
                             ),
                     )
@@ -914,7 +1161,11 @@ impl PiDesktopApp {
                                     }))
                             }))
                             .when_some(self.policy_hooks.inputs.as_ref(), |row, ph_inputs| {
-                                row.child(div().w(px(140.)).child(Input::new(&ph_inputs.session_budget_input)))
+                                row.child(
+                                    div()
+                                        .w(px(140.))
+                                        .child(Input::new(&ph_inputs.session_budget_input)),
+                                )
                             })
                             .child(
                                 Button::new("apply-session-budget")
@@ -1029,7 +1280,11 @@ impl PiDesktopApp {
                                 .h_flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().flex_1().child(Input::new(&ph_inputs.dlp_pattern_input)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&ph_inputs.dlp_pattern_input)),
+                                )
                                 .child(
                                     Button::new("dlp-pattern-add-btn")
                                         .secondary()
@@ -1043,11 +1298,12 @@ impl PiDesktopApp {
                     })
                     .when(!self.preferences.dlp_custom_patterns.is_empty(), |box_el| {
                         box_el.child(
-                            div()
-                                .v_flex()
-                                .gap(px(4.))
-                                .children(self.preferences.dlp_custom_patterns.iter().enumerate().map(
-                                    |(idx, pat)| {
+                            div().v_flex().gap(px(4.)).children(
+                                self.preferences
+                                    .dlp_custom_patterns
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, pat)| {
                                         div()
                                             .h_flex()
                                             .items_center()
@@ -1062,7 +1318,9 @@ impl PiDesktopApp {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .font_family(cx.theme().mono_font_family.clone())
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
                                                     .text_size(px(11.5))
                                                     .text_color(rgb(c.text_primary))
                                                     .child(pat.clone()),
@@ -1073,11 +1331,13 @@ impl PiDesktopApp {
                                                     .xsmall()
                                                     .child(self.tr("删除", "Remove"))
                                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.remove_dlp_custom_pattern_action(idx, cx);
+                                                        this.remove_dlp_custom_pattern_action(
+                                                            idx, cx,
+                                                        );
                                                     })),
                                             )
-                                    },
-                                )),
+                                    }),
+                            ),
                         )
                     })
                     .when_some(self.policy_hooks.inputs.as_ref(), |box_el, ph_inputs| {
@@ -1086,7 +1346,11 @@ impl PiDesktopApp {
                                 .h_flex()
                                 .items_center()
                                 .gap(px(6.))
-                                .child(div().flex_1().child(Input::new(&ph_inputs.dlp_test_input)))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .child(Input::new(&ph_inputs.dlp_test_input)),
+                                )
                                 .child(
                                     Button::new("dlp-test-run-btn")
                                         .ghost()
@@ -1112,107 +1376,49 @@ impl PiDesktopApp {
                         )
                     }),
             )
-            .child({
-                let mut keys: Vec<String> = self
-                    .preferences
-                    .trusted_workspaces
-                    .iter()
-                    .cloned()
-                    .collect();
-                keys.sort();
-                div()
-                    .v_flex()
-                    .gap_2()
-                    .p_3()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(self.ui_text(13.))
-                                    .font_semibold()
-                                    .text_color(rgb(c.text_primary))
-                                    .child(self.tr("已信任工作区 (Workspace Trust)", "Trusted Workspaces")),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgba(c.foreground_subtle))
-                                    .child(format!("{} {}", keys.len(), self.tr("个", "trusted"))),
-                            ),
-                    )
-                    .when(keys.is_empty(), |box_el| {
-                        box_el.child(
-                            div()
-                                .text_size(self.ui_text(12.))
-                                .text_color(rgba(c.foreground_subtle))
-                                .child(self.tr("暂无已信任的工作区。", "No trusted workspaces recorded.")),
-                        )
-                    })
-                    .children(keys.into_iter().take(12).enumerate().map(|(idx, ws_key)| {
-                        let revoke_key = ws_key.clone();
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .py(px(2.))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .truncate()
-                                    .text_size(px(11.5))
-                                    .text_color(rgba(c.foreground_subtle))
-                                    .child(ws_key),
-                            )
-                            .child(
-                                Button::new(format!("revoke-ws-trust-{idx}"))
-                                    .ghost()
-                                    .xsmall()
-                                    .child(self.tr("撤销", "Revoke"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.revoke_workspace_trust(revoke_key.clone(), cx);
-                                    })),
-                            )
-                    }))
-            })
-            .child({
-                let ws = self.active_workspace_dir();
-                let trusted = self.is_workspace_trusted(&ws);
-                let proj_cfg = if trusted {
-                    cnx_runtime::codex_config::load_project_codex_config(&ws)
-                } else {
-                    None
-                };
-                let cascade_summary = if !trusted {
-                    self.tr(
-                        "工作区未信任 — 已拦截项目 .codex/config.toml 覆盖",
-                        "Untrusted workspace — project .codex/config.toml overrides blocked",
-                    )
-                    .to_string()
-                } else if let Some(cfg) = proj_cfg {
-                    format!(
-                        "model={}, effort={}, sandbox={}, approval={}, tier={}",
-                        cfg.model.as_deref().unwrap_or("-"),
-                        cfg.reasoning_effort.as_deref().unwrap_or("-"),
-                        cfg.sandbox_mode.as_deref().unwrap_or("-"),
-                        cfg.approval_policy.as_deref().unwrap_or("-"),
-                        cfg.service_tier.as_deref().unwrap_or("-"),
-                    )
-                } else {
-                    self.tr(
-                        "当前使用全局/Profile 配置（未检测到项目覆盖）",
-                        "Using Global/Profile defaults (no project overrides active)",
-                    )
-                    .to_string()
-                };
+            .into_any_element()
+    }
+
+    fn workspace_and_config_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let mut keys: Vec<String> = self
+            .preferences
+            .trusted_workspaces
+            .iter()
+            .cloned()
+            .collect();
+        keys.sort();
+        let ws = self.active_workspace_dir();
+        let trusted = self.is_workspace_trusted(&ws);
+        let proj_cfg = if trusted {
+            cnx_runtime::codex_config::load_project_codex_config(&ws)
+        } else {
+            None
+        };
+        let cascade_summary = if !trusted {
+            self.tr(
+                "工作区未信任 — 已拦截项目 .codex/config.toml 覆盖",
+                "Untrusted workspace — project .codex/config.toml overrides blocked",
+            )
+            .to_string()
+        } else if let Some(cfg) = proj_cfg {
+            format!(
+                "model={}, effort={}, sandbox={}, approval={}, tier={}",
+                cfg.model.as_deref().unwrap_or("-"),
+                cfg.reasoning_effort.as_deref().unwrap_or("-"),
+                cfg.sandbox_mode.as_deref().unwrap_or("-"),
+                cfg.approval_policy.as_deref().unwrap_or("-"),
+                cfg.service_tier.as_deref().unwrap_or("-"),
+            )
+        } else {
+            self.tr(
+                "当前使用全局/Profile 配置（未检测到项目覆盖）",
+                "Using Global/Profile defaults (no project overrides active)",
+            )
+            .to_string()
+        };
+
+        card(c)
+            .child(
                 div()
                     .v_flex()
                     .gap_2()
@@ -1263,7 +1469,9 @@ impl PiDesktopApp {
                         div()
                             .h(px(105.))
                             .w_full()
-                            .child(Textarea::new(&self.codex_eco.project_codex_toml_input).h_full()),
+                            .child(
+                                Textarea::new(&self.codex_eco.project_codex_toml_input).h_full(),
+                            ),
                     )
                     .child(
                         div()
@@ -1314,8 +1522,8 @@ impl PiDesktopApp {
                                             })),
                                     ),
                             ),
-                    )
-            })
+                    ),
+            )
             .child(
                 div()
                     .v_flex()
@@ -1422,15 +1630,90 @@ impl PiDesktopApp {
                             ),
                     ),
             )
+            .child(
+                div()
+                    .v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_color(rgba(c.card_border))
+                    .bg(rgb(c.card_bg))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(13.))
+                                    .font_semibold()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "已信任工作区 (Workspace Trust)",
+                                        "Trusted Workspaces",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(format!(
+                                        "{} {}",
+                                        keys.len(),
+                                        self.tr("个", "trusted")
+                                    )),
+                            ),
+                    )
+                    .when(keys.is_empty(), |box_el| {
+                        box_el.child(
+                            div()
+                                .text_size(self.ui_text(12.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(self.tr(
+                                    "暂无已信任的工作区。",
+                                    "No trusted workspaces recorded.",
+                                )),
+                        )
+                    })
+                    .children(keys.into_iter().take(12).enumerate().map(|(idx, ws_key)| {
+                        let revoke_key = ws_key.clone();
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .py(px(2.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(ws_key),
+                            )
+                            .child(
+                                Button::new(format!("revoke-ws-trust-{idx}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .child(self.tr("撤销", "Revoke"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.revoke_workspace_trust(revoke_key.clone(), cx);
+                                    })),
+                            )
+                    })),
+            )
             .child({
-                let level = CredentialStore::new(CredentialStore::default_path()).protection_status();
+                let level =
+                    CredentialStore::new(CredentialStore::default_path()).protection_status();
                 let level_label = if self.language == Language::Chinese {
                     level.label_zh()
                 } else {
                     level.label_en()
                 };
-                let is_sealed =
-                    level == cnx_runtime::keychain::CredentialProtectionLevel::OsKeychainAes256Gcm;
+                let is_sealed = level
+                    == cnx_runtime::keychain::CredentialProtectionLevel::OsKeychainAes256Gcm;
                 div()
                     .p_3()
                     .rounded(px(8.))
@@ -1562,7 +1845,10 @@ impl PiDesktopApp {
                                         Button::new("cleanup-caches-btn")
                                             .secondary()
                                             .small()
-                                            .child(self.tr("清理过期缓存 (>7天)", "Clean Old Caches (>7d)"))
+                                            .child(self.tr(
+                                                "清理过期缓存 (>7天)",
+                                                "Clean Old Caches (>7d)",
+                                            ))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.cleanup_managed_caches_action(cx);
                                             })),
@@ -1593,9 +1879,15 @@ impl PiDesktopApp {
                     .when_some(report, |box_el, rep| {
                         box_el.children(rep.items.iter().map(|item| {
                             let (badge, color) = match item.status {
-                                cnx_runtime::doctor::DoctorCheckStatus::Ok => ("OK", c.accent_green),
-                                cnx_runtime::doctor::DoctorCheckStatus::Warn => ("WARN", c.workflow_active),
-                                cnx_runtime::doctor::DoctorCheckStatus::Error => ("ERR", c.workflow_error),
+                                cnx_runtime::doctor::DoctorCheckStatus::Ok => {
+                                    ("OK", c.accent_green)
+                                }
+                                cnx_runtime::doctor::DoctorCheckStatus::Warn => {
+                                    ("WARN", c.workflow_active)
+                                }
+                                cnx_runtime::doctor::DoctorCheckStatus::Error => {
+                                    ("ERR", c.workflow_error)
+                                }
                             };
                             div()
                                 .h_flex()

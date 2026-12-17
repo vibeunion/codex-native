@@ -417,12 +417,8 @@ impl PiAgent {
             return None;
         }
         let approvals_tx = self.tool_approvals.as_ref()?;
-        let cmd_str = tc
-            .arguments
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim();
+        let cmd_owned = crate::extract_command_display_string(&tc.arguments).unwrap_or_default();
+        let cmd_str = cmd_owned.trim();
         if cmd_str.is_empty() {
             return None;
         }

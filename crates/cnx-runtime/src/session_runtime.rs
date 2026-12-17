@@ -119,6 +119,15 @@ pub async fn connect_user_codex_mcp_servers(
         .filter(|s| s.enabled)
         .collect();
     for server in servers {
+        if !server.is_config_valid() {
+            tracing::warn!(
+                "Isolating invalid user MCP server `{}` (.strict() issues: {})",
+                server.name,
+                server.config_issues.len()
+            );
+            mgr.register_invalid_server(&server, server.config_issues.clone());
+            continue;
+        }
         let name = server.name.clone();
         match tokio::time::timeout(timeout_per_server, mgr.connect_server(server)).await {
             Ok(Ok(_)) => {}

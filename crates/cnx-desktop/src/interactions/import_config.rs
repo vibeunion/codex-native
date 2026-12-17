@@ -760,8 +760,7 @@ impl PiDesktopApp {
         self.project_nav.project_menu_open = false;
         self.settings_ui.show_settings = true;
         self.settings_ui.settings_section = settings::Section::Providers;
-        self.provider_ui.provider_tab = settings::ProviderTab::CodexSync;
-        self.settings_ui.codex_sync_drawer_open = true;
+        self.provider_ui.selected_node = settings::ProviderNavSelection::CodexSync;
         if self.codex_import.codex_import_discovery.is_none()
             && !self.codex_import.codex_import_scanning
         {

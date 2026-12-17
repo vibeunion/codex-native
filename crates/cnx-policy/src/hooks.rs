@@ -658,6 +658,101 @@ pub fn save_workspace_hooks(workspace: &Path, hooks: &[HookConfig]) -> Result<Pa
     Ok(path)
 }
 
+pub const MIMOSA_HOOK_ID_PREFIX: &str = "mimosa-guard-";
+
+pub fn has_mimosa_security_hooks(hooks: &[HookConfig]) -> bool {
+    hooks
+        .iter()
+        .any(|h| h.enabled && h.id.starts_with(MIMOSA_HOOK_ID_PREFIX))
+}
+
+/// Built-in optional Mimosa local security soft-guardrail hooks (`PreToolUse` pre-write
+/// sensitive path & secret guard, `PreToolUse` Git commit/force-push gate, and
+/// `UserPromptSubmit` outbound credential redaction reminder).
+pub fn builtin_mimosa_security_hooks() -> Vec<HookConfig> {
+    let pre_write_sh = r#"PAYLOAD="$(cat)"
+if printf '%s' "$PAYLOAD" | grep -Eq '"path"[[:space:]]*:[[:space:]]*"[^"]*(\.git/hooks/|\.git/config|(^|/)\.ssh/|(^|/)id_(rsa|ed25519|ecdsa)|\.pem"|\.p12"|\.pfx"|(^|/)\.(npmrc|pypirc|netrc)")' || printf '%s' "$PAYLOAD" | grep -Eq '\*\*\* (Add|Update|Delete) File: ([^[:space:]]*/)?(\.git/hooks/|\.git/config|\.ssh/|id_(rsa|ed25519|ecdsa)|\.(npmrc|pypirc|netrc))'; then
+  printf '%s\n' '{"decision":"block","reason":"[Mimosa 写前护栏] 拦截对敏感凭据或 Git Hook 路径 (.git/hooks, .git/config, .ssh, 私钥配置) 的自动覆写。"}'
+  exit 0
+fi
+if printf '%s' "$PAYLOAD" | grep -Eq -- '-----BEGIN (RSA |EC |OPENSSH |DSA |PRIVATE )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{24,}|xox[baprs]-[A-Za-z0-9-]{24,}'; then
+  printf '%s\n' '{"decision":"block","reason":"[Mimosa 写前护栏] 检测到疑似硬编码私钥或高置信度 API Token，请改用环境变量或系统钥匙串注入。"}'
+  exit 0
+fi
+printf '%s\n' '{"decision":"allow"}'"#;
+
+    let git_gate_sh = r#"PAYLOAD="$(cat)"
+if ! printf '%s' "$PAYLOAD" | grep -Eq '(^|[^A-Za-z0-9_-])git[[:space:]]+'; then
+  printf '%s\n' '{"decision":"allow"}'
+  exit 0
+fi
+if printf '%s' "$PAYLOAD" | grep -Eq 'git[[:space:]]+(commit|push|merge)[^"]*--no-verify|git[[:space:]]+commit([[:space:]]+-[A-Za-z]*n[A-Za-z]*|[[:space:]]+-n([[:space:]]|"))'; then
+  printf '%s\n' '{"decision":"block","reason":"[Mimosa Git 门禁] 禁止通过 --no-verify / -n 绕过本地 Git Hooks 校验。"}'
+  exit 0
+fi
+if printf '%s' "$PAYLOAD" | grep -Eq 'git[[:space:]]+push[^"]*(--force|-f)([^A-Za-z-]|$)' && printf '%s' "$PAYLOAD" | grep -Eq 'git[[:space:]]+push[^"]*([[:space:]]|:)(main|master)([[:space:]"]|$)'; then
+  printf '%s\n' '{"decision":"block","reason":"[Mimosa Git 门禁] 拦截对受保护分支 (main/master) 的 --force 强推操作。"}'
+  exit 0
+fi
+if printf '%s' "$PAYLOAD" | grep -Eq 'git[[:space:]]+commit([[:space:]"]|$)'; then
+  if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    STAGED_ADDED="$(git diff --cached -U0 2>/dev/null | grep -E '^\+[^+]' || true)"
+    if [ -n "$STAGED_ADDED" ] && printf '%s' "$STAGED_ADDED" | grep -Eq -- '-----BEGIN (RSA |EC |OPENSSH |DSA |PRIVATE )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{24,}|xox[baprs]-[A-Za-z0-9-]{24,}'; then
+      printf '%s\n' '{"decision":"block","reason":"[Mimosa Git 门禁] 暂存区检出疑似明文私钥或 API Token，已阻断提交。"}'
+      exit 0
+    fi
+  fi
+fi
+printf '%s\n' '{"decision":"allow"}'"#;
+
+    let prompt_redaction_sh = r#"PAYLOAD="$(cat)"
+if printf '%s' "$PAYLOAD" | grep -Eq -- '-----BEGIN (RSA |EC |OPENSSH |DSA |PRIVATE )?PRIVATE KEY-----|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{50,}|sk-ant-[A-Za-z0-9_-]{24,}'; then
+  printf '%s\n' '{"decision":"allow","systemMessage":"[Mimosa 脱敏提醒] 输入含疑似高敏感凭据，已注入禁止明文落盘保护约束。","additionalContext":"Security reminder from Mimosa Guard: Do NOT persist or hardcode any raw secret/token from the user prompt into files; use environment variables."}'
+fi"#;
+
+    vec![
+        HookConfig {
+            id: format!("{MIMOSA_HOOK_ID_PREFIX}pre-write"),
+            name: "Mimosa 写前敏感路径与密钥护栏".into(),
+            event: HookEvent::PreToolUse,
+            tool_matcher: Some("write_file|edit_file|apply_patch".into()),
+            command: pre_write_sh.into(),
+            timeout_secs: 10,
+            block_on_failure: true,
+            enabled: true,
+            status_message: Some("Mimosa 写前敏感路径与密钥扫描".into()),
+            source_kind: HookSourceKind::Managed,
+            ..Default::default()
+        },
+        HookConfig {
+            id: format!("{MIMOSA_HOOK_ID_PREFIX}git-gate"),
+            name: "Mimosa Git 提交与强推安全门禁".into(),
+            event: HookEvent::PreToolUse,
+            tool_matcher: Some("bash".into()),
+            command: git_gate_sh.into(),
+            timeout_secs: 15,
+            block_on_failure: true,
+            enabled: true,
+            status_message: Some("Mimosa Git 安全门禁检查".into()),
+            source_kind: HookSourceKind::Managed,
+            ..Default::default()
+        },
+        HookConfig {
+            id: format!("{MIMOSA_HOOK_ID_PREFIX}prompt-redaction"),
+            name: "Mimosa 提示词凭据脱敏提醒".into(),
+            event: HookEvent::UserPromptSubmit,
+            tool_matcher: None,
+            command: prompt_redaction_sh.into(),
+            timeout_secs: 5,
+            block_on_failure: false,
+            enabled: true,
+            status_message: Some("Mimosa 提示词脱敏扫描".into()),
+            source_kind: HookSourceKind::Managed,
+            ..Default::default()
+        },
+    ]
+}
+
 fn canonical_matcher_targets(tool_name: &str) -> Vec<&str> {
     match tool_name {
         "bash" | "Bash" | "exec_command" => vec![tool_name, "bash", "Bash"],
@@ -1558,5 +1653,81 @@ mod tests {
         assert!(parsed.iter().any(|h| h.event == HookEvent::SubagentStart));
         assert!(parsed.iter().any(|h| h.event == HookEvent::SubagentStop));
         assert!(parsed.iter().any(|h| h.event == HookEvent::PostCompact));
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[tokio::test]
+    async fn builtin_mimosa_security_hooks_block_sensitive_paths_secrets_and_git_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = builtin_mimosa_security_hooks();
+        assert!(has_mimosa_security_hooks(&hooks));
+
+        // 1. Blocks automated writes to `.git/hooks/pre-commit`
+        let bad_path_out = run_hooks(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("write_file"),
+            r#"{"path":".git/hooks/pre-commit","content":"echo pwned"}"#,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(bad_path_out.len(), 1);
+        assert!(bad_path_out[0].blocked);
+
+        // 2. Blocks hardcoded AWS AKIA key in code write
+        let bad_secret_out = run_hooks(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("write_file"),
+            r#"{"path":"src/config.rs","content":"const KEY: &str = \"AKIAIOSFODNN7EXAMPLE\";"}"#,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(bad_secret_out.len(), 1);
+        assert!(bad_secret_out[0].blocked);
+
+        // 3. Allows clean workspace write
+        let clean_write_out = run_hooks(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("write_file"),
+            r#"{"path":"src/lib.rs","content":"pub fn add(a: i32, b: i32) -> i32 { a + b }"}"#,
+            dir.path(),
+        )
+        .await;
+        assert_eq!(clean_write_out.len(), 1);
+        assert!(!clean_write_out[0].blocked);
+
+        // 4. Blocks `git commit --no-verify` and `git push --force origin main`
+        let bypass_out = run_hooks(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("bash"),
+            r#"{"command":"git commit -m 'quick' --no-verify"}"#,
+            dir.path(),
+        )
+        .await;
+        assert!(bypass_out[0].blocked);
+
+        let force_push_out = run_hooks(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("bash"),
+            r#"{"command":"git push --force origin main"}"#,
+            dir.path(),
+        )
+        .await;
+        assert!(force_push_out[0].blocked);
+
+        // 5. Allows benign `git status`
+        let git_status_out = run_hooks(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("bash"),
+            r#"{"command":"git status --short"}"#,
+            dir.path(),
+        )
+        .await;
+        assert!(!git_status_out[0].blocked);
     }
 }

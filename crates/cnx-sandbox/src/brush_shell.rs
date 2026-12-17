@@ -1,0 +1,1449 @@
+//! Embedded pure-Rust Bash runtime (`brush-core`) and Direct `argv` command specification.
+//!
+//! Provides two execution modes across Windows, macOS, and Linux:
+//! 1. **Embedded Bash (`brush-core` + `brush-builtins`)**: Gives Windows the exact same Bash/POSIX
+//!    semantics (pipelines, `&&`/`||`, `set -euo pipefail`, heredocs `<< 'EOF'`, command substitution
+//!    `$(...)`, parameter expansion `${VAR:-default}`, functions, loops) without bundling a 280 MB
+//!    PowerShell runtime or GPLv2 BusyBox binary. Automatically registers pure-Rust `grep`/`egrep`/
+//!    `fgrep` and `which` fallback builtins when those binaries are absent from `PATH` (complementing
+//!    bundled `microsoft/coreutils`), and enforces `CREATE_NO_WINDOW` + `PATHEXT` (`.exe`/`.cmd`/`.bat`)
+//!    resolution on Windows child processes.
+//! 2. **Direct Spawn (`DirectCommandSpec`: `program` + `args`)**: Spawns external binaries (`git`,
+//!    `cargo`, `python`, `node`, `npm.cmd`) directly via OS process APIs (`CreateProcessW` / `execve`)
+//!    inside the active OS sandbox without any shell parsing or quoting ambiguity.
+
+use anyhow::{bail, Result};
+use brush_builtins::{BuiltinSet, ShellBuilderExt as _};
+use brush_core::builtins::{
+    Builtin, ContentOptions, ContentType, Invocation, ParseArgs, Registration, UsageError,
+};
+use brush_core::extensions::{
+    DefaultErrorFormatter, DefaultTaskSpawner, ProcessLauncher, ShellExtensions,
+    ShellExtensionsImpl,
+};
+use brush_core::openfiles::{OpenFile, OpenFiles};
+use brush_core::processes::{ChildProcess, LaunchRequest};
+use brush_core::{
+    ExecutionContext, ExecutionExitCode, ExecutionResult, ProfileLoadBehavior, RcLoadBehavior,
+    Shell, ShellFd, ShellValue, ShellVariable, SourceInfo,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Direct non-shell process invocation (`CreateProcessW` / `execve` without shell parsing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectCommandSpec {
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// Parsed execution payload from `bash` or `exec_command` tool arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ShellOrDirectCommand {
+    Shell(String),
+    Direct(DirectCommandSpec),
+}
+
+impl DirectCommandSpec {
+    pub fn new(program: impl Into<String>, args: Vec<String>) -> Result<Self> {
+        let prog = program.into();
+        let trimmed = prog.trim();
+        if trimmed.is_empty() {
+            bail!("`program` must not be empty");
+        }
+        if trimmed.contains('\0') || args.iter().any(|a| a.contains('\0')) {
+            bail!("`program` and `args` must not contain NUL bytes");
+        }
+        Ok(Self {
+            program: trimmed.to_string(),
+            args,
+        })
+    }
+
+    /// Formats a deterministic, shell-quoted command representation for policy rules,
+    /// `command_guard` destructive analysis, approval UI cards, and session compaction summaries.
+    pub fn format_for_policy_and_display(&self) -> String {
+        let mut parts = Vec::with_capacity(1 + self.args.len());
+        parts.push(quote_display_token(&self.program));
+        for arg in &self.args {
+            parts.push(quote_display_token(arg));
+        }
+        parts.join(" ")
+    }
+}
+
+fn quote_display_token(token: &str) -> String {
+    if !token.is_empty()
+        && token.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | '/' | ':' | '=' | '+' | '@' | ',' | '%')
+        })
+    {
+        return token.to_string();
+    }
+    format!("'{}'", token.replace('\'', "'\\''"))
+}
+
+/// Parses tool JSON arguments accepting either:
+/// - Direct spawn: `{"program": "git", "args": ["status", "-s"]}` or `{"argv": ["git", "status"]}`
+/// - Shell command: `{"command": "cargo test 2>&1 | tail -n 20"}`
+pub fn parse_shell_or_direct_arguments(arguments: &Value) -> Result<ShellOrDirectCommand> {
+    if let Some(prog_val) = arguments.get("program").filter(|v| !v.is_null()) {
+        let prog = prog_val
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("`program` must be a string"))?;
+        let args = match arguments.get("args") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(arr)) => {
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    let Some(s) = item.as_str() else {
+                        bail!("Every element of `args` must be a string");
+                    };
+                    out.push(s.to_string());
+                }
+                out
+            }
+            Some(_) => bail!("`args` must be an array of strings"),
+        };
+        return Ok(ShellOrDirectCommand::Direct(DirectCommandSpec::new(
+            prog, args,
+        )?));
+    }
+
+    if let Some(argv_val) = arguments.get("argv").filter(|v| !v.is_null()) {
+        let arr = argv_val
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("`argv` must be a non-empty array of strings"))?;
+        if arr.is_empty() {
+            bail!("`argv` must contain at least the program name");
+        }
+        let mut iter = arr.iter();
+        let prog = iter
+            .next()
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("`argv[0]` must be a program string"))?;
+        let mut args = Vec::with_capacity(arr.len().saturating_sub(1));
+        for item in iter {
+            let Some(s) = item.as_str() else {
+                bail!("Every element of `argv` must be a string");
+            };
+            args.push(s.to_string());
+        }
+        return Ok(ShellOrDirectCommand::Direct(DirectCommandSpec::new(
+            prog, args,
+        )?));
+    }
+
+    if let Some(cmd) = arguments.get("command").and_then(Value::as_str) {
+        if cmd.trim().is_empty() {
+            bail!("`command` must not be empty");
+        }
+        return Ok(ShellOrDirectCommand::Shell(cmd.to_string()));
+    }
+
+    bail!("Provide either `command` (Bash script string) or `program` + `args` (Direct argv spawn)")
+}
+
+/// Extracts a normalized command string from tool arguments (`command`, `program` + `args`, or `argv`)
+/// for policy evaluation, approval prefix matching, `command_guard`, and transcript compaction.
+pub fn extract_command_display_string(arguments: &Value) -> Option<String> {
+    if let Ok(parsed) = parse_shell_or_direct_arguments(arguments) {
+        return match parsed {
+            ShellOrDirectCommand::Shell(cmd) => {
+                let trimmed = cmd.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            ShellOrDirectCommand::Direct(spec) => Some(spec.format_for_policy_and_display()),
+        };
+    }
+    arguments
+        .get("command")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+/// Returns `true` when `path` is a Windows batch script (`.cmd` or `.bat`).
+pub fn is_windows_batch_script(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
+fn parse_pathext_list(pathext_var: Option<&std::ffi::OsStr>) -> Vec<String> {
+    let raw = pathext_var
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut out = Vec::new();
+    for item in raw.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        let normalized = if item.starts_with('.') {
+            item.to_ascii_lowercase()
+        } else {
+            format!(".{}", item.to_ascii_lowercase())
+        };
+        if !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    if out.is_empty() {
+        vec![".com".into(), ".exe".into(), ".bat".into(), ".cmd".into()]
+    } else {
+        out
+    }
+}
+
+fn probe_windows_file_with_pathext(base: &Path, pathexts: &[String]) -> Option<PathBuf> {
+    let has_known_ext = base
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            let dot_ext = format!(".{}", ext.to_ascii_lowercase());
+            pathexts.iter().any(|pe| pe == &dot_ext)
+        });
+    if has_known_ext && base.is_file() {
+        return Some(base.to_path_buf());
+    }
+    for ext in pathexts {
+        let mut os = base.as_os_str().to_os_string();
+        os.push(ext);
+        let cand = PathBuf::from(os);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    if base.is_file() {
+        return Some(base.to_path_buf());
+    }
+    None
+}
+
+/// Resolves a Windows executable or `.cmd`/`.bat` shim against `cwd`, `PATH`, and `PATHEXT`.
+/// Pure cross-platform helper so `PATHEXT` resolution is unit-tested on all host OSes.
+pub fn resolve_windows_executable_in_env(
+    program: &str,
+    cwd: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext_var: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let trimmed = program.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pathexts = parse_pathext_list(pathext_var);
+    let has_sep = trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains(':');
+    if has_sep {
+        let p = Path::new(trimmed);
+        let candidate = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+        return probe_windows_file_with_pathext(&candidate, &pathexts);
+    }
+
+    let raw_path = path_var?;
+    let raw_str = raw_path.to_string_lossy();
+    let sep = if cfg!(windows) || raw_str.contains(';') {
+        ';'
+    } else {
+        ':'
+    };
+    for dir in raw_str.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
+        let base = Path::new(dir).join(trimmed);
+        if let Some(hit) = probe_windows_file_with_pathext(&base, &pathexts) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Custom `brush-core` `ProcessLauncher` enforcing `CREATE_NO_WINDOW` and `PATHEXT` (`.exe`/`.cmd`/`.bat`)
+/// resolution on Windows while delegating to `DefaultProcessLauncher` on Unix.
+#[derive(Clone, Default)]
+pub struct CnxProcessLauncher;
+
+#[cfg(not(unix))]
+fn open_file_to_stdio(file: OpenFile) -> std::io::Result<std::process::Stdio> {
+    use std::process::Stdio;
+    match file {
+        OpenFile::Stdin(_) => Ok(Stdio::inherit()),
+        OpenFile::Stdout(s) => Ok(s.into()),
+        OpenFile::Stderr(s) => Ok(s.into()),
+        OpenFile::File(f) => Ok(f.try_clone()?.into()),
+        OpenFile::PipeReader(r) => Ok(r.try_clone()?.into()),
+        OpenFile::PipeWriter(w) => Ok(w.try_clone()?.into()),
+        _ => Ok(Stdio::null()),
+    }
+}
+
+impl ProcessLauncher for CnxProcessLauncher {
+    fn spawn(&self, request: LaunchRequest) -> Result<ChildProcess, std::io::Error> {
+        #[cfg(unix)]
+        {
+            brush_core::extensions::DefaultProcessLauncher.spawn(request)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::process::Stdio;
+
+            let path_val = request
+                .env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| std::ffi::OsString::from(v));
+            let pathext_val = request
+                .env
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATHEXT"))
+                .map(|(_, v)| std::ffi::OsString::from(v));
+            let prog_str = request.program.to_string_lossy();
+            let resolved = resolve_windows_executable_in_env(
+                &prog_str,
+                &request.working_dir,
+                path_val.as_deref(),
+                pathext_val.as_deref(),
+            )
+            .unwrap_or_else(|| request.program.clone());
+
+            let mut std_cmd = if is_windows_batch_script(&resolved) {
+                let mut cmd = std::process::Command::new("cmd.exe");
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt as _;
+                    let mut inner_parts = Vec::with_capacity(1 + request.args.len());
+                    inner_parts.push(format!("\"{}\"", resolved.display()));
+                    for a in &request.args {
+                        inner_parts.push(crate::windows_sandbox::quote_win32_arg(a));
+                    }
+                    let inner = inner_parts.join(" ");
+                    cmd.raw_arg(crate::windows_sandbox::windows_cmd_invocation_tail(&inner));
+                }
+                cmd
+            } else {
+                let mut cmd = std::process::Command::new(&resolved);
+                cmd.args(&request.args);
+                cmd
+            };
+            cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+            std_cmd
+                .current_dir(&request.working_dir)
+                .env_clear()
+                .envs(request.env);
+
+            let mut open_files = request.open_files;
+            let stdin_io = match open_files.remove_fd(OpenFiles::STDIN_FD) {
+                Some(f) => open_file_to_stdio(f)?,
+                None => Stdio::null(),
+            };
+            let stdout_io = match open_files.remove_fd(OpenFiles::STDOUT_FD) {
+                Some(f) => open_file_to_stdio(f)?,
+                None => Stdio::null(),
+            };
+            let stderr_io = match open_files.remove_fd(OpenFiles::STDERR_FD) {
+                Some(f) => open_file_to_stdio(f)?,
+                None => Stdio::null(),
+            };
+            if open_files.iter_fds().next().is_some() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "custom file descriptor (>2) redirection is not supported on Windows",
+                ));
+            }
+            std_cmd.stdin(stdin_io).stdout(stdout_io).stderr(stderr_io);
+
+            let mut cmd = tokio::process::Command::from(std_cmd);
+            cmd.kill_on_drop(request.kill_on_drop);
+            let child = cmd.spawn()?;
+            let exited = async move { child.wait_with_output().await.map(ExecutionResult::from) };
+            Ok(ChildProcess::from_future(exited))
+        }
+    }
+
+    fn exec(&self, request: LaunchRequest) -> std::io::Error {
+        #[cfg(unix)]
+        {
+            brush_core::extensions::DefaultProcessLauncher.exec(request)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = request;
+            std::io::ErrorKind::Unsupported.into()
+        }
+    }
+}
+
+pub type CnxShellExtensions =
+    ShellExtensionsImpl<DefaultErrorFormatter, CnxProcessLauncher, DefaultTaskSpawner>;
+
+// ---------------------------------------------------------------------------
+// Pure-Rust fallback builtins (`grep`/`egrep`/`fgrep` and `which`)
+// ---------------------------------------------------------------------------
+
+struct GrepBuiltin {
+    ignore_case: bool,
+    invert_match: bool,
+    line_number: bool,
+    count_only: bool,
+    files_with_matches: bool,
+    files_without_match: bool,
+    quiet: bool,
+    fixed_strings: bool,
+    word_regexp: bool,
+    only_matching: bool,
+    recursive: bool,
+    no_filename: bool,
+    with_filename: bool,
+    max_count: Option<usize>,
+    before_context: usize,
+    after_context: usize,
+    patterns: Vec<String>,
+    include_globs: Vec<String>,
+    exclude_globs: Vec<String>,
+    exclude_dirs: Vec<String>,
+    paths: Vec<String>,
+}
+
+impl ParseArgs for GrepBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!(
+            "{name} [-ivnclLqEFworhH] [-m NUM] [-A NUM] [-B NUM] [-C NUM] [-e PATTERN] PATTERN [FILE...]\n"
+        ))
+    }
+
+    fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        let invoked_name = invocation.name().to_ascii_lowercase();
+        let mut b = Self {
+            ignore_case: false,
+            invert_match: false,
+            line_number: false,
+            count_only: false,
+            files_with_matches: false,
+            files_without_match: false,
+            quiet: false,
+            fixed_strings: invoked_name == "fgrep",
+            word_regexp: false,
+            only_matching: false,
+            recursive: invoked_name == "rg",
+            no_filename: false,
+            with_filename: false,
+            max_count: None,
+            before_context: 0,
+            after_context: 0,
+            patterns: Vec::new(),
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            exclude_dirs: vec![".git".into()],
+            paths: Vec::new(),
+        };
+
+        let raw_args: Vec<String> = invocation.args().iter().map(ToString::to_string).collect();
+        let mut idx = 0usize;
+        let mut positional_only = false;
+
+        while idx < raw_args.len() {
+            let arg = &raw_args[idx];
+            if positional_only || !arg.starts_with('-') || arg == "-" {
+                if b.patterns.is_empty() {
+                    b.patterns.push(arg.clone());
+                } else {
+                    b.paths.push(arg.clone());
+                }
+                idx += 1;
+                continue;
+            }
+            if arg == "--" {
+                positional_only = true;
+                idx += 1;
+                continue;
+            }
+            if arg == "--help" {
+                return Err(UsageError::help(format!(
+                    "Usage: {} [OPTIONS] PATTERN [FILE...]",
+                    invocation.name()
+                )));
+            }
+            if let Some(long) = arg.strip_prefix("--") {
+                let (flag, inline_val) = match long.split_once('=') {
+                    Some((k, v)) => (k, Some(v)),
+                    None => (long, None),
+                };
+                match flag {
+                    "ignore-case" => b.ignore_case = true,
+                    "invert-match" => b.invert_match = true,
+                    "line-number" => b.line_number = true,
+                    "count" => b.count_only = true,
+                    "files-with-matches" => b.files_with_matches = true,
+                    "files-without-match" => b.files_without_match = true,
+                    "quiet" | "silent" => b.quiet = true,
+                    "extended-regexp" => b.fixed_strings = false,
+                    "fixed-strings" => b.fixed_strings = true,
+                    "word-regexp" => b.word_regexp = true,
+                    "only-matching" => b.only_matching = true,
+                    "recursive" | "dereference-recursive" => b.recursive = true,
+                    "no-filename" => b.no_filename = true,
+                    "with-filename" => b.with_filename = true,
+                    "color" | "colour" | "text" | "binary-files" | "smart-case" | "hidden"
+                    | "no-heading" => {}
+                    "regexp" => {
+                        let val = take_opt_val(&raw_args, &mut idx, inline_val, "--regexp")?;
+                        b.patterns.push(val);
+                    }
+                    "max-count" => {
+                        let val = take_opt_val(&raw_args, &mut idx, inline_val, "--max-count")?;
+                        b.max_count = Some(parse_usize_arg(&val, "--max-count")?);
+                    }
+                    "after-context" => {
+                        let val = take_opt_val(&raw_args, &mut idx, inline_val, "--after-context")?;
+                        b.after_context = parse_usize_arg(&val, "--after-context")?;
+                    }
+                    "before-context" => {
+                        let val =
+                            take_opt_val(&raw_args, &mut idx, inline_val, "--before-context")?;
+                        b.before_context = parse_usize_arg(&val, "--before-context")?;
+                    }
+                    "context" => {
+                        let val = take_opt_val(&raw_args, &mut idx, inline_val, "--context")?;
+                        let n = parse_usize_arg(&val, "--context")?;
+                        b.before_context = n;
+                        b.after_context = n;
+                    }
+                    "include" | "glob" => {
+                        let val = take_opt_val(&raw_args, &mut idx, inline_val, flag)?;
+                        if let Some(neg) = val.strip_prefix('!') {
+                            b.exclude_globs.push(neg.to_string());
+                        } else {
+                            b.include_globs.push(val);
+                        }
+                    }
+                    "exclude" => {
+                        let val = take_opt_val(&raw_args, &mut idx, inline_val, "--exclude")?;
+                        b.exclude_globs.push(val);
+                    }
+                    "exclude-dir" => {
+                        let val = take_opt_val(&raw_args, &mut idx, inline_val, "--exclude-dir")?;
+                        b.exclude_dirs.push(val);
+                    }
+                    _ => {
+                        return Err(UsageError::new(format!(
+                            "{}: unrecognized option '--{flag}'",
+                            invocation.name()
+                        )));
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+
+            // Short cluster options (e.g. `-rnI`, `-e pat`, `-C 2` or `-C2`)
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut ci = 0usize;
+            while ci < chars.len() {
+                let ch = chars[ci];
+                match ch {
+                    'i' => b.ignore_case = true,
+                    'v' => b.invert_match = true,
+                    'n' => b.line_number = true,
+                    'c' => b.count_only = true,
+                    'l' => b.files_with_matches = true,
+                    'L' => b.files_without_match = true,
+                    'q' | 's' => {
+                        if ch == 'q' {
+                            b.quiet = true;
+                        }
+                    }
+                    'E' | 'P' => b.fixed_strings = false,
+                    'F' => b.fixed_strings = true,
+                    'w' => b.word_regexp = true,
+                    'o' => b.only_matching = true,
+                    'r' | 'R' => b.recursive = true,
+                    'h' => b.no_filename = true,
+                    'H' => b.with_filename = true,
+                    'a' | 'I' | 'U' => {}
+                    'e' | 'm' | 'A' | 'B' | 'C' | 'g' => {
+                        let rest: String = chars[ci + 1..].iter().collect();
+                        let val = if !rest.is_empty() {
+                            rest
+                        } else {
+                            idx += 1;
+                            raw_args.get(idx).cloned().ok_or_else(|| {
+                                UsageError::new(format!("option -{ch} requires an argument"))
+                            })?
+                        };
+                        match ch {
+                            'e' => b.patterns.push(val),
+                            'm' => b.max_count = Some(parse_usize_arg(&val, "-m")?),
+                            'A' => b.after_context = parse_usize_arg(&val, "-A")?,
+                            'B' => b.before_context = parse_usize_arg(&val, "-B")?,
+                            'C' => {
+                                let n = parse_usize_arg(&val, "-C")?;
+                                b.before_context = n;
+                                b.after_context = n;
+                            }
+                            'g' => {
+                                if let Some(neg) = val.strip_prefix('!') {
+                                    b.exclude_globs.push(neg.to_string());
+                                } else {
+                                    b.include_globs.push(val);
+                                }
+                            }
+                            _ => {}
+                        }
+                        break;
+                    }
+                    _ if ch.is_ascii_digit() => {
+                        let digits: String = chars[ci..]
+                            .iter()
+                            .take_while(|c| c.is_ascii_digit())
+                            .collect();
+                        let n = parse_usize_arg(&digits, "-NUM")?;
+                        b.before_context = n;
+                        b.after_context = n;
+                        ci += digits.len();
+                        continue;
+                    }
+                    _ => {
+                        return Err(UsageError::new(format!(
+                            "{}: invalid option -- '{ch}'",
+                            invocation.name()
+                        )));
+                    }
+                }
+                ci += 1;
+            }
+            idx += 1;
+        }
+
+        if b.patterns.is_empty() {
+            return Err(UsageError::new(format!(
+                "{}: missing search pattern",
+                invocation.name()
+            )));
+        }
+        Ok(b)
+    }
+}
+
+fn take_opt_val(
+    args: &[String],
+    idx: &mut usize,
+    inline: Option<&str>,
+    opt: &str,
+) -> Result<String, UsageError> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    *idx += 1;
+    args.get(*idx)
+        .cloned()
+        .ok_or_else(|| UsageError::new(format!("option '{opt}' requires an argument")))
+}
+
+fn parse_usize_arg(raw: &str, opt: &str) -> Result<usize, UsageError> {
+    raw.trim()
+        .parse::<usize>()
+        .map_err(|_| UsageError::new(format!("invalid numeric argument for {opt}: '{raw}'")))
+}
+
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let mut rx = String::from("^");
+    for ch in pattern.chars() {
+        match ch {
+            '*' => rx.push_str(".*"),
+            '?' => rx.push('.'),
+            _ => rx.push_str(&regex::escape(&ch.to_string())),
+        }
+    }
+    rx.push('$');
+    regex::RegexBuilder::new(&rx)
+        .case_insensitive(cfg!(windows))
+        .build()
+        .is_ok_and(|re| re.is_match(name))
+}
+
+impl GrepBuiltin {
+    fn build_regex(&self) -> Result<regex::Regex, String> {
+        let alts: Vec<String> = self
+            .patterns
+            .iter()
+            .map(|p| {
+                let core = if self.fixed_strings {
+                    regex::escape(p)
+                } else {
+                    p.clone()
+                };
+                if self.word_regexp {
+                    format!(r"\b(?:{core})\b")
+                } else {
+                    format!("(?:{core})")
+                }
+            })
+            .collect();
+        let combined = alts.join("|");
+        regex::RegexBuilder::new(&combined)
+            .case_insensitive(self.ignore_case)
+            .build()
+            .map_err(|e| format!("invalid regex: {e}"))
+    }
+
+    fn file_passes_globs(&self, file_name: &str) -> bool {
+        if self
+            .exclude_globs
+            .iter()
+            .any(|g| wildcard_match(g, file_name))
+        {
+            return false;
+        }
+        if self.include_globs.is_empty() {
+            return true;
+        }
+        self.include_globs
+            .iter()
+            .any(|g| wildcard_match(g, file_name))
+    }
+
+    fn collect_targets(
+        &self,
+        cwd: &Path,
+        stderr: &mut dyn Write,
+    ) -> (Vec<(String, PathBuf)>, bool) {
+        let mut out = Vec::new();
+        let mut had_err = false;
+        let roots: Vec<String> = if self.paths.is_empty() && self.recursive {
+            vec![".".to_string()]
+        } else {
+            self.paths.clone()
+        };
+
+        for raw in roots {
+            let abs = if Path::new(&raw).is_absolute() {
+                PathBuf::from(&raw)
+            } else {
+                cwd.join(&raw)
+            };
+            if abs.is_dir() {
+                if !self.recursive {
+                    let _ = writeln!(stderr, "grep: {raw}: Is a directory");
+                    had_err = true;
+                    continue;
+                }
+                self.walk_dir(&abs, &raw, &mut out);
+            } else if abs.exists() {
+                out.push((raw, abs));
+            } else {
+                let _ = writeln!(stderr, "grep: {raw}: No such file or directory");
+                had_err = true;
+            }
+        }
+        (out, had_err)
+    }
+
+    fn walk_dir(&self, abs_dir: &Path, display_prefix: &str, out: &mut Vec<(String, PathBuf)>) {
+        let Ok(rd) = std::fs::read_dir(abs_dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let disp = if display_prefix == "." {
+                name.clone()
+            } else {
+                format!("{}/{}", display_prefix.trim_end_matches(['/', '\\']), name)
+            };
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                if self.exclude_dirs.iter().any(|d| d == &name) {
+                    continue;
+                }
+                self.walk_dir(&path, &disp, out);
+            } else if ft.is_file() && self.file_passes_globs(&name) {
+                out.push((disp, path));
+            }
+        }
+    }
+
+    fn search_reader(
+        &self,
+        re: &regex::Regex,
+        label: Option<&str>,
+        reader: impl Read,
+        stdout: &mut dyn Write,
+    ) -> std::io::Result<usize> {
+        let buf = BufReader::new(reader);
+        let mut lines: Vec<String> = Vec::new();
+        for line_res in buf.lines() {
+            match line_res {
+                Ok(l) => lines.push(l),
+                Err(_) => break, // Stop cleanly on binary / non-UTF8 stream
+            }
+        }
+
+        let mut matched_indices = Vec::new();
+        for (idx, line) in lines.iter().enumerate() {
+            let is_hit = re.is_match(line);
+            let keep = if self.invert_match { !is_hit } else { is_hit };
+            if keep {
+                matched_indices.push(idx);
+                if let Some(max) = self.max_count {
+                    if matched_indices.len() >= max {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let count = matched_indices.len();
+        if self.quiet {
+            return Ok(count);
+        }
+        if self.files_with_matches {
+            if count > 0 {
+                if let Some(lbl) = label {
+                    writeln!(stdout, "{lbl}")?;
+                } else {
+                    writeln!(stdout, "(standard input)")?;
+                }
+            }
+            return Ok(count);
+        }
+        if self.files_without_match {
+            if count == 0 {
+                if let Some(lbl) = label {
+                    writeln!(stdout, "{lbl}")?;
+                } else {
+                    writeln!(stdout, "(standard input)")?;
+                }
+            }
+            return Ok(count);
+        }
+        if self.count_only {
+            if let Some(lbl) = label {
+                writeln!(stdout, "{lbl}:{count}")?;
+            } else {
+                writeln!(stdout, "{count}")?;
+            }
+            return Ok(count);
+        }
+
+        if self.only_matching && !self.invert_match {
+            for &idx in &matched_indices {
+                for m in re.find_iter(&lines[idx]) {
+                    if let Some(lbl) = label {
+                        write!(stdout, "{lbl}:")?;
+                    }
+                    if self.line_number {
+                        write!(stdout, "{}:", idx + 1)?;
+                    }
+                    writeln!(stdout, "{}", m.as_str())?;
+                }
+            }
+            return Ok(count);
+        }
+
+        if self.before_context == 0 && self.after_context == 0 {
+            for &idx in &matched_indices {
+                if let Some(lbl) = label {
+                    write!(stdout, "{lbl}:")?;
+                }
+                if self.line_number {
+                    write!(stdout, "{}:", idx + 1)?;
+                }
+                writeln!(stdout, "{}", lines[idx])?;
+            }
+            return Ok(count);
+        }
+
+        let mut emit_mask = vec![false; lines.len()];
+        let mut is_match_line = vec![false; lines.len()];
+        for &idx in &matched_indices {
+            is_match_line[idx] = true;
+            let start = idx.saturating_sub(self.before_context);
+            let end = (idx + self.after_context + 1).min(lines.len());
+            for flag in &mut emit_mask[start..end] {
+                *flag = true;
+            }
+        }
+        let mut prev_emitted: Option<usize> = None;
+        for (idx, &emit) in emit_mask.iter().enumerate() {
+            if !emit {
+                continue;
+            }
+            if let Some(prev) = prev_emitted {
+                if idx > prev + 1 {
+                    writeln!(stdout, "--")?;
+                }
+            }
+            let sep = if is_match_line[idx] { ':' } else { '-' };
+            if let Some(lbl) = label {
+                write!(stdout, "{lbl}{sep}")?;
+            }
+            if self.line_number {
+                write!(stdout, "{}{sep}", idx + 1)?;
+            }
+            writeln!(stdout, "{}", lines[idx])?;
+            prev_emitted = Some(idx);
+        }
+
+        Ok(count)
+    }
+}
+
+impl<SE: ShellExtensions> Builtin<SE> for GrepBuiltin {
+    type Error = brush_core::Error;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        let mut stdout = context.stdout();
+        let mut stderr = context.stderr();
+
+        let re = match self.build_regex() {
+            Ok(r) => r,
+            Err(msg) => {
+                let _ = writeln!(stderr, "grep: {msg}");
+                return Ok(ExecutionExitCode::InvalidUsage.into());
+            }
+        };
+
+        if self.paths.is_empty() && !self.recursive {
+            let show_lbl = self.with_filename && !self.no_filename;
+            let count = self.search_reader(
+                &re,
+                show_lbl.then_some("(standard input)"),
+                context.stdin(),
+                &mut stdout,
+            )?;
+            return Ok(if count > 0 {
+                ExecutionResult::success()
+            } else {
+                ExecutionResult::general_error()
+            });
+        }
+
+        let cwd = context.shell.working_dir().to_path_buf();
+        let (targets, had_err) = self.collect_targets(&cwd, &mut stderr);
+        let multi = targets.len() > 1 || self.recursive;
+        let show_filename = !self.no_filename && (self.with_filename || multi);
+
+        let mut total_matches = 0usize;
+        for (disp, abs_path) in targets {
+            if disp == "-" {
+                let count = self.search_reader(
+                    &re,
+                    show_filename.then_some("(standard input)"),
+                    context.stdin(),
+                    &mut stdout,
+                )?;
+                total_matches += count;
+            } else {
+                match std::fs::File::open(&abs_path) {
+                    Ok(file) => {
+                        let count = self.search_reader(
+                            &re,
+                            show_filename.then_some(disp.as_str()),
+                            file,
+                            &mut stdout,
+                        )?;
+                        total_matches += count;
+                        if self.quiet && total_matches > 0 {
+                            return Ok(ExecutionResult::success());
+                        }
+                    }
+                    Err(err) => {
+                        let _ = writeln!(stderr, "grep: {disp}: {err}");
+                        return Ok(ExecutionExitCode::InvalidUsage.into());
+                    }
+                }
+            }
+        }
+
+        if had_err && !self.quiet {
+            return Ok(ExecutionExitCode::InvalidUsage.into());
+        }
+        Ok(if total_matches > 0 {
+            ExecutionResult::success()
+        } else {
+            ExecutionResult::general_error()
+        })
+    }
+}
+
+struct WhichBuiltin {
+    all: bool,
+    silent: bool,
+    names: Vec<String>,
+}
+
+impl ParseArgs for WhichBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!("{name} [-as] COMMAND...\n"))
+    }
+
+    fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        let mut all = false;
+        let mut silent = false;
+        let mut names = Vec::new();
+        let mut positional = false;
+        for raw in invocation.args() {
+            let arg = raw.to_string();
+            if !positional && arg == "--" {
+                positional = true;
+                continue;
+            }
+            if !positional && arg.starts_with('-') && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    match ch {
+                        'a' => all = true,
+                        's' => silent = true,
+                        _ => {
+                            return Err(UsageError::new(format!(
+                                "{}: invalid option -- '{ch}'",
+                                invocation.name()
+                            )));
+                        }
+                    }
+                }
+                continue;
+            }
+            names.push(arg);
+        }
+        if names.is_empty() {
+            return Err(UsageError::new("which: missing command operand"));
+        }
+        Ok(Self { all, silent, names })
+    }
+}
+
+impl<SE: ShellExtensions> Builtin<SE> for WhichBuiltin {
+    type Error = brush_core::Error;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        let mut stdout = context.stdout();
+        let mut all_found = true;
+        for name in &self.names {
+            let mut found_any = false;
+            for hit in context.shell.find_executables_in_path(name) {
+                found_any = true;
+                if !self.silent {
+                    writeln!(stdout, "{}", hit.display())?;
+                }
+                if !self.all {
+                    break;
+                }
+            }
+            if !found_any {
+                all_found = false;
+            }
+        }
+        Ok(if all_found {
+            ExecutionResult::success()
+        } else {
+            ExecutionResult::general_error()
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shell Construction & Execution
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrushRunOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn has_external_command_on_path(cmd_name: &str, path_var: Option<&std::ffi::OsStr>) -> bool {
+    let Some(raw) = path_var else {
+        return false;
+    };
+    if cfg!(windows) {
+        let pathext = std::env::var_os("PATHEXT");
+        resolve_windows_executable_in_env(cmd_name, Path::new("."), Some(raw), pathext.as_deref())
+            .is_some()
+    } else {
+        std::env::split_paths(raw).any(|dir| dir.join(cmd_name).is_file())
+    }
+}
+
+/// Builds an embedded non-interactive `brush` Bash shell rooted at `cwd`.
+pub async fn create_embedded_brush_shell(
+    cwd: &Path,
+    fds: Option<HashMap<ShellFd, OpenFile>>,
+    env_overrides: Option<&HashMap<String, String>>,
+    force_fallback_builtins: bool,
+) -> Result<Shell<CnxShellExtensions>> {
+    let path_env = env_overrides
+        .and_then(|m| {
+            m.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+                .map(|(_, v)| std::ffi::OsString::from(v))
+        })
+        .or_else(|| std::env::var_os("PATH"));
+
+    let mut builder = Shell::builder_with_extensions::<CnxShellExtensions>()
+        .default_builtins(BuiltinSet::BashMode)
+        .profile(ProfileLoadBehavior::Skip)
+        .rc(RcLoadBehavior::Skip)
+        .interactive(false)
+        .login(false)
+        .no_editing(true)
+        .command_string_mode(true)
+        .kill_external_commands_on_drop(true)
+        .working_dir(cwd.to_path_buf());
+
+    for grep_name in ["grep", "egrep", "fgrep"] {
+        if force_fallback_builtins || !has_external_command_on_path(grep_name, path_env.as_deref())
+        {
+            builder = builder.builtin(grep_name, Registration::of::<GrepBuiltin>());
+        }
+    }
+    if force_fallback_builtins || !has_external_command_on_path("rg", path_env.as_deref()) {
+        builder = builder.builtin("rg", Registration::of::<GrepBuiltin>());
+    }
+    if force_fallback_builtins || !has_external_command_on_path("which", path_env.as_deref()) {
+        builder = builder.builtin("which", Registration::of::<WhichBuiltin>());
+    }
+
+    let build_res = if let Some(fd_map) = fds {
+        builder.fds(fd_map).build().await
+    } else {
+        builder.build().await
+    };
+    let mut shell = build_res
+        .map_err(|e| anyhow::anyhow!("failed initializing embedded brush shell: {e:#}"))?;
+
+    for (k, v) in [
+        ("PYTHONUTF8", "1"),
+        ("PYTHONIOENCODING", "utf-8"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GCM_INTERACTIVE", "never"),
+    ] {
+        if shell.env_str(k).is_none() {
+            let mut var = ShellVariable::new(ShellValue::String(v.to_string()));
+            var.export();
+            let _ = shell.set_env_global(k, var);
+        }
+    }
+
+    if let Some(overrides) = env_overrides {
+        for (k, v) in overrides {
+            let mut var = ShellVariable::new(ShellValue::String(v.clone()));
+            var.export();
+            let _ = shell.set_env_global(k, var);
+        }
+    }
+
+    Ok(shell)
+}
+
+/// Runs `command_str` in an isolated in-memory `brush` instance, capturing stdout, stderr, and exit code.
+pub async fn run_brush_command_in_memory(
+    cwd: &Path,
+    command_str: &str,
+    env_overrides: Option<&HashMap<String, String>>,
+    force_fallback_builtins: bool,
+) -> Result<BrushRunOutput> {
+    let (mut out_reader, out_writer) = std::io::pipe()?;
+    let (mut err_reader, err_writer) = std::io::pipe()?;
+    let (in_reader, in_writer) = std::io::pipe()?;
+    drop(in_writer); // immediate EOF on stdin
+
+    let mut fds = HashMap::new();
+    fds.insert(
+        OpenFiles::STDIN_FD,
+        OpenFile::PipeReader(Arc::new(in_reader)),
+    );
+    fds.insert(
+        OpenFiles::STDOUT_FD,
+        OpenFile::PipeWriter(Arc::new(out_writer)),
+    );
+    fds.insert(
+        OpenFiles::STDERR_FD,
+        OpenFile::PipeWriter(Arc::new(err_writer)),
+    );
+
+    let out_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_reader.read_to_end(&mut buf);
+        buf
+    });
+    let err_task = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_reader.read_to_end(&mut buf);
+        buf
+    });
+
+    let mut shell =
+        create_embedded_brush_shell(cwd, Some(fds), env_overrides, force_fallback_builtins).await?;
+    let exec_res = shell
+        .run_string(
+            command_str,
+            &SourceInfo::default(),
+            &shell.default_exec_params(),
+        )
+        .await;
+    drop(shell); // closes pipe writers so reader threads finish cleanly
+
+    let stdout_bytes = out_task.join().unwrap_or_default();
+    let stderr_bytes = err_task.join().unwrap_or_default();
+    let stdout = crate::encoding::decode_process_output(&stdout_bytes);
+    let mut stderr = crate::encoding::decode_process_output(&stderr_bytes);
+
+    let exit_code = match exec_res {
+        Ok(res) => u8::from(res.exit_code) as i32,
+        Err(err) => {
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&format!("brush: {err:#}\n"));
+            2
+        }
+    };
+
+    Ok(BrushRunOutput {
+        exit_code,
+        stdout,
+        stderr,
+    })
+}
+
+/// Runs `command_str` synchronously inside the `--cnx-internal-brush-shell` helper mode,
+/// writing directly to inherited process stdout/stderr and returning the Bash exit code.
+pub fn run_brush_command_stdio_sync(cwd: &Path, command_str: &str) -> i32 {
+    let run_on_fresh_rt = |cwd_buf: PathBuf, cmd_owned: String| -> i32 {
+        let rt = match tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("cnx brush helper: failed building tokio runtime: {err}");
+                return 125;
+            }
+        };
+
+        rt.block_on(async move {
+            let mut shell = match create_embedded_brush_shell(&cwd_buf, None, None, false).await {
+                Ok(s) => s,
+                Err(err) => {
+                    eprintln!("cnx brush helper: {err:#}");
+                    return 125;
+                }
+            };
+            match shell
+                .run_string(
+                    &cmd_owned,
+                    &SourceInfo::default(),
+                    &shell.default_exec_params(),
+                )
+                .await
+            {
+                Ok(res) => u8::from(res.exit_code) as i32,
+                Err(err) => {
+                    eprintln!("brush: {err:#}");
+                    2
+                }
+            }
+        })
+    };
+
+    let cwd_buf = cwd.to_path_buf();
+    let cmd_owned = command_str.to_string();
+    let code = if tokio::runtime::Handle::try_current().is_ok() {
+        match std::thread::Builder::new()
+            .name("cnx-brush-shell".into())
+            .spawn(move || run_on_fresh_rt(cwd_buf, cmd_owned))
+        {
+            Ok(handle) => handle.join().unwrap_or(125),
+            Err(err) => {
+                eprintln!("cnx brush helper: failed spawning helper thread: {err}");
+                125
+            }
+        }
+    } else {
+        run_on_fresh_rt(cwd_buf, cmd_owned)
+    };
+
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_direct_program_args_argv_and_shell_command_consistently() {
+        let direct = parse_shell_or_direct_arguments(&json!({
+            "program": "git",
+            "args": ["commit", "-m", "feat: add brush && direct argv"]
+        }))
+        .unwrap();
+        assert_eq!(
+            direct,
+            ShellOrDirectCommand::Direct(DirectCommandSpec {
+                program: "git".into(),
+                args: vec![
+                    "commit".into(),
+                    "-m".into(),
+                    "feat: add brush && direct argv".into()
+                ],
+            })
+        );
+        assert_eq!(
+            extract_command_display_string(&json!({
+                "program": "git",
+                "args": ["commit", "-m", "feat: add brush && direct argv"]
+            }))
+            .as_deref(),
+            Some("git commit -m 'feat: add brush && direct argv'")
+        );
+
+        let argv = parse_shell_or_direct_arguments(&json!({
+            "argv": ["cargo", "test", "--lib"]
+        }))
+        .unwrap();
+        assert_eq!(
+            argv,
+            ShellOrDirectCommand::Direct(DirectCommandSpec {
+                program: "cargo".into(),
+                args: vec!["test".into(), "--lib".into()],
+            })
+        );
+        assert_eq!(
+            extract_command_display_string(&json!({"argv": ["cargo", "test", "--lib"]})).as_deref(),
+            Some("cargo test --lib")
+        );
+
+        let sh = parse_shell_or_direct_arguments(&json!({"command": "echo hi"})).unwrap();
+        assert_eq!(sh, ShellOrDirectCommand::Shell("echo hi".into()));
+
+        assert!(parse_shell_or_direct_arguments(&json!({})).is_err());
+        assert!(parse_shell_or_direct_arguments(&json!({"program": "  "})).is_err());
+    }
+
+    #[test]
+    fn resolves_windows_pathext_for_exe_cmd_and_bat() {
+        let dir = tempfile::tempdir().unwrap();
+        let node_bin = dir.path().join("nodejs");
+        let cargo_bin = dir.path().join("cargo");
+        std::fs::create_dir_all(&node_bin).unwrap();
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+
+        let npm_cmd = node_bin.join("npm.cmd");
+        let cargo_exe = cargo_bin.join("cargo.exe");
+        std::fs::write(&npm_cmd, b"@echo off\r\n").unwrap();
+        std::fs::write(&cargo_exe, b"MZ").unwrap();
+
+        let path_var =
+            std::ffi::OsString::from(format!("{};{}", node_bin.display(), cargo_bin.display()));
+        let pathext = std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD");
+
+        let hit_npm =
+            resolve_windows_executable_in_env("npm", dir.path(), Some(&path_var), Some(pathext))
+                .unwrap();
+        assert_eq!(hit_npm, npm_cmd);
+        assert!(is_windows_batch_script(&hit_npm));
+
+        let hit_cargo =
+            resolve_windows_executable_in_env("cargo", dir.path(), Some(&path_var), Some(pathext))
+                .unwrap();
+        assert_eq!(hit_cargo, cargo_exe);
+        assert!(!is_windows_batch_script(&hit_cargo));
+
+        // Relative script resolution with forward slashes
+        let rel_hit = resolve_windows_executable_in_env(
+            "nodejs/npm",
+            dir.path(),
+            Some(&path_var),
+            Some(pathext),
+        )
+        .unwrap();
+        assert_eq!(rel_hit, npm_cmd);
+    }
+
+    #[tokio::test]
+    async fn embedded_brush_executes_heredoc_subshell_utf8_and_builtin_grep() {
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(ws.path().join("src")).unwrap();
+        std::fs::write(
+            ws.path().join("src/demo.rs"),
+            "fn alpha() {}\n// TODO: 中文注释校验\nfn beta() {}\n",
+        )
+        .unwrap();
+
+        let script = r#"
+set -euo pipefail
+val=$(printf '%s' "你好_brush_0.6")
+cat << 'EOF' | grep -in "target"
+skip_line
+TARGET_MATCH_LINE
+EOF
+grep -rn --include="*.rs" "中文注释" src
+echo "VAL=$val"
+"#;
+        let out = run_brush_command_in_memory(ws.path(), script, None, true)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert!(
+            out.stdout.contains("2:TARGET_MATCH_LINE"),
+            "out={}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("src/demo.rs:2:// TODO: 中文注释校验"),
+            "out={}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("VAL=你好_brush_0.6"),
+            "out={}",
+            out.stdout
+        );
+
+        // Non-zero exit code propagation
+        let fail =
+            run_brush_command_in_memory(ws.path(), "printf 'bad_err\n' >&2; exit 17", None, true)
+                .await
+                .unwrap();
+        assert_eq!(fail.exit_code, 17);
+        assert!(fail.stderr.contains("bad_err"));
+    }
+    #[tokio::test]
+    async fn stdio_sync_runner_works_inside_active_tokio_runtime() {
+        let tmp = tempfile::tempdir().unwrap();
+        let code = run_brush_command_stdio_sync(tmp.path(), "true && (exit 23)");
+        assert_eq!(code, 23);
+    }
+}

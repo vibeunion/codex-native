@@ -22,7 +22,8 @@ pub use catalog::{
 };
 pub use discovery::{
     discover_all_mcp_servers, discover_codex_mcp_servers, is_private_codex_host_mcp,
-    parse_codex_mcp_toml, parse_codex_mcp_toml_with_report, parse_mcp_json, McpDiscoveryResult,
+    parse_codex_mcp_toml, parse_codex_mcp_toml_with_report, parse_mcp_json,
+    suggest_known_mcp_field, McpDiscoveryResult, KNOWN_MCP_SERVER_FIELDS,
 };
 pub use manager::McpManager;
 pub use oauth::McpOAuthConfig;
@@ -32,10 +33,11 @@ pub use policy::{
 };
 pub use protocol::{
     builtin_presets, parse_jsonrpc_http_or_sse_body, McpChangeNotification, McpClientCallbacks,
-    McpElicitationRequest, McpElicitationResponse, McpListChangedKind, McpPromptArgument,
-    McpPromptDescriptor, McpPromptMessage, McpResourceContent, McpResourceDescriptor,
-    McpSamplingMessage, McpSamplingRequest, McpSamplingResponse, McpServerConfig, McpServerStatus,
-    McpToolApprovalMode, McpToolDescriptor, McpTransport,
+    McpConfigDiagnostic, McpElicitationRequest, McpElicitationResponse, McpListChangedKind,
+    McpPromptArgument, McpPromptDescriptor, McpPromptMessage, McpResourceContent,
+    McpResourceDescriptor, McpSamplingMessage, McpSamplingRequest, McpSamplingResponse,
+    McpServerConfig, McpServerStatus, McpToolApprovalMode, McpToolDescriptor, McpTransport,
+    SUPPORTED_MCP_PROTOCOL_VERSIONS,
 };
 pub use slash::{parse_mcp_slash_invocation, McpSlashInvocation};
 pub use tools::{

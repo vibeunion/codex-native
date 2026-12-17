@@ -39,7 +39,7 @@ fn platform_legacy_encoding() -> &'static Encoding {
         if let Some(cp) = windows_console_codepage() {
             return map_codepage_to_encoding(cp);
         }
-        return GB18030;
+        GB18030
     }
     #[cfg(not(target_os = "windows"))]
     {

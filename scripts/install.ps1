@@ -249,11 +249,17 @@ $SourceCoreutilsDir = $null
 $CoreutilsInstalledBySelf = $false
 $SystemCoreutilsInstalled = $false
 try {
+$WorkspaceReleaseExe = $null
+if (-not [string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+    $WorkspaceReleaseExe = Join-Path (Join-Path $env:CARGO_TARGET_DIR "release") "codex-native.exe"
+} elseif (-not [string]::IsNullOrEmpty($PSScriptRoot)) {
+    $WorkspaceReleaseExe = Join-Path $PSScriptRoot "..\target\release\codex-native.exe"
+}
 if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     $SourceExe = (Resolve-Path $LocalExePath).Path
     Write-Host ">> 使用本地预编译文件: $SourceExe" -ForegroundColor Green
-} elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot "..\target\release\codex-native.exe"))) {
-    $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "..\target\release\codex-native.exe")).Path
+} elseif ($WorkspaceReleaseExe -and (Test-Path -LiteralPath $WorkspaceReleaseExe -PathType Leaf)) {
+    $SourceExe = (Resolve-Path -LiteralPath $WorkspaceReleaseExe).Path
     Write-Host ">> 使用工作区构建文件: $SourceExe" -ForegroundColor Green
 } elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot $AppExeFileName))) {
     $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot $AppExeFileName)).Path
@@ -546,45 +552,8 @@ if (-not $NoPath) { Write-Host "· 用户 PATH 已配置" -ForegroundColor White
 if ($CoreutilsInstalledBySelf) { Write-Host "· Microsoft Coreutils ($CoreutilsVersion): 已安装到 $TargetCoreutilsBinDir" -ForegroundColor White }
 Write-Host ""
 
-# Check PowerShell version and prompt Windows PowerShell 5 / outdated PowerShell 7 users to upgrade
-$PwshCmd = Get-Command "pwsh.exe" -ErrorAction SilentlyContinue
-$PwshExe = if ($PwshCmd) { $PwshCmd.Source } else { Join-Path $env:ProgramFiles "PowerShell\7\pwsh.exe" }
-$PwshVersion = $null
-if ($PwshExe -and (Test-Path -LiteralPath $PwshExe -PathType Leaf)) {
-    try {
-        $RawPwshVer = (& $PwshExe -NoProfile -NonInteractive -Command '$PSVersionTable.PSVersion.ToString()' 2>$null | Select-Object -First 1)
-        if ($RawPwshVer) {
-            $CleanPwshVer = $RawPwshVer.Trim().Split('-')[0]
-            $PwshVersion = [version]$CleanPwshVer
-        }
-    } catch {
-        $PwshVersion = $null
-    }
-}
-
-$MinPwshVersion = [version]"7.4.0"
-$RecommendedPwshVersion = [version]"7.6.0"
-if (-not $PwshVersion) {
-    Write-Host "⚠ 提示：当前系统仅检测到 Windows PowerShell $($PSVersionTable.PSVersion)（未检测到 PowerShell 7）。" -ForegroundColor Yellow
-    Write-Host "  Microsoft Coreutils 需要 PowerShell 7.4+（建议升级到最新版 PowerShell 7.6+ 以获得完整支持）。" -ForegroundColor Yellow
-    Write-Host "  一键安装最新 PowerShell 7：" -ForegroundColor Yellow
-    Write-Host "    winget install --id Microsoft.PowerShell --source winget" -ForegroundColor Cyan
-    Write-Host "  或前往下载页: https://github.com/PowerShell/PowerShell/releases/latest" -ForegroundColor Gray
-    Write-Host ""
-} elseif ($PwshVersion -lt $RecommendedPwshVersion) {
-    if ($PwshVersion -lt $MinPwshVersion) {
-        Write-Host "⚠ 提示：当前 PowerShell 版本为 $PwshVersion，低于 Coreutils 最低要求的 7.4。" -ForegroundColor Yellow
-    } else {
-        Write-Host "⚠ 提示：当前 PowerShell 版本为 $PwshVersion，建议升级到最新版 PowerShell 7.6+ 以支持 ~ 路径展开。" -ForegroundColor Yellow
-    }
-    Write-Host "  一键升级到最新版 PowerShell：" -ForegroundColor Yellow
-    Write-Host "    winget upgrade --id Microsoft.PowerShell --source winget" -ForegroundColor Cyan
-    Write-Host "  或前往下载页: https://github.com/PowerShell/PowerShell/releases/latest" -ForegroundColor Gray
-    Write-Host ""
-} elseif ($PSVersionTable.PSVersion.Major -lt 7) {
-    Write-Host ">> 已检测到 PowerShell $PwshVersion；日常使用建议运行 pwsh（PowerShell 7）以获得最佳 Coreutils 兼容性。" -ForegroundColor Gray
-    Write-Host ""
-}
+Write-Host "· Agent Shell 运行时: 已内置纯 Rust Bash (brush) + Direct argv + Coreutils（无需安装系统 PowerShell 7，原生兼容 Windows 10 / 11）" -ForegroundColor White
+Write-Host ""
 
 # 8. Auto-Launch Application
 if (-not $NoLaunch) {

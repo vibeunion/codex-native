@@ -1,7 +1,11 @@
 use super::{PiAgent, ToolApprovalRequest};
 use crate::{
     types::{AgentEvent, Message, ToolCall},
-    workflow::{FileChange, Node, NodeKind, Stage, StageProgress, Status, WorkflowSnapshot},
+    workflow::{
+        build_workflow_artifacts_for_snapshot, FileChange, Node, NodeKind, SavedWorkflowTaskSpec,
+        Stage, StageProgress, Status, WorkflowJournalPayload, WorkflowRunJournal, WorkflowRunMeta,
+        WorkflowSnapshot, WorkflowToolTrace,
+    },
 };
 use anyhow::{bail, Context, Result};
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -308,6 +312,7 @@ async fn run_worker_wave(
     task_data: &[TaskSpec],
     specs_with_prompts: Vec<(usize, TaskSpec, String)>,
     snapshot: &mut WorkflowSnapshot,
+    journal: &mut Option<WorkflowRunJournal>,
     cancellation: &mut tokio::sync::watch::Receiver<bool>,
     discovered_profiles: &[crate::workspace_context::SubagentProfile],
     event_tx: &mpsc::Sender<AgentEvent>,
@@ -812,10 +817,30 @@ async fn run_worker_wave(
                             node.detail.push_str(&format!("\n[Running tool: {name}{target_hint}]\n"));
                             node.detail = preview(&node.detail);
                         }
-                        AgentEvent::ToolCallFinished { name, is_error, .. } => {
+                        AgentEvent::ToolCallFinished {
+                            id,
+                            name,
+                            output,
+                            is_error,
+                            ..
+                        } => {
                             let status = if is_error { "error" } else { "ok" };
                             node.detail.push_str(&format!("\n[Tool done: {name} ({status})]\n"));
                             node.detail = preview(&node.detail);
+                            if let Some(j) = journal.as_mut() {
+                                let _ = j.append(WorkflowJournalPayload::ToolCallRecorded {
+                                    trace: WorkflowToolTrace {
+                                        stage_id: "analysis".into(),
+                                        node_id: node.id.clone(),
+                                        call_id: id,
+                                        tool_name: name,
+                                        arguments: serde_json::Value::Null,
+                                        output_preview: output.chars().take(512).collect(),
+                                        is_error,
+                                        duration_ms: 0,
+                                    },
+                                });
+                            }
                         }
                         AgentEvent::SteerInjected { content } => {
                             node.detail.push_str(&format!("\n[Steered: {content}]\n"));
@@ -862,6 +887,12 @@ async fn run_worker_wave(
                 snapshot.stages[0].nodes[index].status = Status::Failed;
                 snapshot.stages[0].nodes[index].detail = preview(&reports[index]);
             }
+        }
+        if let Some(j) = journal.as_mut() {
+            let _ = j.append(WorkflowJournalPayload::NodeUpdated {
+                stage_id: "analysis".into(),
+                node: Box::new(snapshot.stages[0].nodes[index].clone()),
+            });
         }
         snapshot.stages[0].progress.as_mut().unwrap().settled += 1;
         snapshot.revision += 1;
@@ -1131,6 +1162,41 @@ pub async fn execute(
         .chars()
         .take(120)
         .collect::<String>();
+    let mode_str = match mode {
+        DelegationMode::ReadOnly => "read_only",
+        DelegationMode::WorktreeWrite => "worktree_write",
+    };
+    let resumed_from = call
+        .arguments
+        .get("resumed_from")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            task_data
+                .iter()
+                .find_map(|t| t.resume_worker_id.as_deref())
+                .and_then(|wid| wid.rsplit_once("-w").map(|(prefix, _)| prefix.to_string()))
+        });
+    let saved_task_specs: Vec<SavedWorkflowTaskSpec> = task_data
+        .iter()
+        .map(|t| SavedWorkflowTaskSpec {
+            label: t.label.clone(),
+            prompt: t.prompt.clone(),
+            profile: t.profile.clone(),
+            model_tier: t.model_tier.clone(),
+            verify_cmd: t.verify_cmd.clone(),
+            resume_worker_id: t.resume_worker_id.clone(),
+        })
+        .collect();
+    let mut waiting_on = std::collections::BTreeMap::new();
+    if review_spec.is_some() {
+        waiting_on.insert(
+            "reviewer-0".to_string(),
+            task_data.iter().map(|t| t.label.clone()).collect(),
+        );
+    }
     let mut snapshot = WorkflowSnapshot {
         id: workflow_id.clone(),
         revision: 1,
@@ -1184,7 +1250,28 @@ pub async fn execute(
         }],
         delivery: String::new(),
         changes: Vec::new(),
+        meta: Some(WorkflowRunMeta {
+            journal_id: Some(workflow_id.clone()),
+            resumed_from: resumed_from.clone(),
+            mode: Some(mode_str.to_string()),
+            waiting_on: waiting_on.clone(),
+            artifacts: Vec::new(),
+            task_specs: saved_task_specs.clone(),
+        }),
     };
+    let mut journal = WorkflowRunJournal::open_default(&workflow_id);
+    if let Some(j) = journal.as_mut() {
+        let _ = j.append(WorkflowJournalPayload::RunCreated {
+            parent_message_id: snapshot.parent_message_id.clone(),
+            title: snapshot.title.clone(),
+            model: snapshot.model.clone(),
+            mode: Some(mode_str.to_string()),
+            resumed_from,
+            stages: snapshot.stages.clone(),
+            waiting_on,
+            task_specs: saved_task_specs,
+        });
+    }
     let (_registration, mut cancellation) = parent.workflow_controls.register(snapshot.id.clone());
     emit(event_tx, &snapshot).await;
 
@@ -1208,6 +1295,7 @@ pub async fn execute(
         &task_data,
         Vec::new(),
         &mut snapshot,
+        &mut journal,
         &mut cancellation,
         &discovered_profiles,
         event_tx,
@@ -1309,6 +1397,7 @@ pub async fn execute(
                 &task_data,
                 rework_specs,
                 &mut snapshot,
+                &mut journal,
                 &mut cancellation,
                 &discovered_profiles,
                 event_tx,
@@ -1367,6 +1456,25 @@ pub async fn execute(
         }
     }
     snapshot.delivery = preview(&report);
+    let artifacts = build_workflow_artifacts_for_snapshot(&snapshot, &report);
+    if let Some(meta) = snapshot.meta.as_mut() {
+        meta.artifacts = artifacts.clone();
+    }
+    if let Some(j) = journal.as_mut() {
+        if !snapshot.changes.is_empty() {
+            let _ = j.append(WorkflowJournalPayload::ChangesRecorded {
+                changes: snapshot.changes.clone(),
+            });
+        }
+        for artifact in artifacts {
+            let _ = j.append(WorkflowJournalPayload::ArtifactPublished { artifact });
+        }
+        let _ = j.append(WorkflowJournalPayload::RunSettled {
+            status: snapshot.status,
+            delivery: snapshot.delivery.clone(),
+        });
+    }
+    snapshot.revision += 1;
     emit(event_tx, &snapshot).await;
     Ok(report)
 }

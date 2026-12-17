@@ -1402,6 +1402,9 @@ impl PiDesktopApp {
                         this.notify_transcript(cx);
                     }))
                     .child(list_el)
+                    .when_some(self.pending_api_retry_status_strip(content_width, c, cx), |el, row| {
+                        el.child(row)
+                    })
                     .when_some(self.pending_llm_thinking_indicator(content_width, c, cx), |el, row| {
                         el.child(row)
                     })
@@ -1659,6 +1662,113 @@ impl PiDesktopApp {
 }
 
 impl PiDesktopApp {
+    fn pending_api_retry_status_strip(
+        &self,
+        content_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_run = self.active_runs.get(&self.session.id)?;
+        if active_run.stopped {
+            return None;
+        }
+        let retry = active_run.active_retry.as_ref()?;
+        let is_zh = self.language == Language::Chinese;
+        let delay_str = if retry.delay_ms >= 1000 {
+            format!("{:.1}s", retry.delay_ms as f32 / 1000.0)
+        } else {
+            format!("{}ms", retry.delay_ms)
+        };
+        let title = if is_zh {
+            format!(
+                "接口自动重试中 ({}/{} · 退避 {delay_str})",
+                retry.attempt, retry.max_retries
+            )
+        } else {
+            format!(
+                "Retrying model API ({}/{} · backoff {delay_str})",
+                retry.attempt, retry.max_retries
+            )
+        };
+        let reason_short: String = retry.reason.chars().take(120).collect();
+        Some(
+            div()
+                .id("chat-api-retry-status")
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .justify_center()
+                .pb(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(crate::ui_primitives::conversation_composer_width_with_max(
+                            content_width,
+                            self.preferences.max_conversation_width_px,
+                        ))
+                        .min_w_0()
+                        .px(transcript_turn_padding(content_width))
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(10.))
+                                .py(px(6.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgb(c.workflow_active))
+                                .bg(rgb(c.card_bg))
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            Icon::new(Glyph::RefreshCw)
+                                                .size(px(13.))
+                                                .flex_shrink_0()
+                                                .text_color(rgb(c.workflow_active)),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(self.ui_text(12.))
+                                                .font_medium()
+                                                .text_color(rgb(c.workflow_active))
+                                                .child(title),
+                                        )
+                                        .when(!reason_short.trim().is_empty(), |row| {
+                                            row.child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .truncate()
+                                                    .text_size(self.ui_text(11.5))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(format!("— {reason_short}")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new("chat-api-retry-stop-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(self.tr("停止", "Stop"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_run(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn pending_llm_thinking_indicator(
         &self,
         content_width: Pixels,

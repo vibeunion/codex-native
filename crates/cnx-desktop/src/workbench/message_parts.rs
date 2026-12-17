@@ -1,5 +1,47 @@
 use super::*;
 
+fn detect_inspectable_tool_payload(
+    tool_name: &str,
+    output: &str,
+    is_error: bool,
+) -> Option<(&'static str, &'static str, &'static str)> {
+    let trimmed = output.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match tool_name {
+        "doc_inspect_pages" => return Some(("doc_inspect", "文档检视 ↗", "Inspect Doc ↗")),
+        "kb_search" | "kb_read_section" | "kb_query" | "kb_verify_case" => {
+            return Some(("markdown", "知识库检视 ↗", "Inspect KB ↗"));
+        }
+        "delegate_agents" => return Some(("markdown", "子代理产出 ↗", "Inspect Run ↗")),
+        name if name.starts_with("mcp__")
+            || name == "mcp_read_resource"
+            || name == "mcp_search_tools" =>
+        {
+            return Some(("mcp_resource", "侧栏检视 ↗", "Inspect MCP ↗"));
+        }
+        _ => {}
+    }
+    if is_error {
+        return None;
+    }
+    let line_count = trimmed.lines().count();
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && (line_count >= 6 || trimmed.len() >= 320)
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+    {
+        return Some(("json", "JSON 检视 ↗", "Inspect JSON ↗"));
+    }
+    if line_count >= 12 || trimmed.len() >= 640 {
+        if trimmed.contains("\n## ") || trimmed.starts_with("# ") || trimmed.contains("```") {
+            return Some(("markdown", "在侧栏检视 ↗", "Inspect ↗"));
+        }
+        return Some(("text", "在侧栏检视 ↗", "Inspect ↗"));
+    }
+    None
+}
+
 impl PiDesktopApp {
     pub(super) fn render_user_message(
         &self,
@@ -462,43 +504,86 @@ impl PiDesktopApp {
         } else {
             label.clone()
         };
+        let inspectable = detect_inspectable_tool_payload(&tool.name, &tool.output, tool.is_error);
         view.gap(px(0.))
             .child(
                 div()
-                    .id(group_name.clone())
-                    .group(group_name)
+                    .h_flex()
+                    .items_center()
+                    .gap(px(8.))
                     .max_w_full()
                     .self_start()
                     .child(
-                        Button::new(format!("tool-{id}"))
-                            .text()
-                            .h_auto()
-                            .p_0()
-                            .w_auto()
+                        div()
+                            .id(group_name.clone())
+                            .group(group_name)
+                            .min_w_0()
                             .max_w_full()
-                            .self_start()
-                            .justify_start()
-                            .toggled(expanded)
-                            .accessibility_label(label)
-                            .tooltip(tooltip)
-                            .child(tool_summary_content(&summary, c))
-                            .on_click({
-                                let toggle_id = id.clone();
-                                cx.listener(move |this, _, _, cx| {
-                                    if this.transcript_ui.expanded_tools.contains(&toggle_id) {
-                                        let command_key =
-                                            execute_command_key(&this.session.id, &toggle_id);
-                                        this.transcript_ui.expanded_tools.remove(&command_key);
-                                        this.scroll_ui
-                                            .tool_output_scroll
-                                            .borrow_mut()
-                                            .remove(&format!("{command_key}:scroll"));
-                                    }
-                                    this.toggle_tool_expansion(&toggle_id);
-                                    this.notify_transcript(cx);
-                                })
-                            }),
-                    ),
+                            .child(
+                                Button::new(format!("tool-{id}"))
+                                    .text()
+                                    .h_auto()
+                                    .p_0()
+                                    .w_auto()
+                                    .max_w_full()
+                                    .self_start()
+                                    .justify_start()
+                                    .toggled(expanded)
+                                    .accessibility_label(label.clone())
+                                    .tooltip(tooltip)
+                                    .child(tool_summary_content(&summary, c))
+                                    .on_click({
+                                        let toggle_id = id.clone();
+                                        cx.listener(move |this, _, _, cx| {
+                                            if this
+                                                .transcript_ui
+                                                .expanded_tools
+                                                .contains(&toggle_id)
+                                            {
+                                                let command_key = execute_command_key(
+                                                    &this.session.id,
+                                                    &toggle_id,
+                                                );
+                                                this.transcript_ui
+                                                    .expanded_tools
+                                                    .remove(&command_key);
+                                                this.scroll_ui
+                                                    .tool_output_scroll
+                                                    .borrow_mut()
+                                                    .remove(&format!("{command_key}:scroll"));
+                                            }
+                                            this.toggle_tool_expansion(&toggle_id);
+                                            this.notify_transcript(cx);
+                                        })
+                                    }),
+                            ),
+                    )
+                    .when_some(inspectable, |row, (ins_kind, zh_lbl, en_lbl)| {
+                        let ins_id = id.clone();
+                        let ins_title = label.clone();
+                        let ins_kind_str = ins_kind.to_string();
+                        let ins_content = tool.output.clone();
+                        row.child(
+                            Button::new(format!("tool-side-inspect-{id}"))
+                                .ghost()
+                                .xsmall()
+                                .flex_shrink_0()
+                                .tooltip(self.tr(
+                                    "在右侧原生检视面板打开结构化视图",
+                                    "Open structured view in the right Inspector pane",
+                                ))
+                                .child(self.tr(zh_lbl, en_lbl))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_side_inspector_artifact(
+                                        ins_id.clone(),
+                                        ins_title.clone(),
+                                        ins_kind_str.clone(),
+                                        ins_content.clone(),
+                                        cx,
+                                    );
+                                })),
+                        )
+                    }),
             )
             .when(
                 matches!(tool.name.as_str(), "desktop" | "browser") && !tool.images.is_empty(),

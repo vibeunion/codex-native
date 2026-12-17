@@ -9,14 +9,15 @@ pub mod wire;
 use anyhow::{bail, Context, Result};
 use futures::StreamExt;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 
 use cnx_protocol::types::{
     AgentEvent, ImageAttachment, Message, ModelConfig, ProviderRateLimitInfo, ReasoningEffort,
-    ReasoningSummaryMode, Role,
+    ReasoningSummaryMode, Role, WireApi,
 };
 pub use wire::{resolve_wire_provider, ChatRequestContext, WireProvider, WireStreamDecoder};
 
@@ -111,11 +112,43 @@ fn shared_llm_http_client() -> reqwest::Client {
         .clone()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FetchedModelInfo {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_tools: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owned_by: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProbeErrorKind {
+    AuthFailed,
+    ModelNotFound,
+    QuotaExceeded,
+    ProtocolMismatch,
+    EndpointUnreachable,
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProbeResult {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub status_code: Option<u16>,
+    pub error_kind: Option<ModelProbeErrorKind>,
+    pub message: String,
 }
 
 fn parse_vision_from_modalities_array(arr: &[Value]) -> Option<bool> {
@@ -132,16 +165,57 @@ fn parse_vision_from_modalities_array(arr: &[Value]) -> Option<bool> {
     }))
 }
 
+fn array_has_any_token(arr: &[Value], tokens: &[&str]) -> bool {
+    arr.iter().any(|v| {
+        v.as_str().is_some_and(|s| {
+            let lower = s.trim().to_ascii_lowercase();
+            tokens.iter().any(|tok| lower == *tok)
+        })
+    })
+}
+
 pub fn parse_fetched_model_info(item: &Value) -> Option<FetchedModelInfo> {
-    let id = item
+    if let Some(methods) = item
+        .get("supportedGenerationMethods")
+        .and_then(Value::as_array)
+    {
+        if !methods.is_empty()
+            && !array_has_any_token(methods, &["generatecontent", "streamgeneratecontent"])
+        {
+            return None;
+        }
+    }
+
+    let has_explicit_id = item.get("id").and_then(Value::as_str).is_some();
+    let raw_id = item
         .as_str()
         .or_else(|| item.get("id").and_then(Value::as_str))
+        .or_else(|| item.get("model").and_then(Value::as_str))
         .or_else(|| item.get("name").and_then(Value::as_str))?
-        .trim()
-        .to_string();
+        .trim();
+    if raw_id.is_empty() {
+        return None;
+    }
+    let id = if !has_explicit_id
+        && (item.get("supportedGenerationMethods").is_some()
+            || raw_id.starts_with("models/gemini-"))
+    {
+        raw_id.strip_prefix("models/").unwrap_or(raw_id).to_string()
+    } else {
+        raw_id.to_string()
+    };
     if id.is_empty() {
         return None;
     }
+
+    let display_name = item
+        .get("display_name")
+        .or_else(|| item.get("displayName"))
+        .or_else(|| has_explicit_id.then(|| item.get("name")).flatten())
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != id)
+        .map(str::to_string);
 
     let supports_vision = item
         .get("supports_vision")
@@ -178,19 +252,166 @@ pub fn parse_fetched_model_info(item: &Value) -> Option<FetchedModelInfo> {
                 })
         });
 
+    let supported_params = item.get("supported_parameters").and_then(Value::as_array);
+    let supports_tools = item
+        .get("supports_tools")
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.get("capabilities")
+                .and_then(|c| c.get("tools").or_else(|| c.get("function_calling")))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            supported_params.map(|arr| array_has_any_token(arr, &["tools", "tool_choice"]))
+        });
+
+    let supports_reasoning = item
+        .get("supports_reasoning")
+        .or_else(|| item.get("thinking"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            item.get("capabilities")
+                .and_then(|c| c.get("reasoning").or_else(|| c.get("thinking")))
+                .and_then(Value::as_bool)
+        })
+        .or_else(|| {
+            supported_params.map(|arr| {
+                array_has_any_token(
+                    arr,
+                    &[
+                        "reasoning",
+                        "reasoning_effort",
+                        "include_reasoning",
+                        "thinking",
+                    ],
+                )
+            })
+        });
+
     let context_window = item
         .get("context_length")
         .or_else(|| item.get("context_window"))
         .or_else(|| item.get("max_context_length"))
         .or_else(|| item.get("input_token_limit"))
+        .or_else(|| item.get("inputTokenLimit"))
         .and_then(Value::as_u64)
-        .and_then(|n| usize::try_from(n).ok());
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0);
+
+    let max_output_tokens = item
+        .get("max_output_tokens")
+        .or_else(|| item.get("max_completion_tokens"))
+        .or_else(|| item.get("output_token_limit"))
+        .or_else(|| item.get("outputTokenLimit"))
+        .or_else(|| {
+            item.get("top_provider")
+                .and_then(|tp| tp.get("max_completion_tokens"))
+        })
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|&n| n > 0);
+
+    let owned_by = item
+        .get("owned_by")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            item.get("details")
+                .and_then(|d| d.get("family"))
+                .and_then(Value::as_str)
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     Some(FetchedModelInfo {
         id,
+        display_name,
         supports_vision,
+        supports_tools,
+        supports_reasoning,
         context_window,
+        max_output_tokens,
+        owned_by,
     })
+}
+
+pub fn parse_fetched_models_payload(payload: &Value) -> Vec<FetchedModelInfo> {
+    let mut out: Vec<FetchedModelInfo> = Vec::new();
+    let items_opt = payload
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| payload.get("models").and_then(Value::as_array))
+        .or_else(|| payload.as_array());
+    if let Some(items) = items_opt {
+        for item in items {
+            if let Some(info) = parse_fetched_model_info(item) {
+                if let Some(existing) = out.iter_mut().find(|m| m.id == info.id) {
+                    if existing.display_name.is_none() {
+                        existing.display_name = info.display_name;
+                    }
+                    if existing.supports_vision.is_none() {
+                        existing.supports_vision = info.supports_vision;
+                    }
+                    if existing.supports_tools.is_none() {
+                        existing.supports_tools = info.supports_tools;
+                    }
+                    if existing.supports_reasoning.is_none() {
+                        existing.supports_reasoning = info.supports_reasoning;
+                    }
+                    if existing.context_window.is_none() {
+                        existing.context_window = info.context_window;
+                    }
+                    if existing.max_output_tokens.is_none() {
+                        existing.max_output_tokens = info.max_output_tokens;
+                    }
+                    if existing.owned_by.is_none() {
+                        existing.owned_by = info.owned_by;
+                    }
+                } else {
+                    out.push(info);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+fn infer_wire_api_from_base_url(api_base: &str) -> WireApi {
+    let lower = api_base.trim().to_ascii_lowercase();
+    if lower.contains("api.anthropic.com") || lower.ends_with("/v1/messages") {
+        WireApi::AnthropicMessages
+    } else if lower.contains("generativelanguage.googleapis.com") || lower.contains("/v1beta") {
+        WireApi::GeminiNative
+    } else {
+        WireApi::ChatCompletions
+    }
+}
+
+fn classify_probe_http_error(status: reqwest::StatusCode, details: &str) -> ModelProbeErrorKind {
+    let code = status.as_u16();
+    let lower = details.to_ascii_lowercase();
+    if matches!(code, 401 | 403)
+        || lower.contains("invalid_api_key")
+        || lower.contains("authentication_error")
+        || lower.contains("api key not valid")
+    {
+        return ModelProbeErrorKind::AuthFailed;
+    }
+    if matches!(code, 402 | 429)
+        || lower.contains("insufficient_quota")
+        || lower.contains("rate_limit")
+    {
+        return ModelProbeErrorKind::QuotaExceeded;
+    }
+    if is_non_retryable_provider_error(status, details) || (code == 404 && lower.contains("model"))
+    {
+        return ModelProbeErrorKind::ModelNotFound;
+    }
+    if matches!(code, 404 | 405 | 415) {
+        return ModelProbeErrorKind::ProtocolMismatch;
+    }
+    ModelProbeErrorKind::Other
 }
 
 impl LlmClient {
@@ -309,30 +530,18 @@ impl LlmClient {
         api_base: &str,
         api_key: Option<&str>,
     ) -> Result<Vec<FetchedModelInfo>> {
-        let (api_base, api_key) =
-            crate::control_plane::apply_active_gateway_endpoint(api_base, api_key)?;
-        let api_base = api_base.as_str();
-        let api_key = api_key.as_deref();
-        let mut url = reqwest::Url::parse(api_base.trim()).context("Invalid provider Base URL")?;
-        if !matches!(url.scheme(), "http" | "https")
-            || url.host_str().is_none()
-            || !url.username().is_empty()
-            || url.password().is_some()
-        {
-            bail!("Provider Base URL must be an HTTP(S) URL without credentials");
-        }
-        let path = url.path().trim_end_matches('/');
-        let path = path
-            .strip_suffix("/chat/completions")
-            .or_else(|| path.strip_suffix("/responses"))
-            .or_else(|| path.strip_suffix("/messages"))
-            .or_else(|| path.strip_suffix("/models"))
-            .unwrap_or(path);
-        url.set_path(&format!("{path}/models"));
+        let inferred = infer_wire_api_from_base_url(api_base);
+        self.fetch_models_for_wire_api(api_base, api_key, inferred)
+            .await
+    }
 
-        let mut headers = request_headers(api_key)?;
+    async fn get_models_json(
+        &self,
+        url: reqwest::Url,
+        mut headers: HeaderMap,
+        api_key: Option<&str>,
+    ) -> Result<Result<Vec<FetchedModelInfo>, (reqwest::StatusCode, String)>> {
         append_extra_headers(&mut headers, &self.extra_headers)?;
-
         let response = tokio::time::timeout(
             Duration::from_secs(15),
             self.client.get(url).headers(headers).send(),
@@ -349,7 +558,7 @@ impl LlmClient {
                 .await
                 .unwrap_or_else(|_| String::new());
             let redacted = redact_credential(&details, api_key);
-            bail!("Provider /models returned {status}: {redacted}");
+            return Ok(Err((status, redacted)));
         }
 
         let raw = tokio::time::timeout(
@@ -360,29 +569,321 @@ impl LlmClient {
         .context("Reading /models body timed out")??;
         let payload: Value =
             serde_json::from_str(&raw).context("Provider /models returned invalid JSON")?;
-        let mut out: Vec<FetchedModelInfo> = Vec::new();
-        let items_opt = payload
-            .get("data")
-            .and_then(Value::as_array)
-            .or_else(|| payload.as_array());
-        if let Some(items) = items_opt {
-            for item in items {
-                if let Some(info) = parse_fetched_model_info(item) {
-                    if let Some(existing) = out.iter_mut().find(|m| m.id == info.id) {
-                        if existing.supports_vision.is_none() {
-                            existing.supports_vision = info.supports_vision;
+        Ok(Ok(parse_fetched_models_payload(&payload)))
+    }
+
+    pub async fn fetch_models_for_wire_api(
+        &self,
+        api_base: &str,
+        api_key: Option<&str>,
+        wire_api: WireApi,
+    ) -> Result<Vec<FetchedModelInfo>> {
+        let (resolved_base, resolved_key) =
+            crate::control_plane::apply_active_gateway_endpoint(api_base, api_key)?;
+        let api_base = resolved_base.as_str();
+        let clean_key = resolved_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty());
+
+        let base_url = reqwest::Url::parse(api_base.trim()).context("Invalid provider Base URL")?;
+        if !matches!(base_url.scheme(), "http" | "https")
+            || base_url.host_str().is_none()
+            || !base_url.username().is_empty()
+            || base_url.password().is_some()
+        {
+            bail!("Provider Base URL must be an HTTP(S) URL without credentials");
+        }
+        let base_path = base_url.path().trim_end_matches('/');
+        let base_path = base_path
+            .strip_suffix("/chat/completions")
+            .or_else(|| base_path.strip_suffix("/responses"))
+            .or_else(|| base_path.strip_suffix("/messages"))
+            .or_else(|| base_path.strip_suffix("/models"))
+            .unwrap_or(base_path)
+            .to_string();
+
+        let mut models_url = base_url.clone();
+        models_url.set_path(&format!("{base_path}/models"));
+
+        match wire_api {
+            WireApi::AnthropicMessages => {
+                let anth_headers = match clean_key {
+                    Some(k) => anthropic::anthropic_headers(Some(k), false)?,
+                    None => request_headers(None)?,
+                };
+                match self
+                    .get_models_json(models_url.clone(), anth_headers, clean_key)
+                    .await?
+                {
+                    Ok(models) => Ok(models),
+                    Err((status, details)) => {
+                        if clean_key.is_some() && matches!(status.as_u16(), 400 | 401 | 403 | 404) {
+                            if let Ok(Ok(models)) = self
+                                .get_models_json(models_url, request_headers(clean_key)?, clean_key)
+                                .await
+                            {
+                                return Ok(models);
+                            }
                         }
-                        if existing.context_window.is_none() {
-                            existing.context_window = info.context_window;
+                        bail!("Provider /models returned {status}: {details}");
+                    }
+                }
+            }
+            WireApi::GeminiNative => {
+                let mut gemini_url = models_url.clone();
+                gemini_url.set_query(Some("pageSize=100"));
+                let gem_headers = match clean_key {
+                    Some(k) => gemini::gemini_headers(Some(k))?,
+                    None => request_headers(None)?,
+                };
+                match self
+                    .get_models_json(gemini_url, gem_headers, clean_key)
+                    .await?
+                {
+                    Ok(models) => Ok(models),
+                    Err((status, details)) => {
+                        if clean_key.is_some() && matches!(status.as_u16(), 400 | 401 | 403 | 404) {
+                            if let Ok(Ok(models)) = self
+                                .get_models_json(models_url, request_headers(clean_key)?, clean_key)
+                                .await
+                            {
+                                return Ok(models);
+                            }
                         }
-                    } else {
-                        out.push(info);
+                        bail!("Provider /models returned {status}: {details}");
+                    }
+                }
+            }
+            WireApi::ChatCompletions | WireApi::Responses => {
+                let primary = self
+                    .get_models_json(models_url, request_headers(clean_key)?, clean_key)
+                    .await?;
+                match primary {
+                    Ok(models) if !models.is_empty() => Ok(models),
+                    Ok(empty_models) => {
+                        if let Some(ollama_models) = self
+                            .try_ollama_tags_fallback(&base_url, &base_path, clean_key)
+                            .await
+                        {
+                            if !ollama_models.is_empty() {
+                                return Ok(ollama_models);
+                            }
+                        }
+                        Ok(empty_models)
+                    }
+                    Err((status, details)) => {
+                        if matches!(status.as_u16(), 404 | 405) {
+                            if let Some(ollama_models) = self
+                                .try_ollama_tags_fallback(&base_url, &base_path, clean_key)
+                                .await
+                            {
+                                return Ok(ollama_models);
+                            }
+                        }
+                        bail!("Provider /models returned {status}: {details}");
                     }
                 }
             }
         }
-        out.sort_by(|a, b| a.id.cmp(&b.id));
-        Ok(out)
+    }
+
+    async fn try_ollama_tags_fallback(
+        &self,
+        base_url: &reqwest::Url,
+        base_path: &str,
+        clean_key: Option<&str>,
+    ) -> Option<Vec<FetchedModelInfo>> {
+        let root_path = base_path.strip_suffix("/v1").unwrap_or(base_path);
+        let mut tags_url = base_url.clone();
+        tags_url.set_path(&format!("{}/api/tags", root_path.trim_end_matches('/')));
+        let headers = request_headers(clean_key).ok()?;
+        match self.get_models_json(tags_url, headers, clean_key).await {
+            Ok(Ok(models)) => Some(models),
+            _ => None,
+        }
+    }
+
+    pub async fn probe_model_connectivity(
+        &self,
+        api_base: &str,
+        api_key: Option<&str>,
+        wire_api: WireApi,
+        model_id: &str,
+    ) -> ModelProbeResult {
+        let clean_model = model_id.trim();
+        if clean_model.is_empty() {
+            return ModelProbeResult {
+                ok: false,
+                latency_ms: 0,
+                status_code: None,
+                error_kind: Some(ModelProbeErrorKind::ModelNotFound),
+                message: "Model ID is empty".into(),
+            };
+        }
+
+        let provider_tag = match wire_api {
+            WireApi::ChatCompletions => "openai-chat",
+            WireApi::Responses => "openai-responses",
+            WireApi::AnthropicMessages => "anthropic-messages",
+            WireApi::GeminiNative => "gemini-native",
+        };
+        let raw_cfg = ModelConfig {
+            provider: provider_tag.into(),
+            model: clean_model.into(),
+            api_base: Some(api_base.trim().to_string()),
+            api_key: api_key
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            temperature: 0.0,
+            max_tokens: Some(16),
+        };
+
+        let started = Instant::now();
+        let (effective_cfg, policy_headers) =
+            match crate::control_plane::apply_active_gateway_policy(&raw_cfg) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return ModelProbeResult {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        status_code: None,
+                        error_kind: Some(ModelProbeErrorKind::Other),
+                        message: redact_credential(&format!("{err:#}"), api_key),
+                    };
+                }
+            };
+
+        let mut extra_headers = self.extra_headers.clone();
+        extra_headers.extend(policy_headers);
+        let wire_provider = self
+            .wire_provider_override
+            .as_deref()
+            .unwrap_or_else(|| resolve_wire_provider(&effective_cfg));
+        let msgs = [Message::user("Reply with OK.")];
+        let ctx = ChatRequestContext {
+            config: &effective_cfg,
+            messages: &msgs,
+            tools: None,
+            reasoning_effort: ReasoningEffort::Default,
+            reasoning_summary: ReasoningSummaryMode::None,
+            web_search_enabled: false,
+            prompt_cache_retention: None,
+            prompt_cache_key: None,
+            service_tier: None,
+            output_schema: None,
+            extra_headers: &extra_headers,
+        };
+
+        let (url, body, headers) = match (
+            wire_provider.request_url(&effective_cfg),
+            wire_provider.build_body(&ctx),
+            wire_provider.build_headers(&ctx),
+        ) {
+            (Ok(u), Ok(b), Ok(h)) => (u, b, h),
+            (u, b, h) => {
+                let err = u
+                    .err()
+                    .or_else(|| b.err())
+                    .or_else(|| h.err())
+                    .map(|e| format!("{e:#}"))
+                    .unwrap_or_else(|| "Invalid request parameters".into());
+                return ModelProbeResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    status_code: None,
+                    error_kind: Some(ModelProbeErrorKind::EndpointUnreachable),
+                    message: redact_credential(&err, effective_cfg.api_key.as_deref()),
+                };
+            }
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let send_res = tokio::time::timeout_at(
+            deadline,
+            self.client.post(url).headers(headers).json(&body).send(),
+        )
+        .await;
+
+        let response = match send_res {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                let clean = err.without_url();
+                return ModelProbeResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    status_code: None,
+                    error_kind: Some(ModelProbeErrorKind::EndpointUnreachable),
+                    message: redact_credential(
+                        &format!("Connection failed: {clean:#}"),
+                        effective_cfg.api_key.as_deref(),
+                    ),
+                };
+            }
+            Err(_) => {
+                return ModelProbeResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    status_code: None,
+                    error_kind: Some(ModelProbeErrorKind::EndpointUnreachable),
+                    message: "Connection timed out after 15s".into(),
+                };
+            }
+        };
+
+        let status = response.status();
+        if !status.is_success() {
+            let details =
+                match tokio::time::timeout_at(deadline, self.error_details(response)).await {
+                    Ok(Ok(d)) => d,
+                    Ok(Err(e)) => format!("{e:#}"),
+                    Err(_) => "timed out reading error payload".into(),
+                };
+            let redacted = redact_credential(&details, effective_cfg.api_key.as_deref());
+            let kind = classify_probe_http_error(status, &redacted);
+            return ModelProbeResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                status_code: Some(status.as_u16()),
+                error_kind: Some(kind),
+                message: format!("HTTP {status}: {redacted}"),
+            };
+        }
+
+        let (tx, _rx) = mpsc::channel(16);
+        match tokio::time::timeout_at(
+            deadline,
+            self.read_wire_stream(response, wire_provider.create_decoder(), tx),
+        )
+        .await
+        {
+            Ok(Ok(_msg)) => ModelProbeResult {
+                ok: true,
+                latency_ms: started.elapsed().as_millis() as u64,
+                status_code: Some(status.as_u16()),
+                error_kind: None,
+                message: "Connected".into(),
+            },
+            Ok(Err(err)) => {
+                let redacted =
+                    redact_credential(&format!("{err:#}"), effective_cfg.api_key.as_deref());
+                ModelProbeResult {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    status_code: Some(status.as_u16()),
+                    error_kind: Some(ModelProbeErrorKind::ProtocolMismatch),
+                    message: redacted,
+                }
+            }
+            Err(_) => ModelProbeResult {
+                ok: false,
+                latency_ms: started.elapsed().as_millis() as u64,
+                status_code: Some(status.as_u16()),
+                error_kind: Some(ModelProbeErrorKind::EndpointUnreachable),
+                message: "Stream response timed out after 15s".into(),
+            },
+        }
     }
 
     pub async fn stream_chat(

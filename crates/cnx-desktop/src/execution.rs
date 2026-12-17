@@ -26,11 +26,20 @@ pub(crate) struct PendingUserQuestion {
     pub responder: Option<tokio::sync::oneshot::Sender<cnx_runtime::UserQuestionResponse>>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveRetryStatus {
+    pub attempt: usize,
+    pub max_retries: usize,
+    pub delay_ms: u64,
+    pub reason: String,
+}
+
 pub(crate) struct ActiveRun {
     pub generation: u64,
     pub abort_handle: Option<tokio::task::AbortHandle>,
     pub stopped: bool,
     pub status_message: String,
+    pub active_retry: Option<ActiveRetryStatus>,
     pub workflow_controls: cnx_runtime::workflow_control::WorkflowControls,
     pub pending_approval: Option<PendingApproval>,
     pub pending_question: Option<PendingUserQuestion>,
@@ -564,16 +573,12 @@ impl PiDesktopApp {
                     .set_goal(obj);
             }
         }
-        self.task_states
-            .entry(session_id.clone())
-            .or_default()
-            .begin();
-        if let Some(goal) = self
-            .task_states
-            .get_mut(&session_id)
-            .and_then(|s| s.goal.as_mut())
         {
-            goal.status = "running".into();
+            let state = self.task_states.entry(session_id.clone()).or_default();
+            state.begin();
+            if state.goal.as_ref().is_some_and(|g| !g.is_paused()) {
+                state.resume_goal();
+            }
         }
         self.run_generation += 1;
         let generation = self.run_generation;
@@ -585,6 +590,7 @@ impl PiDesktopApp {
                 abort_handle: None,
                 stopped: false,
                 status_message: working_label,
+                active_retry: None,
                 workflow_controls: Default::default(),
                 pending_approval: None,
                 pending_question: None,
@@ -938,6 +944,7 @@ impl PiDesktopApp {
                 abort_handle: None,
                 stopped: false,
                 status_message: working_label,
+                active_retry: None,
                 workflow_controls: Default::default(),
                 pending_approval: None,
                 pending_question: None,

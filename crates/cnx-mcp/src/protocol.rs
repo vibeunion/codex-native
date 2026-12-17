@@ -120,6 +120,39 @@ impl McpToolApprovalMode {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpConfigDiagnostic {
+    pub code: String,
+    pub field: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
+}
+
+impl McpConfigDiagnostic {
+    pub fn invalid(
+        field: impl Into<String>,
+        message: impl Into<String>,
+        suggestion: Option<String>,
+    ) -> Self {
+        Self {
+            code: "config_mcp_server_invalid".into(),
+            field: field.into(),
+            message: message.into(),
+            suggestion,
+        }
+    }
+}
+
+pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: &[&str] = &[
+    "auto",
+    "legacy",
+    "2024-11-05",
+    "2025-03-26",
+    "2025-06-18",
+    "2026-07-28",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct McpServerConfig {
@@ -150,6 +183,8 @@ pub struct McpServerConfig {
     pub startup_timeout_sec: Option<u64>,
     #[serde(default)]
     pub tool_timeout_sec: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
     #[serde(default)]
     pub oauth: Option<McpOAuthConfig>,
     #[serde(default)]
@@ -161,9 +196,86 @@ pub struct McpServerConfig {
     /// Maps MCP env var name -> Named Secret key in `CredentialStore`.
     #[serde(default)]
     pub secret_env_bindings: HashMap<String, String>,
+    /// Per-server `.strict()` validation diagnostics; non-empty isolates this server in degraded mode.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub config_issues: Vec<McpConfigDiagnostic>,
 }
 
 impl McpServerConfig {
+    pub fn is_config_valid(&self) -> bool {
+        self.validate_runtime_config().is_empty()
+    }
+
+    /// Validates both parse-time `.strict()` diagnostics and runtime endpoint invariants.
+    pub fn validate_runtime_config(&self) -> Vec<McpConfigDiagnostic> {
+        let mut issues = self.config_issues.clone();
+        let has_cmd = !self.command.trim().is_empty();
+        let has_url = !self.url.trim().is_empty();
+        match self.transport {
+            McpTransport::Stdio => {
+                if !has_cmd {
+                    let already = issues.iter().any(|i| i.field == "command");
+                    if !already {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            "command",
+                            if has_url {
+                                "Stdio MCP server sets `url` without `command` (set `type = \"http\"` for remote servers)"
+                            } else {
+                                "Stdio MCP server requires a non-empty `command`"
+                            },
+                            has_url.then(|| "type = \"http\"".into()),
+                        ));
+                    }
+                }
+            }
+            McpTransport::StreamableHttp | McpTransport::Sse => {
+                let already = issues.iter().any(|i| i.field == "url");
+                if !has_url && !already {
+                    let managed_gw = cnx_providers::active_gateway_policy()
+                        .is_some_and(|g| !g.policy.gateway.mcp_url.trim().is_empty());
+                    if !managed_gw {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            "url",
+                            "Remote HTTP/SSE MCP server requires a non-empty `url`",
+                            None,
+                        ));
+                    }
+                } else if has_url && !already {
+                    let trimmed = self.url.trim();
+                    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            "url",
+                            format!(
+                                "Remote MCP `url` must start with http:// or https:// (got `{trimmed}`)"
+                            ),
+                            Some("https://...".into()),
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(ref pv) = self.protocol_version {
+            let norm = pv.trim();
+            if !norm.is_empty()
+                && !SUPPORTED_MCP_PROTOCOL_VERSIONS
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(norm))
+                && !issues
+                    .iter()
+                    .any(|i| i.field == "protocolVersion" || i.field == "protocol_version")
+            {
+                issues.push(McpConfigDiagnostic::invalid(
+                    "protocolVersion",
+                    format!(
+                        "Unsupported `protocolVersion` value `{norm}` (expected auto, legacy, or 2026-07-28)"
+                    ),
+                    Some("auto".into()),
+                ));
+            }
+        }
+        issues
+    }
+
     /// Returns a clone with `env` hydrated from resolved secret values (never mutating stored config).
     pub fn with_resolved_secrets(&self, secrets: &HashMap<String, String>) -> Self {
         if self.secret_env_bindings.is_empty() {
@@ -254,6 +366,7 @@ pub enum McpServerStatus {
         resources: Vec<McpResourceDescriptor>,
         prompts: Vec<McpPromptDescriptor>,
     },
+    InvalidConfig(Vec<McpConfigDiagnostic>),
     Error(String),
 }
 

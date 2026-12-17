@@ -1,13 +1,151 @@
 use super::oauth::McpOAuthConfig;
-use super::protocol::{McpServerConfig, McpToolApprovalMode, McpTransport};
+use super::protocol::{
+    McpConfigDiagnostic, McpServerConfig, McpToolApprovalMode, McpTransport,
+    SUPPORTED_MCP_PROTOCOL_VERSIONS,
+};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+pub const KNOWN_MCP_SERVER_FIELDS: &[&str] = &[
+    "enabled",
+    "type",
+    "transport",
+    "command",
+    "args",
+    "env",
+    "env_vars",
+    "url",
+    "headers",
+    "http_headers",
+    "bearer_token_env_var",
+    "cwd",
+    "startup_timeout_sec",
+    "tool_timeout_sec",
+    "timeoutMs",
+    "timeout_ms",
+    "protocolVersion",
+    "protocol_version",
+    "oauth",
+    "disabled_tools",
+    "enabled_tools",
+    "default_tools_approval_mode",
+    "tools",
+    "windows",
+    "macos",
+    "linux",
+    "description",
+];
+
+const KNOWN_MCP_OAUTH_FIELDS: &[&str] = &[
+    "client_id",
+    "client_secret",
+    "callback_port",
+    "callback_url",
+    "authorization_url",
+    "token_url",
+    "scopes",
+];
+
+const KNOWN_MCP_OS_OVERRIDE_FIELDS: &[&str] = &["command", "args", "env", "cwd"];
+const KNOWN_MCP_TOOL_RULE_FIELDS: &[&str] = &["approval_mode", "enabled"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpDiscoveryResult {
     pub servers: Vec<McpServerConfig>,
     pub skipped_private: Vec<(String, String)>,
+    pub invalid_servers: Vec<(String, Vec<McpConfigDiagnostic>)>,
+}
+
+fn edit_distance_ascii(a: &str, b: &str) -> usize {
+    let a_lc = a.to_ascii_lowercase();
+    let b_lc = b.to_ascii_lowercase();
+    let a_bytes = a_lc.as_bytes();
+    let b_bytes = b_lc.as_bytes();
+    let mut prev: Vec<usize> = (0..=b_bytes.len()).collect();
+    let mut curr = vec![0usize; b_bytes.len() + 1];
+    for (i, &ca) in a_bytes.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_bytes.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_bytes.len()]
+}
+
+pub fn suggest_known_mcp_field(unknown: &str, candidates: &[&str]) -> Option<String> {
+    let trimmed = unknown.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut best: Option<(&str, usize)> = None;
+    for &cand in candidates {
+        let dist = edit_distance_ascii(trimmed, cand);
+        let threshold = (cand.len() / 3).clamp(1, 3);
+        if dist <= threshold && best.is_none_or(|(_, best_d)| dist < best_d) {
+            best = Some((cand, dist));
+        }
+    }
+    best.map(|(c, _)| c.to_string())
+}
+
+fn parse_declared_transport_strict(
+    declared: &str,
+    field_name: &str,
+    has_url: bool,
+    issues: &mut Vec<McpConfigDiagnostic>,
+) -> McpTransport {
+    let norm = declared.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" => {
+            if has_url {
+                McpTransport::StreamableHttp
+            } else {
+                McpTransport::Stdio
+            }
+        }
+        "stdio" | "local" => McpTransport::Stdio,
+        "http" | "streamable_http" | "streamable-http" | "remote" => McpTransport::StreamableHttp,
+        "sse" | "legacy_sse" | "legacy-sse" => McpTransport::Sse,
+        other => {
+            issues.push(McpConfigDiagnostic::invalid(
+                field_name,
+                format!("Unsupported MCP transport `{other}` (expected `stdio`, `http`, or `sse`)"),
+                suggest_known_mcp_field(other, &["stdio", "http", "sse", "remote"]),
+            ));
+            if has_url {
+                McpTransport::StreamableHttp
+            } else {
+                McpTransport::Stdio
+            }
+        }
+    }
+}
+
+fn validate_protocol_version_strict(
+    raw: &str,
+    field_name: &str,
+    issues: &mut Vec<McpConfigDiagnostic>,
+) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if !SUPPORTED_MCP_PROTOCOL_VERSIONS
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(trimmed))
+    {
+        issues.push(McpConfigDiagnostic::invalid(
+            field_name,
+            format!(
+                "Unsupported `{field_name}` `{trimmed}` (expected `auto`, `legacy`, or `2026-07-28`)"
+            ),
+            Some("auto".into()),
+        ));
+    }
+    Some(trimmed.to_string())
 }
 
 pub fn is_private_codex_host_mcp(name: &str, cfg: &McpServerConfig) -> bool {
@@ -64,68 +202,166 @@ pub fn parse_codex_mcp_toml_with_trust(raw_toml: &str, trusted: bool) -> McpDisc
         return McpDiscoveryResult::default();
     };
 
-    let string_array = |cfg: &toml::map::Map<String, toml::Value>, key: &str| -> Vec<String> {
-        cfg.get(key)
-            .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
     let mut result = McpDiscoveryResult::default();
     for (name, val) in table {
+        let mut issues = Vec::new();
         let Some(cfg) = val.as_table() else {
+            let diag = McpConfigDiagnostic::invalid(
+                name.as_str(),
+                "MCP server entry must be a TOML table/object",
+                None,
+            );
+            result
+                .invalid_servers
+                .push((name.clone(), vec![diag.clone()]));
+            result.servers.push(McpServerConfig {
+                id: format!("codex-{name}"),
+                name: name.clone(),
+                enabled: false,
+                source: Some("codex_config".into()),
+                config_issues: vec![diag],
+                ..Default::default()
+            });
             continue;
         };
-        let enabled = cfg.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-        let url = cfg
-            .get("url")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let command = cfg
-            .get("command")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        if url.is_empty() && command.is_empty() {
-            continue;
-        }
-        let declared_transport = cfg
-            .get("transport")
-            .or_else(|| cfg.get("type"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let transport = if matches!(declared_transport.as_str(), "sse" | "legacy_sse") {
-            McpTransport::Sse
-        } else if !url.is_empty() {
-            McpTransport::StreamableHttp
-        } else {
-            McpTransport::Stdio
-        };
-        let args = string_array(cfg, "args");
-        let mut env = HashMap::new();
-        if let Some(env_tbl) = cfg.get("env").and_then(|v| v.as_table()) {
-            for (k, v) in env_tbl {
-                if let Some(s) = v.as_str() {
-                    env.insert(k.clone(), s.to_string());
-                }
+
+        // 1. Strict top-level key validation (.strict())
+        for key in cfg.keys() {
+            if !KNOWN_MCP_SERVER_FIELDS.contains(&key.as_str()) {
+                let suggestion = suggest_known_mcp_field(key, KNOWN_MCP_SERVER_FIELDS);
+                let hint = suggestion
+                    .as_deref()
+                    .map(|s| format!(" (did you mean `{s}`?)"))
+                    .unwrap_or_default();
+                issues.push(McpConfigDiagnostic::invalid(
+                    key.clone(),
+                    format!("Unknown MCP config field `{key}`{hint}"),
+                    suggestion,
+                ));
             }
         }
+
+        let enabled = match cfg.get("enabled") {
+            None => true,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        "enabled",
+                        "`enabled` must be a boolean (`true` or `false`)",
+                        None,
+                    ));
+                    false
+                }
+            },
+        };
+
+        let read_str_strict = |key: &str, issues: &mut Vec<McpConfigDiagnostic>| -> String {
+            match cfg.get(key) {
+                None => String::new(),
+                Some(v) => match v.as_str() {
+                    Some(s) => s.trim().to_string(),
+                    None => {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            key,
+                            format!("`{key}` must be a string"),
+                            None,
+                        ));
+                        String::new()
+                    }
+                },
+            }
+        };
+
+        let string_array_strict =
+            |key: &str, issues: &mut Vec<McpConfigDiagnostic>| -> Vec<String> {
+                let Some(raw) = cfg.get(key) else {
+                    return Vec::new();
+                };
+                let Some(arr) = raw.as_array() else {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        key,
+                        format!("`{key}` must be an array of strings"),
+                        None,
+                    ));
+                    return Vec::new();
+                };
+                let mut out = Vec::with_capacity(arr.len());
+                for (idx, item) in arr.iter().enumerate() {
+                    if let Some(s) = item.as_str() {
+                        out.push(s.to_string());
+                    } else {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            format!("{key}[{idx}]"),
+                            format!("`{key}[{idx}]` must be a string"),
+                            None,
+                        ));
+                    }
+                }
+                out
+            };
+
+        let url = read_str_strict("url", &mut issues);
+        let command = read_str_strict("command", &mut issues);
+
+        let (declared_transport, transport_field) = if cfg.contains_key("transport") {
+            (read_str_strict("transport", &mut issues), "transport")
+        } else {
+            (read_str_strict("type", &mut issues), "type")
+        };
+        let transport = parse_declared_transport_strict(
+            &declared_transport,
+            transport_field,
+            !url.is_empty(),
+            &mut issues,
+        );
+
+        let args = string_array_strict("args", &mut issues);
+        let mut env = HashMap::new();
+        if let Some(env_val) = cfg.get("env") {
+            if let Some(env_tbl) = env_val.as_table() {
+                for (k, v) in env_tbl {
+                    if let Some(s) = v.as_str() {
+                        env.insert(k.clone(), s.to_string());
+                    } else {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            format!("env.{k}"),
+                            format!("`env.{k}` must be a string"),
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                issues.push(McpConfigDiagnostic::invalid(
+                    "env",
+                    "`env` must be a key-value table of strings",
+                    None,
+                ));
+            }
+        }
+
+        // Legacy `http_headers` normalized into `headers` (`headers` overrides on collision)
         let mut headers = HashMap::new();
         for header_key in ["http_headers", "headers"] {
-            if let Some(hdr_tbl) = cfg.get(header_key).and_then(|v| v.as_table()) {
-                for (k, v) in hdr_tbl {
-                    if let Some(s) = v.as_str() {
-                        headers.insert(k.clone(), s.to_string());
+            if let Some(hdr_val) = cfg.get(header_key) {
+                if let Some(hdr_tbl) = hdr_val.as_table() {
+                    for (k, v) in hdr_tbl {
+                        if let Some(s) = v.as_str() {
+                            headers.insert(k.clone(), s.to_string());
+                        } else {
+                            issues.push(McpConfigDiagnostic::invalid(
+                                format!("{header_key}.{k}"),
+                                format!("`{header_key}.{k}` must be a string"),
+                                None,
+                            ));
+                        }
                     }
+                } else {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        header_key,
+                        format!("`{header_key}` must be a key-value table of strings"),
+                        None,
+                    ));
                 }
             }
         }
@@ -138,41 +374,183 @@ pub fn parse_codex_mcp_toml_with_trust(raw_toml: &str, trusted: bool) -> McpDisc
                 }
             }
         }
-        let disabled_tools = string_array(cfg, "disabled_tools");
-        let enabled_tools = string_array(cfg, "enabled_tools");
-        let env_vars = string_array(cfg, "env_vars");
-        let cwd = cfg
-            .get("cwd")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
-        let startup_timeout_sec = cfg
-            .get("startup_timeout_sec")
-            .and_then(|v| v.as_integer())
-            .and_then(|n| u64::try_from(n).ok());
-        let tool_timeout_sec = cfg
-            .get("tool_timeout_sec")
-            .and_then(|v| v.as_integer())
-            .and_then(|n| u64::try_from(n).ok());
-        let default_tools_approval_mode = cfg
-            .get("default_tools_approval_mode")
-            .and_then(|v| v.as_str())
-            .and_then(McpToolApprovalMode::parse);
-        let mut tool_approval_modes = HashMap::new();
-        if let Some(tools_tbl) = cfg.get("tools").and_then(|v| v.as_table()) {
-            for (tname, tval) in tools_tbl {
-                if let Some(mode) = tval
-                    .get("approval_mode")
-                    .and_then(|v| v.as_str())
-                    .and_then(McpToolApprovalMode::parse)
-                {
-                    tool_approval_modes.insert(tname.clone(), mode);
+
+        let disabled_tools = string_array_strict("disabled_tools", &mut issues);
+        let enabled_tools = string_array_strict("enabled_tools", &mut issues);
+        let env_vars = string_array_strict("env_vars", &mut issues);
+        let cwd_raw = read_str_strict("cwd", &mut issues);
+        let cwd = (!cwd_raw.is_empty()).then_some(cwd_raw);
+
+        let read_u64_strict = |key: &str, issues: &mut Vec<McpConfigDiagnostic>| -> Option<u64> {
+            let v = cfg.get(key)?;
+            match v.as_integer().and_then(|n| u64::try_from(n).ok()) {
+                Some(n) if n > 0 => Some(n),
+                _ => {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        key,
+                        format!("`{key}` must be a positive integer"),
+                        None,
+                    ));
+                    None
                 }
+            }
+        };
+
+        let startup_timeout_sec = read_u64_strict("startup_timeout_sec", &mut issues);
+        let timeout_ms = read_u64_strict("timeoutMs", &mut issues)
+            .or_else(|| read_u64_strict("timeout_ms", &mut issues));
+        let tool_timeout_sec = read_u64_strict("tool_timeout_sec", &mut issues)
+            .or_else(|| timeout_ms.map(|ms| ms.saturating_add(999) / 1000));
+
+        let protocol_version = if cfg.contains_key("protocolVersion") {
+            let raw = read_str_strict("protocolVersion", &mut issues);
+            validate_protocol_version_strict(&raw, "protocolVersion", &mut issues)
+        } else if cfg.contains_key("protocol_version") {
+            let raw = read_str_strict("protocol_version", &mut issues);
+            validate_protocol_version_strict(&raw, "protocol_version", &mut issues)
+        } else {
+            None
+        };
+
+        let default_tools_approval_mode = match cfg.get("default_tools_approval_mode") {
+            None => None,
+            Some(v) => match v.as_str().and_then(McpToolApprovalMode::parse) {
+                Some(mode) => Some(mode),
+                None => {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        "default_tools_approval_mode",
+                        "`default_tools_approval_mode` must be `approve`, `prompt`, or `deny`",
+                        None,
+                    ));
+                    None
+                }
+            },
+        };
+
+        let mut tool_approval_modes = HashMap::new();
+        if let Some(tools_val) = cfg.get("tools") {
+            if let Some(tools_tbl) = tools_val.as_table() {
+                for (tname, tval) in tools_tbl {
+                    if let Some(tobj) = tval.as_table() {
+                        for tk in tobj.keys() {
+                            if !KNOWN_MCP_TOOL_RULE_FIELDS.contains(&tk.as_str()) {
+                                let sug = suggest_known_mcp_field(tk, KNOWN_MCP_TOOL_RULE_FIELDS);
+                                issues.push(McpConfigDiagnostic::invalid(
+                                    format!("tools.{tname}.{tk}"),
+                                    format!("Unknown tool rule field `{tk}`"),
+                                    sug,
+                                ));
+                            }
+                        }
+                        if let Some(ap_val) = tobj.get("approval_mode") {
+                            if let Some(mode) = ap_val.as_str().and_then(McpToolApprovalMode::parse)
+                            {
+                                tool_approval_modes.insert(tname.clone(), mode);
+                            } else {
+                                issues.push(McpConfigDiagnostic::invalid(
+                                    format!("tools.{tname}.approval_mode"),
+                                    "Tool `approval_mode` must be `approve`, `prompt`, or `deny`",
+                                    None,
+                                ));
+                            }
+                        }
+                    } else {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            format!("tools.{tname}"),
+                            format!("`tools.{tname}` must be a table"),
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                issues.push(McpConfigDiagnostic::invalid(
+                    "tools",
+                    "`tools` must be a table mapping tool names to rule objects",
+                    None,
+                ));
             }
         }
 
-        let server = McpServerConfig {
+        let oauth = if let Some(oauth_val) = cfg.get("oauth") {
+            if let Some(o) = oauth_val.as_table() {
+                for ok in o.keys() {
+                    if !KNOWN_MCP_OAUTH_FIELDS.contains(&ok.as_str()) {
+                        let sug = suggest_known_mcp_field(ok, KNOWN_MCP_OAUTH_FIELDS);
+                        issues.push(McpConfigDiagnostic::invalid(
+                            format!("oauth.{ok}"),
+                            format!("Unknown OAuth field `{ok}`"),
+                            sug,
+                        ));
+                    }
+                }
+                match o
+                    .get("client_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(cid) => Some(McpOAuthConfig {
+                        client_id: cid.to_string(),
+                        client_secret: o
+                            .get("client_secret")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        callback_port: o
+                            .get("callback_port")
+                            .and_then(|v| v.as_integer())
+                            .and_then(|p| u16::try_from(p).ok()),
+                        callback_url: o
+                            .get("callback_url")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        authorization_url: o
+                            .get("authorization_url")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        token_url: o
+                            .get("token_url")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string),
+                        scopes: o
+                            .get("scopes")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    }),
+                    None => {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            "oauth.client_id",
+                            "`oauth.client_id` is required when `oauth` is configured",
+                            None,
+                        ));
+                        None
+                    }
+                }
+            } else {
+                issues.push(McpConfigDiagnostic::invalid(
+                    "oauth",
+                    "`oauth` must be a table/object",
+                    None,
+                ));
+                None
+            }
+        } else {
+            None
+        };
+
+        if url.is_empty() && command.is_empty() && issues.is_empty() {
+            issues.push(McpConfigDiagnostic::invalid(
+                "command",
+                "MCP server must specify either `command` (stdio) or `url` (http/sse)",
+                None,
+            ));
+        }
+
+        let mut server = McpServerConfig {
             id: format!("codex-{name}"),
             name: name.clone(),
             command,
@@ -188,11 +566,13 @@ pub fn parse_codex_mcp_toml_with_trust(raw_toml: &str, trusted: bool) -> McpDisc
             env_vars,
             startup_timeout_sec,
             tool_timeout_sec,
-            oauth: None,
+            protocol_version,
+            oauth,
             source: Some("codex_config".into()),
             default_tools_approval_mode,
             tool_approval_modes,
             secret_env_bindings: HashMap::new(),
+            config_issues: issues,
         };
 
         if is_private_codex_host_mcp(name, &server) {
@@ -202,9 +582,18 @@ pub fn parse_codex_mcp_toml_with_trust(raw_toml: &str, trusted: bool) -> McpDisc
             ));
             continue;
         }
+
+        let full_issues = server.validate_runtime_config();
+        server.config_issues = full_issues;
+        if !server.config_issues.is_empty() {
+            result
+                .invalid_servers
+                .push((name.clone(), server.config_issues.clone()));
+        }
         result.servers.push(server);
     }
     result.servers.sort_by(|a, b| a.name.cmp(&b.name));
+    result.invalid_servers.sort_by(|a, b| a.0.cmp(&b.0));
     result
 }
 
@@ -225,7 +614,11 @@ pub fn parse_mcp_json_for_os(
     let Ok(doc) = serde_json::from_str::<Value>(raw_json) else {
         return McpDiscoveryResult::default();
     };
-    let Some(servers_obj) = doc.get("mcpServers").and_then(Value::as_object) else {
+    let Some(servers_obj) = doc
+        .get("mcpServers")
+        .or_else(|| doc.get("mcp_servers"))
+        .and_then(Value::as_object)
+    else {
         return McpDiscoveryResult::default();
     };
 
@@ -261,17 +654,6 @@ pub fn parse_mcp_json_for_os(
         expanded
     };
 
-    let json_string_array = |obj: &serde_json::Map<String, Value>, key: &str| -> Vec<String> {
-        obj.get(key)
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
     let os_override_key = match target_os {
         "windows" => Some("windows"),
         "macos" => Some("macos"),
@@ -279,153 +661,418 @@ pub fn parse_mcp_json_for_os(
         _ => None,
     };
 
+    let id_prefix = if source_tag.starts_with("codex_plugin:") {
+        source_tag.replace(':', "-")
+    } else if source_tag == "workspace_mcp_json" {
+        "ws".to_string()
+    } else {
+        "codex".to_string()
+    };
+
     let mut result = McpDiscoveryResult::default();
     for (name, val) in servers_obj {
+        let mut issues = Vec::new();
         let Some(cfg) = val.as_object() else {
+            let diag = McpConfigDiagnostic::invalid(
+                name.as_str(),
+                "MCP server entry must be a JSON object",
+                None,
+            );
+            result
+                .invalid_servers
+                .push((name.clone(), vec![diag.clone()]));
+            result.servers.push(McpServerConfig {
+                id: format!("{id_prefix}-{name}"),
+                name: name.clone(),
+                enabled: false,
+                source: Some(source_tag.to_string()),
+                config_issues: vec![diag],
+                ..Default::default()
+            });
             continue;
         };
+
+        // 1. Strict top-level key validation (.strict())
+        for key in cfg.keys() {
+            if !KNOWN_MCP_SERVER_FIELDS.contains(&key.as_str()) {
+                let suggestion = suggest_known_mcp_field(key, KNOWN_MCP_SERVER_FIELDS);
+                let hint = suggestion
+                    .as_deref()
+                    .map(|s| format!(" (did you mean `{s}`?)"))
+                    .unwrap_or_default();
+                issues.push(McpConfigDiagnostic::invalid(
+                    key.clone(),
+                    format!("Unknown MCP config field `{key}`{hint}"),
+                    suggestion,
+                ));
+            }
+        }
+
+        // Validate OS override blocks if present
+        for os_key in ["windows", "macos", "linux"] {
+            if let Some(os_val) = cfg.get(os_key) {
+                if let Some(os_obj) = os_val.as_object() {
+                    for ok in os_obj.keys() {
+                        if !KNOWN_MCP_OS_OVERRIDE_FIELDS.contains(&ok.as_str()) {
+                            let sug = suggest_known_mcp_field(ok, KNOWN_MCP_OS_OVERRIDE_FIELDS);
+                            issues.push(McpConfigDiagnostic::invalid(
+                                format!("{os_key}.{ok}"),
+                                format!("Unknown OS override field `{ok}` in `{os_key}`"),
+                                sug,
+                            ));
+                        }
+                    }
+                } else {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        os_key,
+                        format!("`{os_key}` override must be a JSON object"),
+                        None,
+                    ));
+                }
+            }
+        }
+
         let os_cfg = os_override_key
             .and_then(|k| cfg.get(k))
             .and_then(Value::as_object);
-        let enabled = cfg.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-        let url = cfg
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("")
-            .to_string();
-        let raw_command = os_cfg
-            .and_then(|o| o.get("command").and_then(Value::as_str))
-            .or_else(|| cfg.get("command").and_then(Value::as_str))
-            .map(str::trim)
-            .unwrap_or("");
-        let command = resolve_plugin_path(raw_command);
-        if url.is_empty() && command.is_empty() {
-            continue;
-        }
-        let declared_type = cfg
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let transport = if matches!(declared_type.as_str(), "sse" | "legacy_sse") {
-            McpTransport::Sse
-        } else if !url.is_empty() || matches!(declared_type.as_str(), "http" | "streamable_http") {
-            McpTransport::StreamableHttp
-        } else {
-            McpTransport::Stdio
+
+        let enabled = match cfg.get("enabled") {
+            None => true,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        "enabled",
+                        "`enabled` must be a boolean (`true` or `false`)",
+                        None,
+                    ));
+                    false
+                }
+            },
         };
-        let raw_args = os_cfg
-            .filter(|o| o.contains_key("args"))
-            .map(|o| json_string_array(o, "args"))
-            .unwrap_or_else(|| json_string_array(cfg, "args"));
+
+        let read_json_str_strict = |obj: &serde_json::Map<String, Value>,
+                                    key: &str,
+                                    issues: &mut Vec<McpConfigDiagnostic>|
+         -> String {
+            match obj.get(key) {
+                None => String::new(),
+                Some(v) => match v.as_str() {
+                    Some(s) => s.trim().to_string(),
+                    None => {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            key,
+                            format!("`{key}` must be a string"),
+                            None,
+                        ));
+                        String::new()
+                    }
+                },
+            }
+        };
+
+        let json_string_array_strict = |obj: &serde_json::Map<String, Value>,
+                                        key: &str,
+                                        issues: &mut Vec<McpConfigDiagnostic>|
+         -> Vec<String> {
+            let Some(raw) = obj.get(key) else {
+                return Vec::new();
+            };
+            let Some(arr) = raw.as_array() else {
+                issues.push(McpConfigDiagnostic::invalid(
+                    key,
+                    format!("`{key}` must be an array of strings"),
+                    None,
+                ));
+                return Vec::new();
+            };
+            let mut out = Vec::with_capacity(arr.len());
+            for (idx, item) in arr.iter().enumerate() {
+                if let Some(s) = item.as_str() {
+                    out.push(s.to_string());
+                } else {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        format!("{key}[{idx}]"),
+                        format!("`{key}[{idx}]` must be a string"),
+                        None,
+                    ));
+                }
+            }
+            out
+        };
+
+        let url = read_json_str_strict(cfg, "url", &mut issues);
+        let base_command = read_json_str_strict(cfg, "command", &mut issues);
+        let raw_command = if let Some(os_map) = os_cfg.filter(|o| o.contains_key("command")) {
+            read_json_str_strict(os_map, "command", &mut issues)
+        } else {
+            base_command
+        };
+        let command = resolve_plugin_path(&raw_command);
+
+        let (declared_type, transport_field) = if cfg.contains_key("transport") {
+            (
+                read_json_str_strict(cfg, "transport", &mut issues),
+                "transport",
+            )
+        } else {
+            (read_json_str_strict(cfg, "type", &mut issues), "type")
+        };
+        let transport = parse_declared_transport_strict(
+            &declared_type,
+            transport_field,
+            !url.is_empty(),
+            &mut issues,
+        );
+
+        let raw_args = if let Some(os_map) = os_cfg.filter(|o| o.contains_key("args")) {
+            json_string_array_strict(os_map, "args", &mut issues)
+        } else {
+            json_string_array_strict(cfg, "args", &mut issues)
+        };
         let args: Vec<String> = raw_args
             .into_iter()
             .map(|arg| resolve_plugin_path(&arg))
             .collect();
+
         let mut env = HashMap::new();
-        if let Some(env_tbl) = cfg.get("env").and_then(Value::as_object) {
-            for (k, v) in env_tbl {
-                if let Some(s) = v.as_str() {
-                    env.insert(k.clone(), expand_plugin_root(s));
+        if let Some(env_val) = cfg.get("env") {
+            if let Some(env_tbl) = env_val.as_object() {
+                for (k, v) in env_tbl {
+                    if let Some(s) = v.as_str() {
+                        env.insert(k.clone(), expand_plugin_root(s));
+                    } else {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            format!("env.{k}"),
+                            format!("`env.{k}` must be a string"),
+                            None,
+                        ));
+                    }
                 }
+            } else {
+                issues.push(McpConfigDiagnostic::invalid(
+                    "env",
+                    "`env` must be an object of string key-value pairs",
+                    None,
+                ));
             }
         }
+
         let mut headers = HashMap::new();
         for header_key in ["http_headers", "headers"] {
-            if let Some(hdr_tbl) = cfg.get(header_key).and_then(Value::as_object) {
-                for (k, v) in hdr_tbl {
-                    if let Some(s) = v.as_str() {
-                        headers.insert(k.clone(), s.to_string());
+            if let Some(hdr_val) = cfg.get(header_key) {
+                if let Some(hdr_tbl) = hdr_val.as_object() {
+                    for (k, v) in hdr_tbl {
+                        if let Some(s) = v.as_str() {
+                            headers.insert(k.clone(), s.to_string());
+                        } else {
+                            issues.push(McpConfigDiagnostic::invalid(
+                                format!("{header_key}.{k}"),
+                                format!("`{header_key}.{k}` must be a string"),
+                                None,
+                            ));
+                        }
                     }
+                } else {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        header_key,
+                        format!("`{header_key}` must be an object of string headers"),
+                        None,
+                    ));
                 }
             }
         }
-        let cwd = cfg
-            .get("cwd")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|raw_cwd| {
-                let expanded = expand_plugin_root(raw_cwd);
-                let p = PathBuf::from(&expanded);
-                if p.is_relative() {
-                    if let Some(base) = base_dir {
-                        return base.join(p).display().to_string();
-                    }
-                }
-                expanded
-            });
 
-        let oauth = cfg.get("oauth").and_then(Value::as_object).and_then(|o| {
-            let client_id = o
-                .get("client_id")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())?
-                .to_string();
-            let scopes = o
-                .get("scopes")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(str::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(McpOAuthConfig {
-                client_id,
-                client_secret: o
-                    .get("client_secret")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                callback_port: o
-                    .get("callback_port")
-                    .and_then(Value::as_u64)
-                    .and_then(|p| u16::try_from(p).ok()),
-                callback_url: o
-                    .get("callback_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                authorization_url: o
-                    .get("authorization_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                token_url: o
-                    .get("token_url")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                scopes,
-            })
+        let raw_cwd = read_json_str_strict(cfg, "cwd", &mut issues);
+        let cwd = (!raw_cwd.is_empty()).then(|| {
+            let expanded = expand_plugin_root(&raw_cwd);
+            let p = PathBuf::from(&expanded);
+            if p.is_relative() {
+                if let Some(base) = base_dir {
+                    return base.join(p).display().to_string();
+                }
+            }
+            expanded
         });
 
-        let id_prefix = if source_tag.starts_with("codex_plugin:") {
-            source_tag.replace(':', "-")
-        } else if source_tag == "workspace_mcp_json" {
-            "ws".to_string()
+        let read_json_u64_strict =
+            |key: &str, issues: &mut Vec<McpConfigDiagnostic>| -> Option<u64> {
+                let v = cfg.get(key)?;
+                match v.as_u64() {
+                    Some(n) if n > 0 => Some(n),
+                    _ => {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            key,
+                            format!("`{key}` must be a positive integer"),
+                            None,
+                        ));
+                        None
+                    }
+                }
+            };
+
+        let startup_timeout_sec = read_json_u64_strict("startup_timeout_sec", &mut issues);
+        let timeout_ms = read_json_u64_strict("timeoutMs", &mut issues)
+            .or_else(|| read_json_u64_strict("timeout_ms", &mut issues));
+        let tool_timeout_sec = read_json_u64_strict("tool_timeout_sec", &mut issues)
+            .or_else(|| timeout_ms.map(|ms| ms.saturating_add(999) / 1000));
+
+        let protocol_version = if cfg.contains_key("protocolVersion") {
+            let raw = read_json_str_strict(cfg, "protocolVersion", &mut issues);
+            validate_protocol_version_strict(&raw, "protocolVersion", &mut issues)
+        } else if cfg.contains_key("protocol_version") {
+            let raw = read_json_str_strict(cfg, "protocol_version", &mut issues);
+            validate_protocol_version_strict(&raw, "protocol_version", &mut issues)
         } else {
-            "codex".to_string()
+            None
         };
 
-        let default_tools_approval_mode = cfg
-            .get("default_tools_approval_mode")
-            .and_then(Value::as_str)
-            .and_then(McpToolApprovalMode::parse);
-        let mut tool_approval_modes = HashMap::new();
-        if let Some(tools_obj) = cfg.get("tools").and_then(Value::as_object) {
-            for (tname, tval) in tools_obj {
-                if let Some(mode) = tval
-                    .get("approval_mode")
-                    .and_then(Value::as_str)
-                    .and_then(McpToolApprovalMode::parse)
-                {
-                    tool_approval_modes.insert(tname.clone(), mode);
+        let oauth = if let Some(oauth_val) = cfg.get("oauth") {
+            if let Some(o) = oauth_val.as_object() {
+                for ok in o.keys() {
+                    if !KNOWN_MCP_OAUTH_FIELDS.contains(&ok.as_str()) {
+                        let sug = suggest_known_mcp_field(ok, KNOWN_MCP_OAUTH_FIELDS);
+                        issues.push(McpConfigDiagnostic::invalid(
+                            format!("oauth.{ok}"),
+                            format!("Unknown OAuth field `{ok}`"),
+                            sug,
+                        ));
+                    }
                 }
+                match o
+                    .get("client_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(client_id) => {
+                        let scopes = o
+                            .get("scopes")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        Some(McpOAuthConfig {
+                            client_id: client_id.to_string(),
+                            client_secret: o
+                                .get("client_secret")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            callback_port: o
+                                .get("callback_port")
+                                .and_then(Value::as_u64)
+                                .and_then(|p| u16::try_from(p).ok()),
+                            callback_url: o
+                                .get("callback_url")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            authorization_url: o
+                                .get("authorization_url")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            token_url: o
+                                .get("token_url")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            scopes,
+                        })
+                    }
+                    None => {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            "oauth.client_id",
+                            "`oauth.client_id` is required when `oauth` is configured",
+                            None,
+                        ));
+                        None
+                    }
+                }
+            } else {
+                issues.push(McpConfigDiagnostic::invalid(
+                    "oauth",
+                    "`oauth` must be a JSON object",
+                    None,
+                ));
+                None
+            }
+        } else {
+            None
+        };
+
+        let default_tools_approval_mode = match cfg.get("default_tools_approval_mode") {
+            None => None,
+            Some(v) => match v.as_str().and_then(McpToolApprovalMode::parse) {
+                Some(mode) => Some(mode),
+                None => {
+                    issues.push(McpConfigDiagnostic::invalid(
+                        "default_tools_approval_mode",
+                        "`default_tools_approval_mode` must be `approve`, `prompt`, or `deny`",
+                        None,
+                    ));
+                    None
+                }
+            },
+        };
+
+        let mut tool_approval_modes = HashMap::new();
+        if let Some(tools_val) = cfg.get("tools") {
+            if let Some(tools_obj) = tools_val.as_object() {
+                for (tname, tval) in tools_obj {
+                    if let Some(tobj) = tval.as_object() {
+                        for tk in tobj.keys() {
+                            if !KNOWN_MCP_TOOL_RULE_FIELDS.contains(&tk.as_str()) {
+                                let sug = suggest_known_mcp_field(tk, KNOWN_MCP_TOOL_RULE_FIELDS);
+                                issues.push(McpConfigDiagnostic::invalid(
+                                    format!("tools.{tname}.{tk}"),
+                                    format!("Unknown tool rule field `{tk}`"),
+                                    sug,
+                                ));
+                            }
+                        }
+                        if let Some(ap_val) = tobj.get("approval_mode") {
+                            if let Some(mode) = ap_val.as_str().and_then(McpToolApprovalMode::parse)
+                            {
+                                tool_approval_modes.insert(tname.clone(), mode);
+                            } else {
+                                issues.push(McpConfigDiagnostic::invalid(
+                                    format!("tools.{tname}.approval_mode"),
+                                    "Tool `approval_mode` must be `approve`, `prompt`, or `deny`",
+                                    None,
+                                ));
+                            }
+                        }
+                    } else {
+                        issues.push(McpConfigDiagnostic::invalid(
+                            format!("tools.{tname}"),
+                            format!("`tools.{tname}` must be a JSON object"),
+                            None,
+                        ));
+                    }
+                }
+            } else {
+                issues.push(McpConfigDiagnostic::invalid(
+                    "tools",
+                    "`tools` must be a JSON object",
+                    None,
+                ));
             }
         }
 
-        let server = McpServerConfig {
+        if url.is_empty() && command.is_empty() && issues.is_empty() {
+            issues.push(McpConfigDiagnostic::invalid(
+                "command",
+                "MCP server must specify either `command` (stdio) or `url` (http/sse)",
+                None,
+            ));
+        }
+
+        let disabled_tools = json_string_array_strict(cfg, "disabled_tools", &mut issues);
+        let enabled_tools = json_string_array_strict(cfg, "enabled_tools", &mut issues);
+        let env_vars = json_string_array_strict(cfg, "env_vars", &mut issues);
+
+        let mut server = McpServerConfig {
             id: format!("{id_prefix}-{name}"),
             name: name.clone(),
             command,
@@ -435,17 +1082,19 @@ pub fn parse_mcp_json_for_os(
             transport,
             url,
             headers,
-            disabled_tools: json_string_array(cfg, "disabled_tools"),
-            enabled_tools: json_string_array(cfg, "enabled_tools"),
+            disabled_tools,
+            enabled_tools,
             cwd,
-            env_vars: json_string_array(cfg, "env_vars"),
-            startup_timeout_sec: cfg.get("startup_timeout_sec").and_then(Value::as_u64),
-            tool_timeout_sec: cfg.get("tool_timeout_sec").and_then(Value::as_u64),
+            env_vars,
+            startup_timeout_sec,
+            tool_timeout_sec,
+            protocol_version,
             oauth,
             source: Some(source_tag.to_string()),
             default_tools_approval_mode,
             tool_approval_modes,
             secret_env_bindings: HashMap::new(),
+            config_issues: issues,
         };
 
         if is_private_codex_host_mcp(name, &server) {
@@ -455,9 +1104,18 @@ pub fn parse_mcp_json_for_os(
             ));
             continue;
         }
+
+        let full_issues = server.validate_runtime_config();
+        server.config_issues = full_issues;
+        if !server.config_issues.is_empty() {
+            result
+                .invalid_servers
+                .push((name.clone(), server.config_issues.clone()));
+        }
         result.servers.push(server);
     }
     result.servers.sort_by(|a, b| a.name.cmp(&b.name));
+    result.invalid_servers.sort_by(|a, b| a.0.cmp(&b.0));
     result
 }
 
@@ -510,8 +1168,14 @@ pub fn discover_all_mcp_servers_with_trust(
 
     let mut servers: Vec<McpServerConfig> = by_name.into_values().collect();
     servers.sort_by(|a, b| a.name.cmp(&b.name));
+    let invalid_servers = servers
+        .iter()
+        .filter(|s| !s.config_issues.is_empty())
+        .map(|s| (s.name.clone(), s.config_issues.clone()))
+        .collect();
     McpDiscoveryResult {
         servers,
         skipped_private,
+        invalid_servers,
     }
 }

@@ -1399,6 +1399,58 @@ impl PiDesktopApp {
         )
     }
 
+    pub(crate) fn toggle_active_goal_paused(&mut self, cx: &mut Context<Self>) {
+        let sid = self.session.id.clone();
+        let (now_paused, objective) = {
+            let Some(state) = self.task_states.get_mut(&sid) else {
+                return;
+            };
+            let Some(goal) = state.goal.as_ref() else {
+                return;
+            };
+            let obj = goal.objective.clone();
+            if goal.is_paused() {
+                state.resume_goal();
+                state.queue_paused = false;
+                (false, obj)
+            } else {
+                state.pause_goal();
+                state.queue_paused = true;
+                (true, obj)
+            }
+        };
+        if now_paused {
+            if self.is_session_executing(&sid) {
+                self.stop_session_run(&sid, cx);
+                if let Some(state) = self.task_states.get_mut(&sid) {
+                    state.pause_goal();
+                }
+            }
+            self.status_message = self
+                .tr("目标已暂停（耗时计量已冻结）", "Goal paused (timer frozen)")
+                .into();
+            self.persist_active_session();
+            cx.notify();
+        } else {
+            self.status_message = self.tr("目标已恢复推进", "Goal resumed").into();
+            self.persist_active_session();
+            if !self.is_session_executing(&sid) && !objective.trim().is_empty() {
+                let prompt = if self.language == Language::Chinese {
+                    format!(
+                        "[目标续跑] 当前目标：{objective}\n请基于已完成进度继续推进剩余步骤，避免重复已完成工作；全部验证完成后请附带 `[GOAL_COMPLETE]`。"
+                    )
+                } else {
+                    format!(
+                        "[Goal Resume] Active objective: {objective}\nContinue remaining steps from the current checkpoint without repeating completed work; include `[GOAL_COMPLETE]` once verified."
+                    )
+                };
+                self.submit_prompt(prompt, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
     pub(crate) fn goal_banner(
         &self,
         c: &ThemeColors,
@@ -1406,6 +1458,30 @@ impl PiDesktopApp {
     ) -> Option<AnyElement> {
         let state = self.task_states.get(&self.session.id)?;
         let goal = state.goal.as_ref()?;
+        let is_paused = goal.is_paused();
+        let is_completed = goal.is_completed();
+        if goal.started_at_ms > 0 && !is_paused && !is_completed {
+            self.arm_reasoning_roll_wake(
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                cx,
+            );
+        }
+        let elapsed_label = goal.format_elapsed_now();
+        let status_display = match goal.status.as_str() {
+            "paused" => self.tr("已暂停", "Paused"),
+            "completed" => self.tr("已完成", "Completed"),
+            "failed" => self.tr("异常暂停", "Failed"),
+            _ => self.tr("推进中", "Running"),
+        };
+        let status_fg = if is_completed {
+            rgb(c.accent_green)
+        } else if is_paused {
+            rgba(c.foreground_subtle)
+        } else if goal.status == "failed" {
+            rgb(c.workflow_error)
+        } else {
+            rgb(c.workflow_active)
+        };
         Some(
             div()
                 .id("conversation-goal-banner")
@@ -1421,7 +1497,13 @@ impl PiDesktopApp {
                 .text_size(self.ui_text(12.))
                 .child(
                     div()
-                        .text_color(rgba(c.foreground_subtle))
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(c.card_user_bg))
+                        .text_size(px(11.))
+                        .font_medium()
+                        .text_color(status_fg)
                         .child(self.tr("目标", "Goal")),
                 )
                 .child(
@@ -1434,6 +1516,19 @@ impl PiDesktopApp {
                 )
                 .child(
                     div()
+                        .id("goal-elapsed-pill")
+                        .flex_shrink_0()
+                        .rounded(px(4.))
+                        .bg(rgba(c.card_user_bg))
+                        .px(px(6.))
+                        .py(px(2.))
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_size(px(11.))
+                        .text_color(status_fg)
+                        .child(format!("⏱ {elapsed_label}")),
+                )
+                .child(
+                    div()
                         .flex_shrink_0()
                         .rounded(px(4.))
                         .border_1()
@@ -1441,12 +1536,41 @@ impl PiDesktopApp {
                         .px(px(6.))
                         .py(px(2.))
                         .text_color(rgba(c.foreground_subtle))
-                        .child(format!("{} · #{}", goal.status, goal.iteration)),
+                        .child(format!("{status_display} · #{}", goal.iteration)),
                 )
+                .when(!is_completed, |bar| {
+                    bar.child(
+                        Button::new("goal-pause-resume")
+                            .ghost()
+                            .xsmall()
+                            .selected(is_paused)
+                            .tooltip(if is_paused {
+                                self.tr(
+                                    "恢复计时并从当前断点继续推进目标",
+                                    "Resume timer and continue objective",
+                                )
+                            } else {
+                                self.tr(
+                                    "暂停目标自动推进并冻结耗时计量",
+                                    "Pause goal progression and freeze elapsed timer",
+                                )
+                            })
+                            .child(if is_paused {
+                                self.tr("▶ 继续推进", "▶ Resume")
+                            } else {
+                                self.tr("⏸ 暂停", "⏸ Pause")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_active_goal_paused(cx);
+                            })),
+                    )
+                })
                 .child(
                     icon_button("goal-clear", self.tr("清除目标", "Clear goal"), Glyph::X)
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(state) = this.task_states.get_mut(&this.session.id) {
+                            let sid = this.session.id.clone();
+                            this.aux_ui.persistent_goal_sessions.remove(&sid);
+                            if let Some(state) = this.task_states.get_mut(&sid) {
                                 state.goal = None;
                             }
                             this.persist_active_session();

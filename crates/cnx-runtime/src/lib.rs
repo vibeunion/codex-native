@@ -12,6 +12,7 @@ pub mod types;
 pub mod usage_analytics;
 pub mod workflow;
 pub mod workflow_control;
+pub mod workflow_journal;
 
 #[cfg(feature = "codex-harness")]
 pub use cnx_integrations::bundled_harness::{
@@ -47,8 +48,10 @@ pub use cnx_providers::{
     local_llm, model_capabilities, provider, provider_registry, proxy, quota_otel,
 };
 pub use cnx_sandbox::{
-    command_guard, container_runtime, devcontainer, maybe_run_windows_sandbox_helper_from_args,
-    network_guard, process_manager, remote_sandbox, sandbox, ssh_bridge, windows_sandbox,
+    brush_shell, command_guard, container_runtime, devcontainer, extract_command_display_string,
+    maybe_run_windows_sandbox_helper_from_args, network_guard, parse_shell_or_direct_arguments,
+    prepend_bundled_windows_coreutils_to_process_path, process_manager, remote_sandbox, sandbox,
+    ssh_bridge, windows_sandbox, DirectCommandSpec, ShellOrDirectCommand, WINDOWS_BRUSH_SHELL_ARG,
 };
 pub use cnx_tools::{
     codebase_index, codex_memories, lsp, skill_recorder, skills, tools, workspace_context,
@@ -134,9 +137,10 @@ pub use hook_trust::{
     HookTrustStatus,
 };
 pub use hooks::{
-    compute_hook_trust_sha256, drain_completed_async_hook_outcomes, evaluate_hook_trust,
-    hook_trust_key, load_system_managed_hooks, run_hooks_with_mcp, run_hooks_with_policy,
-    HookConfig, HookEvent, HookKind, HookRunOutcome,
+    builtin_mimosa_security_hooks, compute_hook_trust_sha256, drain_completed_async_hook_outcomes,
+    evaluate_hook_trust, has_mimosa_security_hooks, hook_trust_key, load_system_managed_hooks,
+    run_hooks_with_mcp, run_hooks_with_policy, HookConfig, HookEvent, HookKind, HookRunOutcome,
+    MIMOSA_HOOK_ID_PREFIX,
 };
 pub use ide_context::{
     build_ide_context_snapshot_from_args, default_ide_context_path, format_ide_context_prompt,
@@ -165,13 +169,14 @@ pub use marketplace::{
     MarketplaceItem, MarketplaceItemKind, MarketplaceMcpSpec, DEFAULT_MARKETPLACE_REPO,
 };
 pub use mcp::{
-    McpChangeNotification, McpClientCallbacks, McpDeferredStats, McpElicitationRequest,
-    McpElicitationResponse, McpListChangedKind, McpSamplingMessage, McpSamplingRequest,
-    McpSamplingResponse, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
+    McpChangeNotification, McpClientCallbacks, McpConfigDiagnostic, McpDeferredStats,
+    McpElicitationRequest, McpElicitationResponse, McpListChangedKind, McpSamplingMessage,
+    McpSamplingRequest, McpSamplingResponse, DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD,
 };
 pub use model_capabilities::{
-    builtin_model_capabilities, parse_reasoning_effort_token, resolve_model_capabilities,
-    ModelCapabilities, VisionSupport,
+    builtin_model_capabilities, format_token_count_badge, parse_reasoning_effort_token,
+    resolve_model_capabilities, resolve_model_capabilities_with_layer, ModelCapabilities,
+    ModelMetadataLayer, VisionSupport,
 };
 pub use multi_root::MultiRootRepoStatus;
 pub use network_guard::{domain_matches_allowlist, DomainFilterProxy};
@@ -179,8 +184,8 @@ pub use output_spool::{spool_large_tool_output, SpooledOutput, DEFAULT_TOOL_OUTP
 pub use process_manager::{ExecCommandOutput, ProcessManager, ProcessSnapshot};
 pub use project_tasks::{discover_project_tasks, ProjectTaskKind, ProjectTaskSpec};
 pub use provider::{
-    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, RetryPolicy,
-    WireProvider, WireStreamDecoder,
+    resolve_wire_provider, ChatRequestContext, FetchedModelInfo, LlmClient, ModelProbeErrorKind,
+    ModelProbeResult, RetryPolicy, WireProvider, WireStreamDecoder,
 };
 pub use proxy::{clear_mirror_health_cache, probe_github_mirrors, MirrorProbeResult, ProxyConfig};
 pub use remote_control::{
@@ -199,7 +204,7 @@ pub use remote_control::{
 pub use remote_sandbox::{
     builtin_plugin_catalog, CreateRemoteSandboxRequest, InstalledPluginState, PluginCatalogItem,
     RemoteSandboxClient, RemoteSandboxConfig, RemoteSandboxDiffSnapshot, RemoteSandboxInfo,
-    REMOTE_SANDBOX_PLUGIN_ID,
+    MIMOSA_SECURITY_PLUGIN_ID, REMOTE_SANDBOX_PLUGIN_ID,
 };
 pub use runtime::{
     assess_tool_approval_risk, desktop_approval_key, evaluate_tool_policy,

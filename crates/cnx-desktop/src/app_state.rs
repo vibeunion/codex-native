@@ -545,6 +545,7 @@ pub(crate) struct McpUiInputs {
 }
 
 pub(crate) struct McpUiState {
+    pub(crate) selected_mcp_nav: String,
     pub(crate) mcp_form_open: bool,
     pub(crate) mcp_transport: cnx_runtime::mcp::McpTransport,
     pub(crate) mcp_notice: String,
