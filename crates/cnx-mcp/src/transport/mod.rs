@@ -182,11 +182,56 @@ pub(super) async fn dispatch_mcp_server_message(
     }
 }
 
+pub(crate) fn interpolate_mcp_env(raw: &str, env_map: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        if let Some(end) = after.find('}') {
+            let var_expr = &after[..end];
+            let (var_name, default_val) = var_expr
+                .split_once(":-")
+                .map_or((var_expr.trim(), ""), |(k, d)| (k.trim(), d));
+            let resolved = env_map
+                .get(var_name)
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .or_else(|| {
+                    std::env::var(var_name)
+                        .ok()
+                        .map(|v| v.trim().to_string())
+                        .filter(|v| !v.is_empty())
+                })
+                .unwrap_or_else(|| default_val.to_string());
+            out.push_str(&resolved);
+            rest = &after[end + 1..];
+        } else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub(super) async fn build_http_auth_headers(
     config: &McpServerConfig,
     url: &str,
 ) -> HashMap<String, String> {
-    let mut headers = config.headers.clone();
+    let mut headers = HashMap::with_capacity(config.headers.len() + 1);
+    for (k, v) in &config.headers {
+        let expanded = interpolate_mcp_env(v, &config.env);
+        let trimmed = expanded.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("bearer")
+            || trimmed.eq_ignore_ascii_case("token")
+        {
+            continue;
+        }
+        headers.insert(k.clone(), trimmed.to_string());
+    }
     let has_auth = headers
         .keys()
         .any(|k| k.eq_ignore_ascii_case("authorization"));

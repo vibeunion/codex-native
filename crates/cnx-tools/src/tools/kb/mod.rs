@@ -8,7 +8,9 @@
 //!   while serving full sections on demand via `kb_list_sources`, `kb_search`, and `kb_read_section`.
 
 pub mod chunker;
+pub mod flywheel;
 pub mod ingest;
+pub mod inspect;
 pub mod tools;
 
 use crate::codebase_index::{

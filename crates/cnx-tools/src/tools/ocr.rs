@@ -553,6 +553,282 @@ fn rasterize_pdf_macos(path: &Path, max_pages: usize) -> Result<Vec<RgbImage>> {
     Ok(out)
 }
 
+/// Rasterize an explicit 1-indexed inclusive page range `[start_page, end_page]` of a PDF at `dpi`,
+/// returning `(total_pages, Vec<(1_indexed_page, RgbImage)>)` without rasterizing skipped pages.
+pub fn rasterize_pdf_page_range(
+    path: &Path,
+    start_page: usize,
+    end_page: usize,
+    dpi: f32,
+) -> Result<(usize, Vec<(usize, RgbImage)>)> {
+    if !path.is_file() {
+        bail!("PDF is unavailable: {}", path.display());
+    }
+    let first = start_page.max(1);
+    let last = end_page.max(first).min(first + MAX_OCR_PDF_PAGES - 1);
+    let clamped_dpi = dpi.clamp(96.0, 300.0);
+
+    #[cfg(target_os = "macos")]
+    if let Ok(res) = rasterize_pdf_range_macos(path, first, last, clamped_dpi) {
+        return Ok(res);
+    }
+    rasterize_pdf_range_pdftoppm(path, first, last, clamped_dpi)
+}
+
+#[cfg(target_os = "macos")]
+fn rasterize_pdf_range_macos(
+    path: &Path,
+    first_page: usize,
+    last_page: usize,
+    dpi: f32,
+) -> Result<(usize, Vec<(usize, RgbImage)>)> {
+    use objc2_core_foundation::{CFData, CFIndex, CGPoint, CGRect, CGSize};
+    use objc2_core_graphics::{
+        CGBitmapContextCreate, CGColorSpace, CGContext, CGDataProvider, CGImageAlphaInfo,
+        CGImageByteOrderInfo, CGPDFBox, CGPDFDocument, CGPDFPage,
+    };
+    use std::ffi::c_void;
+
+    let bytes = std::fs::read(path)
+        .with_context(|| format!("Failed reading PDF for page inspection: {}", path.display()))?;
+    if bytes.len() > MAX_OCR_IMAGE_BYTES {
+        bail!("PDF exceeds 32 MiB rasterization size limit");
+    }
+    let data = unsafe {
+        CFData::new(
+            None,
+            bytes.as_ptr(),
+            CFIndex::try_from(bytes.len()).context("PDF too large for CoreFoundation")?,
+        )
+    }
+    .context("Failed creating CFData for PDF")?;
+    let provider =
+        CGDataProvider::with_cf_data(Some(&data)).context("Failed creating PDF data provider")?;
+    let document = CGPDFDocument::with_provider(Some(&provider))
+        .context("Failed opening PDF via CoreGraphics")?;
+    if CGPDFDocument::is_encrypted(Some(&document)) && !CGPDFDocument::is_unlocked(Some(&document))
+    {
+        bail!("Encrypted PDF cannot be rasterized without a password");
+    }
+    let total = CGPDFDocument::number_of_pages(Some(&document));
+    if total == 0 {
+        bail!("PDF contains no pages");
+    }
+    if first_page > total {
+        bail!("Requested start_page {first_page} exceeds PDF page count {total}");
+    }
+    let color_space =
+        CGColorSpace::new_device_rgb().context("Failed creating RGB color space for PDF")?;
+    let mut out = Vec::new();
+    for page_number in first_page..=last_page.min(total) {
+        let Some(page) = CGPDFDocument::page(Some(&document), page_number) else {
+            continue;
+        };
+        let mut rect = CGPDFPage::box_rect(Some(&page), CGPDFBox::CropBox);
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            rect = CGPDFPage::box_rect(Some(&page), CGPDFBox::MediaBox);
+        }
+        if rect.size.width <= 0.0 || rect.size.height <= 0.0 {
+            continue;
+        }
+        let scale =
+            (dpi as f64 / 72.0).min(2400.0 / rect.size.width.max(rect.size.height).max(1.0));
+        let width = ((rect.size.width * scale).ceil() as usize).clamp(1, 4000);
+        let height = ((rect.size.height * scale).ceil() as usize).clamp(1, 4000);
+        let mut rgba = vec![0u8; width * height * 4];
+        let bitmap_info =
+            CGImageAlphaInfo::PremultipliedLast.0 | CGImageByteOrderInfo::Order32Big.0;
+        let context = unsafe {
+            CGBitmapContextCreate(
+                rgba.as_mut_ptr() as *mut c_void,
+                width,
+                height,
+                8,
+                width * 4,
+                Some(&color_space),
+                bitmap_info,
+            )
+        }
+        .context("Failed creating bitmap context for PDF page")?;
+        CGContext::set_rgb_fill_color(Some(&context), 1.0, 1.0, 1.0, 1.0);
+        CGContext::fill_rect(
+            Some(&context),
+            CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                CGSize::new(width as f64, height as f64),
+            ),
+        );
+        CGContext::save_g_state(Some(&context));
+        CGContext::translate_ctm(Some(&context), 0.0, height as f64);
+        CGContext::scale_ctm(Some(&context), scale, -scale);
+        CGContext::translate_ctm(Some(&context), -rect.origin.x, -rect.origin.y);
+        CGContext::draw_pdf_page(Some(&context), Some(&page));
+        CGContext::restore_g_state(Some(&context));
+        drop(context);
+        let mut rgb = Vec::with_capacity(width * height * 3);
+        for y in (0..height).rev() {
+            let row = &rgba[y * width * 4..(y + 1) * width * 4];
+            for pixel in row.as_chunks::<4>().0 {
+                rgb.extend_from_slice(&pixel[..3]);
+            }
+        }
+        let image = RgbImage::from_raw(width as u32, height as u32, rgb)
+            .context("Failed building RGB raster for PDF page")?;
+        out.push((page_number, image));
+    }
+    Ok((total, out))
+}
+
+fn rasterize_pdf_range_pdftoppm(
+    path: &Path,
+    first_page: usize,
+    last_page: usize,
+    dpi: f32,
+) -> Result<(usize, Vec<(usize, RgbImage)>)> {
+    if !command_available("pdftoppm") {
+        bail!(
+            "No PDF page rasterizer available (CoreGraphics unavailable and `pdftoppm` not installed)"
+        );
+    }
+    let dir = TempDirGuard::new("cnx-ocr-range")?;
+    let prefix = dir.path().join("page");
+    let dpi_str = dpi.round().to_string();
+    let first_str = first_page.to_string();
+    let last_str = last_page.to_string();
+    let path_arg = path.to_string_lossy().to_string();
+    let prefix_arg = prefix.to_string_lossy().to_string();
+    let args = [
+        "-png",
+        "-r",
+        dpi_str.as_str(),
+        "-f",
+        first_str.as_str(),
+        "-l",
+        last_str.as_str(),
+        path_arg.as_str(),
+        prefix_arg.as_str(),
+    ];
+    let Some((success, _stdout, stderr)) =
+        run_command_capture_timeout("pdftoppm", &args, OCR_COMMAND_TIMEOUT)
+    else {
+        bail!("pdftoppm did not complete");
+    };
+    if !success {
+        bail!(
+            "pdftoppm failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        );
+    }
+    let mut files: Vec<(usize, PathBuf)> = std::fs::read_dir(dir.path())
+        .context("Failed to list pdftoppm output")?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("png"))
+        .filter_map(|p| {
+            let page = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.rsplit('-').next())
+                .and_then(|n| n.parse::<usize>().ok())?;
+            Some((page, p))
+        })
+        .collect();
+    files.sort_by_key(|(page, _)| *page);
+    let mut out = Vec::with_capacity(files.len());
+    let mut max_seen = last_page;
+    for (page, file) in files {
+        max_seen = max_seen.max(page);
+        let bytes = std::fs::read(&file)
+            .with_context(|| format!("Failed reading rasterized page {}", file.display()))?;
+        out.push((page, decode_image_for_ocr(&bytes)?));
+    }
+    Ok((max_seen, out))
+}
+
+/// Run OS-native OCR (or Tesseract fallback) on a rasterized `RgbImage`, preserving line boxes.
+pub fn ocr_rgb_positioned_lines(rgb: &RgbImage) -> Result<OcrLinesOutput> {
+    ocr_rgb_lines_with_fallback(rgb, None)
+}
+
+/// Reconstructs pipe-separated table rows from positioned OCR boxes so horizontally separated
+/// numeric cells (e.g. `3000` mA at x=0.52 and `1.2` mm at x=0.68) do not glue into `30001.2`.
+pub fn format_positioned_lines_as_table_rows(lines: &[OcrPositionedLine]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut sorted: Vec<&OcrPositionedLine> = lines.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ay = a.y + a.height * 0.5;
+        let by = b.y + b.height * 0.5;
+        ay.total_cmp(&by).then_with(|| a.x.total_cmp(&b.x))
+    });
+
+    let mut rows: Vec<(f32, f32, Vec<&OcrPositionedLine>)> = Vec::new();
+    for item in sorted {
+        let cy = item.y + item.height * 0.5;
+        let tol = (item.height * 0.55).max(0.008);
+        if let Some((row_cy, row_h, cells)) = rows.last_mut() {
+            if (cy - *row_cy).abs() <= tol.max(*row_h * 0.55) {
+                let n = cells.len() as f32;
+                *row_cy = (*row_cy * n + cy) / (n + 1.0);
+                *row_h = row_h.max(item.height);
+                cells.push(item);
+                continue;
+            }
+        }
+        rows.push((cy, item.height, vec![item]));
+    }
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (_, _, mut cells) in rows {
+        cells.sort_by(|a, b| a.x.total_cmp(&b.x));
+        if cells.len() == 1 {
+            out.push(cells[0].text.clone());
+            continue;
+        }
+        let mut line = String::from("| ");
+        for (idx, cell) in cells.iter().enumerate() {
+            if idx > 0 {
+                let prev = cells[idx - 1];
+                let gap = cell.x - (prev.x + prev.width);
+                if gap > 0.012 {
+                    line.push_str(" | ");
+                } else {
+                    line.push(' ');
+                }
+            }
+            line.push_str(&cell.text);
+        }
+        line.push_str(" |");
+        out.push(line);
+    }
+    out.join("\n")
+}
+
+/// Encode a rasterized `RgbImage` into a bounded PNG `ImageAttachment` for multimodal inspection.
+pub fn encode_rgb_png_attachment(rgb: &RgbImage, max_dim: u32) -> Result<ImageAttachment> {
+    let (w, h) = rgb.dimensions();
+    let cap = max_dim.clamp(512, 2400);
+    let resized = if w > cap || h > cap {
+        let scale = (cap as f32 / w.max(h) as f32).min(1.0);
+        let nw = ((w as f32 * scale).round() as u32).max(1);
+        let nh = ((h as f32 * scale).round() as u32).max(1);
+        image::imageops::resize(rgb, nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        rgb.clone()
+    };
+    let (rw, rh) = resized.dimensions();
+    let mut png = Vec::new();
+    resized
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .context("Failed encoding PDF page raster to PNG")?;
+    Ok(ImageAttachment {
+        mime_type: "image/png".to_string(),
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&png),
+        width: Some(rw),
+        height: Some(rh),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -583,5 +859,45 @@ mod tests {
             .unwrap();
         let decoded = decode_image_for_ocr(&png).unwrap();
         assert_eq!(decoded.dimensions(), (2, 2));
+    }
+
+    #[test]
+    fn positioned_lines_reconstruct_pipe_separated_columns_without_gluing() {
+        let lines = vec![
+            OcrPositionedLine {
+                text: "PB2012-301/3A".into(),
+                x: 0.08,
+                y: 0.40,
+                width: 0.16,
+                height: 0.02,
+                confidence: Some(0.99),
+            },
+            OcrPositionedLine {
+                text: "300".into(),
+                x: 0.30,
+                y: 0.402,
+                width: 0.05,
+                height: 0.02,
+                confidence: Some(0.99),
+            },
+            OcrPositionedLine {
+                text: "3000".into(),
+                x: 0.52,
+                y: 0.401,
+                width: 0.06,
+                height: 0.02,
+                confidence: Some(0.99),
+            },
+            OcrPositionedLine {
+                text: "1.2".into(),
+                x: 0.66,
+                y: 0.401,
+                width: 0.04,
+                height: 0.02,
+                confidence: Some(0.99),
+            },
+        ];
+        let formatted = format_positioned_lines_as_table_rows(&lines);
+        assert_eq!(formatted, "| PB2012-301/3A | 300 | 3000 | 1.2 |");
     }
 }

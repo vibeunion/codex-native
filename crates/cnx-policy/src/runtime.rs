@@ -424,7 +424,7 @@ pub fn extract_tool_target_string(tool_name: &str, arguments: &serde_json::Value
             .unwrap_or("")
             .trim()
             .to_string(),
-        "write_file" | "edit_file" | "read_file" => arguments
+        "write_file" | "edit_file" | "read_file" | "doc_inspect_pages" => arguments
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or("")
@@ -436,7 +436,7 @@ pub fn extract_tool_target_string(tool_name: &str, arguments: &serde_json::Value
             .and_then(|v| v.as_str())
             .map(|p| cnx_tools::tools::apply_patch::extract_patch_paths(p).join(", "))
             .unwrap_or_default(),
-        "desktop" | "browser" | "office" => arguments
+        "desktop" | "browser" | "office" | "kb_flywheel" => arguments
             .get("action")
             .and_then(|v| v.as_str())
             .unwrap_or("")
@@ -707,7 +707,8 @@ pub fn evaluate_tool_policy_with_rules(
 ) -> ToolPolicyVerdict {
     if sandbox_mode == cnx_sandbox::sandbox::SandboxMode::ReadOnly
         && (matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
-            || is_office_write_action(tool_name, arguments))
+            || is_office_write_action(tool_name, arguments)
+            || is_kb_flywheel_write_action(tool_name, arguments))
     {
         return ToolPolicyVerdict::Deny {
             reason:
@@ -764,6 +765,14 @@ pub fn is_office_write_action(tool_name: &str, arguments: &serde_json::Value) ->
         )
 }
 
+pub fn is_kb_flywheel_write_action(tool_name: &str, arguments: &serde_json::Value) -> bool {
+    tool_name == "kb_flywheel"
+        && !matches!(
+            arguments.get("action").and_then(|v| v.as_str()),
+            Some("lookup" | "list")
+        )
+}
+
 pub fn evaluate_tool_policy(
     profile: PolicyProfile,
     tool_name: &str,
@@ -781,7 +790,8 @@ pub fn evaluate_tool_policy_full(
 ) -> ToolPolicyVerdict {
     if sandbox_mode == cnx_sandbox::sandbox::SandboxMode::ReadOnly
         && (matches!(tool_name, "write_file" | "edit_file" | "apply_patch")
-            || is_office_write_action(tool_name, arguments))
+            || is_office_write_action(tool_name, arguments)
+            || is_kb_flywheel_write_action(tool_name, arguments))
     {
         return ToolPolicyVerdict::Deny {
             reason:
@@ -795,8 +805,26 @@ pub fn evaluate_tool_policy_full(
 fn is_read_only_offline_tool(tool_name: &str, arguments: &serde_json::Value) -> bool {
     if matches!(
         tool_name,
-        "read_file" | "list_files" | "list_dir" | "grep" | "glob" | "search" | "find_files"
+        "read_file"
+            | "list_files"
+            | "list_dir"
+            | "grep"
+            | "glob"
+            | "search"
+            | "find_files"
+            | "kb_list_sources"
+            | "kb_search"
+            | "kb_read_section"
+            | "doc_inspect_pages"
     ) {
+        return true;
+    }
+    if tool_name == "kb_flywheel"
+        && matches!(
+            arguments.get("action").and_then(|v| v.as_str()),
+            Some("lookup" | "list")
+        )
+    {
         return true;
     }
     tool_name == "office"
@@ -963,6 +991,7 @@ pub fn evaluate_tool_policy_with_options(
             | "kb_list_sources"
             | "kb_search"
             | "kb_read_section"
+            | "doc_inspect_pages"
             | "todo"
             | "calc"
             | "web_search"
@@ -976,6 +1005,21 @@ pub fn evaluate_tool_policy_with_options(
                 return ToolPolicyVerdict::RequireApproval {
                     reason: "修改工作区文件 / Modify workspace file".into(),
                     approval_key: format!("tool:{tool_name}"),
+                };
+            }
+            "kb_flywheel" => {
+                let action = arguments
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown");
+                if matches!(action, "lookup" | "list") {
+                    return ToolPolicyVerdict::Allow;
+                }
+                return ToolPolicyVerdict::RequireApproval {
+                    reason: format!(
+                        "写入知识库复核案例/规则书 ({action}) / Update KB flywheel ({action})"
+                    ),
+                    approval_key: format!("kb_flywheel:{action}"),
                 };
             }
             "office" => {
@@ -1758,6 +1802,48 @@ mod tests {
             "bash:curl",
         );
         assert_eq!(crit_cmd.level, ApprovalRiskLevel::Critical);
+    }
+
+    #[test]
+    fn kb_flywheel_and_doc_inspect_respect_readonly_and_strict_profiles() {
+        assert_eq!(
+            evaluate_tool_policy_full(
+                PolicyProfile::CodexStrict,
+                "doc_inspect_pages",
+                &json!({ "action": "locate", "path": "manual.pdf", "query": "PB2012" }),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::ReadOnly,
+            ),
+            ToolPolicyVerdict::Allow
+        );
+        assert_eq!(
+            evaluate_tool_policy_full(
+                PolicyProfile::CodexStrict,
+                "kb_flywheel",
+                &json!({ "action": "lookup", "query": "PB2012-301/3A" }),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::ReadOnly,
+            ),
+            ToolPolicyVerdict::Allow
+        );
+        assert!(matches!(
+            evaluate_tool_policy_full(
+                PolicyProfile::PiBalanced,
+                "kb_flywheel",
+                &json!({ "action": "upsert_case", "key": "PB2012-301/3A" }),
+                true,
+                cnx_sandbox::sandbox::SandboxMode::ReadOnly,
+            ),
+            ToolPolicyVerdict::Deny { .. }
+        ));
+        assert!(matches!(
+            evaluate_tool_policy(
+                PolicyProfile::CodexStrict,
+                "kb_flywheel",
+                &json!({ "action": "upsert_rulebook", "vendor": "振华富", "category": "磁珠" }),
+            ),
+            ToolPolicyVerdict::RequireApproval { approval_key, .. } if approval_key == "kb_flywheel:upsert_rulebook"
+        ));
     }
 
     #[test]

@@ -28,7 +28,7 @@ impl McpHttpClient {
         config: &McpServerConfig,
         callbacks: McpClientCallbacks,
     ) -> Result<Self> {
-        let url = config.url.trim().to_string();
+        let url = super::interpolate_mcp_env(config.url.trim(), &config.env);
         anyhow::ensure!(!url.is_empty(), "MCP HTTP URL must not be empty");
         let startup_timeout = Duration::from_secs(
             config
