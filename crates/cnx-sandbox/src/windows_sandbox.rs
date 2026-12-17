@@ -24,12 +24,12 @@
 //!    - Direct `argv` (`DirectCommandSpec`) spawns `CreateProcessAsUserW` directly with `PATHEXT` (`.exe`/`.cmd`/`.bat`)
 //!      resolution and MSVCRT quoting, bypassing shell parsing altogether.
 
-pub use crate::brush_shell::{
-    quote_win32_arg, windows_cmd_invocation_tail, windows_cmd_raw_command_arg,
-};
 use crate::brush_shell::{
     is_windows_batch_script, resolve_windows_executable_in_env, run_brush_command_stdio_sync,
     DirectCommandSpec,
+};
+pub use crate::brush_shell::{
+    quote_win32_arg, windows_cmd_invocation_tail, windows_cmd_raw_command_arg,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -87,7 +87,40 @@ pub fn is_self_hosted_windows_sandbox_enabled() -> bool {
     SELF_HOSTED_HELPER_READY.load(Ordering::Acquire)
 }
 
-/// Prepends bundled `coreutils\bin` (when present beside the executable or install directory)
+/// Finds the first candidate `coreutils\bin` directory containing `coreutils-manager.exe` or `ls.exe`
+/// and prepends it to `existing_path` (case-insensitive deduplication).
+pub fn prepend_coreutils_bin_to_path_entries(
+    candidate_bin_dirs: &[PathBuf],
+    existing_path: &std::ffi::OsStr,
+) -> Option<(PathBuf, std::ffi::OsString)> {
+    let bin_dir = candidate_bin_dirs
+        .iter()
+        .find(|dir| {
+            dir.is_dir()
+                && (dir.join("coreutils-manager.exe").is_file() || dir.join("ls.exe").is_file())
+        })?
+        .clone();
+
+    let existing: Vec<PathBuf> = std::env::split_paths(existing_path).collect();
+    let bin_str = bin_dir.to_string_lossy().into_owned();
+    if existing
+        .first()
+        .is_some_and(|first| first.to_string_lossy().eq_ignore_ascii_case(&bin_str))
+    {
+        return None;
+    }
+    let mut updated = Vec::with_capacity(existing.len() + 1);
+    updated.push(bin_dir.clone());
+    for entry in existing {
+        if !entry.to_string_lossy().eq_ignore_ascii_case(&bin_str) {
+            updated.push(entry);
+        }
+    }
+    let joined = std::env::join_paths(updated).ok()?;
+    Some((bin_dir, joined))
+}
+
+/// Prepends bundled `coreutils\bin` (when present beside the executable, `target\{debug,release}`, or install directory)
 /// to the current process's `PATH` on Windows so embedded `brush` commands find POSIX utilities.
 pub fn prepend_bundled_windows_coreutils_to_process_path(extra_install_dirs: &[PathBuf]) {
     #[cfg(not(target_os = "windows"))]
@@ -100,6 +133,11 @@ pub fn prepend_bundled_windows_coreutils_to_process_path(extra_install_dirs: &[P
         if let Ok(exe) = std::env::current_exe() {
             if let Some(parent) = exe.parent() {
                 candidates.push(parent.join("coreutils").join("bin"));
+                if parent.file_name().is_some_and(|n| n == "deps") {
+                    if let Some(grand) = parent.parent() {
+                        candidates.push(grand.join("coreutils").join("bin"));
+                    }
+                }
             }
         }
         for dir in extra_install_dirs {
@@ -120,31 +158,10 @@ pub fn prepend_bundled_windows_coreutils_to_process_path(extra_install_dirs: &[P
             );
         }
 
-        let Some(bin_dir) = candidates.into_iter().find(|dir| {
-            dir.is_dir()
-                && (dir.join("coreutils-manager.exe").is_file() || dir.join("ls.exe").is_file())
-        }) else {
-            return;
-        };
-
         let current_path = std::env::var_os("PATH").unwrap_or_default();
-        let existing: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
-        let bin_str = bin_dir.to_string_lossy().into_owned();
-        if existing
-            .first()
-            .is_some_and(|first| first.to_string_lossy().eq_ignore_ascii_case(&bin_str))
+        if let Some((_, joined)) = prepend_coreutils_bin_to_path_entries(&candidates, &current_path)
         {
-            return;
-        }
-        let mut updated = Vec::with_capacity(existing.len() + 1);
-        updated.push(bin_dir);
-        for entry in existing {
-            if !entry.to_string_lossy().eq_ignore_ascii_case(&bin_str) {
-                updated.push(entry);
-            }
-        }
-        if let Ok(joined) = std::env::join_paths(updated) {
-            // SAFETY: Invoked during single-threaded process startup before worker threads spawn.
+            // SAFETY: Invoked during process startup / before spawning child processes.
             unsafe { std::env::set_var("PATH", joined) };
         }
     }
@@ -1538,5 +1555,98 @@ mod tests {
         assert_eq!(batch_exe, cmd_fallback);
         assert!(batch_cmdline.contains("/D /S /C"));
         assert!(batch_cmdline.contains("npm.cmd"));
+    }
+
+    #[test]
+    fn coreutils_path_prepender_deduplicates_and_prioritizes_bundled_bin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_bin = tmp.path().join("missing").join("coreutils").join("bin");
+        let bundled_bin = tmp.path().join("bundled").join("coreutils").join("bin");
+        let other_dir = tmp.path().join("sys");
+        std::fs::create_dir_all(&bundled_bin).unwrap();
+        std::fs::create_dir_all(&other_dir).unwrap();
+        std::fs::write(bundled_bin.join("ls.exe"), b"MZ").unwrap();
+
+        let initial_path = std::env::join_paths([other_dir.clone(), bundled_bin.clone()]).unwrap();
+        let (chosen, updated) = prepend_coreutils_bin_to_path_entries(
+            &[missing_bin, bundled_bin.clone()],
+            &initial_path,
+        )
+        .expect("should prepend bundled coreutils bin");
+        assert_eq!(chosen, bundled_bin);
+        let split: Vec<PathBuf> = std::env::split_paths(&updated).collect();
+        assert_eq!(split, vec![bundled_bin.clone(), other_dir]);
+
+        // Idempotent when already first on PATH.
+        assert!(prepend_coreutils_bin_to_path_entries(&[bundled_bin], &updated).is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_cmd_fallback_executes_quoted_spaced_command_with_autorun_disabled() {
+        let root = tempfile::tempdir().unwrap();
+        let spaced = root.path().join("Cmd Fallback Tools");
+        std::fs::create_dir_all(&spaced).unwrap();
+        let bat = spaced.join("probe.bat");
+        std::fs::write(&bat, "@echo off\r\necho fallback_arg=%~1\r\nexit /b 0\r\n").unwrap();
+
+        let raw_cmd = format!(r#""{}" "hello & world""#, bat.display());
+        let mut cmd = build_windows_cmd_command(&raw_cmd);
+        let out = cmd.output().await.unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("fallback_arg=hello & world"),
+            "stdout={stdout}"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_restricted_process_enforces_readonly_low_integrity_and_workspace_write() {
+        let Some(_helper) = resolve_self_hosted_shell_executable() else {
+            // Bare `cargo test -p cnx-sandbox` without prior `cargo build -p cnx-cli`:
+            // verified in CI `check-windows` where `cnx-cli.exe` is built first.
+            return;
+        };
+
+        let ws = tempfile::tempdir().unwrap();
+        let ro_probe = ws.path().join("readonly_blocked.txt");
+        let mut ro_cmd = build_windows_restricted_command(
+            ws.path(),
+            "echo denied > readonly_blocked.txt",
+            WindowsRestrictionLevel::ReadOnly,
+            false,
+            &[],
+            None,
+        );
+        let ro_out = ro_cmd.output().await.unwrap();
+        assert!(
+            !ro_out.status.success() || !ro_probe.exists(),
+            "Low-Integrity ReadOnly sandbox must block writing into Medium-Integrity workspace"
+        );
+        assert!(!ro_probe.exists());
+
+        let ww_probe = ws.path().join("workspace_allowed.txt");
+        let mut ww_cmd = build_windows_restricted_command(
+            ws.path(),
+            "set -euo pipefail; printf 'sandbox=%s:%s\\n' \"$CODEX_SANDBOX\" \"$CODEX_SANDBOX_NETWORK\" > workspace_allowed.txt",
+            WindowsRestrictionLevel::WorkspaceWrite,
+            false,
+            &[],
+            None,
+        );
+        let ww_out = ww_cmd.output().await.unwrap();
+        assert!(
+            ww_out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&ww_out.stderr)
+        );
+        let written = std::fs::read_to_string(&ww_probe).unwrap();
+        assert_eq!(written.trim(), "sandbox=windows_restricted_process:0");
     }
 }

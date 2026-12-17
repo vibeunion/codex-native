@@ -1108,6 +1108,497 @@ impl<SE: ShellExtensions> Builtin<SE> for WhichBuiltin {
     }
 }
 
+struct CatBuiltin {
+    number_lines: bool,
+    paths: Vec<String>,
+}
+
+impl ParseArgs for CatBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!("{name} [-nu] [FILE...]\n"))
+    }
+
+    fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        let mut number_lines = false;
+        let mut paths = Vec::new();
+        let mut positional = false;
+        for raw in invocation.args() {
+            let arg = raw.to_string();
+            if !positional && arg == "--" {
+                positional = true;
+                continue;
+            }
+            if !positional && arg.starts_with('-') && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    match ch {
+                        'n' => number_lines = true,
+                        'u' => {}
+                        _ => {
+                            return Err(UsageError::new(format!(
+                                "{}: invalid option -- '{ch}'",
+                                invocation.name()
+                            )));
+                        }
+                    }
+                }
+                continue;
+            }
+            paths.push(arg);
+        }
+        Ok(Self {
+            number_lines,
+            paths,
+        })
+    }
+}
+
+impl CatBuiltin {
+    fn copy_stream(
+        &self,
+        mut reader: impl Read,
+        stdout: &mut dyn Write,
+        line_no: &mut usize,
+    ) -> std::io::Result<()> {
+        if !self.number_lines {
+            std::io::copy(&mut reader, stdout)?;
+            return Ok(());
+        }
+        let mut buf = BufReader::new(reader);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = buf.read_until(b'\n', &mut line)?;
+            if n == 0 {
+                break;
+            }
+            *line_no += 1;
+            write!(stdout, "{:6}\t", *line_no)?;
+            stdout.write_all(&line)?;
+        }
+        Ok(())
+    }
+}
+
+impl<SE: ShellExtensions> Builtin<SE> for CatBuiltin {
+    type Error = brush_core::Error;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, SE>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        let mut stdout = context.stdout();
+        let mut stderr = context.stderr();
+        let mut line_no = 0usize;
+        if self.paths.is_empty() {
+            self.copy_stream(context.stdin(), &mut stdout, &mut line_no)?;
+            let _ = stdout.flush();
+            return Ok(ExecutionResult::success());
+        }
+        let cwd = context.shell.working_dir().to_path_buf();
+        let mut had_err = false;
+        for raw in &self.paths {
+            if raw == "-" {
+                self.copy_stream(context.stdin(), &mut stdout, &mut line_no)?;
+                continue;
+            }
+            let path = if Path::new(raw).is_absolute() {
+                PathBuf::from(raw)
+            } else {
+                cwd.join(raw)
+            };
+            match std::fs::File::open(&path) {
+                Ok(file) => {
+                    self.copy_stream(file, &mut stdout, &mut line_no)?;
+                }
+                Err(err) => {
+                    let _ = writeln!(stderr, "cat: {raw}: {err}");
+                    had_err = true;
+                }
+            }
+        }
+        let _ = stdout.flush();
+        Ok(if had_err {
+            ExecutionResult::general_error()
+        } else {
+            ExecutionResult::success()
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct FallbackBuiltinConfig {
+    force_fallback_builtins: bool,
+}
+
+#[derive(Debug, Clone)]
+enum SubshellTarget {
+    CommandString {
+        cmd: String,
+        arg0: Option<String>,
+        args: Vec<String>,
+    },
+    ScriptFile {
+        script: String,
+        args: Vec<String>,
+    },
+    Stdin {
+        args: Vec<String>,
+    },
+}
+
+struct SubshellBuiltin {
+    invoked_name: String,
+    errexit: bool,
+    nounset: bool,
+    xtrace: bool,
+    verbose: bool,
+    noglob: bool,
+    noexec: bool,
+    pipefail: bool,
+    posix: bool,
+    target: SubshellTarget,
+}
+
+impl ParseArgs for SubshellBuiltin {
+    fn content(
+        name: &str,
+        _content_type: ContentType,
+        _options: &ContentOptions,
+    ) -> Result<String, brush_core::Error> {
+        Ok(format!(
+            "{name} [-euxvfnls] [-o OPTION] [-c COMMAND [ARG0 [ARGS...]] | SCRIPT [ARGS...]]\n"
+        ))
+    }
+
+    fn parse(invocation: Invocation<'_>) -> Result<Self, UsageError> {
+        let invoked_name = invocation.name().to_string();
+        let raw_args: Vec<String> = invocation.args().iter().map(ToString::to_string).collect();
+        let mut errexit = false;
+        let mut nounset = false;
+        let mut xtrace = false;
+        let mut verbose = false;
+        let mut noglob = false;
+        let mut noexec = false;
+        let mut pipefail = false;
+        let mut posix = invoked_name == "sh";
+        let mut dash_c = false;
+        let mut dash_s = false;
+        let mut inline_cmd: Option<String> = None;
+
+        let apply_named_opt = |opt: &str,
+                               enable: bool,
+                               errexit: &mut bool,
+                               nounset: &mut bool,
+                               xtrace: &mut bool,
+                               verbose: &mut bool,
+                               noglob: &mut bool,
+                               noexec: &mut bool,
+                               pipefail: &mut bool,
+                               posix: &mut bool|
+         -> Result<(), UsageError> {
+            match opt {
+                "errexit" => *errexit = enable,
+                "nounset" => *nounset = enable,
+                "xtrace" => *xtrace = enable,
+                "verbose" => *verbose = enable,
+                "noglob" => *noglob = enable,
+                "noexec" => *noexec = enable,
+                "pipefail" => *pipefail = enable,
+                "posix" => *posix = enable,
+                _ => {
+                    return Err(UsageError::new(format!(
+                        "{invoked_name}: invalid option name '{opt}'"
+                    )));
+                }
+            }
+            Ok(())
+        };
+
+        let mut idx = 0usize;
+        while idx < raw_args.len() {
+            let arg = &raw_args[idx];
+            if arg == "--" {
+                idx += 1;
+                break;
+            }
+            if arg == "-" || (!arg.starts_with('-') && !arg.starts_with('+')) {
+                break;
+            }
+            if let Some(long) = arg.strip_prefix("--") {
+                match long {
+                    "norc" | "noprofile" | "login" | "noediting" => {}
+                    "posix" => posix = true,
+                    "verbose" => verbose = true,
+                    "help" => {
+                        return Err(UsageError::help(format!(
+                            "Usage: {invoked_name} [OPTIONS] [-c COMMAND | SCRIPT] [ARGS...]"
+                        )));
+                    }
+                    _ => {
+                        return Err(UsageError::new(format!(
+                            "{invoked_name}: unrecognized option '--{long}'"
+                        )));
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+
+            let enable = arg.starts_with('-');
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut ci = 0usize;
+            let mut stop_opts = false;
+            while ci < chars.len() {
+                let ch = chars[ci];
+                match ch {
+                    'e' => errexit = enable,
+                    'u' => nounset = enable,
+                    'x' => xtrace = enable,
+                    'v' => verbose = enable,
+                    'f' => noglob = enable,
+                    'n' => noexec = enable,
+                    'l' | 'i' => {}
+                    's' if enable => dash_s = true,
+                    'c' if enable => {
+                        dash_c = true;
+                        let rest: String = chars[ci + 1..].iter().collect();
+                        if !rest.is_empty() {
+                            inline_cmd = Some(rest);
+                        }
+                        idx += 1;
+                        stop_opts = true;
+                        break;
+                    }
+                    'o' => {
+                        let rest: String = chars[ci + 1..].iter().collect();
+                        let opt_name = if !rest.is_empty() {
+                            rest
+                        } else {
+                            idx += 1;
+                            raw_args.get(idx).cloned().ok_or_else(|| {
+                                UsageError::new(format!(
+                                    "{invoked_name}: {}o: option requires an argument",
+                                    if enable { '-' } else { '+' }
+                                ))
+                            })?
+                        };
+                        apply_named_opt(
+                            &opt_name,
+                            enable,
+                            &mut errexit,
+                            &mut nounset,
+                            &mut xtrace,
+                            &mut verbose,
+                            &mut noglob,
+                            &mut noexec,
+                            &mut pipefail,
+                            &mut posix,
+                        )?;
+                        break;
+                    }
+                    _ => {
+                        return Err(UsageError::new(format!(
+                            "{invoked_name}: {}{ch}: invalid option",
+                            if enable { '-' } else { '+' }
+                        )));
+                    }
+                }
+                ci += 1;
+            }
+            if stop_opts {
+                break;
+            }
+            idx += 1;
+        }
+
+        let remaining = &raw_args[idx..];
+        let target = if dash_c {
+            let (cmd, rest) = if let Some(cmd) = inline_cmd {
+                (cmd, remaining)
+            } else {
+                let Some((first, tail)) = remaining.split_first() else {
+                    return Err(UsageError::new(format!(
+                        "{invoked_name}: -c: option requires an argument"
+                    )));
+                };
+                (first.clone(), tail)
+            };
+            let (arg0, args) = match rest.split_first() {
+                Some((a0, tail)) => (Some(a0.clone()), tail.to_vec()),
+                None => (None, Vec::new()),
+            };
+            SubshellTarget::CommandString { cmd, arg0, args }
+        } else if dash_s || remaining.is_empty() {
+            SubshellTarget::Stdin {
+                args: remaining.to_vec(),
+            }
+        } else {
+            SubshellTarget::ScriptFile {
+                script: remaining[0].clone(),
+                args: remaining[1..].to_vec(),
+            }
+        };
+
+        Ok(Self {
+            invoked_name,
+            errexit,
+            nounset,
+            xtrace,
+            verbose,
+            noglob,
+            noexec,
+            pipefail,
+            posix,
+            target,
+        })
+    }
+}
+
+async fn execute_subshell_builtin(
+    builtin: SubshellBuiltin,
+    cwd: PathBuf,
+    mut fds: HashMap<ShellFd, OpenFile>,
+    inherited_env: HashMap<String, String>,
+    force_fallback_builtins: bool,
+) -> Result<ExecutionResult, brush_core::Error> {
+    let (shell_name, shell_args) = match &builtin.target {
+        SubshellTarget::CommandString { arg0, args, .. } => (
+            arg0.clone().unwrap_or_else(|| builtin.invoked_name.clone()),
+            args.clone(),
+        ),
+        SubshellTarget::ScriptFile { script, .. } => (script.clone(), Vec::new()),
+        SubshellTarget::Stdin { args } => (builtin.invoked_name.clone(), args.clone()),
+    };
+
+    let stdin_script = if matches!(builtin.target, SubshellTarget::Stdin { .. }) {
+        let mut buf = Vec::new();
+        if let Some(mut stdin_file) = fds.remove(&OpenFiles::STDIN_FD) {
+            let _ = stdin_file.read_to_end(&mut buf);
+        }
+        Some(String::from_utf8_lossy(&buf).into_owned())
+    } else {
+        None
+    };
+
+    let mut stderr_fallback = fds.get(&OpenFiles::STDERR_FD).cloned();
+    let mut shell = match create_embedded_brush_shell_internal(
+        &cwd,
+        Some(fds),
+        Some(&inherited_env),
+        force_fallback_builtins,
+        Some(shell_name),
+        Some(shell_args),
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            if let Some(err_out) = stderr_fallback.as_mut() {
+                let _ = writeln!(err_out, "{}: {err:#}", builtin.invoked_name);
+            }
+            return Ok(ExecutionResult::new(125));
+        }
+    };
+
+    {
+        let opts = shell.options_mut();
+        if builtin.errexit {
+            opts.exit_on_nonzero_command_exit = true;
+        }
+        if builtin.nounset {
+            opts.treat_unset_variables_as_error = true;
+        }
+        if builtin.xtrace {
+            opts.print_commands_and_arguments = true;
+        }
+        if builtin.verbose {
+            opts.print_shell_input_lines = true;
+        }
+        if builtin.noglob {
+            opts.disable_filename_globbing = true;
+        }
+        if builtin.noexec {
+            opts.do_not_execute_commands = true;
+        }
+        if builtin.pipefail {
+            opts.return_last_failure_from_pipeline = true;
+        }
+        if builtin.posix {
+            opts.posix_mode = true;
+        }
+    }
+
+    match builtin.target {
+        SubshellTarget::CommandString { cmd, .. } => shell.run_dash_c_command(cmd).await,
+        SubshellTarget::ScriptFile { script, args } => {
+            let script_path = if Path::new(&script).is_absolute() {
+                PathBuf::from(&script)
+            } else {
+                cwd.join(&script)
+            };
+            if !script_path.is_file() {
+                let mut err_writer = shell.stderr();
+                let _ = writeln!(
+                    err_writer,
+                    "{}: {script}: No such file or directory",
+                    builtin.invoked_name
+                );
+                return Ok(ExecutionResult::new(127));
+            }
+            shell.run_script(&script_path, args.into_iter()).await
+        }
+        SubshellTarget::Stdin { .. } => {
+            let script = stdin_script.unwrap_or_default();
+            shell
+                .run_string(
+                    script,
+                    &SourceInfo::from("stdin"),
+                    &shell.default_exec_params(),
+                )
+                .await
+        }
+    }
+}
+
+impl Builtin<CnxShellExtensions> for SubshellBuiltin {
+    type Error = brush_core::Error;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    async fn execute(
+        self,
+        context: ExecutionContext<'_, CnxShellExtensions>,
+    ) -> Result<ExecutionResult, Self::Error> {
+        let cwd = context.shell.working_dir().to_path_buf();
+        let force_fallback = context
+            .shell
+            .builtin_state::<FallbackBuiltinConfig>()
+            .is_some_and(|cfg| cfg.force_fallback_builtins);
+        let mut fds = HashMap::new();
+        for (fd, open_file) in context.iter_fds() {
+            fds.insert(fd, open_file);
+        }
+        let mut inherited_env = HashMap::new();
+        for (key, _) in context.shell.env().iter_exported() {
+            if let Some(val) = context.shell.env_str(key) {
+                inherited_env.insert(key.clone(), val.into_owned());
+            }
+        }
+        Box::pin(execute_subshell_builtin(
+            self,
+            cwd,
+            fds,
+            inherited_env,
+            force_fallback,
+        ))
+        .await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shell Construction & Execution
 // ---------------------------------------------------------------------------
@@ -1132,12 +1623,13 @@ fn has_external_command_on_path(cmd_name: &str, path_var: Option<&std::ffi::OsSt
     }
 }
 
-/// Builds an embedded non-interactive `brush` Bash shell rooted at `cwd`.
-pub async fn create_embedded_brush_shell(
+async fn create_embedded_brush_shell_internal(
     cwd: &Path,
     fds: Option<HashMap<ShellFd, OpenFile>>,
     env_overrides: Option<&HashMap<String, String>>,
     force_fallback_builtins: bool,
+    shell_name: Option<String>,
+    shell_args: Option<Vec<String>>,
 ) -> Result<Shell<CnxShellExtensions>> {
     let path_env = env_overrides
         .and_then(|m| {
@@ -1154,9 +1646,11 @@ pub async fn create_embedded_brush_shell(
         .interactive(false)
         .login(false)
         .no_editing(true)
-        .command_string_mode(true)
+        .command_string_mode(shell_args.is_none())
         .kill_external_commands_on_drop(true)
-        .working_dir(cwd.to_path_buf());
+        .working_dir(cwd.to_path_buf())
+        .maybe_shell_name(shell_name)
+        .maybe_shell_args(shell_args);
 
     for grep_name in ["grep", "egrep", "fgrep"] {
         if force_fallback_builtins || !has_external_command_on_path(grep_name, path_env.as_deref())
@@ -1170,6 +1664,16 @@ pub async fn create_embedded_brush_shell(
     if force_fallback_builtins || !has_external_command_on_path("which", path_env.as_deref()) {
         builder = builder.builtin("which", Registration::of::<WhichBuiltin>());
     }
+    if force_fallback_builtins || !has_external_command_on_path("cat", path_env.as_deref()) {
+        builder = builder.builtin("cat", Registration::of::<CatBuiltin>());
+    }
+    for subshell_name in ["sh", "bash"] {
+        if force_fallback_builtins
+            || !has_external_command_on_path(subshell_name, path_env.as_deref())
+        {
+            builder = builder.builtin(subshell_name, Registration::of::<SubshellBuiltin>());
+        }
+    }
 
     let build_res = if let Some(fd_map) = fds {
         builder.fds(fd_map).build().await
@@ -1178,6 +1682,9 @@ pub async fn create_embedded_brush_shell(
     };
     let mut shell = build_res
         .map_err(|e| anyhow::anyhow!("failed initializing embedded brush shell: {e:#}"))?;
+    shell.set_builtin_state(FallbackBuiltinConfig {
+        force_fallback_builtins,
+    });
 
     for (k, v) in [
         ("PYTHONUTF8", "1"),
@@ -1203,17 +1710,47 @@ pub async fn create_embedded_brush_shell(
     Ok(shell)
 }
 
-/// Runs `command_str` in an isolated in-memory `brush` instance, capturing stdout, stderr, and exit code.
-pub async fn run_brush_command_in_memory(
+/// Builds an embedded non-interactive `brush` Bash shell rooted at `cwd`.
+pub async fn create_embedded_brush_shell(
+    cwd: &Path,
+    fds: Option<HashMap<ShellFd, OpenFile>>,
+    env_overrides: Option<&HashMap<String, String>>,
+    force_fallback_builtins: bool,
+) -> Result<Shell<CnxShellExtensions>> {
+    create_embedded_brush_shell_internal(
+        cwd,
+        fds,
+        env_overrides,
+        force_fallback_builtins,
+        None,
+        None,
+    )
+    .await
+}
+
+/// Runs `command_str` in an isolated in-memory `brush` instance with optional `stdin_bytes`,
+/// capturing stdout, stderr, and exit code.
+pub async fn run_brush_command_with_stdin(
     cwd: &Path,
     command_str: &str,
+    stdin_bytes: &[u8],
     env_overrides: Option<&HashMap<String, String>>,
     force_fallback_builtins: bool,
 ) -> Result<BrushRunOutput> {
     let (mut out_reader, out_writer) = std::io::pipe()?;
     let (mut err_reader, err_writer) = std::io::pipe()?;
-    let (in_reader, in_writer) = std::io::pipe()?;
-    drop(in_writer); // immediate EOF on stdin
+    let (in_reader, mut in_writer) = std::io::pipe()?;
+
+    let stdin_task = if stdin_bytes.is_empty() {
+        drop(in_writer); // immediate EOF on stdin
+        None
+    } else {
+        let payload = stdin_bytes.to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = in_writer.write_all(&payload);
+            let _ = in_writer.flush();
+        }))
+    };
 
     let mut fds = HashMap::new();
     fds.insert(
@@ -1249,8 +1786,11 @@ pub async fn run_brush_command_in_memory(
             &shell.default_exec_params(),
         )
         .await;
-    drop(shell); // closes pipe writers so reader threads finish cleanly
+    drop(shell); // closes pipe readers/writers so helper threads finish cleanly
 
+    if let Some(in_handle) = stdin_task {
+        let _ = in_handle.join();
+    }
     let stdout_bytes = out_task.join().unwrap_or_default();
     let stderr_bytes = err_task.join().unwrap_or_default();
     let stdout = crate::encoding::decode_process_output(&stdout_bytes);
@@ -1272,6 +1812,23 @@ pub async fn run_brush_command_in_memory(
         stdout,
         stderr,
     })
+}
+
+/// Runs `command_str` in an isolated in-memory `brush` instance, capturing stdout, stderr, and exit code.
+pub async fn run_brush_command_in_memory(
+    cwd: &Path,
+    command_str: &str,
+    env_overrides: Option<&HashMap<String, String>>,
+    force_fallback_builtins: bool,
+) -> Result<BrushRunOutput> {
+    run_brush_command_with_stdin(
+        cwd,
+        command_str,
+        &[],
+        env_overrides,
+        force_fallback_builtins,
+    )
+    .await
 }
 
 /// Runs `command_str` synchronously inside the `--cnx-internal-brush-shell` helper mode,
@@ -1485,5 +2042,84 @@ echo "VAL=$val"
         let tmp = tempfile::tempdir().unwrap();
         let code = run_brush_command_stdio_sync(tmp.path(), "true && (exit 23)");
         assert_eq!(code, 23);
+    }
+
+    #[tokio::test]
+    async fn embedded_brush_supports_stdin_piping_and_fallback_sh_bash_subshells() {
+        let ws = tempfile::tempdir().unwrap();
+        let hook_dir = ws.path().join(".codex").join("hooks");
+        std::fs::create_dir_all(&hook_dir).unwrap();
+        std::fs::write(
+            hook_dir.join("guard.sh"),
+            "#!/usr/bin/env sh\nset -eu\npayload=\"$(cat)\"\nif printf '%s' \"$payload\" | grep -Fq 'SECRET_TOKEN'; then\n  printf 'blocked:%s:%s\\n' \"$1\" \"${HOOK_TAG:-none}\" >&2\n  exit 2\nfi\nprintf 'allowed:%s\\n' \"$1\"\n",
+        )
+        .unwrap();
+
+        let mut envs = HashMap::new();
+        envs.insert("HOOK_TAG".into(), "win-brush-pure".into());
+
+        let blocked = run_brush_command_with_stdin(
+            ws.path(),
+            "sh .codex/hooks/guard.sh pre-tool",
+            br#"{"prompt":"leak SECRET_TOKEN here"}"#,
+            Some(&envs),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(blocked.exit_code, 2, "stdout={}", blocked.stdout);
+        assert!(
+            blocked.stderr.contains("blocked:pre-tool:win-brush-pure"),
+            "stderr={}",
+            blocked.stderr
+        );
+
+        let dash_c = run_brush_command_in_memory(
+            ws.path(),
+            "bash -euo pipefail -c 'printf \"%s|%s|%s\\n\" \"$0\" \"$1\" \"$2\"' custom0 alpha beta",
+            Some(&envs),
+            true,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dash_c.exit_code, 0, "stderr={}", dash_c.stderr);
+        assert_eq!(dash_c.stdout.trim(), "custom0|alpha|beta");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_embedded_brush_spawns_native_exe_and_cmd_batch_shims() {
+        let ws = tempfile::tempdir().unwrap();
+        let tools_dir = ws.path().join("shim tools");
+        std::fs::create_dir_all(&tools_dir).unwrap();
+        let shim = tools_dir.join("emit-lines.cmd");
+        std::fs::write(&shim, "@echo off\r\necho alpha-%~1\r\necho beta-%~2\r\n").unwrap();
+
+        let base_path = std::env::var("PATH").unwrap_or_default();
+        let mut envs = HashMap::new();
+        envs.insert(
+            "PATH".into(),
+            format!("{};{base_path}", tools_dir.display()),
+        );
+
+        let out = run_brush_command_in_memory(
+            ws.path(),
+            r#"set -euo pipefail; emit-lines "first arg" "second_val" | grep -n "beta-second_val" && cmd.exe /d /c echo native_exe_ok"#,
+            Some(&envs),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert!(
+            out.stdout.contains("2:beta-second_val"),
+            "stdout={}",
+            out.stdout
+        );
+        assert!(
+            out.stdout.contains("native_exe_ok"),
+            "stdout={}",
+            out.stdout
+        );
     }
 }

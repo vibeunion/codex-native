@@ -452,6 +452,142 @@ jobs:
           cargo check --locked -p cnx-cli --bin cnx-harness --no-default-features --features cnx-only
           if ($LASTEXITCODE -ne 0) { throw "cnx-only cnx-cli check failed" }
 
+      - name: Cache Microsoft Coreutils (Windows Runtime Tests)
+        if: steps.changes.outputs.run_rust == 'true'
+        id: check-coreutils-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/coreutils
+          key: microsoft-coreutils-x64-${{ env.COREUTILS_EXE_SHA256 }}
+
+      - name: Provision Microsoft Coreutils for Brush Runtime Tests
+        if: steps.changes.outputs.run_rust == 'true' && steps.check-coreutils-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          function Invoke-CurlVerified {
+            param(
+              [Parameter(Mandatory = $true)][string]$Url,
+              [Parameter(Mandatory = $true)][string]$OutFile,
+              [string]$ExpectedSha256 = ""
+            )
+            if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force }
+            & curl.exe --fail --location --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 20 --output $OutFile $Url
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $OutFile -PathType Leaf) -or (Get-Item -LiteralPath $OutFile).Length -le 0) {
+              if (Test-Path -LiteralPath $OutFile) { Remove-Item -LiteralPath $OutFile -Force }
+              return $false
+            }
+            if (-not [string]::IsNullOrWhiteSpace($ExpectedSha256)) {
+              $actual = (Get-FileHash -LiteralPath $OutFile -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $ExpectedSha256.ToLowerInvariant()) {
+                Remove-Item -LiteralPath $OutFile -Force
+                return $false
+              }
+            }
+            return $true
+          }
+
+          $coreutilsDir = Join-Path $env:RUNNER_TEMP "coreutils"
+          New-Item -ItemType Directory -Path $coreutilsDir -Force | Out-Null
+          $destExe = Join-Path $coreutilsDir "coreutils.exe"
+          $companionBase = if (-not [string]::IsNullOrWhiteSpace($env:COMPANION_DEPS_TAG) -and -not [string]::IsNullOrWhiteSpace($env:COMPANION_DEPS_REPO)) {
+            "$($env:GITHUB_SERVER_URL)/$($env:COMPANION_DEPS_REPO)/releases/download/$($env:COMPANION_DEPS_TAG)"
+          } else { "" }
+
+          $ok = $false
+          if ([string]::IsNullOrWhiteSpace($env:COREUTILS_CUSTOM_ZIP_URL) -and -not [string]::IsNullOrWhiteSpace($companionBase)) {
+            $ok = Invoke-CurlVerified -Url "$companionBase/coreutils-windows-x64.exe" -OutFile $destExe -ExpectedSha256 $env:COREUTILS_EXE_SHA256
+          }
+          if (-not $ok) {
+            $tempZip = Join-Path $env:RUNNER_TEMP "coreutils-check-$env:COREUTILS_VERSION.zip"
+            $extractDir = Join-Path $env:RUNNER_TEMP "coreutils-check-extract"
+            $zipUrl = if (-not [string]::IsNullOrWhiteSpace($env:COREUTILS_CUSTOM_ZIP_URL)) { $env:COREUTILS_CUSTOM_ZIP_URL.Trim() } else { $env:COREUTILS_CANONICAL_ZIP_URL }
+            if (-not (Invoke-CurlVerified -Url $zipUrl -OutFile $tempZip -ExpectedSha256 $env:COREUTILS_ZIP_SHA256)) {
+              throw "Failed downloading Coreutils archive from $zipUrl"
+            }
+            if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+            Expand-Archive -LiteralPath $tempZip -DestinationPath $extractDir -Force
+            $found = Get-ChildItem -LiteralPath $extractDir -Filter "coreutils.exe" -Recurse -File | Select-Object -First 1
+            if (-not $found) { throw "coreutils.exe missing from archive" }
+            $hash = (Get-FileHash -LiteralPath $found.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($hash -ne $env:COREUTILS_EXE_SHA256.ToLowerInvariant()) { throw "coreutils.exe SHA-256 mismatch: $hash" }
+            Copy-Item -LiteralPath $found.FullName -Destination $destExe -Force
+            Remove-Item -LiteralPath $tempZip -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $coreutilsDir "LICENSE"))) {
+            [void](Invoke-CurlVerified -Url $env:COREUTILS_LICENSE_URL -OutFile (Join-Path $coreutilsDir "LICENSE"))
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $coreutilsDir "NOTICE.md"))) {
+            [void](Invoke-CurlVerified -Url $env:COREUTILS_NOTICE_URL -OutFile (Join-Path $coreutilsDir "NOTICE.md"))
+          }
+
+      - name: Run Targeted Brush, Coreutils, Direct-Argv & Sandbox Tests (Windows)
+        if: steps.changes.outputs.run_rust == 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cargoTargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { Join-Path $PWD "target" } else { $env:CARGO_TARGET_DIR }
+          $debugDir = Join-Path $cargoTargetDir "debug"
+          $bundledCoreutilsDir = Join-Path $debugDir "coreutils"
+          New-Item -ItemType Directory -Path $bundledCoreutilsDir -Force | Out-Null
+          $cachedCoreutils = Join-Path (Join-Path $env:RUNNER_TEMP "coreutils") "coreutils.exe"
+          Copy-Item -LiteralPath $cachedCoreutils -Destination (Join-Path $bundledCoreutilsDir "coreutils.exe") -Force
+          Push-Location $bundledCoreutilsDir
+          try {
+            & .\coreutils.exe coreutils-manager refresh
+            if ($LASTEXITCODE -ne 0) { throw "coreutils-manager refresh failed ($LASTEXITCODE)" }
+          } finally {
+            Pop-Location
+          }
+
+          # Build self-hosted CLI helper binary first so WindowsRestrictedProcess & embedded brush runtime tests execute live.
+          cargo build --locked -p cnx-cli --bin cnx-cli
+          if ($LASTEXITCODE -ne 0) { throw "Building cnx-cli helper binary failed" }
+
+          cargo test --locked -p cnx-protocol --test architecture_guardrails --test architecture_policy_gate
+          if ($LASTEXITCODE -ne 0) { throw "Windows architecture gate tests failed" }
+
+          cargo test --locked -p cnx-sandbox
+          if ($LASTEXITCODE -ne 0) { throw "Windows brush / Direct-argv / sandbox runtime tests failed" }
+
+          cargo test --locked -p cnx-policy
+          if ($LASTEXITCODE -ne 0) { throw "Windows policy & hook runtime tests failed" }
+
+          # End-to-end self-hosted binary verification: embedded brush + bundled Coreutils + Direct argv + cmd.exe fallback
+          $cliExe = Join-Path $debugDir "cnx-cli.exe"
+          $smokeWs = Join-Path $env:RUNNER_TEMP "cnx-brush-ci-$([guid]::NewGuid().ToString('N'))"
+          New-Item -ItemType Directory -Path $smokeWs -Force | Out-Null
+          try {
+            $env:CNX_BRUSH_SHELL_CWD = $smokeWs
+            $env:CNX_BRUSH_SHELL_CMD = 'set -euo pipefail; printf "zeta\nalpha\nzeta\n" > rows.txt; cat rows.txt | sort | uniq | grep -n "alpha" && sh -c "ls rows.txt && echo BRUSH_SUBSHELL_OK"'
+            $brushOut = (& $cliExe --cnx-internal-brush-shell 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "Self-hosted --cnx-internal-brush-shell failed ($LASTEXITCODE): $brushOut" }
+            if ($brushOut -notmatch "1:alpha" -or $brushOut -notmatch "BRUSH_SUBSHELL_OK") {
+              throw "Unexpected brush + coreutils output: $brushOut"
+            }
+
+            Remove-Item Env:CNX_BRUSH_SHELL_CMD -ErrorAction SilentlyContinue
+            Remove-Item Env:CNX_BRUSH_SHELL_CWD -ErrorAction SilentlyContinue
+            $shimPath = Join-Path $smokeWs "ci-shim.cmd"
+            Set-Content -LiteralPath $shimPath -Value "@echo off`r`necho direct_shim_arg=[%~1]`r`n" -Encoding Ascii
+            $env:CNX_WIN_SANDBOX_CWD = $smokeWs
+            $env:CNX_WIN_SANDBOX_MODE = "workspace_write"
+            $env:CNX_WIN_SANDBOX_ALLOW_NET = "0"
+            $env:CNX_WIN_SANDBOX_DIRECT_PROG = $shimPath
+            $env:CNX_WIN_SANDBOX_DIRECT_ARGS_JSON = '["literal & token"]'
+            $directOut = (& $cliExe --cnx-internal-win-sandbox 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0) { throw "Direct argv cmd-fallback sandbox failed ($LASTEXITCODE): $directOut" }
+            if ($directOut -notmatch "direct_shim_arg=\[literal & token\]") {
+              throw "Unexpected Direct argv cmd-fallback output: $directOut"
+            }
+          } finally {
+            foreach ($v in @("CNX_BRUSH_SHELL_CMD","CNX_BRUSH_SHELL_CWD","CNX_WIN_SANDBOX_CWD","CNX_WIN_SANDBOX_MODE","CNX_WIN_SANDBOX_ALLOW_NET","CNX_WIN_SANDBOX_DIRECT_PROG","CNX_WIN_SANDBOX_DIRECT_ARGS_JSON")) {
+              Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+            }
+            Remove-Item -LiteralPath $smokeWs -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
   build-macos:
     name: Build macOS Binary (arm64)
     needs: [test, check-macos]
