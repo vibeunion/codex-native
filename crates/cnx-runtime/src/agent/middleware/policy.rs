@@ -32,6 +32,7 @@ pub fn is_plan_mode_readonly_tool(name: &str) -> bool {
             | "kb_list_sources"
             | "kb_search"
             | "kb_read_section"
+            | "doc_inspect_pages"
             | "lsp_definition"
             | "lsp_references"
             | "lsp_hover"
@@ -94,6 +95,11 @@ pub(crate) async fn authorize_tool_call_with(
             "write_file" | "edit_file" | "apply_patch" | "lsp_rename" | "generate_image"
         ) || (tc.name == "desktop"
             && crate::runtime::is_desktop_write_action(&tc.arguments))
+            || (tc.name == "kb_flywheel"
+                && !matches!(
+                    tc.arguments.get("action").and_then(|v| v.as_str()),
+                    Some("lookup" | "list")
+                ))
             || (tc.name == "browser"
                 && !matches!(
                     tc.arguments.get("action").and_then(|v| v.as_str()),

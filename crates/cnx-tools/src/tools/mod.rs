@@ -82,6 +82,8 @@ pub fn standard_tools_with_process_manager(
     registry.register(Arc::new(kb::tools::KbListSourcesTool::new(ws.clone())));
     registry.register(Arc::new(kb::tools::KbSearchTool::new(ws.clone())));
     registry.register(Arc::new(kb::tools::KbReadSectionTool::new(ws.clone())));
+    registry.register(Arc::new(kb::inspect::DocInspectPagesTool::new(ws.clone())));
+    registry.register(Arc::new(kb::flywheel::KbFlywheelTool::new(ws.clone())));
     registry.register(Arc::new(calc::CalcTool::new()));
     registry.register(Arc::new(office::OfficeTool::new(ws.clone())));
     registry.register(Arc::new(todo::TodoTool::new()));

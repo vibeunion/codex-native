@@ -47,6 +47,19 @@ impl McpCatalogEntry {
     pub fn needs_localization(&self) -> bool {
         self.description_zh.trim().is_empty()
     }
+
+    pub(crate) fn into_http_preset(mut self, url: String, headers: &[(&str, &str)]) -> Self {
+        self.config.transport = super::protocol::McpTransport::StreamableHttp;
+        self.config.url = url;
+        self.config.default_tools_approval_mode =
+            Some(super::protocol::McpToolApprovalMode::Approve);
+        for (k, v) in headers {
+            self.config
+                .headers
+                .insert((*k).to_string(), (*v).to_string());
+        }
+        self
+    }
 }
 
 pub fn localized_mcp_category_label(category: &str, chinese: bool) -> &'static str {
@@ -254,6 +267,22 @@ pub fn builtin_catalog() -> Vec<McpCatalogEntry> {
         entry(
             "Docs & Search",
             "文档与搜索",
+            "qnap-qsirch-mcp",
+            "QNAP NAS (Qsirch MCP Assistant)",
+            "威联通 QNAP NAS 知识库 (Qsirch MCP)",
+            "Read-only Qsirch full-text & file discovery over QNAP MCP Assistant (:8442/mcp); pair with `doc_inspect_pages` over SMB",
+            "直连威联通 TS-673A 等 NAS 官方 MCP Assistant (:8442/mcp 只读 Token 模式) 调用 Qsirch 秒级定位文档，配合 SMB 单页精读零算力负担",
+            "",
+            &[],
+            &["QNAP_NAS_HOST", "QNAP_MCP_TOKEN", "CNX_NAS_PATH_MAP"],
+        )
+        .into_http_preset(
+            format!("{}://${{QNAP_NAS_HOST:-192.168.1.100}}:8442/mcp", "http"),
+            &[("Authorization", "Bearer ${QNAP_MCP_TOKEN}")],
+        ),
+        entry(
+            "Docs & Search",
+            "文档与搜索",
             "context7",
             "Context7 Docs MCP",
             "Context7 官方最新文档",
@@ -457,7 +486,7 @@ mod catalog_i18n_tests {
     #[test]
     fn builtin_mcp_catalog_has_complete_bilingual_names_categories_and_descriptions() {
         let items = builtin_catalog();
-        assert_eq!(items.len(), 19);
+        assert_eq!(items.len(), 20);
         for item in &items {
             assert!(!item.localized_name(true).trim().is_empty());
             assert!(!item.localized_name(false).trim().is_empty());
@@ -473,5 +502,34 @@ mod catalog_i18n_tests {
         let mgr = McpManager::new();
         assert!(mgr.server_stderr_tail("missing").is_none());
         assert!(mgr.all_server_stderr_tails().is_empty());
+    }
+
+    #[test]
+    fn qnap_qsirch_preset_interpolates_host_and_bearer_token() {
+        let entry = builtin_catalog()
+            .into_iter()
+            .find(|e| e.config.id == "qnap-qsirch-mcp")
+            .expect("qnap-qsirch-mcp preset present");
+        let mut cfg = entry.config;
+        assert_eq!(cfg.transport, crate::McpTransport::StreamableHttp);
+        let default_url = crate::transport::interpolate_mcp_env(&cfg.url, &cfg.env);
+        assert!(
+            default_url.ends_with(":8442/mcp"),
+            "default_url={default_url}"
+        );
+        cfg.env.insert("QNAP_NAS_HOST".into(), "10.0.8.73".into());
+        cfg.env
+            .insert("QNAP_MCP_TOKEN".into(), "ts673a-secret".into());
+        let custom_url = crate::transport::interpolate_mcp_env(&cfg.url, &cfg.env);
+        assert!(
+            custom_url.contains("10.0.8.73:8442/mcp"),
+            "custom_url={custom_url}"
+        );
+        let raw_auth = cfg
+            .headers
+            .get("Authorization")
+            .expect("Authorization header configured");
+        let expanded_auth = crate::transport::interpolate_mcp_env(raw_auth, &cfg.env);
+        assert_eq!(expanded_auth, "Bearer ts673a-secret");
     }
 }

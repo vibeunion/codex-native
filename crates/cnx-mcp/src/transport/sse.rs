@@ -171,7 +171,7 @@ impl McpSseClient {
         config: &McpServerConfig,
         callbacks: McpClientCallbacks,
     ) -> Result<Self> {
-        let sse_url = config.url.trim().to_string();
+        let sse_url = super::interpolate_mcp_env(config.url.trim(), &config.env);
         anyhow::ensure!(!sse_url.is_empty(), "MCP SSE URL must not be empty");
         let startup_timeout = Duration::from_secs(
             config

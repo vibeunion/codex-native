@@ -206,7 +206,15 @@ impl Tool for KbSearchTool {
             )
             .await;
 
+        let flywheel_banner =
+            super::flywheel::format_flywheel_priority_matches(&self.workspace_dir, &query);
+
         if hits.is_empty() {
+            if let Some(priority) = flywheel_banner {
+                return Ok(format!(
+                    "{priority}\n\n(No additional fuzzy FTS5/Embedding chunks matched \"{query}\".)"
+                ));
+            }
             return Ok(format!(
                 "No Reference Docs or Repo Wiki chunks matched query: \"{query}\". Call `kb_list_sources` to check indexed slugs."
             ));
@@ -239,8 +247,14 @@ impl Tool for KbSearchTool {
             .collect::<Vec<_>>()
             .join("\n\n");
 
+        let body = if let Some(priority) = flywheel_banner {
+            format!("{priority}\n\n{formatted}")
+        } else {
+            formatted
+        };
+
         Ok(format!(
-            "{formatted}\n\nTip: Call `kb_read_section` with `chunk_id` (and `include_neighbors: true` if needed) to read the complete untruncated section."
+            "{body}\n\nTip: Call `kb_read_section` with `chunk_id` (and `include_neighbors: true` if needed) to read the complete untruncated section."
         ))
     }
 }

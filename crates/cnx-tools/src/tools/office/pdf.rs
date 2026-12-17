@@ -335,3 +335,322 @@ pub fn extract_pdf_preview(path: &Path, max_chars: usize) -> Result<PdfPreview> 
         truncated,
     })
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PdfPageMatch {
+    pub page: usize,
+    pub match_count: usize,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PdfPageExtract {
+    pub page: usize,
+    pub text: String,
+    pub method: String,
+}
+
+fn run_pdftotext_range(
+    path: &Path,
+    first_page: Option<usize>,
+    last_page: Option<usize>,
+    timeout: Duration,
+    max_bytes: usize,
+) -> Option<String> {
+    let mut pdf_cmd = std::process::Command::new("pdftotext");
+    cnx_protocol::process::hide_std_console_window(&mut pdf_cmd);
+    let mut args: Vec<String> = vec!["-enc".into(), "UTF-8".into(), "-layout".into()];
+    if let Some(f) = first_page {
+        args.push("-f".into());
+        args.push(f.to_string());
+    }
+    if let Some(l) = last_page {
+        args.push("-l".into());
+        args.push(l.to_string());
+    }
+    args.push("--".into());
+    let mut child = pdf_cmd
+        .args(&args)
+        .arg(path)
+        .arg("-")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+        let mut chunk = [0u8; 8192];
+        while let Ok(n) = stdout.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            if buf.len() < max_bytes {
+                let keep = n.min(max_bytes - buf.len());
+                buf.extend_from_slice(&chunk[..keep]);
+            }
+        }
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    let status = status?;
+    if !status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn read_validated_pdf_bytes(path: &Path) -> Result<Vec<u8>> {
+    let mut file =
+        File::open(path).with_context(|| format!("PDF file is unavailable: {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("PDF file is unavailable: {}", path.display()))?;
+    if meta.len() > MAX_PDF_FILE_BYTES {
+        bail!("PDF file exceeds 32 MiB limit: {}", path.display());
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(256 * 1024));
+    (&mut file)
+        .take(MAX_PDF_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Failed to read PDF file: {}", path.display()))?;
+    if bytes.len() as u64 > MAX_PDF_FILE_BYTES {
+        bail!("PDF file exceeds 32 MiB limit: {}", path.display());
+    }
+    let header_slice = &bytes[..bytes.len().min(1024)];
+    if !header_slice.windows(5).any(|w| w == b"%PDF-") {
+        bail!("File is not a valid PDF document: {}", path.display());
+    }
+    Ok(bytes)
+}
+
+/// Fast physical-page locator across a PDF without dumping the full document into LLM context.
+/// When `query` is `Some`, returns 1-indexed pages matching all whitespace-separated query tokens
+/// (or any token as fallback); when `query` is `None`, returns a compact first-line outline per page.
+pub fn locate_in_pdf(
+    path: &Path,
+    query: Option<&str>,
+    max_hits: usize,
+) -> Result<(Option<usize>, Vec<PdfPageMatch>)> {
+    let bytes = read_validated_pdf_bytes(path)?;
+    let estimated_total = estimate_pdf_page_count(&bytes);
+    let limit = max_hits.clamp(1, 50);
+
+    let pages: Vec<String> = if let Some(raw) = run_pdftotext_range(
+        path,
+        None,
+        None,
+        Duration::from_secs(12),
+        MAX_PDF_STREAM_DECOMPRESSED_BYTES,
+    ) {
+        let mut split: Vec<String> = raw.split('\x0c').map(|s| s.trim().to_string()).collect();
+        if split.last().is_some_and(|last| last.is_empty()) && split.len() > 1 {
+            split.pop();
+        }
+        split
+    } else {
+        vec![extract_pdf_text_pure_rust(&bytes, 300_000)]
+    };
+
+    let total_pages = estimated_total.or_else(|| (!pages.is_empty()).then_some(pages.len()));
+    let q_trimmed = query.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut matches = Vec::new();
+    if let Some(q) = q_trimmed {
+        let tokens: Vec<String> = q
+            .split_whitespace()
+            .map(|t| t.to_lowercase())
+            .filter(|t| !t.is_empty())
+            .collect();
+        for (idx, page_text) in pages.iter().enumerate() {
+            if page_text.is_empty() {
+                continue;
+            }
+            let lower = page_text.to_lowercase();
+            let hit_tokens = tokens
+                .iter()
+                .filter(|tok| lower.contains(tok.as_str()))
+                .count();
+            if hit_tokens == 0 {
+                continue;
+            }
+            let matching_lines: Vec<&str> = page_text
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    !line.is_empty() && {
+                        let ll = line.to_lowercase();
+                        tokens.iter().any(|tok| ll.contains(tok.as_str()))
+                    }
+                })
+                .take(3)
+                .collect();
+            let snippet_raw = if matching_lines.is_empty() {
+                page_text.lines().next().unwrap_or("").trim().to_string()
+            } else {
+                matching_lines.join(" / ")
+            };
+            let snippet: String = snippet_raw.chars().take(220).collect();
+            let score = if hit_tokens == tokens.len() {
+                hit_tokens + 100
+            } else {
+                hit_tokens
+            };
+            matches.push((
+                score,
+                PdfPageMatch {
+                    page: idx + 1,
+                    match_count: hit_tokens,
+                    snippet,
+                },
+            ));
+        }
+        matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.page.cmp(&b.1.page)));
+        return Ok((
+            total_pages,
+            matches.into_iter().take(limit).map(|(_, m)| m).collect(),
+        ));
+    }
+
+    let mut outline = Vec::new();
+    for (idx, page_text) in pages.iter().enumerate() {
+        if outline.len() >= limit {
+            break;
+        }
+        let first_non_empty = page_text
+            .lines()
+            .map(str::trim)
+            .find(|l| l.chars().count() >= 2)
+            .unwrap_or("(blank or scanned page)");
+        outline.push(PdfPageMatch {
+            page: idx + 1,
+            match_count: 1,
+            snippet: first_non_empty.chars().take(160).collect(),
+        });
+    }
+    Ok((total_pages, outline))
+}
+
+/// Extract layout-aligned text (and coordinate-separated OCR table rows when needed or requested)
+/// for a bounded 1-indexed inclusive physical page range `[start_page, end_page]`.
+pub fn extract_pdf_page_range(
+    path: &Path,
+    start_page: usize,
+    end_page: usize,
+    max_chars_per_page: usize,
+    prefer_ocr_table_columns: bool,
+) -> Result<(Option<usize>, Vec<PdfPageExtract>)> {
+    let bytes = read_validated_pdf_bytes(path)?;
+    let first = start_page.max(1);
+    let last = end_page.max(first).min(first + 4);
+    let char_cap = max_chars_per_page.clamp(400, 32_000);
+    let mut total_pages = estimate_pdf_page_count(&bytes);
+
+    let pdftotext_pages: Option<Vec<String>> = run_pdftotext_range(
+        path,
+        Some(first),
+        Some(last),
+        Duration::from_secs(10),
+        MAX_PDF_STREAM_DECOMPRESSED_BYTES,
+    )
+    .map(|raw| {
+        let mut split: Vec<String> = raw
+            .split('\x0c')
+            .map(|s| s.trim_end().to_string())
+            .collect();
+        if split.last().is_some_and(|s| s.trim().is_empty()) && split.len() > 1 {
+            split.pop();
+        }
+        split
+    });
+
+    let mut results = Vec::new();
+    let need_ocr = prefer_ocr_table_columns
+        || pdftotext_pages
+            .as_ref()
+            .is_none_or(|ps| ps.iter().all(|p| p.trim().chars().count() < 20));
+
+    let mut ocr_by_page = std::collections::HashMap::new();
+    if need_ocr {
+        if let Ok((tot, rasters)) =
+            crate::tools::ocr::rasterize_pdf_page_range(path, first, last, 180.0)
+        {
+            total_pages = Some(tot);
+            for (pno, rgb) in rasters {
+                if let Ok(ocr_out) = crate::tools::ocr::ocr_rgb_positioned_lines(&rgb) {
+                    let table_text = if !ocr_out.lines.is_empty() {
+                        crate::tools::ocr::format_positioned_lines_as_table_rows(&ocr_out.lines)
+                    } else {
+                        ocr_out.text
+                    };
+                    if !table_text.trim().is_empty() {
+                        ocr_by_page
+                            .insert(pno, (table_text, format!("ocr-table:{}", ocr_out.backend)));
+                    }
+                }
+            }
+        }
+    }
+
+    for offset in 0..=(last - first) {
+        let pno = first + offset;
+        if let Some(tot) = total_pages {
+            if pno > tot {
+                break;
+            }
+        }
+        let pdftxt = pdftotext_pages
+            .as_ref()
+            .and_then(|v| v.get(offset))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let ocr_entry = ocr_by_page.remove(&pno);
+
+        let (combined, method) = match (pdftxt, ocr_entry) {
+            (Some(pt), Some((ot, om))) => (
+                format!("{pt}\n\n[Coordinate-Aligned OCR Table Rows ({om})]:\n{ot}"),
+                format!("pdftotext+{om}"),
+            ),
+            (Some(pt), None) => (pt, "pdftotext-layout".to_string()),
+            (None, Some((ot, om))) => (ot, om),
+            (None, None) => {
+                if first == 1 {
+                    (
+                        extract_pdf_text_pure_rust(&bytes, char_cap),
+                        "rust-fallback".to_string(),
+                    )
+                } else {
+                    (String::new(), "empty-or-scanned".to_string())
+                }
+            }
+        };
+        let (clamped, _) = clamp_chars(combined, char_cap);
+        results.push(PdfPageExtract {
+            page: pno,
+            text: clamped,
+            method,
+        });
+    }
+
+    Ok((total_pages, results))
+}
