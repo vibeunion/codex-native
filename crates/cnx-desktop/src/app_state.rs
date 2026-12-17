@@ -497,7 +497,6 @@ pub(crate) struct TerminalUiState {
     pub(crate) terminal_action_label_input: Entity<InputState>,
     pub(crate) terminal_action_cmd_input: Entity<InputState>,
     pub(crate) terminal_search_input: Entity<InputState>,
-    pub(crate) terminal_split_tab_id: Option<String>,
     pub(crate) terminal_pty_focus: FocusHandle,
     #[allow(dead_code)]
     pub(crate) pty_rename_input: Entity<InputState>,
@@ -508,9 +507,7 @@ pub(crate) struct TerminalUiState {
     pub(crate) pty_snippet_input: Option<Entity<InputState>>,
     pub(crate) pty_snippet_filter_input: Option<Entity<InputState>>,
     pub(crate) terminal_pty_scroll: gpui::UniformListScrollHandle,
-    pub(crate) terminal_split_scroll: gpui::UniformListScrollHandle,
     pub(crate) terminal_last_ver: std::cell::Cell<(u64, u64)>,
-    pub(crate) terminal_split_last_ver: std::cell::Cell<(u64, u64)>,
 }
 
 pub(crate) struct AutomationState {

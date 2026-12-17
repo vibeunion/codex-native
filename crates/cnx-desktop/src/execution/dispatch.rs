@@ -1550,6 +1550,10 @@ impl PiDesktopApp {
                     self.open_trajectory_inspector_action(cx);
                     return;
                 }
+                crate::workbench::SlashCommand::DetachWindow { target } => {
+                    self.handle_detach_slash_command(target.as_deref(), cx);
+                    return;
+                }
                 crate::workbench::SlashCommand::OpenKeymap => {
                     self.toggle_shortcuts_modal(window, cx);
                     return;

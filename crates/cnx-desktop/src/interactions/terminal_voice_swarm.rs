@@ -145,36 +145,426 @@ impl PiDesktopApp {
         .detach();
     }
 
-    pub fn toggle_terminal_split_tab(&mut self, cx: &mut Context<Self>) {
-        if self.terminal_ui.terminal_split_tab_id.is_some() {
-            self.terminal_ui.terminal_split_tab_id = None;
+    /// Synchronizes `terminal_ui.terminal_workspaces` with live `pty_manager.tabs`:
+    /// - Prunes closed PTY tabs from split trees (collapsing empty splits / removing empty workspaces)
+    /// - Adopts any newly opened `PtyTab` into its own top-level `TerminalWorkspaceTab`
+    /// - Repairs `active_workspace_group_id`, `focused_pane_id`, and `pty_manager.active_tab_id`
+    pub(crate) fn sync_terminal_workspaces(&mut self, cx: &mut Context<Self>) {
+        use std::collections::HashSet;
+        let alive_ids: Vec<String> = self.pty_manager.tabs.iter().map(|t| t.id.clone()).collect();
+        let alive_ref: HashSet<&str> = alive_ids.iter().map(String::as_str).collect();
+
+        let prev_workspaces = std::mem::take(&mut self.terminal_ui.terminal_workspaces);
+        let mut kept = Vec::with_capacity(prev_workspaces.len());
+        for mut ws in prev_workspaces {
+            if let Some(pruned_root) = ws.root.prune_missing_tabs(&alive_ref) {
+                ws.root = pruned_root;
+                ws.ensure_valid_focus();
+                kept.push(ws);
+            }
+        }
+
+        let mut covered: HashSet<String> = HashSet::new();
+        for ws in &kept {
+            let mut ids = Vec::new();
+            ws.root.collect_pty_tab_ids(&mut ids);
+            for id in ids {
+                covered.insert(id);
+            }
+        }
+
+        for tab_id in &alive_ids {
+            if !covered.contains(tab_id) {
+                let seq = self.terminal_ui.next_terminal_seq;
+                self.terminal_ui.next_terminal_seq = seq.saturating_add(1);
+                let group_id = format!("term-ws-{seq}");
+                let pane_id = format!("term-pane-{seq}");
+                let pane = crate::terminal_split::TerminalPaneRuntime::new(
+                    pane_id,
+                    tab_id.clone(),
+                    cx.focus_handle(),
+                );
+                kept.push(crate::terminal_split::TerminalWorkspaceTab::new_single(
+                    group_id, pane,
+                ));
+            }
+        }
+
+        self.terminal_ui.terminal_workspaces = kept;
+
+        if self.terminal_ui.terminal_workspaces.is_empty() {
+            self.terminal_ui.active_workspace_group_id = None;
+            return;
+        }
+
+        let valid_active = self
+            .terminal_ui
+            .active_workspace_group_id
+            .as_deref()
+            .is_some_and(|gid| {
+                self.terminal_ui
+                    .terminal_workspaces
+                    .iter()
+                    .any(|w| w.group_id == gid)
+            });
+
+        if !valid_active {
+            let preferred = self
+                .pty_manager
+                .active_tab_id
+                .as_deref()
+                .and_then(|tid| {
+                    self.terminal_ui
+                        .terminal_workspaces
+                        .iter()
+                        .find(|w| w.root.contains_pty_tab(tid))
+                        .map(|w| w.group_id.clone())
+                })
+                .unwrap_or_else(|| self.terminal_ui.terminal_workspaces[0].group_id.clone());
+            self.terminal_ui.active_workspace_group_id = Some(preferred);
+        }
+
+        if let Some(active_gid) = self.terminal_ui.active_workspace_group_id.as_deref() {
+            if let Some(ws) = self
+                .terminal_ui
+                .terminal_workspaces
+                .iter()
+                .find(|w| w.group_id == active_gid)
+            {
+                let focused_tab = ws.focused_pane().pty_tab_id.clone();
+                if self.pty_manager.active_tab_id.as_deref() != Some(focused_tab.as_str()) {
+                    self.pty_manager.active_tab_id = Some(focused_tab);
+                }
+            }
+        }
+    }
+
+    pub fn open_new_terminal_workspace_tab(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_terminal_workspaces(cx);
+        let cwd = self.active_workspace_dir();
+        if let Ok(opened) = self.pty_manager.open_tab(&cwd) {
+            let new_tab_id = opened.id.clone();
+            let seq = self.terminal_ui.next_terminal_seq;
+            self.terminal_ui.next_terminal_seq = seq.saturating_add(1);
+            let group_id = format!("term-ws-{seq}");
+            let pane_id = format!("term-pane-{seq}");
+            let focus = cx.focus_handle();
+            let pane = crate::terminal_split::TerminalPaneRuntime::new(
+                pane_id,
+                new_tab_id.clone(),
+                focus.clone(),
+            );
+            self.terminal_ui.terminal_workspaces.push(
+                crate::terminal_split::TerminalWorkspaceTab::new_single(group_id.clone(), pane),
+            );
+            self.terminal_ui.active_workspace_group_id = Some(group_id);
+            self.pty_manager.active_tab_id = Some(new_tab_id);
+            if let Some(win) = window {
+                focus.focus(win, cx);
+            }
+            self.start_pty_poller(cx);
+        }
+        self.notify_terminal(cx);
+    }
+
+    pub fn select_terminal_workspace_tab(
+        &mut self,
+        group_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_terminal_workspaces(cx);
+        let Some(ws) = self
+            .terminal_ui
+            .terminal_workspaces
+            .iter()
+            .find(|w| w.group_id == group_id)
+        else {
+            return;
+        };
+        let focused = ws.focused_pane().clone();
+        self.terminal_ui.active_workspace_group_id = Some(group_id.to_string());
+        self.pty_manager.active_tab_id = Some(focused.pty_tab_id);
+        if let (Some(win), Some(fh)) = (window, focused.focus.as_ref()) {
+            fh.focus(win, cx);
+        }
+        self.notify_terminal(cx);
+    }
+
+    pub fn close_terminal_workspace_tab(&mut self, group_id: &str, cx: &mut Context<Self>) {
+        self.sync_terminal_workspaces(cx);
+        let Some(idx) = self
+            .terminal_ui
+            .terminal_workspaces
+            .iter()
+            .position(|w| w.group_id == group_id)
+        else {
+            return;
+        };
+        if self.terminal_ui.terminal_workspaces.len() <= 1 {
+            // Closing the sole workspace tab hides the terminal island cleanly (ZCode behavior).
+            let mut tab_ids = Vec::new();
+            self.terminal_ui.terminal_workspaces[idx]
+                .root
+                .collect_pty_tab_ids(&mut tab_ids);
+            self.terminal_ui.terminal_workspaces.remove(idx);
+            self.terminal_ui.active_workspace_group_id = None;
+            for tid in tab_ids {
+                self.pty_manager.close_tab(&tid);
+            }
+            if !self.terminal_ui.terminal_detached {
+                self.terminal_ui.terminal_visible = false;
+                self.terminal_ui.pty_poll_task = None;
+            } else {
+                let cwd = self.active_workspace_dir();
+                let _ = self.pty_manager.ensure_tab(&cwd);
+                self.sync_terminal_workspaces(cx);
+            }
             cx.notify();
             return;
         }
-        if self.pty_manager.tabs.len() < 2 {
-            let cwd = self.active_workspace_dir();
-            let _ = self.pty_manager.open_tab(&cwd);
-            self.start_pty_poller(cx);
+        let removed = self.terminal_ui.terminal_workspaces.remove(idx);
+        let mut tab_ids = Vec::new();
+        removed.root.collect_pty_tab_ids(&mut tab_ids);
+        for tid in tab_ids {
+            self.pty_manager.close_tab(&tid);
         }
-        let active = self.pty_manager.active_tab_id.as_deref();
-        if let Some(other) = self
+        let next_idx = idx.min(self.terminal_ui.terminal_workspaces.len().saturating_sub(1));
+        if let Some(next_ws) = self.terminal_ui.terminal_workspaces.get(next_idx) {
+            self.terminal_ui.active_workspace_group_id = Some(next_ws.group_id.clone());
+            self.pty_manager.active_tab_id = Some(next_ws.focused_pane().pty_tab_id.clone());
+        }
+        self.sync_terminal_workspaces(cx);
+        self.notify_terminal(cx);
+    }
+
+    pub(crate) fn split_focused_terminal_pane(
+        &mut self,
+        axis: crate::terminal_split::SplitAxis,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_terminal_workspaces(cx);
+        if self.terminal_ui.terminal_workspaces.is_empty() {
+            let cwd = self.active_workspace_dir();
+            if self.pty_manager.ensure_tab(&cwd).is_err() {
+                return;
+            }
+            self.sync_terminal_workspaces(cx);
+        }
+        let Some(active_gid) = self.terminal_ui.active_workspace_group_id.clone() else {
+            return;
+        };
+        let Some(ws_idx) = self
+            .terminal_ui
+            .terminal_workspaces
+            .iter()
+            .position(|w| w.group_id == active_gid)
+        else {
+            return;
+        };
+        let target_pane = self.terminal_ui.terminal_workspaces[ws_idx]
+            .focused_pane()
+            .clone();
+        let cwd = self
             .pty_manager
             .tabs
             .iter()
-            .find(|t| Some(t.id.as_str()) != active)
-            .map(|t| t.id.clone())
+            .find(|t| t.id == target_pane.pty_tab_id)
+            .map(|t| t.display_cwd())
+            .unwrap_or_else(|| self.active_workspace_dir());
+        let Ok(opened) = self.pty_manager.open_tab(&cwd) else {
+            return;
+        };
+        let new_tab_id = opened.id.clone();
+        let seq = self.terminal_ui.next_terminal_seq;
+        self.terminal_ui.next_terminal_seq = seq.saturating_add(1);
+        let split_id = format!("term-split-{seq}");
+        let new_pane_id = format!("term-pane-{seq}");
+        let new_focus = cx.focus_handle();
+        let new_pane = crate::terminal_split::TerminalPaneRuntime::new(
+            new_pane_id.clone(),
+            new_tab_id.clone(),
+            new_focus.clone(),
+        );
+        if self.terminal_ui.terminal_workspaces[ws_idx]
+            .root
+            .split_pane(&target_pane.pane_id, split_id, axis, new_pane)
         {
-            self.terminal_ui.terminal_split_tab_id = Some(other);
+            self.terminal_ui.terminal_workspaces[ws_idx].focused_pane_id = new_pane_id;
+            self.pty_manager.active_tab_id = Some(new_tab_id);
+            if let Some(win) = window {
+                new_focus.focus(win, cx);
+            }
+            self.start_pty_poller(cx);
+            self.notify_terminal(cx);
         }
-        cx.notify();
     }
 
-    pub fn handle_terminal_pty_key_down(
+    pub fn focus_terminal_pane_action(
         &mut self,
+        group_id: &str,
+        pane_id: &str,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_terminal_workspaces(cx);
+        let Some(ws) = self
+            .terminal_ui
+            .terminal_workspaces
+            .iter_mut()
+            .find(|w| w.group_id == group_id)
+        else {
+            return;
+        };
+        let Some(pane) = ws.root.find_pane(pane_id).cloned() else {
+            return;
+        };
+        ws.focused_pane_id = pane_id.to_string();
+        self.terminal_ui.active_workspace_group_id = Some(group_id.to_string());
+        self.pty_manager.active_tab_id = Some(pane.pty_tab_id);
+        if let (Some(win), Some(fh)) = (window, pane.focus.as_ref()) {
+            fh.focus(win, cx);
+        }
+        self.notify_terminal(cx);
+    }
+
+    pub fn close_terminal_pane_action(
+        &mut self,
+        group_id: &str,
+        pane_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_terminal_workspaces(cx);
+        let Some(ws_idx) = self
+            .terminal_ui
+            .terminal_workspaces
+            .iter()
+            .position(|w| w.group_id == group_id)
+        else {
+            return;
+        };
+        let Some(pane) = self.terminal_ui.terminal_workspaces[ws_idx]
+            .root
+            .find_pane(pane_id)
+            .cloned()
+        else {
+            return;
+        };
+        let old_root = self.terminal_ui.terminal_workspaces[ws_idx].root.clone();
+        if let Some(next_root) = old_root.close_pane(pane_id) {
+            self.terminal_ui.terminal_workspaces[ws_idx].root = next_root;
+            self.terminal_ui.terminal_workspaces[ws_idx].ensure_valid_focus();
+            self.pty_manager.close_tab(&pane.pty_tab_id);
+            let next_tab_id = self.terminal_ui.terminal_workspaces[ws_idx]
+                .focused_pane()
+                .pty_tab_id
+                .clone();
+            self.pty_manager.active_tab_id = Some(next_tab_id);
+            self.notify_terminal(cx);
+        } else {
+            self.close_terminal_workspace_tab(group_id, cx);
+        }
+    }
+
+    pub fn cycle_focused_terminal_pane(
+        &mut self,
+        delta: isize,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_terminal_workspaces(cx);
+        let Some(active_gid) = self.terminal_ui.active_workspace_group_id.clone() else {
+            return;
+        };
+        let Some(ws) = self
+            .terminal_ui
+            .terminal_workspaces
+            .iter()
+            .find(|w| w.group_id == active_gid)
+        else {
+            return;
+        };
+        let next_pane_id = ws.root.cycle_pane_id(&ws.focused_pane_id, delta);
+        self.focus_terminal_pane_action(&active_gid, &next_pane_id, window, cx);
+    }
+
+    pub(crate) fn handle_terminal_pane_key_down(
+        &mut self,
+        group_id: &str,
+        pane_id: &str,
+        pty_tab_id: &str,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.terminal_ui.active_workspace_group_id.as_deref() != Some(group_id)
+            || self.pty_manager.active_tab_id.as_deref() != Some(pty_tab_id)
+        {
+            self.focus_terminal_pane_action(group_id, pane_id, None, cx);
+        }
+        let ks = &event.keystroke;
+
+        // Platform / cross-platform split & tab shortcuts inside terminal panes
+        if ks.modifiers.platform && !ks.modifiers.control && !ks.modifiers.alt {
+            if ks.key.eq_ignore_ascii_case("d") {
+                let axis = if ks.modifiers.shift {
+                    crate::terminal_split::SplitAxis::Vertical
+                } else {
+                    crate::terminal_split::SplitAxis::Horizontal
+                };
+                self.split_focused_terminal_pane(axis, Some(window), cx);
+                return;
+            }
+            if !ks.modifiers.shift && ks.key == "]" {
+                self.cycle_focused_terminal_pane(1, Some(window), cx);
+                return;
+            }
+            if !ks.modifiers.shift && ks.key == "[" {
+                self.cycle_focused_terminal_pane(-1, Some(window), cx);
+                return;
+            }
+            if !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("t") {
+                self.open_new_terminal_workspace_tab(Some(window), cx);
+                return;
+            }
+            if !ks.modifiers.shift && ks.key.eq_ignore_ascii_case("w") {
+                self.close_terminal_pane_action(group_id, pane_id, cx);
+                return;
+            }
+            return;
+        }
+        if ks.modifiers.control && ks.modifiers.shift && ks.key.eq_ignore_ascii_case("d") {
+            self.split_focused_terminal_pane(
+                crate::terminal_split::SplitAxis::Horizontal,
+                Some(window),
+                cx,
+            );
+            return;
+        }
+        if ks.modifiers.control && ks.modifiers.alt && ks.key.eq_ignore_ascii_case("d") {
+            self.split_focused_terminal_pane(
+                crate::terminal_split::SplitAxis::Vertical,
+                Some(window),
+                cx,
+            );
+            return;
+        }
+
+        self.send_keystroke_to_pty_tab(pty_tab_id, event, cx);
+    }
+
+    fn send_keystroke_to_pty_tab(
+        &mut self,
+        pty_tab_id: &str,
         event: &gpui::KeyDownEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.pty_manager.active_tab() else {
+        let Some(tab) = self.pty_manager.tabs.iter().find(|t| t.id == pty_tab_id) else {
             return;
         };
         let ks = &event.keystroke;
@@ -191,7 +581,7 @@ impl PiDesktopApp {
                 }
                 _ => return,
             }
-            cx.notify();
+            self.notify_terminal(cx);
             return;
         }
         if ks.modifiers.platform || ks.modifiers.alt {
@@ -213,6 +603,12 @@ impl PiDesktopApp {
             "down" => {
                 let _ = tab.send_down_arrow();
             }
+            "left" => {
+                let _ = tab.write_bytes(b"\x1b[D");
+            }
+            "right" => {
+                let _ = tab.write_bytes(b"\x1b[C");
+            }
             _ => {
                 if let Some(ref ch) = ks.key_char {
                     let _ = tab.write_bytes(ch.as_bytes());
@@ -223,7 +619,7 @@ impl PiDesktopApp {
                 }
             }
         }
-        cx.notify();
+        self.notify_terminal(cx);
     }
 
     pub fn set_review_custom_base(&mut self, base: Option<String>, cx: &mut Context<Self>) {

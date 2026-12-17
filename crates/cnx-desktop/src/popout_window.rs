@@ -1,4 +1,7 @@
 use crate::i18n::Language;
+use crate::panels::trajectory_pane::{
+    build_session_trajectory_entries, TrajectoryEntry, TrajectoryRole,
+};
 use crate::review::{self, ReviewMode};
 use crate::syntax::highlight_code_line_ranges;
 use crate::theme::ThemeColors;
@@ -9,8 +12,257 @@ use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{ActiveTheme, Disableable, Icon, Selectable, Sizable, StyledExt, Theme};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::rc::Rc;
+
+/// Torn-off live workspace island kind (`SidePane` or `Terminal`).
+/// While detached, the Main Window unmounts that island so stateful GPUI handles
+/// (`ScrollHandle`, `ListState`, `FocusHandle`, `InputState`) live in strictly one window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DetachedDockKind {
+    SidePane,
+    Terminal,
+}
+
+pub(crate) struct DetachedDockWindowView {
+    app: Entity<crate::PiDesktopApp>,
+    kind: DetachedDockKind,
+    language: Language,
+    docked_back: Rc<Cell<bool>>,
+    _observer: Subscription,
+}
+
+impl DetachedDockWindowView {
+    pub(crate) fn new(
+        app: Entity<crate::PiDesktopApp>,
+        kind: DetachedDockKind,
+        language: Language,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let observer = cx.observe(&app, |_, _, cx| cx.notify());
+        let docked_back = Rc::new(Cell::new(false));
+        let release_flag = docked_back.clone();
+        cx.on_release(move |this, cx| {
+            if release_flag.get() {
+                return;
+            }
+            this.app.update(cx, |main_app, cx| {
+                match kind {
+                    DetachedDockKind::SidePane => {
+                        main_app.review_ui.side_pane_detached = false;
+                    }
+                    DetachedDockKind::Terminal => {
+                        main_app.terminal_ui.terminal_detached = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+
+        Self {
+            app,
+            kind,
+            language,
+            docked_back,
+            _observer: observer,
+        }
+    }
+
+    fn dock_back_and_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.docked_back.set(true);
+        let kind = self.kind;
+        self.app.update(cx, |main_app, cx| match kind {
+            DetachedDockKind::SidePane => main_app.dock_back_side_pane(cx),
+            DetachedDockKind::Terminal => main_app.dock_back_terminal(cx),
+        });
+        window.remove_window();
+    }
+}
+
+impl Render for DetachedDockWindowView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // If main window triggered dock-back externally (e.g. via `/detach dock` or header toggle),
+        // close this OS window cleanly on the next frame.
+        let still_detached = {
+            let app_ref = self.app.read(cx);
+            match self.kind {
+                DetachedDockKind::SidePane => app_ref.review_ui.side_pane_detached,
+                DetachedDockKind::Terminal => app_ref.terminal_ui.terminal_detached,
+            }
+        };
+        if !still_detached && !self.docked_back.get() {
+            self.docked_back.set(true);
+            window.remove_window();
+            return div().size_full().into_any_element();
+        }
+
+        let dark = Theme::global(cx).is_dark();
+        let c = if dark {
+            ThemeColors::dark()
+        } else {
+            ThemeColors::light()
+        };
+        let is_zh = self.language == Language::Chinese;
+        let ws_name = {
+            let ws = self.app.read(cx).active_workspace_dir();
+            ws.file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| ws.display().to_string())
+        };
+        let (glyph, title) = match (self.kind, is_zh) {
+            (DetachedDockKind::SidePane, true) => {
+                (Glyph::PanelRightOpen, format!("独立检视工作台 · {ws_name}"))
+            }
+            (DetachedDockKind::SidePane, false) => (
+                Glyph::PanelRightOpen,
+                format!("Inspector Workbench · {ws_name}"),
+            ),
+            (DetachedDockKind::Terminal, true) => {
+                (Glyph::SquareTerminal, format!("独立终端工作台 · {ws_name}"))
+            }
+            (DetachedDockKind::Terminal, false) => (
+                Glyph::SquareTerminal,
+                format!("Terminal Workbench · {ws_name}"),
+            ),
+        };
+
+        let surface: AnyElement = match self.kind {
+            DetachedDockKind::SidePane => {
+                let sub = self.app.read(cx).sub_views.review_pane_view.clone();
+                if let Some(view) = sub {
+                    view.into_any_element()
+                } else {
+                    self.app
+                        .update(cx, |app, cx| app.review_view_with_window(None, &c, cx))
+                }
+            }
+            DetachedDockKind::Terminal => {
+                let sub = self.app.read(cx).sub_views.terminal_view.clone();
+                if let Some(view) = sub {
+                    view.into_any_element()
+                } else {
+                    self.app.update(cx, |app, cx| {
+                        app.sync_terminal_workspaces(cx);
+                        app.terminal_drawer_surface(&c, None, cx)
+                    })
+                }
+            }
+        };
+
+        let app_move = self.app.clone();
+        let app_up = self.app.clone();
+        let app_up_out = self.app.clone();
+
+        div()
+            .id("detached-dock-window-root")
+            .v_flex()
+            .size_full()
+            .bg(rgb(c.root_bg))
+            .font_family(crate::theme::UI_FONT_FAMILY)
+            .text_color(rgb(c.text_primary))
+            .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _window, cx| {
+                app_move.update(cx, |app, cx| {
+                    let _ = app.update_terminal_pane_splitter_drag(
+                        f32::from(ev.position.x),
+                        f32::from(ev.position.y),
+                        ev.dragging(),
+                        cx,
+                    );
+                });
+            })
+            .on_mouse_up(
+                gpui::MouseButton::Left,
+                move |_: &gpui::MouseUpEvent, _window, cx| {
+                    app_up.update(cx, |app, cx| {
+                        app.handle_workbench_splitter_mouse_up(cx);
+                    });
+                },
+            )
+            .on_mouse_up_out(
+                gpui::MouseButton::Left,
+                move |_: &gpui::MouseUpEvent, _window, cx| {
+                    app_up_out.update(cx, |app, cx| {
+                        app.handle_workbench_splitter_mouse_up(cx);
+                    });
+                },
+            )
+            .child(
+                div()
+                    .id("detached-dock-top-bar")
+                    .h(px(38.))
+                    .px_3()
+                    .flex_shrink_0()
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .border_b_1()
+                    .border_color(rgba(c.card_border))
+                    .bg(rgb(c.sidebar_bg))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .min_w_0()
+                            .child(Icon::new(glyph).size(px(13.5)))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .truncate()
+                                    .child(title),
+                            ),
+                    )
+                    .child(
+                        Button::new("detached-dock-back-btn")
+                            .secondary()
+                            .xsmall()
+                            .h(px(25.))
+                            .px(px(9.))
+                            .rounded(px(6.))
+                            .child(if is_zh {
+                                "↙ 归位主窗口"
+                            } else {
+                                "↙ Dock Back"
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.dock_back_and_close(window, cx);
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().min_w_0().v_flex().child(surface))
+            .into_any_element()
+    }
+}
+
+pub(crate) fn open_detached_dock_window(
+    app: Entity<crate::PiDesktopApp>,
+    kind: DetachedDockKind,
+    language: Language,
+    cx: &mut App,
+) {
+    let win_size = match kind {
+        DetachedDockKind::SidePane => size(px(860.), px(720.)),
+        DetachedDockKind::Terminal => size(px(920.), px(560.)),
+    };
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, win_size, cx))),
+        focus: true,
+        show: true,
+        is_resizable: true,
+        ..Default::default()
+    };
+    cx.open_window(options, move |_, cx| {
+        cx.new(|cx| DetachedDockWindowView::new(app, kind, language, cx))
+    })
+    .detach();
+}
 
 pub enum PopoutKind {
     Diff {
@@ -25,12 +277,29 @@ pub enum PopoutKind {
     Thread {
         title: String,
         visible_messages: std::sync::Arc<Vec<Message>>,
-        last_msg_len: usize,
-        raw_msg_count: usize,
+        last_sig: Option<u64>,
         session_id: Option<String>,
         app: Option<WeakEntity<crate::PiDesktopApp>>,
         is_running: bool,
-        _poll_task: Option<Task<()>>,
+        _observer: Option<Subscription>,
+    },
+    Trajectory {
+        title: String,
+        entries: std::sync::Arc<Vec<TrajectoryEntry>>,
+        role_filter: u8,
+        expanded_keys: HashSet<String>,
+        last_sig: Option<u64>,
+        is_running: bool,
+        _observer: Option<Subscription>,
+    },
+    FilePreview {
+        workspace: PathBuf,
+        rel_path: String,
+        target_line: Option<usize>,
+        lines: std::sync::Arc<Vec<String>>,
+        content_version: u64,
+        loading: bool,
+        error: Option<String>,
     },
 }
 
@@ -50,6 +319,19 @@ struct CachedPopoutDiff {
     diff_version: u64,
     dark: bool,
     rows: std::sync::Arc<Vec<PopoutDiffRow>>,
+}
+
+type PopoutFileRow = (
+    usize,
+    SharedString,
+    Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>,
+);
+
+#[derive(Clone)]
+struct CachedPopoutFile {
+    content_version: u64,
+    dark: bool,
+    rows: std::sync::Arc<Vec<PopoutFileRow>>,
 }
 
 fn build_popout_diff_rows(
@@ -89,6 +371,29 @@ fn build_popout_diff_rows(
     std::sync::Arc::new(rows)
 }
 
+fn build_popout_file_rows(
+    rel_path: &str,
+    lines: &[String],
+    dark: bool,
+) -> std::sync::Arc<Vec<PopoutFileRow>> {
+    let mut out = Vec::with_capacity(lines.len());
+    for (idx, line) in lines.iter().enumerate() {
+        let ranges = highlight_code_line_ranges(rel_path, line, dark);
+        let mut highlights = Vec::with_capacity(ranges.len());
+        for (range, color_hex) in ranges {
+            highlights.push((
+                range,
+                gpui::HighlightStyle {
+                    color: Some(rgb(color_hex).into()),
+                    ..gpui::HighlightStyle::default()
+                },
+            ));
+        }
+        out.push((idx + 1, SharedString::from(line.clone()), highlights));
+    }
+    std::sync::Arc::new(out)
+}
+
 pub struct PopoutWindowView {
     kind: PopoutKind,
     language: Language,
@@ -97,6 +402,8 @@ pub struct PopoutWindowView {
     thread_item_count: usize,
     diff_list: gpui::ListState,
     diff_cache: std::cell::RefCell<Option<CachedPopoutDiff>>,
+    file_list: gpui::ListState,
+    file_cache: std::cell::RefCell<Option<CachedPopoutFile>>,
 }
 
 impl PopoutWindowView {
@@ -117,14 +424,14 @@ impl PopoutWindowView {
             thread_item_count: 0,
             diff_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
             diff_cache: std::cell::RefCell::new(None),
+            file_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            file_cache: std::cell::RefCell::new(None),
         };
         view.refresh_diff(cx);
         view
     }
 
     pub fn new_thread(title: String, messages: Vec<Message>, language: Language) -> Self {
-        let raw_msg_count = messages.len();
-        let last_msg_len = messages.last().map_or(0, |m| m.content.len());
         let visible_messages: std::sync::Arc<Vec<Message>> = std::sync::Arc::new(
             messages
                 .into_iter()
@@ -136,12 +443,11 @@ impl PopoutWindowView {
             kind: PopoutKind::Thread {
                 title,
                 visible_messages,
-                last_msg_len,
-                raw_msg_count,
+                last_sig: None,
                 session_id: None,
                 app: None,
                 is_running: false,
-                _poll_task: None,
+                _observer: None,
             },
             language,
             scroll: ScrollHandle::new(),
@@ -149,9 +455,12 @@ impl PopoutWindowView {
             thread_item_count: count,
             diff_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
             diff_cache: std::cell::RefCell::new(None),
+            file_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            file_cache: std::cell::RefCell::new(None),
         }
     }
 
+    /// Zero-polling live thread companion window driven directly by `cx.observe(&app_entity, ...)`.
     pub fn new_thread_live(
         app: WeakEntity<crate::PiDesktopApp>,
         session_id: String,
@@ -161,96 +470,39 @@ impl PopoutWindowView {
         language: Language,
         cx: &mut Context<Self>,
     ) -> Self {
-        let app_poll = app.clone();
-        let sid_poll = session_id.clone();
-        enum PollTick {
-            Closed,
-            Unchanged,
-            Snapshot(Option<(String, Vec<Message>, bool)>),
-        }
-        let mut last_sig: Option<u64> = None;
-        let mut idle_ticks: u32 = 0;
-        let mut was_running = true;
-        let task = cx.spawn(async move |this, cx| loop {
-            let poll_ms = if was_running {
-                400
-            } else if idle_ticks >= 6 {
-                2000
-            } else {
-                600
-            };
-            cx.background_executor()
-                .timer(Duration::from_millis(poll_ms))
-                .await;
-            let tick = cx.update(|app_cx| {
-                let Some(ent) = app_poll.upgrade() else {
-                    return PollTick::Closed;
-                };
-                let app_ref = ent.read(app_cx);
-                let sig = app_ref.live_thread_signature(&sid_poll);
-                if sig.is_some() && sig == last_sig {
-                    return PollTick::Unchanged;
-                }
-                last_sig = sig;
-                PollTick::Snapshot(app_ref.live_thread_snapshot(&sid_poll))
-            });
-            match tick {
-                PollTick::Closed => break,
-                PollTick::Unchanged => {
-                    idle_ticks = idle_ticks.saturating_add(1);
-                    if this.upgrade().is_none() {
-                        break;
+        let sid_obs = session_id.clone();
+        let observer = app.upgrade().map(|app_ent| {
+            cx.observe(&app_ent, move |this, app_ent, cx| {
+                let app_ref = app_ent.read(cx);
+                let next_sig = app_ref.live_thread_signature(&sid_obs);
+                if let PopoutKind::Thread {
+                    title,
+                    visible_messages,
+                    last_sig,
+                    is_running,
+                    ..
+                } = &mut this.kind
+                {
+                    if next_sig.is_some() && next_sig == *last_sig {
+                        return;
+                    }
+                    *last_sig = next_sig;
+                    if let Some((next_title, next_msgs, next_running)) =
+                        app_ref.live_thread_snapshot(&sid_obs)
+                    {
+                        *title = next_title;
+                        *visible_messages = std::sync::Arc::new(
+                            next_msgs
+                                .into_iter()
+                                .filter(|m| m.role != Role::System)
+                                .collect(),
+                        );
+                        *is_running = next_running;
+                        cx.notify();
                     }
                 }
-                PollTick::Snapshot(snap) => {
-                    idle_ticks = 0;
-                    if let Some((_, _, next_running)) = snap.as_ref() {
-                        was_running = *next_running;
-                    }
-                    let keep = this
-                        .update(cx, |this, cx| {
-                            if let PopoutKind::Thread {
-                                title,
-                                visible_messages,
-                                last_msg_len,
-                                raw_msg_count,
-                                is_running,
-                                ..
-                            } = &mut this.kind
-                            {
-                                if let Some((next_title, next_msgs, next_running)) = snap {
-                                    let next_raw_count = next_msgs.len();
-                                    let next_last_len =
-                                        next_msgs.last().map_or(0, |m| m.content.len());
-                                    if *title != next_title
-                                        || *raw_msg_count != next_raw_count
-                                        || *last_msg_len != next_last_len
-                                        || *is_running != next_running
-                                    {
-                                        *title = next_title;
-                                        *visible_messages = std::sync::Arc::new(
-                                            next_msgs
-                                                .into_iter()
-                                                .filter(|m| m.role != Role::System)
-                                                .collect(),
-                                        );
-                                        *raw_msg_count = next_raw_count;
-                                        *last_msg_len = next_last_len;
-                                        *is_running = next_running;
-                                        cx.notify();
-                                    }
-                                }
-                            }
-                        })
-                        .is_ok();
-                    if !keep {
-                        break;
-                    }
-                }
-            }
+            })
         });
-        let raw_msg_count = messages.len();
-        let last_msg_len = messages.last().map_or(0, |m| m.content.len());
         let visible_messages: std::sync::Arc<Vec<Message>> = std::sync::Arc::new(
             messages
                 .into_iter()
@@ -262,12 +514,11 @@ impl PopoutWindowView {
             kind: PopoutKind::Thread {
                 title,
                 visible_messages,
-                last_msg_len,
-                raw_msg_count,
+                last_sig: None,
                 session_id: Some(session_id),
                 app: Some(app),
                 is_running,
-                _poll_task: Some(task),
+                _observer: observer,
             },
             language,
             scroll: ScrollHandle::new(),
@@ -275,7 +526,182 @@ impl PopoutWindowView {
             thread_item_count: initial_count,
             diff_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
             diff_cache: std::cell::RefCell::new(None),
+            file_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            file_cache: std::cell::RefCell::new(None),
         }
+    }
+
+    /// Zero-polling live 6-color Model Trajectory companion window (`cx.observe`).
+    pub(crate) fn new_trajectory_live(
+        app: WeakEntity<crate::PiDesktopApp>,
+        session_id: String,
+        initial_role_filter: u8,
+        language: Language,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (init_title, init_entries, init_running, init_sig) = if let Some(ent) = app.upgrade() {
+            let app_ref = ent.read(cx);
+            let sig = app_ref.live_thread_signature(&session_id);
+            if let Some((t, msgs, running)) = app_ref.live_thread_snapshot(&session_id) {
+                (
+                    t,
+                    std::sync::Arc::new(build_session_trajectory_entries(&msgs, None)),
+                    running,
+                    sig,
+                )
+            } else {
+                (
+                    app_ref.session.title.clone(),
+                    std::sync::Arc::new(build_session_trajectory_entries(
+                        &app_ref.session.messages,
+                        None,
+                    )),
+                    app_ref.is_executing,
+                    sig,
+                )
+            }
+        } else {
+            (
+                String::from("Trajectory"),
+                std::sync::Arc::new(Vec::new()),
+                false,
+                None,
+            )
+        };
+
+        let sid_obs = session_id;
+        let observer = app.upgrade().map(|app_ent| {
+            cx.observe(&app_ent, move |this, app_ent, cx| {
+                let app_ref = app_ent.read(cx);
+                let next_sig = app_ref.live_thread_signature(&sid_obs);
+                if let PopoutKind::Trajectory {
+                    title,
+                    entries,
+                    last_sig,
+                    is_running,
+                    ..
+                } = &mut this.kind
+                {
+                    if next_sig.is_some() && next_sig == *last_sig {
+                        return;
+                    }
+                    *last_sig = next_sig;
+                    if let Some((next_title, next_msgs, next_running)) =
+                        app_ref.live_thread_snapshot(&sid_obs)
+                    {
+                        *title = next_title;
+                        *entries =
+                            std::sync::Arc::new(build_session_trajectory_entries(&next_msgs, None));
+                        *is_running = next_running;
+                        cx.notify();
+                    }
+                }
+            })
+        });
+
+        Self {
+            kind: PopoutKind::Trajectory {
+                title: init_title,
+                entries: init_entries,
+                role_filter: initial_role_filter,
+                expanded_keys: HashSet::new(),
+                last_sig: init_sig,
+                is_running: init_running,
+                _observer: observer,
+            },
+            language,
+            scroll: ScrollHandle::new(),
+            thread_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(240.)),
+            thread_item_count: 0,
+            diff_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            diff_cache: std::cell::RefCell::new(None),
+            file_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            file_cache: std::cell::RefCell::new(None),
+        }
+    }
+
+    pub(crate) fn new_file_preview(
+        workspace: PathBuf,
+        rel_path: String,
+        target_line: Option<usize>,
+        language: Language,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self {
+            kind: PopoutKind::FilePreview {
+                workspace,
+                rel_path,
+                target_line,
+                lines: std::sync::Arc::new(Vec::new()),
+                content_version: 0,
+                loading: true,
+                error: None,
+            },
+            language,
+            scroll: ScrollHandle::new(),
+            thread_list: gpui::ListState::new(0, gpui::ListAlignment::Bottom, px(240.)),
+            thread_item_count: 0,
+            diff_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            diff_cache: std::cell::RefCell::new(None),
+            file_list: gpui::ListState::new(0, gpui::ListAlignment::Top, px(240.)),
+            file_cache: std::cell::RefCell::new(None),
+        };
+        view.refresh_file_preview(cx);
+        view
+    }
+
+    fn refresh_file_preview(&mut self, cx: &mut Context<Self>) {
+        let PopoutKind::FilePreview {
+            workspace,
+            rel_path,
+            loading,
+            error,
+            ..
+        } = &mut self.kind
+        else {
+            return;
+        };
+        *loading = true;
+        *error = None;
+        let ws = workspace.clone();
+        let rel = rel_path.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::file_browser::read_preview_file(&ws, &rel, 512 * 1024) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let PopoutKind::FilePreview {
+                    lines,
+                    content_version,
+                    target_line,
+                    loading,
+                    error,
+                    ..
+                } = &mut this.kind
+                {
+                    *loading = false;
+                    match res {
+                        Ok(text) => {
+                            let split: Vec<String> = text.lines().map(str::to_string).collect();
+                            let count = split.len();
+                            *lines = std::sync::Arc::new(split);
+                            *content_version = content_version.wrapping_add(1);
+                            this.file_list.reset(count);
+                            if let Some(ln) = *target_line {
+                                if count > 0 {
+                                    this.file_list
+                                        .scroll_to_reveal_item(ln.saturating_sub(1).min(count - 1));
+                                }
+                            }
+                        }
+                        Err(e) => *error = Some(e.to_string()),
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn refresh_diff(&mut self, cx: &mut Context<Self>) {
@@ -368,6 +794,7 @@ impl Render for PopoutWindowView {
                         div()
                             .h(px(44.))
                             .px_4()
+                            .window_control_area(gpui::WindowControlArea::Drag)
                             .border_b_1()
                             .border_color(rgba(c.card_border))
                             .h_flex()
@@ -473,6 +900,366 @@ impl Render for PopoutWindowView {
                             ),
                     )
             }
+            PopoutKind::Trajectory {
+                title,
+                entries,
+                role_filter,
+                expanded_keys,
+                is_running,
+                ..
+            } => {
+                let active_rf = *role_filter;
+                let running_now = *is_running;
+                let title_str = title.clone();
+                let total_tokens: usize = entries.iter().map(|e| e.estimated_tokens).sum();
+                let filtered: Vec<TrajectoryEntry> = entries
+                    .iter()
+                    .filter(|e| active_rf == 0 || e.role.filter_code() == active_rf)
+                    .cloned()
+                    .collect();
+                let expanded_snapshot = expanded_keys.clone();
+
+                div()
+                    .v_flex()
+                    .size_full()
+                    .bg(rgb(c.root_bg))
+                    .text_color(rgb(c.text_primary))
+                    .child(
+                        div()
+                            .h(px(44.))
+                            .px_4()
+                            .window_control_area(gpui::WindowControlArea::Drag)
+                            .border_b_1()
+                            .border_color(rgba(c.card_border))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(Icon::new(Glyph::Workflow).size(px(14.)))
+                                    .child(div().font_semibold().truncate().child(format!(
+                                        "{} · {}",
+                                        if is_zh { "模型轨迹" } else { "Trajectory" },
+                                        title_str
+                                    )))
+                                    .when(running_now, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(1.))
+                                                .rounded_full()
+                                                .bg(rgba(c.card_user_bg))
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(c.accent_green))
+                                                .child(if is_zh { "实时" } else { "LIVE" }),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(format!(
+                                        "{} steps · ~{} tok",
+                                        filtered.len(),
+                                        total_tokens
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .px_4()
+                            .py(px(6.))
+                            .border_b_1()
+                            .border_color(rgba(c.card_border))
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                Button::new("popout-traj-rf-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(active_rf == 0)
+                                    .child(if is_zh { "全部" } else { "All" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let PopoutKind::Trajectory { role_filter, .. } =
+                                            &mut this.kind
+                                        {
+                                            *role_filter = 0;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .children(TrajectoryRole::ALL.into_iter().map(|role| {
+                                let code = role.filter_code();
+                                let accent = role.accent_rgb(dark);
+                                Button::new(format!("popout-traj-rf-{code}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(active_rf == code)
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded(px(999.))
+                                                    .bg(rgb(accent)),
+                                            )
+                                            .child(role.label(is_zh)),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let PopoutKind::Trajectory { role_filter, .. } =
+                                            &mut this.kind
+                                        {
+                                            *role_filter =
+                                                if *role_filter == code { 0 } else { code };
+                                            cx.notify();
+                                        }
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("popout-trajectory-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_3()
+                            .v_flex()
+                            .gap_2()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .children(filtered.into_iter().map(|entry| {
+                                let key = entry.key.clone();
+                                let is_exp = expanded_snapshot.contains(&key);
+                                let accent = entry.role.accent_rgb(dark);
+                                let surface_tint = entry.role.surface_tint_rgba(dark);
+                                let border_tint = entry.role.border_tint_rgba(dark);
+                                div()
+                                    .id(SharedString::from(format!("pop-traj-card-{}", entry.key)))
+                                    .rounded(px(8.))
+                                    .border_1()
+                                    .border_color(rgba(border_tint))
+                                    .bg(rgba(surface_tint))
+                                    .p_2p5()
+                                    .v_flex()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let PopoutKind::Trajectory { expanded_keys, .. } =
+                                            &mut this.kind
+                                        {
+                                            if !expanded_keys.remove(&key) {
+                                                expanded_keys.insert(key.clone());
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(6.))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .px(px(6.))
+                                                            .py(px(1.))
+                                                            .rounded(px(4.))
+                                                            .border_1()
+                                                            .border_color(rgba(border_tint))
+                                                            .text_size(px(10.5))
+                                                            .font_semibold()
+                                                            .text_color(rgb(accent))
+                                                            .child(format!(
+                                                                "#{} {}",
+                                                                entry.step_index,
+                                                                entry.role.label(is_zh)
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(12.))
+                                                            .font_semibold()
+                                                            .truncate()
+                                                            .child(entry.title),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.5))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(format!(
+                                                        "~{} tok",
+                                                        entry.estimated_tokens
+                                                    )),
+                                            ),
+                                    )
+                                    .when(!entry.summary.is_empty(), |card| {
+                                        card.child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(entry.summary),
+                                        )
+                                    })
+                                    .when(is_exp && !entry.payload.is_empty(), |card| {
+                                        card.child(
+                                            div()
+                                                .mt_1()
+                                                .p_2()
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(rgba(c.card_border))
+                                                .bg(rgb(c.root_bg))
+                                                .font_family(cx.theme().mono_font_family.clone())
+                                                .text_size(px(11.5))
+                                                .child(gpui_kit::base::SelectableText::new(
+                                                    format!("pop-traj-payload-{}", entry.key),
+                                                    entry.payload,
+                                                )),
+                                        )
+                                    })
+                            })),
+                    )
+            }
+            PopoutKind::FilePreview {
+                rel_path,
+                target_line,
+                lines,
+                content_version,
+                loading,
+                error,
+                ..
+            } => {
+                let rel_clone = rel_path.clone();
+                let focus_ln = *target_line;
+                let rows = {
+                    let mut cache = self.file_cache.borrow_mut();
+                    let hit = cache.as_ref().is_some_and(|cached| {
+                        cached.content_version == *content_version && cached.dark == dark
+                    });
+                    if hit {
+                        cache.as_ref().unwrap().rows.clone()
+                    } else {
+                        let built = build_popout_file_rows(&rel_clone, lines, dark);
+                        *cache = Some(CachedPopoutFile {
+                            content_version: *content_version,
+                            dark,
+                            rows: built.clone(),
+                        });
+                        built
+                    }
+                };
+                let subtle = c.foreground_subtle;
+                let highlight_bg = c.selected;
+
+                div()
+                    .v_flex()
+                    .size_full()
+                    .bg(rgb(c.root_bg))
+                    .text_color(rgb(c.text_primary))
+                    .child(
+                        div()
+                            .h(px(44.))
+                            .px_4()
+                            .window_control_area(gpui::WindowControlArea::Drag)
+                            .border_b_1()
+                            .border_color(rgba(c.card_border))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(crate::brand_icons::file_type_icon(
+                                        &rel_clone, 14., dark,
+                                    ))
+                                    .child(div().font_semibold().truncate().child(
+                                        match focus_ln {
+                                            Some(ln) => format!("{rel_clone}:{ln}"),
+                                            None => rel_clone.clone(),
+                                        },
+                                    )),
+                            )
+                            .child(
+                                Button::new("popout-file-refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(Glyph::RefreshCw)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_file_preview(cx);
+                                    })),
+                            ),
+                    )
+                    .when(*loading, |d| {
+                        d.child(div().p_4().child(if is_zh {
+                            "加载中..."
+                        } else {
+                            "Loading..."
+                        }))
+                    })
+                    .when_some(error.clone(), |d, err| {
+                        d.child(div().p_4().text_color(rgb(c.workflow_error)).child(err))
+                    })
+                    .child(
+                        div()
+                            .id("popout-file-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .p_3()
+                            .v_flex()
+                            .child(
+                                gpui::list(self.file_list.clone(), move |idx, _window, cx| {
+                                    let Some((ln, txt, hl)) = rows.get(idx) else {
+                                        return div().into_any_element();
+                                    };
+                                    let is_target = focus_ln == Some(*ln);
+                                    div()
+                                        .h_flex()
+                                        .px_2()
+                                        .py(px(1.))
+                                        .when(is_target, |r| {
+                                            r.bg(rgba(highlight_bg)).rounded(px(4.))
+                                        })
+                                        .font_family(cx.theme().mono_font_family.clone())
+                                        .text_size(px(12.5))
+                                        .child(
+                                            div()
+                                                .w(px(46.))
+                                                .flex_shrink_0()
+                                                .text_color(rgba(subtle))
+                                                .child(format!("{ln:>4} ")),
+                                        )
+                                        .child(
+                                            gpui::StyledText::new(txt.clone())
+                                                .with_highlights(hl.iter().cloned()),
+                                        )
+                                        .into_any_element()
+                                })
+                                .flex_1()
+                                .size_full(),
+                            ),
+                    )
+            }
             PopoutKind::Diff {
                 workspace,
                 mode,
@@ -519,6 +1306,7 @@ impl Render for PopoutWindowView {
                         div()
                             .h(px(46.))
                             .px_4()
+                            .window_control_area(gpui::WindowControlArea::Drag)
                             .border_b_1()
                             .border_color(rgba(c.card_border))
                             .h_flex()
@@ -757,6 +1545,64 @@ pub fn open_popout_thread_live(
             PopoutWindowView::new_thread_live(
                 app, session_id, title, messages, is_running, language, cx,
             )
+        })
+    })
+    .detach();
+}
+
+pub(crate) fn open_popout_trajectory_live(
+    app: WeakEntity<crate::PiDesktopApp>,
+    session_id: String,
+    initial_role_filter: u8,
+    language: Language,
+    cx: &mut App,
+) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(820.), px(680.)),
+            cx,
+        ))),
+        focus: true,
+        show: true,
+        is_resizable: true,
+        ..Default::default()
+    };
+    cx.open_window(options, move |_, cx| {
+        cx.new(|cx| {
+            PopoutWindowView::new_trajectory_live(
+                app,
+                session_id,
+                initial_role_filter,
+                language,
+                cx,
+            )
+        })
+    })
+    .detach();
+}
+
+pub(crate) fn open_popout_file_preview(
+    workspace: PathBuf,
+    rel_path: String,
+    target_line: Option<usize>,
+    language: Language,
+    cx: &mut App,
+) {
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(860.), px(660.)),
+            cx,
+        ))),
+        focus: true,
+        show: true,
+        is_resizable: true,
+        ..Default::default()
+    };
+    cx.open_window(options, move |_, cx| {
+        cx.new(|cx| {
+            PopoutWindowView::new_file_preview(workspace, rel_path, target_line, language, cx)
         })
     })
     .detach();
@@ -1162,4 +2008,35 @@ pub fn open_quick_ask_window(
         cx.new(|cx| QuickAskView::new(app, language, window, cx))
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_popout_diff_rows, build_popout_file_rows, DetachedDockKind};
+
+    #[test]
+    fn detached_dock_kind_variants_are_distinct() {
+        assert_ne!(DetachedDockKind::SidePane, DetachedDockKind::Terminal);
+    }
+
+    #[test]
+    fn popout_file_and_diff_row_builders_highlight_cleanly() {
+        let file_rows = build_popout_file_rows(
+            "src/main.rs",
+            &[
+                "fn main() {".to_string(),
+                "    println!(\"hi\");".to_string(),
+            ],
+            true,
+        );
+        assert_eq!(file_rows.len(), 2);
+        assert_eq!(file_rows[0].0, 1);
+
+        let diff_rows = build_popout_diff_rows(
+            "src/main.rs",
+            "@@ -1,1 +1,2 @@\n fn main() {}\n+let x = 42;\n",
+            false,
+        );
+        assert_eq!(diff_rows.len(), 3);
+    }
 }

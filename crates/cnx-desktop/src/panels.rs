@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui_primitives::{action, heading, icon_button};
+use crate::ui_primitives::{action, icon_button};
 use gpui::StatefulInteractiveElement;
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -25,7 +25,7 @@ mod review_toolbar;
 mod review_view;
 mod rich_file_viewer;
 mod summary_pane;
-mod trajectory_pane;
+pub(crate) mod trajectory_pane;
 mod workspace_panels;
 
 #[allow(unused_imports)]
@@ -392,7 +392,8 @@ impl PiDesktopApp {
                     .await;
                 let outcome = this
                     .update(cx, |this, cx| {
-                        if !this.terminal_ui.terminal_visible {
+                        if !this.terminal_ui.terminal_visible && !this.terminal_ui.terminal_detached
+                        {
                             this.terminal_ui.pty_poll_task = None;
                             return None;
                         }
@@ -466,15 +467,21 @@ impl PiDesktopApp {
     }
 
     pub fn toggle_terminal(&mut self, cx: &mut Context<Self>) {
+        if self.terminal_ui.terminal_detached {
+            // Dock back immediately when toggled from main window while torn off.
+            self.dock_back_terminal(cx);
+            return;
+        }
         self.terminal_ui.terminal_visible = !self.terminal_ui.terminal_visible;
         if self.terminal_ui.terminal_visible && !self.pty_manager.show_agent_logs {
             let cwd = self.active_workspace_dir();
             if let Err(err) = self.pty_manager.ensure_tab(&cwd) {
                 self.run_error = Some(err.to_string());
             } else {
+                self.sync_terminal_workspaces(cx);
                 self.start_pty_poller(cx);
             }
-        } else if !self.terminal_ui.terminal_visible {
+        } else if !self.terminal_ui.terminal_visible && !self.terminal_ui.terminal_detached {
             self.terminal_ui.pty_poll_task = None;
         }
         cx.notify();

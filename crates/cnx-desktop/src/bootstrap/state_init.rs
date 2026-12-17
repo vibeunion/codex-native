@@ -812,7 +812,6 @@ pub(super) fn init_terminal_ui_state(
         terminal_action_label_input: new_input(t.ph_terminal_action_label, window, cx),
         terminal_action_cmd_input: new_input(t.ph_terminal_action_cmd, window, cx),
         terminal_search_input: new_input("搜索终端输出...", window, cx),
-        terminal_split_tab_id: None,
         terminal_pty_focus: cx.focus_handle(),
         pty_rename_input: new_input("Tab name...", window, cx),
         terminal_broadcast_open: false,
@@ -822,9 +821,7 @@ pub(super) fn init_terminal_ui_state(
         pty_snippet_input: None,
         pty_snippet_filter_input: None,
         terminal_pty_scroll: gpui::UniformListScrollHandle::new(),
-        terminal_split_scroll: gpui::UniformListScrollHandle::new(),
         terminal_last_ver: std::cell::Cell::new((0, 0)),
-        terminal_split_last_ver: std::cell::Cell::new((0, 0)),
     }
 }
 

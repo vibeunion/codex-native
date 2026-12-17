@@ -1,4 +1,37 @@
 use super::*;
+use gpui_kit::component::scroll::ScrollableElement;
+
+#[inline]
+fn hash_pty_tab_id(id: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    h.finish()
+}
+
+fn split_axis_micro_icon(horizontal: bool, stroke: gpui::Rgba) -> AnyElement {
+    let base = div()
+        .size(px(12.))
+        .rounded(px(2.5))
+        .border_1()
+        .border_color(stroke)
+        .overflow_hidden();
+    if horizontal {
+        base.h_flex()
+            .items_stretch()
+            .child(div().flex_1())
+            .child(div().w(px(1.)).h_full().bg(stroke))
+            .child(div().flex_1())
+            .into_any_element()
+    } else {
+        base.v_flex()
+            .items_stretch()
+            .child(div().flex_1())
+            .child(div().h(px(1.)).w_full().bg(stroke))
+            .child(div().flex_1())
+            .into_any_element()
+    }
+}
 
 impl PiDesktopApp {
     pub fn terminal_drawer(
@@ -7,15 +40,77 @@ impl PiDesktopApp {
         height: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.terminal_drawer_surface(colors, Some(height), cx)
+    }
+
+    pub(crate) fn terminal_drawer_surface(
+        &self,
+        colors: &ThemeColors,
+        fixed_height: Option<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let dark = Theme::global(cx).is_dark();
+        let sky_hex = if dark { 0x38bdf8 } else { 0x0ea5e9 };
         let show_logs = self.pty_manager.show_agent_logs;
-        let close = icon_button("terminal-close", self.tr("关闭", "Close"), Glyph::X)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx)));
+        let is_detached = self.terminal_ui.terminal_detached;
+        let tools_open = self.terminal_ui.terminal_tools_drawer_open
+            || self.overlay_ui.terminal_more_open
+            || self.terminal_ui.terminal_broadcast_open
+            || self.terminal_ui.pty_snippets_open
+            || self.terminal_ui.terminal_action_editor_open;
+
+        let term_raw = self.terminal_ui.terminal_search_input.read(cx).value();
+        let term_trimmed = term_raw.trim();
+        let term_query = if term_trimmed.is_empty() {
+            String::new()
+        } else {
+            term_trimmed.to_lowercase()
+        };
+
         let mut active_pty_snapshot: Option<(
             u64,
             u64,
             std::sync::Arc<Vec<crate::pty_terminal::CachedPtyLine>>,
         )> = None;
+        if !show_logs {
+            if let Some(tab) = self.pty_manager.active_tab() {
+                let lines = tab.snapshot_styled_lines_cached(dark);
+                let tab_hash = hash_pty_tab_id(&tab.id);
+                let ver = tab.output_version();
+                active_pty_snapshot = Some((tab_hash, ver, lines));
+            }
+        }
+
+        let active_ws: Option<crate::terminal_split::TerminalWorkspaceTab> = self
+            .terminal_ui
+            .active_workspace_group_id
+            .as_deref()
+            .and_then(|gid| {
+                self.terminal_ui
+                    .terminal_workspaces
+                    .iter()
+                    .find(|w| w.group_id == gid)
+            })
+            .or_else(|| self.terminal_ui.terminal_workspaces.first())
+            .cloned()
+            .or_else(|| {
+                self.pty_manager.active_tab().map(|tab| {
+                    let fallback_pane = crate::terminal_split::TerminalPaneRuntime {
+                        pane_id: "fallback-pane-0".to_string(),
+                        pty_tab_id: tab.id.clone(),
+                        focus: Some(self.terminal_ui.terminal_pty_focus.clone()),
+                        scroll: self.terminal_ui.terminal_pty_scroll.clone(),
+                        last_ver: std::rc::Rc::new(std::cell::Cell::new(
+                            self.terminal_ui.terminal_last_ver.get(),
+                        )),
+                        last_dims: std::rc::Rc::new(std::cell::Cell::new((0, 0))),
+                    };
+                    crate::terminal_split::TerminalWorkspaceTab::new_single(
+                        "fallback-ws-0".to_string(),
+                        fallback_pane,
+                    )
+                })
+            });
 
         let body = if show_logs {
             let outputs: Vec<&cnx_runtime::ToolResult> = self
@@ -37,684 +132,445 @@ impl PiDesktopApp {
                         },
                     )
                 }
-                _ => {
-                    let output_scroll = self.terminal_ui.terminal_output_scroll.clone();
-                    div()
-                        .id("terminal-output")
-                        .v_flex()
-                        .flex_1()
-                        .min_h_0()
-                        .gap_2()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.terminal_ui.terminal_output_scroll)
-                        .on_scroll(move |event: &gpui::ScrollEvent, window, cx| {
-                            let delta_y = event.delta.pixel_delta(window.line_height()).y / px(1.);
-                            let offset = -output_scroll.offset().y / px(1.);
-                            let maximum = output_scroll.max_offset().y / px(1.);
-                            if crate::transcript_scroll::nested_wheel_captures(
-                                delta_y, offset, maximum,
-                            ) {
-                                cx.stop_propagation();
-                            }
-                        })
-                        .children(outputs.into_iter().map(|tool| {
-                            let border = if tool.is_error {
-                                colors.destructive_border
-                            } else {
-                                colors.settings_border
-                            };
-                            let text_color = if tool.is_error {
-                                rgb(colors.workflow_error)
-                            } else {
-                                rgba(colors.foreground_subtle)
-                            };
-                            let background = if tool.is_error {
-                                rgba(colors.destructive_surface)
-                            } else {
-                                rgb(colors.root_bg)
-                            };
-                            div()
-                                .flex_shrink_0()
-                                .rounded(px(8.))
-                                .border_1()
-                                .border_color(rgba(border))
-                                .bg(background)
-                                .p_2()
-                                .child(
-                                    div()
-                                        .font_family(cx.theme().mono_font_family.clone())
-                                        .text_size(px(14.))
-                                        .line_height(px(20.))
-                                        .text_color(text_color)
-                                        .child(gpui_kit::base::SelectableText::new(
-                                            format!("terminal-{}", tool.tool_call_id),
-                                            tool.output.clone(),
-                                        )),
-                                )
-                        }))
-                        .into_any_element()
-                }
-            }
-        } else if let Some(tab) = self.pty_manager.active_tab() {
-            let approx_rows = ((height / px(18.)).floor() as u16).max(8);
-            let _ = tab.resize(approx_rows, 110);
-            let term_raw = self.terminal_ui.terminal_search_input.read(cx).value();
-            let term_trimmed = term_raw.trim();
-            let term_query = if term_trimmed.is_empty() {
-                String::new()
-            } else {
-                term_trimmed.to_lowercase()
-            };
-            let lines = tab.snapshot_styled_lines_cached(dark);
-            let tab_hash = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                tab.id.hash(&mut h);
-                h.finish()
-            };
-            let ver = tab.output_version();
-            active_pty_snapshot = Some((tab_hash, ver, std::sync::Arc::clone(&lines)));
-            let matched_indices: Option<std::sync::Arc<Vec<usize>>> = if term_query.is_empty() {
-                None
-            } else {
-                let cached = self
-                    .caches
-                    .terminal_search_cache
-                    .borrow()
-                    .as_ref()
-                    .and_then(|(th, cached_ver, q, idxs)| {
-                        (*th == tab_hash && *cached_ver == ver && q == &term_query)
-                            .then(|| std::sync::Arc::clone(idxs))
-                    });
-                if let Some(hit) = cached {
-                    Some(hit)
-                } else {
-                    let built = std::sync::Arc::new(
-                        lines
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, l)| {
-                                cnx_protocol::util::contains_ignore_case(&l.text, &term_query)
-                                    .then_some(i)
-                            })
-                            .collect(),
-                    );
-                    *self.caches.terminal_search_cache.borrow_mut() = Some((
-                        tab_hash,
-                        ver,
-                        term_query.clone(),
-                        std::sync::Arc::clone(&built),
-                    ));
-                    Some(built)
-                }
-            };
-            let visible_count = matched_indices.as_ref().map_or(lines.len(), |v| v.len());
-            if term_query.is_empty() && self.terminal_ui.terminal_last_ver.get() != (tab_hash, ver)
-            {
-                let (prev_hash, _) = self.terminal_ui.terminal_last_ver.get();
-                self.terminal_ui.terminal_last_ver.set((tab_hash, ver));
-                // Preserve scrollback position when the user has scrolled up inside the same PTY tab (`26.1201`)
-                let scrolled_up_in_same_tab = prev_hash == tab_hash && {
-                    let st = self.terminal_ui.terminal_pty_scroll.0.borrow();
-                    let off_y = f32::from(st.base_handle.offset().y);
-                    let max_y = f32::from(st.base_handle.max_offset().y);
-                    // In GPUI scroll handles, offset.y is <= 0; bottom is near -max_y
-                    max_y > 24.0 && (off_y + max_y) > 28.0
-                };
-                if !scrolled_up_in_same_tab {
-                    self.terminal_ui.terminal_pty_scroll.scroll_to_bottom();
-                }
-            }
-            let split_tab = self
-                .terminal_ui
-                .terminal_split_tab_id
-                .as_deref()
-                .filter(|id| *id != tab.id)
-                .and_then(|id| self.pty_manager.tabs.iter().find(|t| t.id == id));
-            let focus_handle = self.terminal_ui.terminal_pty_focus.clone();
-            let app_entity = cx.entity();
-            let mono_font = cx.theme().mono_font_family.clone();
-            let card_border = colors.card_border;
-            let root_bg = colors.root_bg;
-            let text_primary = colors.text_primary;
-            let render_pty_box =
-                |pane_id: &'static str,
-                 pane_lines: std::sync::Arc<Vec<crate::pty_terminal::CachedPtyLine>>,
-                 indices: Option<std::sync::Arc<Vec<usize>>>,
-                 scroll_handle: &gpui::UniformListScrollHandle| {
-                    let count = indices.as_ref().map_or(pane_lines.len(), |v| v.len());
-                    let app_list = app_entity.clone();
-                    gpui::uniform_list(pane_id, count, move |range, _window, _cx| {
-                        range
-                            .map(|pos| {
-                                let lidx = indices.as_ref().map_or(pos, |idxs| idxs[pos]);
-                                let line = &pane_lines[lidx];
-                                let app_jump = app_list.clone();
-                                div()
-                                    .h(px(18.))
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(6.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_color(rgb(text_primary))
-                                            .child(
-                                                gpui::StyledText::new(line.text.clone())
-                                                    .with_highlights(
-                                                        line.highlights.iter().cloned(),
-                                                    ),
-                                            ),
-                                    )
-                                    .when_some(line.file_ref.clone(), |row, (fpath, fline)| {
-                                        row.child(
-                                            Button::new(format!("{pane_id}-jump-{lidx}"))
-                                                .ghost()
-                                                .xsmall()
-                                                .child(format!("↗ :{fline}"))
-                                                .on_click(move |_, _, cx| {
-                                                    app_jump.update(cx, |this, cx| {
-                                                        this.open_file_preview_at_line(
-                                                            fpath.clone(),
-                                                            fline,
-                                                            cx,
-                                                        );
-                                                    });
-                                                }),
-                                        )
-                                    })
-                                    .when_some(line.url_ref.clone(), |row, url| {
-                                        row.child(
-                                            Button::new(format!("{pane_id}-url-{lidx}"))
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(Glyph::ExternalLink)
-                                                .on_click(move |_, _, _| {
-                                                    let _ = crate::open_external::open_external_url(
-                                                        &url,
-                                                    );
-                                                }),
-                                        )
-                                    })
-                                    .into_any_element()
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .h_full()
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(card_border))
-                    .bg(rgb(root_bg))
-                    .p_2()
-                    .font_family(mono_font.clone())
-                    .text_size(px(13.))
-                    .line_height(px(18.))
-                    .track_scroll(scroll_handle)
-                };
-            if visible_count == 0 && split_tab.is_none() && !tab.has_output() {
-                self.terminal_status_surface(
-                    colors,
-                    format!(
-                        "{} ({})",
-                        self.tr(
-                            "交互式 PTY 终端已就绪，在下方输入或点击终端直接按键",
-                            "Interactive PTY ready — type below or click terminal to send keys"
-                        ),
-                        tab.cwd.display()
-                    ),
-                )
-            } else {
-                let split_el = split_tab.map(|st| {
-                    let _ = st.resize(approx_rows, 80);
-                    let shash = {
-                        use std::hash::{Hash, Hasher};
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        st.id.hash(&mut h);
-                        h.finish()
-                    };
-                    let sver = st.output_version();
-                    if self.terminal_ui.terminal_split_last_ver.get() != (shash, sver) {
-                        self.terminal_ui.terminal_split_last_ver.set((shash, sver));
-                        self.terminal_ui.terminal_split_scroll.scroll_to_bottom();
-                    }
-                    let slines = st.snapshot_styled_lines_cached(dark);
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .h_full()
-                        .v_flex()
-                        .child(render_pty_box(
-                            "terminal-pty-split-output",
-                            slines,
-                            None,
-                            &self.terminal_ui.terminal_split_scroll,
-                        ))
-                });
-                let primary_el = div()
-                    .id("terminal-pty-wrap")
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .h_full()
+                _ => div()
+                    .id("terminal-output")
                     .v_flex()
-                    .track_focus(&self.terminal_ui.terminal_pty_focus)
-                    .on_mouse_down(
-                        gpui::MouseButton::Left,
-                        cx.listener(move |_, _, window, cx| {
-                            window.focus(&focus_handle, cx);
-                        }),
-                    )
-                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                        this.handle_terminal_pty_key_down(event, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(render_pty_box(
-                        "terminal-pty-output",
-                        lines,
-                        matched_indices,
-                        &self.terminal_ui.terminal_pty_scroll,
-                    ));
-                div()
-                    .h_flex()
                     .flex_1()
                     .min_h_0()
                     .gap_2()
-                    .child(primary_el)
-                    .children(split_el)
+                    .p_2()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.terminal_ui.terminal_output_scroll)
+                    .children(outputs.into_iter().map(|tool| {
+                        let (border, background, text_color) = if tool.is_error {
+                            (
+                                colors.card_border,
+                                rgba(colors.destructive_surface),
+                                rgb(colors.workflow_error),
+                            )
+                        } else {
+                            (
+                                colors.card_border,
+                                rgb(colors.root_bg),
+                                rgb(colors.text_primary),
+                            )
+                        };
+                        div()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(border))
+                            .bg(background)
+                            .p_2()
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(13.))
+                                    .line_height(px(19.))
+                                    .text_color(text_color)
+                                    .child(gpui_kit::base::SelectableText::new(
+                                        format!("terminal-{}", tool.tool_call_id),
+                                        tool.output.clone(),
+                                    )),
+                            )
+                    }))
+                    .into_any_element(),
+            }
+        } else if let Some(ws_tab) = active_ws.as_ref() {
+            let total_panes = ws_tab.root.pane_count();
+            let empty_single_tab = if total_panes == 1 && term_query.is_empty() {
+                self.pty_manager
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == ws_tab.focused_pane().pty_tab_id)
+                    .filter(|t| !t.has_output())
+            } else {
+                None
+            };
+            if let Some(only_tab) = empty_single_tab {
+                let focus_handle = ws_tab.focused_pane().focus.clone();
+                let gid = ws_tab.group_id.clone();
+                let pid = ws_tab.focused_pane().pane_id.clone();
+                let tid = only_tab.id.clone();
+                let gid_click = gid.clone();
+                let pid_click = pid.clone();
+                div()
+                    .id("terminal-pty-ready-surface")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .v_flex()
+                    .p_2()
+                    .when_some(focus_handle.as_ref(), |el, fh| el.track_focus(fh))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.focus_terminal_pane_action(
+                                &gid_click,
+                                &pid_click,
+                                Some(window),
+                                cx,
+                            );
+                        }),
+                    )
+                    .on_key_down(cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                        this.handle_terminal_pane_key_down(&gid, &pid, &tid, ev, window, cx);
+                    }))
+                    .child(self.terminal_status_surface(
+                        colors,
+                        format!(
+                            "{} ({})",
+                            self.tr(
+                                "交互式 PTY 终端已就绪，点击此处直接按键（⌘D 左右分屏 / ⇧⌘D 上下分屏）",
+                                "Interactive PTY ready — click to type (⌘D split right / ⇧⌘D split down)"
+                            ),
+                            only_tab.cwd.display()
+                        ),
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .p(px(6.))
+                    .child(self.render_terminal_split_node(
+                        &ws_tab.group_id,
+                        &ws_tab.root,
+                        &ws_tab.focused_pane_id,
+                        total_panes,
+                        &term_query,
+                        dark,
+                        sky_hex,
+                        colors,
+                        cx,
+                    ))
                     .into_any_element()
             }
         } else {
-            self.terminal_status_surface(
-                colors,
-                self.tr("点击 + 打开新终端会话", "Click + to open a new PTY tab"),
-            )
+            div()
+                .flex_1()
+                .min_h_0()
+                .p_2()
+                .child(self.terminal_status_surface(
+                    colors,
+                    self.tr("点击 + 打开交互式终端", "Click + to open a PTY terminal"),
+                ))
+                .into_any_element()
         };
 
-        let active_tab_id = self.pty_manager.active_tab_id.clone();
-        let more_open = self.overlay_ui.terminal_more_open;
-        div()
-            .w_full()
-            .h(height)
-            .flex_shrink_0()
-            .overflow_hidden()
+        let shell_short = crate::terminal_split::detect_shell_short_name(None);
+        let active_gid = active_ws.as_ref().map(|w| w.group_id.as_str());
+        let ws_tabs_for_bar: Vec<crate::terminal_split::TerminalWorkspaceTab> =
+            if !self.terminal_ui.terminal_workspaces.is_empty() {
+                self.terminal_ui.terminal_workspaces.clone()
+            } else {
+                active_ws.iter().cloned().collect()
+            };
+        let ws_count = ws_tabs_for_bar.len();
+
+        // ZCode 36px Quiet Ghost Tab Bar
+        let ghost_header = div()
+            .id("terminal-zcode-ghost-header")
+            .h(px(36.))
             .px_3()
-            .pb_3()
-            .border_t_1()
+            .flex_shrink_0()
+            .border_b_1()
             .border_color(rgba(colors.card_border))
-            .bg(rgb(colors.card_bg))
-            .v_flex()
-            .gap_2()
-            .child(self.terminal_resize_splitter((height / 0.65).max(px(900.)), cx))
+            .bg(rgb(colors.root_bg))
+            .h_flex()
+            .items_center()
+            .gap(px(6.))
             .child(
                 div()
                     .h_flex()
                     .items_center()
-                    .gap(px(6.))
-                    .child(heading(self.tr("终端", "Terminal")))
+                    .gap(px(5.))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_semibold()
+                            .text_color(rgb(colors.text_primary))
+                            .child(self.tr("终端", "Terminal")),
+                    )
                     .when(!show_logs, |hdr| {
-                        hdr.children(self.pty_manager.tabs.iter().map(|t| {
-                            let tid = t.id.clone();
-                            let close_tid = t.id.clone();
-                            let selected = active_tab_id.as_deref() == Some(t.id.as_str());
-                            let cwd_now = t.display_cwd();
-                            let cwd_short = cwd_now
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("");
-                            let exit_badge = match t.last_exit_code() {
-                                Some(0) => " ✓".to_string(),
-                                Some(code) => format!(" ✗{code}"),
-                                None => String::new(),
-                            };
-                            let tab_label = if cwd_short.is_empty() {
-                                format!("{}{}", t.title, exit_badge)
-                            } else {
-                                format!("{} · {}{}", t.title, cwd_short, exit_badge)
-                            };
+                        hdr.child(
                             div()
+                                .text_size(px(11.))
+                                .text_color(rgba(colors.foreground_subtle))
+                                .child(shell_short),
+                        )
+                    }),
+            )
+            .when(!show_logs, |hdr| {
+                hdr.child(
+                    div()
+                        .id("terminal-ghost-tab-strip")
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .min_w_0()
+                        .overflow_x_hidden()
+                        .children(ws_tabs_for_bar.into_iter().enumerate().map(|(idx, ws)| {
+                            let gid = ws.group_id.clone();
+                            let close_gid = ws.group_id.clone();
+                            let selected = active_gid == Some(ws.group_id.as_str());
+                            let pane_cnt = ws.root.pane_count();
+                            let focused_tab = self
+                                .pty_manager
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == ws.focused_pane().pty_tab_id);
+                            let (tab_label, tip_text, failed_exit) = if let Some(t) = focused_tab {
+                                let cwd_now = t.display_cwd();
+                                let cwd_short = cwd_now
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("");
+                                let split_suffix = if pane_cnt > 1 {
+                                    format!(" ·{pane_cnt}")
+                                } else {
+                                    String::new()
+                                };
+                                let label = if cwd_short.is_empty() {
+                                    format!("{}{split_suffix}", t.title)
+                                } else {
+                                    format!("{cwd_short}{split_suffix}")
+                                };
+                                let bad = t.last_exit_code().is_some_and(|c| c != 0);
+                                (label, cwd_now.display().to_string(), bad)
+                            } else {
+                                (format!("term-{}", idx + 1), String::new(), false)
+                            };
+                            let grp_name: SharedString =
+                                format!("term-ghost-tab-grp-{}", ws.group_id).into();
+                            let grp_hover = grp_name.clone();
+                            div()
+                                .id(SharedString::from(format!("pty-ws-tab-{}", ws.group_id)))
+                                .group(grp_name)
+                                .max_w(px(144.))
+                                .h(px(26.))
+                                .px(px(8.))
+                                .rounded(px(6.))
+                                .cursor_pointer()
                                 .h_flex()
                                 .items_center()
-                                .gap(px(2.))
-                                .child(
-                                    Button::new(format!("pty-tab-{}", t.id))
-                                        .ghost()
-                                        .xsmall()
-                                        .selected(selected)
-                                        .tooltip(cwd_now.display().to_string())
-                                        .child(tab_label)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.pty_manager.active_tab_id = Some(tid.clone());
-                                            this.notify_terminal(cx);
-                                        })),
-                                )
-                                .when(self.pty_manager.tabs.len() > 1, |row| {
-                                    row.child(
-                                        Button::new(format!("pty-close-{}", t.id))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Glyph::X)
+                                .gap(px(5.))
+                                .bg(if selected {
+                                    rgba(colors.selected)
+                                } else {
+                                    rgba(0x00000000)
+                                })
+                                .hover(|s| {
+                                    if selected {
+                                        s.bg(rgba(colors.selected))
+                                    } else {
+                                        s.bg(rgba(colors.hover))
+                                    }
+                                })
+                                .text_size(px(11.5))
+                                .text_color(if selected {
+                                    rgb(colors.text_primary)
+                                } else {
+                                    rgba(colors.foreground_subtle)
+                                })
+                                .when(!tip_text.is_empty(), |el| {
+                                    el.tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(tip_text.clone())
+                                            .build(window, cx)
+                                    })
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_terminal_workspace_tab(&gid, Some(window), cx);
+                                }))
+                                .when(failed_exit, |el| {
+                                    el.child(
+                                        div()
+                                            .size(px(5.))
+                                            .rounded(px(999.))
+                                            .flex_shrink_0()
+                                            .bg(rgb(colors.workflow_error)),
+                                    )
+                                })
+                                .child(div().flex_1().min_w_0().truncate().child(tab_label))
+                                .when(ws_count > 1 || !is_detached, |el| {
+                                    el.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "pty-ws-close-{}",
+                                                ws.group_id
+                                            )))
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .flex_shrink_0()
+                                            .h_flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(if selected { 0.8 } else { 0.0 })
+                                            .group_hover(grp_hover, |s| s.opacity(1.0))
+                                            .hover(|s| s.bg(rgba(colors.hover)))
+                                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.pty_manager.close_tab(&close_tid);
-                                                this.notify_terminal(cx);
-                                            })),
+                                                cx.stop_propagation();
+                                                this.close_terminal_workspace_tab(&close_gid, cx);
+                                            }))
+                                            .child(Icon::new(Glyph::X).size(px(10.5))),
                                     )
                                 })
                         }))
                         .child(
                             icon_button(
                                 "pty-new-tab",
-                                self.tr("新建终端标签", "New terminal tab"),
+                                self.tr("新建终端标签 (⌘T)", "New terminal tab (⌘T)"),
                                 Glyph::Plus,
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let cwd = this.active_workspace_dir();
-                                let _ = this.pty_manager.open_tab(&cwd);
-                                this.start_pty_poller(cx);
-                                this.notify_terminal(cx);
-                            })),
-                        )
-                    })
-                    .child(div().flex_1())
-                    .when(!show_logs, |hdr| {
-                        hdr.child(
-                            div().w(px(130.)).child(
-                                Input::new(&self.terminal_ui.terminal_search_input).h(px(24.)),
-                            ),
-                        )
-                        .child(
-                            Button::new("pty-split-btn")
-                                .ghost()
-                                .xsmall()
-                                .selected(self.terminal_ui.terminal_split_tab_id.is_some())
-                                .child(self.tr("分屏", "Split"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_terminal_split_tab(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-ask-ai-btn")
-                                .secondary()
-                                .xsmall()
-                                .disabled(self.is_executing)
-                                .child(self.tr("AI 修报错", "Ask AI to Fix"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.ask_ai_to_fix_terminal_output(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-copy")
-                                .ghost()
-                                .xsmall()
-                                .child(self.tr("复制", "Copy"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(tab) = this.pty_manager.active_tab() {
-                                        let text = tab.tail_plain_text(200);
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            text,
-                                        ));
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-clear")
-                                .ghost()
-                                .xsmall()
-                                .child(self.tr("清空", "Clear"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.clear_active_terminal_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-more-actions-btn")
-                                .ghost()
-                                .xsmall()
-                                .selected(more_open)
-                                .child("⋯")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.overlay_ui.terminal_more_open =
-                                        !this.overlay_ui.terminal_more_open;
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                    })
-                    .child(
-                        Button::new("terminal-mode-toggle")
-                            .ghost()
-                            .xsmall()
-                            .selected(show_logs)
-                            .child(if show_logs {
-                                self.tr("切回 PTY", "Back to PTY")
-                            } else {
-                                self.tr("Agent 日志", "Agent Logs")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.pty_manager.show_agent_logs =
-                                    !this.pty_manager.show_agent_logs;
-                                if !this.pty_manager.show_agent_logs {
-                                    let cwd = this.active_workspace_dir();
-                                    let _ = this.pty_manager.ensure_tab(&cwd);
-                                    this.start_pty_poller(cx);
-                                }
-                                this.notify_terminal(cx);
-                            })),
-                    )
-                    .child(close),
-            )
-            .when(more_open && !show_logs, |col| {
-                col.child(
-                    div()
-                        .h_flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(
-                            Button::new("pty-dup-tab")
-                                .ghost()
-                                .xsmall()
-                                .child(self.tr("克隆标签", "Clone"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.duplicate_active_terminal_tab_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-restart-tab")
-                                .ghost()
-                                .xsmall()
-                                .child(self.tr("重启 Shell", "Restart"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.restart_active_terminal_tab_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-sync-cwd")
-                                .ghost()
-                                .xsmall()
-                                .child("Sync CWD")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sync_active_terminal_cwd_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("term-export-log")
-                                .ghost()
-                                .xsmall()
-                                .child(self.tr("导出日志", "Export Log"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.export_active_terminal_log_action(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-broadcast-toggle")
-                                .ghost()
-                                .xsmall()
-                                .selected(self.terminal_ui.terminal_broadcast_open)
-                                .child(self.tr("广播", "Broadcast"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.terminal_ui.terminal_broadcast_open =
-                                        !this.terminal_ui.terminal_broadcast_open;
-                                    this.notify_terminal(cx);
-                                })),
-                        )
-                        .child(
-                            Button::new("pty-snippets-toggle")
-                                .ghost()
-                                .xsmall()
-                                .selected(self.terminal_ui.pty_snippets_open)
-                                .child(self.tr("命令库", "Snippets"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.toggle_pty_snippets_action(window, cx);
-                                })),
+                            .on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.open_new_terminal_workspace_tab(Some(window), cx);
+                                },
+                            )),
                         ),
                 )
             })
-            .child({
-                let ws_key = self.active_workspace_dir().display().to_string();
-                let saved_actions = self
-                    .preferences
-                    .saved_terminal_actions
-                    .get(&ws_key)
-                    .cloned()
-                    .unwrap_or_default();
-                div()
-                    .v_flex()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.))
-                            .children(self.dev_preview.project_tasks.iter().take(6).map(|task| {
-                                let cmd = task.command.clone();
-                                Button::new(format!("term-proj-task-{}", task.id))
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip(format!("{} ({})", task.command, task.source))
-                                    .child(format!("▷ {}", task.label))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.run_saved_terminal_action(cmd.clone(), cx);
-                                    }))
-                            }))
-                            .child(
-                                Button::new("term-proj-task-refresh")
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip(self.tr("重新扫描项目任务", "Rescan project tasks"))
-                                    .child(self.tr("扫描任务", "Scan"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.refresh_project_tasks(cx);
-                                    })),
-                            )
-                            .children(saved_actions.into_iter().map(|act| {
-                                let cmd = act.command.clone();
-                                let del_id = act.id.clone();
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .gap(px(2.))
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(rgba(colors.card_border))
-                                    .bg(rgba(colors.card_user_bg))
-                                    .child(
-                                        Button::new(format!("term-act-run-{}", act.id))
-                                            .ghost()
-                                            .xsmall()
-                                            .child(act.label)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.run_saved_terminal_action(cmd.clone(), cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new(format!("term-act-del-{}", act.id))
-                                            .ghost()
-                                            .xsmall()
-                                            .icon(Glyph::X)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_terminal_action(&del_id, cx);
-                                            })),
-                                    )
-                            }))
-                            .child(
-                                Button::new("term-act-toggle-new")
-                                    .ghost()
-                                    .xsmall()
-                                    .selected(self.terminal_ui.terminal_action_editor_open)
-                                    .child(self.tr("+ 快捷命令", "+ Action"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.terminal_ui.terminal_action_editor_open =
-                                            !this.terminal_ui.terminal_action_editor_open;
-                                        this.notify_terminal(cx);
-                                    })),
-                            ),
-                    )
-                    .when(self.terminal_ui.terminal_action_editor_open, |col| {
-                        col.child(
-                            div()
-                                .h_flex()
-                                .gap(px(4.))
-                                .child(div().w(px(120.)).child(Input::new(
-                                    &self.terminal_ui.terminal_action_label_input,
-                                )))
-                                .child(
-                                    div().flex_1().child(Input::new(
-                                        &self.terminal_ui.terminal_action_cmd_input,
-                                    )),
-                                )
-                                .child(
-                                    Button::new("term-act-save-btn")
-                                        .primary()
-                                        .xsmall()
-                                        .child(self.tr("保存", "Save"))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.save_terminal_action(window, cx);
-                                        })),
-                                ),
-                        )
-                    })
+            .child(div().flex_1())
+            .when(!show_logs, |hdr| {
+                let split_h_tip = self.tr("左右分屏 (⌘D)", "Split Right (⌘D)");
+                let split_v_tip = self.tr("上下分屏 (⇧⌘D)", "Split Down (⇧⌘D)");
+                hdr.child(
+                    div()
+                        .id("pty-split-horiz-btn")
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .h_flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgba(colors.hover)))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(split_h_tip)
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.split_focused_terminal_pane(
+                                crate::terminal_split::SplitAxis::Horizontal,
+                                Some(window),
+                                cx,
+                            );
+                        }))
+                        .child(split_axis_micro_icon(true, rgba(colors.foreground_subtle))),
+                )
+                .child(
+                    div()
+                        .id("pty-split-vert-btn")
+                        .size(px(24.))
+                        .rounded(px(6.))
+                        .cursor_pointer()
+                        .h_flex()
+                        .items_center()
+                        .justify_center()
+                        .hover(|s| s.bg(rgba(colors.hover)))
+                        .tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(split_v_tip)
+                                .build(window, cx)
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.split_focused_terminal_pane(
+                                crate::terminal_split::SplitAxis::Vertical,
+                                Some(window),
+                                cx,
+                            );
+                        }))
+                        .child(split_axis_micro_icon(false, rgba(colors.foreground_subtle))),
+                )
+                .child(
+                    Button::new("pty-ask-ai-btn")
+                        .ghost()
+                        .xsmall()
+                        .disabled(self.is_executing)
+                        .child(self.tr("AI 修报错", "Fix"))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.ask_ai_to_fix_terminal_output(cx);
+                        })),
+                )
+                .child(
+                    Button::new("pty-tools-drawer-btn")
+                        .ghost()
+                        .xsmall()
+                        .selected(self.terminal_ui.terminal_tools_drawer_open)
+                        .icon(Glyph::SlidersHorizontal)
+                        .tooltip(self.tr(
+                            "展开快捷命令、搜索、广播与命令库",
+                            "Toggle command input, search, tasks & snippets",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let next = !this.terminal_ui.terminal_tools_drawer_open;
+                            this.terminal_ui.terminal_tools_drawer_open = next;
+                            if !next {
+                                this.overlay_ui.terminal_more_open = false;
+                                this.terminal_ui.terminal_broadcast_open = false;
+                                this.terminal_ui.pty_snippets_open = false;
+                                this.terminal_ui.terminal_action_editor_open = false;
+                            }
+                            this.notify_terminal(cx);
+                        })),
+                )
             })
-            .child(self.agent_processes_strip(colors, cx))
-            .when(
-                self.terminal_ui.terminal_broadcast_open && !show_logs,
-                |col| {
-                    col.child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap(px(4.))
-                            .child(div().flex_1().child(
-                                Input::new(&self.terminal_ui.terminal_broadcast_input).h(px(24.)),
-                            ))
-                            .child(
-                                Button::new("pty-bcast-send-btn")
-                                    .primary()
-                                    .xsmall()
-                                    .child(self.tr("全发", "Send All"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.broadcast_terminal_command_action(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("pty-bcast-ctrlc-btn")
-                                    .danger()
-                                    .xsmall()
-                                    .child("Ctrl+C All")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.broadcast_terminal_ctrl_c_action(cx);
-                                    })),
-                            ),
-                    )
-                },
+            .child(
+                Button::new("terminal-mode-toggle")
+                    .ghost()
+                    .xsmall()
+                    .selected(show_logs)
+                    .child(if show_logs {
+                        self.tr("PTY", "PTY")
+                    } else {
+                        self.tr("日志", "Logs")
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.pty_manager.show_agent_logs = !this.pty_manager.show_agent_logs;
+                        if !this.pty_manager.show_agent_logs {
+                            let cwd = this.active_workspace_dir();
+                            let _ = this.pty_manager.ensure_tab(&cwd);
+                            this.sync_terminal_workspaces(cx);
+                            this.start_pty_poller(cx);
+                        }
+                        this.notify_terminal(cx);
+                    })),
             )
+            .when(!is_detached, |hdr| {
+                hdr.child(
+                    icon_button(
+                        "terminal-detach-window",
+                        self.tr("撕离为独立窗口", "Tear off to separate window"),
+                        Glyph::ExternalLink,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.detach_terminal_to_window(cx);
+                    })),
+                )
+                .child(
+                    icon_button("terminal-close", self.tr("关闭", "Close"), Glyph::X)
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_terminal(cx))),
+                )
+            });
+
+        let root = div()
+            .w_full()
+            .overflow_hidden()
+            .bg(rgb(colors.root_bg))
+            .v_flex();
+        let root = if let Some(h) = fixed_height {
+            root.h(h).flex_shrink_0()
+        } else {
+            root.flex_1().min_h_0().h_full()
+        };
+
+        root.child(ghost_header)
+            .when(tools_open && !show_logs, |col| {
+                col.child(self.render_terminal_tools_drawer(colors, cx))
+            })
             .when_some(
                 (!show_logs)
                     .then(|| {
@@ -723,120 +579,845 @@ impl PiDesktopApp {
                         })
                     })
                     .flatten(),
-                |col, bar| col.child(bar),
+                |col, bar| col.child(div().px_3().pt_1().child(bar)),
             )
             .when(!show_logs, |col| {
-                let ws = self.active_workspace_dir();
-                let pty_refs: std::sync::Arc<Vec<file_browser::ExtractedFileRef>> =
-                    if let Some((tab_hash, ver, lines)) = active_pty_snapshot {
-                        let cached_exact =
-                            self.caches.pty_file_refs_cache.borrow().as_ref().and_then(
-                                |(ch, cver, cws, refs)| {
-                                    (*ch == tab_hash && *cver == ver && cws == &ws)
-                                        .then(|| std::sync::Arc::clone(refs))
-                                },
-                            );
-                        if let Some(hit) = cached_exact {
-                            hit
-                        } else {
-                            let stale_or_empty = self
-                                .caches
-                                .pty_file_refs_cache
-                                .borrow()
-                                .as_ref()
-                                .and_then(|(ch, _, cws, refs)| {
-                                    (*ch == tab_hash && cws == &ws)
-                                        .then(|| std::sync::Arc::clone(refs))
-                                })
-                                .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
-                            if !lines.is_empty()
-                                && self.caches.pty_file_refs_inflight.get() != Some((tab_hash, ver))
-                            {
-                                self.caches
-                                    .pty_file_refs_inflight
-                                    .set(Some((tab_hash, ver)));
-                                let ws_bg = ws.clone();
-                                let lines_bg = lines;
-                                let worker = self.runtime.spawn_blocking(move || {
-                                    let start = lines_bg.len().saturating_sub(50);
-                                    let mut tail_txt = String::new();
-                                    for (idx, line) in lines_bg[start..].iter().enumerate() {
-                                        if idx > 0 {
-                                            tail_txt.push('\n');
-                                        }
-                                        tail_txt.push_str(line.text.as_ref());
-                                    }
-                                    file_browser::extract_workspace_file_refs(&ws_bg, &tail_txt, 6)
-                                });
-                                cx.spawn(async move |this, cx| {
-                                    let res = worker.await;
-                                    let _ = this.update(cx, |this, cx| {
-                                        if this.caches.pty_file_refs_inflight.get()
-                                            == Some((tab_hash, ver))
-                                        {
-                                            this.caches.pty_file_refs_inflight.set(None);
-                                        }
-                                        if let Ok(refs) = res {
-                                            let changed = this
-                                                .caches
-                                                .pty_file_refs_cache
-                                                .borrow()
-                                                .as_ref()
-                                                .is_none_or(|(pth, _, pws, prev)| {
-                                                    let shown = if *pth == tab_hash && pws == &ws {
-                                                        prev.as_slice()
-                                                    } else {
-                                                        &[]
-                                                    };
-                                                    shown != refs.as_slice()
-                                                });
-                                            *this.caches.pty_file_refs_cache.borrow_mut() = Some((
-                                                tab_hash,
-                                                ver,
-                                                ws,
-                                                std::sync::Arc::new(refs),
-                                            ));
-                                            if changed {
-                                                this.notify_terminal(cx);
-                                            }
-                                        }
-                                    });
-                                })
-                                .detach();
-                            }
-                            stale_or_empty
-                        }
-                    } else {
-                        std::sync::Arc::new(Vec::new())
-                    };
-                col.when(!pty_refs.is_empty(), |c| {
-                    c.child(
+                self.append_pty_extracted_file_refs(col, active_pty_snapshot, colors, cx)
+            })
+            .child(body)
+            .when(
+                show_logs || self.terminal_ui.terminal_tools_drawer_open,
+                |col| {
+                    col.child(
                         div()
+                            .px_3()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(rgba(colors.card_border))
                             .h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(4.))
+                            .gap_2()
                             .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&self.terminal_ui.terminal_input).h(px(26.))),
+                            )
+                            .child(
+                                action("terminal-run", self.tr("运行", "Run"), Glyph::Play)
+                                    .disabled(show_logs && self.is_executing)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_terminal(window, cx)
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_terminal_split_node(
+        &self,
+        group_id: &str,
+        node: &crate::terminal_split::TerminalSplitNode,
+        focused_pane_id: &str,
+        total_panes: usize,
+        term_query: &str,
+        dark: bool,
+        sky_hex: u32,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match node {
+            crate::terminal_split::TerminalSplitNode::Pane(pane) => self
+                .render_single_terminal_pane(
+                    group_id,
+                    pane,
+                    focused_pane_id == pane.pane_id,
+                    total_panes,
+                    term_query,
+                    dark,
+                    sky_hex,
+                    colors,
+                    cx,
+                ),
+            crate::terminal_split::TerminalSplitNode::Split {
+                split_id,
+                axis,
+                ratio,
+                first,
+                second,
+                container_span_px,
+            } => {
+                let first_el = self.render_terminal_split_node(
+                    group_id,
+                    first,
+                    focused_pane_id,
+                    total_panes,
+                    term_query,
+                    dark,
+                    sky_hex,
+                    colors,
+                    cx,
+                );
+                let second_el = self.render_terminal_split_node(
+                    group_id,
+                    second,
+                    focused_pane_id,
+                    total_panes,
+                    term_query,
+                    dark,
+                    sky_hex,
+                    colors,
+                    cx,
+                );
+                let splitter = self.render_terminal_pane_splitter(
+                    group_id,
+                    split_id,
+                    *axis,
+                    *ratio,
+                    container_span_px.clone(),
+                    sky_hex,
+                    cx,
+                );
+                let span_cell = container_span_px.clone();
+                let split_axis = *axis;
+                let measure_canvas = gpui::canvas(
+                    move |bounds, _window, _cx| {
+                        let span = match split_axis {
+                            crate::terminal_split::SplitAxis::Horizontal => {
+                                f32::from(bounds.size.width)
+                            }
+                            crate::terminal_split::SplitAxis::Vertical => {
+                                f32::from(bounds.size.height)
+                            }
+                        };
+                        if span > 40.0 {
+                            span_cell.set(span);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0()
+                .size_full();
+
+                let clamped_ratio = ratio.clamp(
+                    crate::terminal_split::MIN_SPLIT_RATIO,
+                    crate::terminal_split::MAX_SPLIT_RATIO,
+                );
+                match axis {
+                    crate::terminal_split::SplitAxis::Horizontal => div()
+                        .relative()
+                        .h_flex()
+                        .items_stretch()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .size_full()
+                        .child(measure_canvas)
+                        .child(
+                            div()
+                                .w(gpui::relative(clamped_ratio))
+                                .h_full()
+                                .min_w(px(72.))
+                                .min_h_0()
+                                .flex_shrink_0()
+                                .v_flex()
+                                .child(first_el),
+                        )
+                        .child(splitter)
+                        .child(
+                            div()
+                                .flex_1()
+                                .h_full()
+                                .min_w(px(72.))
+                                .min_h_0()
+                                .v_flex()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                    crate::terminal_split::SplitAxis::Vertical => div()
+                        .relative()
+                        .v_flex()
+                        .items_stretch()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .size_full()
+                        .child(measure_canvas)
+                        .child(
+                            div()
+                                .h(gpui::relative(clamped_ratio))
+                                .w_full()
+                                .min_h(px(56.))
+                                .min_w_0()
+                                .flex_shrink_0()
+                                .v_flex()
+                                .child(first_el),
+                        )
+                        .child(splitter)
+                        .child(
+                            div()
+                                .flex_1()
+                                .w_full()
+                                .min_h(px(56.))
+                                .min_w_0()
+                                .v_flex()
+                                .child(second_el),
+                        )
+                        .into_any_element(),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_terminal_pane_splitter(
+        &self,
+        group_id: &str,
+        split_id: &str,
+        axis: crate::terminal_split::SplitAxis,
+        current_ratio: f32,
+        container_span_px: std::rc::Rc<std::cell::Cell<f32>>,
+        sky_hex: u32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = matches!(
+            &self.overlay_ui.active_splitter_drag,
+            Some(crate::ui_state::SplitterDragKind::TerminalPane {
+                split_id: active_sid,
+                ..
+            }) if active_sid == split_id
+        );
+        let gid = group_id.to_string();
+        let sid = split_id.to_string();
+        let grp_name: SharedString = format!("term-pane-split-grp-{split_id}").into();
+        let grp_hover = grp_name.clone();
+        let sky = rgb(sky_hex);
+
+        let base = div()
+            .id(SharedString::from(format!("term-pane-split-{split_id}")))
+            .group(grp_name)
+            .flex_shrink_0()
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, event: &gpui::MouseDownEvent, _window, cx| {
+                    if event.click_count >= 2 {
+                        if let Some(ws) = this
+                            .terminal_ui
+                            .terminal_workspaces
+                            .iter_mut()
+                            .find(|w| w.group_id == gid)
+                        {
+                            ws.root.set_split_ratio(&sid, 0.5);
+                        }
+                        this.overlay_ui.active_splitter_drag = None;
+                        this.notify_terminal(cx);
+                        return;
+                    }
+                    let start_pos = match axis {
+                        crate::terminal_split::SplitAxis::Horizontal => f32::from(event.position.x),
+                        crate::terminal_split::SplitAxis::Vertical => f32::from(event.position.y),
+                    };
+                    this.overlay_ui.active_splitter_drag =
+                        Some(crate::ui_state::SplitterDragKind::TerminalPane {
+                            group_id: gid.clone(),
+                            split_id: sid.clone(),
+                            axis,
+                            start_pos,
+                            span_px: container_span_px.get().max(120.0),
+                            start_ratio: current_ratio,
+                        });
+                    this.notify_terminal(cx);
+                }),
+            );
+
+        match axis {
+            crate::terminal_split::SplitAxis::Horizontal => base
+                .w(px(4.))
+                .h_full()
+                .cursor_col_resize()
+                .h_flex()
+                .items_stretch()
+                .justify_center()
+                .child(
+                    div()
+                        .w(px(2.))
+                        .my(px(8.))
+                        .rounded(px(999.))
+                        .bg(sky)
+                        .opacity(if active { 1.0 } else { 0.0 })
+                        .group_hover(grp_hover, |s| s.opacity(1.0)),
+                )
+                .into_any_element(),
+            crate::terminal_split::SplitAxis::Vertical => base
+                .h(px(4.))
+                .w_full()
+                .cursor_row_resize()
+                .v_flex()
+                .items_stretch()
+                .justify_center()
+                .child(
+                    div()
+                        .h(px(2.))
+                        .mx(px(8.))
+                        .rounded(px(999.))
+                        .bg(sky)
+                        .opacity(if active { 1.0 } else { 0.0 })
+                        .group_hover(grp_hover, |s| s.opacity(1.0)),
+                )
+                .into_any_element(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_terminal_pane(
+        &self,
+        group_id: &str,
+        pane: &crate::terminal_split::TerminalPaneRuntime,
+        is_focused: bool,
+        total_panes: usize,
+        term_query: &str,
+        dark: bool,
+        sky_hex: u32,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(tab) = self
+            .pty_manager
+            .tabs
+            .iter()
+            .find(|t| t.id == pane.pty_tab_id)
+        else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(colors.card_border))
+                .into_any_element();
+        };
+
+        let lines = tab.snapshot_styled_lines_cached(dark);
+        let tab_hash = hash_pty_tab_id(&tab.id);
+        let ver = tab.output_version();
+
+        let matched_indices: Option<std::sync::Arc<Vec<usize>>> = if term_query.is_empty() {
+            None
+        } else {
+            let cached = self
+                .caches
+                .terminal_search_cache
+                .borrow()
+                .as_ref()
+                .and_then(|(th, cached_ver, q, idxs)| {
+                    (*th == tab_hash && *cached_ver == ver && q == term_query)
+                        .then(|| std::sync::Arc::clone(idxs))
+                });
+            if let Some(hit) = cached {
+                Some(hit)
+            } else {
+                let built = std::sync::Arc::new(
+                    lines
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, l)| {
+                            cnx_protocol::util::contains_ignore_case(&l.text, term_query)
+                                .then_some(i)
+                        })
+                        .collect(),
+                );
+                *self.caches.terminal_search_cache.borrow_mut() = Some((
+                    tab_hash,
+                    ver,
+                    term_query.to_string(),
+                    std::sync::Arc::clone(&built),
+                ));
+                Some(built)
+            }
+        };
+
+        if term_query.is_empty() && pane.last_ver.get() != (tab_hash, ver) {
+            let (prev_hash, _) = pane.last_ver.get();
+            pane.last_ver.set((tab_hash, ver));
+            let scrolled_up_in_same_tab = prev_hash == tab_hash && {
+                let st = pane.scroll.0.borrow();
+                let off_y = f32::from(st.base_handle.offset().y);
+                let max_y = f32::from(st.base_handle.max_offset().y);
+                max_y > 24.0 && (off_y + max_y) > 28.0
+            };
+            if !scrolled_up_in_same_tab {
+                pane.scroll.scroll_to_bottom();
+            }
+        }
+
+        // Dynamic TIOCSWINSZ resize probe measured from live GPUI pane pixel bounds
+        let dims_cell = pane.last_dims.clone();
+        let resize_tab_id = tab.id.clone();
+        let app_resize = cx.entity().downgrade();
+        let resize_probe = gpui::canvas(
+            move |bounds, _window, cx| {
+                let (rows, cols) = crate::terminal_split::compute_pty_grid_dims(
+                    f32::from(bounds.size.width),
+                    f32::from(bounds.size.height),
+                    16.0,
+                    16.0,
+                    7.8,
+                    18.0,
+                );
+                if dims_cell.get() != (rows, cols) {
+                    dims_cell.set((rows, cols));
+                    if let Some(app_ent) = app_resize.upgrade() {
+                        if let Some(t) = app_ent
+                            .read(cx)
+                            .pty_manager
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == resize_tab_id)
+                        {
+                            let _ = t.resize(rows, cols);
+                        }
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
+        .size_full();
+
+        let count = matched_indices.as_ref().map_or(lines.len(), |v| v.len());
+        let app_list = cx.entity();
+        let pane_elem_id: SharedString = format!("pty-pane-list-{}", pane.pane_id).into();
+        let pane_id_for_row = pane.pane_id.clone();
+        let text_primary = colors.text_primary;
+        let mono_font = cx.theme().mono_font_family.clone();
+
+        let list_el = gpui::uniform_list(pane_elem_id, count, move |range, _window, _cx| {
+            range
+                .map(|pos| {
+                    let lidx = matched_indices.as_ref().map_or(pos, |idxs| idxs[pos]);
+                    let line = &lines[lidx];
+                    let app_jump = app_list.clone();
+                    div()
+                        .h(px(18.))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_color(rgb(text_primary))
+                                .child(
+                                    gpui::StyledText::new(line.text.clone())
+                                        .with_highlights(line.highlights.iter().cloned()),
+                                ),
+                        )
+                        .when_some(line.file_ref.clone(), |row, (fpath, fline)| {
+                            row.child(
+                                Button::new(format!("{pane_id_for_row}-jump-{lidx}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .child(format!("↗ :{fline}"))
+                                    .on_click(move |_, _, cx| {
+                                        app_jump.update(cx, |this, cx| {
+                                            this.open_file_preview_at_line(
+                                                fpath.clone(),
+                                                fline,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                        .when_some(line.url_ref.clone(), |row, url| {
+                            row.child(
+                                Button::new(format!("{pane_id_for_row}-url-{lidx}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Glyph::ExternalLink)
+                                    .on_click(move |_, _, _| {
+                                        let _ = crate::open_external::open_external_url(&url);
+                                    }),
+                            )
+                        })
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>()
+        })
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .size_full()
+        .p_2()
+        .font_family(mono_font)
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .track_scroll(&pane.scroll);
+
+        let border_col: gpui::Hsla = if total_panes > 1 && is_focused {
+            gpui::Hsla::from(rgb(sky_hex)).opacity(0.65)
+        } else {
+            rgba(colors.card_border).into()
+        };
+        let focus_handle = pane.focus.clone();
+        let gid_key = group_id.to_string();
+        let pid_key = pane.pane_id.clone();
+        let tid_key = pane.pty_tab_id.clone();
+        let gid_click = gid_key.clone();
+        let pid_click = pid_key.clone();
+        let gid_close = gid_key.clone();
+        let pid_close = pid_key.clone();
+        let pane_grp: SharedString = format!("pty-pane-grp-{}", pane.pane_id).into();
+        let pane_grp_hover = pane_grp.clone();
+        let scroll_for_bar = pane.scroll.clone();
+
+        div()
+            .id(SharedString::from(format!("pty-pane-box-{}", pane.pane_id)))
+            .group(pane_grp)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .size_full()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(border_col)
+            .bg(rgb(colors.root_bg))
+            .overflow_hidden()
+            .v_flex()
+            .when_some(focus_handle.as_ref(), |el, fh| el.track_focus(fh))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_terminal_pane_action(&gid_click, &pid_click, Some(window), cx);
+                }),
+            )
+            .on_key_down(
+                cx.listener(move |this, ev: &gpui::KeyDownEvent, window, cx| {
+                    this.handle_terminal_pane_key_down(
+                        &gid_key, &pid_key, &tid_key, ev, window, cx,
+                    );
+                }),
+            )
+            .child(resize_probe)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .v_flex()
+                    .child(list_el)
+                    .vertical_scrollbar(&scroll_for_bar),
+            )
+            .when(total_panes > 1, |box_el| {
+                let cwd_hint = tab
+                    .display_cwd()
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                box_el.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(6.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(5.))
+                        .bg(rgba(colors.card_user_bg))
+                        .border_1()
+                        .border_color(rgba(colors.card_border))
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .opacity(if is_focused { 0.85 } else { 0.0 })
+                        .group_hover(pane_grp_hover, |s| s.opacity(1.0))
+                        .when(!cwd_hint.is_empty(), |pill| {
+                            pill.child(
                                 div()
                                     .text_size(px(10.))
                                     .text_color(rgba(colors.foreground_subtle))
-                                    .child(self.tr("报错跳转:", "Refs:")),
+                                    .max_w(px(90.))
+                                    .truncate()
+                                    .child(cwd_hint),
                             )
-                            .children(pty_refs.iter().enumerate().map(|(ridx, rf)| {
-                                let p = rf.rel_path.clone();
-                                let ln = rf.line;
-                                Button::new(format!("pty-fref-{ridx}"))
-                                    .ghost()
-                                    .xsmall()
-                                    .child(rf.label.clone())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.open_file_preview_at_line(p.clone(), ln, cx);
-                                    }))
+                        })
+                        .child(
+                            div()
+                                .id(SharedString::from(format!(
+                                    "pty-pane-close-{}",
+                                    pane.pane_id
+                                )))
+                                .size(px(15.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .h_flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(rgba(colors.hover)))
+                                .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.close_terminal_pane_action(&gid_close, &pid_close, cx);
+                                }))
+                                .child(Icon::new(Glyph::X).size(px(10.))),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_terminal_tools_drawer(
+        &self,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ws_key = self.active_workspace_dir().display().to_string();
+        let saved_actions = self
+            .preferences
+            .saved_terminal_actions
+            .get(&ws_key)
+            .cloned()
+            .unwrap_or_default();
+
+        div()
+            .px_3()
+            .py_1p5()
+            .border_b_1()
+            .border_color(rgba(colors.card_border))
+            .bg(rgb(colors.card_bg))
+            .v_flex()
+            .gap(px(5.))
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .w(px(150.))
+                            .child(Input::new(&self.terminal_ui.terminal_search_input).h(px(24.))),
+                    )
+                    .child(
+                        Button::new("pty-copy")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("复制", "Copy"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(tab) = this.pty_manager.active_tab() {
+                                    let text = tab.tail_plain_text(200);
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                                }
                             })),
                     )
-                })
+                    .child(
+                        Button::new("pty-clear")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("清空", "Clear"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_active_terminal_action(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("pty-dup-tab")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("克隆标签", "Clone"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.duplicate_active_terminal_tab_action(cx);
+                                this.sync_terminal_workspaces(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("pty-restart-tab")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("重启 Shell", "Restart"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.restart_active_terminal_tab_action(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("pty-sync-cwd")
+                            .ghost()
+                            .xsmall()
+                            .child("Sync CWD")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.sync_active_terminal_cwd_action(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("term-export-log")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("导出日志", "Export Log"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_active_terminal_log_action(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("pty-broadcast-toggle")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.terminal_ui.terminal_broadcast_open)
+                            .child(self.tr("广播", "Broadcast"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.terminal_ui.terminal_broadcast_open =
+                                    !this.terminal_ui.terminal_broadcast_open;
+                                this.notify_terminal(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("pty-snippets-toggle")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.terminal_ui.pty_snippets_open)
+                            .child(self.tr("命令库", "Snippets"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_pty_snippets_action(window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .children(self.dev_preview.project_tasks.iter().take(6).map(|task| {
+                        let cmd = task.command.clone();
+                        Button::new(format!("term-proj-task-{}", task.id))
+                            .ghost()
+                            .xsmall()
+                            .tooltip(format!("{} ({})", task.command, task.source))
+                            .child(format!("▷ {}", task.label))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.run_saved_terminal_action(cmd.clone(), cx);
+                            }))
+                    }))
+                    .child(
+                        Button::new("term-proj-task-refresh")
+                            .ghost()
+                            .xsmall()
+                            .tooltip(self.tr("重新扫描项目任务", "Rescan project tasks"))
+                            .child(self.tr("扫描任务", "Scan"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_project_tasks(cx);
+                            })),
+                    )
+                    .children(saved_actions.into_iter().map(|act| {
+                        let cmd = act.command.clone();
+                        let del_id = act.id.clone();
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgba(colors.card_user_bg))
+                            .child(
+                                Button::new(format!("term-act-run-{}", act.id))
+                                    .ghost()
+                                    .xsmall()
+                                    .child(act.label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.run_saved_terminal_action(cmd.clone(), cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("term-act-del-{}", act.id))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(Glyph::X)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.delete_terminal_action(&del_id, cx);
+                                    })),
+                            )
+                    }))
+                    .child(
+                        Button::new("term-act-toggle-new")
+                            .ghost()
+                            .xsmall()
+                            .selected(self.terminal_ui.terminal_action_editor_open)
+                            .child(self.tr("+ 快捷命令", "+ Action"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.terminal_ui.terminal_action_editor_open =
+                                    !this.terminal_ui.terminal_action_editor_open;
+                                this.notify_terminal(cx);
+                            })),
+                    ),
+            )
+            .when(self.terminal_ui.terminal_action_editor_open, |col| {
+                col.child(
+                    div()
+                        .h_flex()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .w(px(120.))
+                                .child(Input::new(&self.terminal_ui.terminal_action_label_input)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.terminal_ui.terminal_action_cmd_input)),
+                        )
+                        .child(
+                            Button::new("term-act-save-btn")
+                                .primary()
+                                .xsmall()
+                                .child(self.tr("保存", "Save"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.save_terminal_action(window, cx);
+                                })),
+                        ),
+                )
             })
-            .when(self.terminal_ui.pty_snippets_open && !show_logs, |col| {
+            .child(self.agent_processes_strip(colors, cx))
+            .when(self.terminal_ui.terminal_broadcast_open, |col| {
+                col.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(div().flex_1().child(
+                            Input::new(&self.terminal_ui.terminal_broadcast_input).h(px(24.)),
+                        ))
+                        .child(
+                            Button::new("pty-bcast-send-btn")
+                                .primary()
+                                .xsmall()
+                                .child(self.tr("全发", "Send All"))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.broadcast_terminal_command_action(window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("pty-bcast-ctrlc-btn")
+                                .danger()
+                                .xsmall()
+                                .child("Ctrl+C All")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.broadcast_terminal_ctrl_c_action(cx);
+                                })),
+                        ),
+                )
+            })
+            .when(self.terminal_ui.pty_snippets_open, |col| {
                 let sq = self
                     .terminal_ui
                     .pty_snippet_filter_input
@@ -864,7 +1445,7 @@ impl PiDesktopApp {
                         .rounded(px(6.))
                         .border_1()
                         .border_color(rgba(colors.card_border))
-                        .bg(rgb(colors.card_bg))
+                        .bg(rgb(colors.root_bg))
                         .v_flex()
                         .gap(px(4.))
                         .child(
@@ -943,26 +1524,124 @@ impl PiDesktopApp {
                         ),
                 )
             })
-            .child(body)
-            .child(
+            .into_any_element()
+    }
+
+    fn append_pty_extracted_file_refs(
+        &self,
+        col: gpui::Div,
+        active_pty_snapshot: Option<(
+            u64,
+            u64,
+            std::sync::Arc<Vec<crate::pty_terminal::CachedPtyLine>>,
+        )>,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let ws = self.active_workspace_dir();
+        let pty_refs: std::sync::Arc<Vec<file_browser::ExtractedFileRef>> =
+            if let Some((tab_hash, ver, lines)) = active_pty_snapshot {
+                let cached_exact = self.caches.pty_file_refs_cache.borrow().as_ref().and_then(
+                    |(ch, cver, cws, refs)| {
+                        (*ch == tab_hash && *cver == ver && cws == &ws)
+                            .then(|| std::sync::Arc::clone(refs))
+                    },
+                );
+                if let Some(hit) = cached_exact {
+                    hit
+                } else {
+                    let stale_or_empty = self
+                        .caches
+                        .pty_file_refs_cache
+                        .borrow()
+                        .as_ref()
+                        .and_then(|(ch, _, cws, refs)| {
+                            (*ch == tab_hash && cws == &ws).then(|| std::sync::Arc::clone(refs))
+                        })
+                        .unwrap_or_else(|| std::sync::Arc::new(Vec::new()));
+                    if !lines.is_empty()
+                        && self.caches.pty_file_refs_inflight.get() != Some((tab_hash, ver))
+                    {
+                        self.caches
+                            .pty_file_refs_inflight
+                            .set(Some((tab_hash, ver)));
+                        let ws_bg = ws.clone();
+                        let lines_bg = lines;
+                        let worker = self.runtime.spawn_blocking(move || {
+                            let start = lines_bg.len().saturating_sub(50);
+                            let mut tail_txt = String::new();
+                            for (idx, line) in lines_bg[start..].iter().enumerate() {
+                                if idx > 0 {
+                                    tail_txt.push('\n');
+                                }
+                                tail_txt.push_str(line.text.as_ref());
+                            }
+                            file_browser::extract_workspace_file_refs(&ws_bg, &tail_txt, 6)
+                        });
+                        cx.spawn(async move |this, cx| {
+                            let res = worker.await;
+                            let _ = this.update(cx, |this, cx| {
+                                if this.caches.pty_file_refs_inflight.get() == Some((tab_hash, ver))
+                                {
+                                    this.caches.pty_file_refs_inflight.set(None);
+                                }
+                                if let Ok(refs) = res {
+                                    let changed = this
+                                        .caches
+                                        .pty_file_refs_cache
+                                        .borrow()
+                                        .as_ref()
+                                        .is_none_or(|(pth, _, pws, prev)| {
+                                            let shown = if *pth == tab_hash && pws == &ws {
+                                                prev.as_slice()
+                                            } else {
+                                                &[]
+                                            };
+                                            shown != refs.as_slice()
+                                        });
+                                    *this.caches.pty_file_refs_cache.borrow_mut() =
+                                        Some((tab_hash, ver, ws, std::sync::Arc::new(refs)));
+                                    if changed {
+                                        this.notify_terminal(cx);
+                                    }
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                    stale_or_empty
+                }
+            } else {
+                std::sync::Arc::new(Vec::new())
+            };
+        col.when(!pty_refs.is_empty(), |c| {
+            c.child(
                 div()
+                    .px_3()
+                    .pt_1()
                     .h_flex()
-                    .gap_2()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&self.terminal_ui.terminal_input)),
+                            .text_size(px(10.))
+                            .text_color(rgba(colors.foreground_subtle))
+                            .child(self.tr("报错跳转:", "Refs:")),
                     )
-                    .child(
-                        action("terminal-run", self.tr("运行", "Run"), Glyph::Play)
-                            .disabled(show_logs && self.is_executing)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.run_terminal(window, cx)),
-                            ),
-                    ),
+                    .children(pty_refs.iter().enumerate().map(|(ridx, rf)| {
+                        let p = rf.rel_path.clone();
+                        let ln = rf.line;
+                        Button::new(format!("pty-fref-{ridx}"))
+                            .ghost()
+                            .xsmall()
+                            .child(rf.label.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_file_preview_at_line(p.clone(), ln, cx);
+                            }))
+                    })),
             )
-            .into_any_element()
+        })
     }
 
     pub(super) fn agent_processes_strip(

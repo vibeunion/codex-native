@@ -27,7 +27,7 @@ pub(crate) enum SplitAxis {
 pub(crate) struct TerminalPaneRuntime {
     pub(crate) pane_id: String,
     pub(crate) pty_tab_id: String,
-    pub(crate) focus: FocusHandle,
+    pub(crate) focus: Option<FocusHandle>,
     pub(crate) scroll: UniformListScrollHandle,
     pub(crate) last_ver: Rc<Cell<(u64, u64)>>,
     pub(crate) last_dims: Rc<Cell<(u16, u16)>>,
@@ -38,7 +38,19 @@ impl TerminalPaneRuntime {
         Self {
             pane_id,
             pty_tab_id,
-            focus,
+            focus: Some(focus),
+            scroll: UniformListScrollHandle::new(),
+            last_ver: Rc::new(Cell::new((0, 0))),
+            last_dims: Rc::new(Cell::new((0, 0))),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_headless(pane_id: String, pty_tab_id: String) -> Self {
+        Self {
+            pane_id,
+            pty_tab_id,
+            focus: None,
             scroll: UniformListScrollHandle::new(),
             last_ver: Rc::new(Cell::new((0, 0))),
             last_dims: Rc::new(Cell::new((0, 0))),
@@ -381,5 +393,55 @@ mod tests {
             detect_shell_short_name(Some("C:\\Program Files\\PowerShell\\7\\pwsh.exe -NoLogo")),
             "pwsh"
         );
+    }
+
+    #[test]
+    fn binary_split_tree_supports_nested_splits_ratio_clamping_focus_cycle_and_collapse() {
+        use super::{
+            SplitAxis, TerminalPaneRuntime, TerminalWorkspaceTab, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO,
+        };
+        use std::collections::HashSet;
+
+        let p1 = TerminalPaneRuntime::new_headless("pane-1".into(), "pty-1".into());
+        let p2 = TerminalPaneRuntime::new_headless("pane-2".into(), "pty-2".into());
+        let p3 = TerminalPaneRuntime::new_headless("pane-3".into(), "pty-3".into());
+
+        let mut ws = TerminalWorkspaceTab::new_single("ws-1".into(), p1);
+        assert_eq!(ws.root.pane_count(), 1);
+
+        assert!(ws
+            .root
+            .split_pane("pane-1", "split-h".into(), SplitAxis::Horizontal, p2,));
+        assert_eq!(ws.root.pane_count(), 2);
+
+        assert!(ws
+            .root
+            .split_pane("pane-2", "split-v".into(), SplitAxis::Vertical, p3,));
+        assert_eq!(ws.root.pane_count(), 3);
+
+        assert_eq!(ws.root.cycle_pane_id("pane-1", 1), "pane-2");
+        assert_eq!(ws.root.cycle_pane_id("pane-2", 1), "pane-3");
+        assert_eq!(ws.root.cycle_pane_id("pane-3", 1), "pane-1");
+        assert_eq!(ws.root.cycle_pane_id("pane-1", -1), "pane-3");
+
+        assert!(ws.root.set_split_ratio("split-h", 0.99));
+        if let super::TerminalSplitNode::Split { ratio, .. } = &ws.root {
+            assert!((*ratio - MAX_SPLIT_RATIO).abs() < f32::EPSILON);
+        }
+        assert!(ws.root.set_split_ratio("split-h", 0.01));
+        if let super::TerminalSplitNode::Split { ratio, .. } = &ws.root {
+            assert!((*ratio - MIN_SPLIT_RATIO).abs() < f32::EPSILON);
+        }
+
+        ws.root = ws.root.close_pane("pane-2").expect("surviving root");
+        assert_eq!(ws.root.pane_count(), 2);
+        assert!(ws.root.find_pane("pane-2").is_none());
+        assert!(ws.root.find_pane("pane-3").is_some());
+
+        let mut alive = HashSet::new();
+        alive.insert("pty-1");
+        ws.root = ws.root.prune_missing_tabs(&alive).expect("pane-1 survives");
+        assert_eq!(ws.root.pane_count(), 1);
+        assert_eq!(ws.root.first_pane().pane_id, "pane-1");
     }
 }
