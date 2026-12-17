@@ -216,7 +216,11 @@ fn list_persisted_subagent_runs_in_dir(dir: &Path, limit: usize) -> Vec<Persiste
             Some((mtime, path))
         })
         .collect();
-    candidates.sort_by_key(|(mtime, _)| std::cmp::Reverse(*mtime));
+    // Break equal mtime ties deterministically by descending path so bounded
+    // scans select the same newest candidates on coarse-mtime filesystems.
+    candidates.sort_by(|(mtime_a, path_a), (mtime_b, path_b)| {
+        mtime_b.cmp(mtime_a).then_with(|| path_b.cmp(path_a))
+    });
     let scan_budget = cap.saturating_mul(2).max(16);
     let mut runs: Vec<PersistedSubagentRun> = candidates
         .into_iter()
