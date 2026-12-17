@@ -144,7 +144,7 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.overlay_ui.active_splitter_drag else {
+        let Some(drag) = self.overlay_ui.active_splitter_drag.clone() else {
             return;
         };
         if !event.dragging() {
@@ -182,6 +182,9 @@ impl PiDesktopApp {
                     self.preferences.terminal_height_px = next;
                     cx.notify();
                 }
+            }
+            SplitterDragKind::TerminalPane { .. } => {
+                // Split-pane drags are resolved by the terminal split view once attached.
             }
         }
     }

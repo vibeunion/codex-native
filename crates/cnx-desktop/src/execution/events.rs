@@ -362,9 +362,9 @@ impl PiDesktopApp {
                 if self.session.id == session_id {
                     let cats = categories.join(", ");
                     self.status_message = if self.language == Language::Chinese {
-                        format!("🛡 DLP 已自动脱敏 {count} 处敏感信息 ({cats})")
+                        format!("DLP 已自动脱敏 {count} 处敏感信息 ({cats})")
                     } else {
-                        format!("🛡 DLP redacted {count} secret(s): {cats}")
+                        format!("DLP redacted {count} secret(s): {cats}")
                     };
                 }
             }

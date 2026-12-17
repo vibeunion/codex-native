@@ -1083,8 +1083,8 @@ impl PiDesktopApp {
             );
             self.sync_remote.memory_notice = if pinned {
                 self.tr(
-                    "📌 已置顶记忆（优先注入提示词）",
-                    "📌 Memory pinned (priority injection)",
+                    "已置顶记忆（优先注入提示词）",
+                    "Memory pinned (priority injection)",
                 )
                 .into()
             } else {

@@ -1,5 +1,92 @@
 pub use cnx_app::ThemePreference;
 
+/// Concentric inset margin around the main stage when a left navigation rail is visible,
+pub const WORKBENCH_STAGE_INSET_PX: f32 = if cfg!(target_os = "windows") {
+    6.0
+} else {
+    4.0
+};
+
+#[cfg(target_os = "macos")]
+pub const UI_FONT_FAMILY: &str = ".SystemUIFont";
+#[cfg(target_os = "windows")]
+pub const UI_FONT_FAMILY: &str = "Segoe UI Variable Text";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const UI_FONT_FAMILY: &str = "Inter";
+
+#[cfg(target_os = "macos")]
+pub const MONO_FONT_FAMILY: &str = "SF Mono";
+#[cfg(target_os = "windows")]
+pub const MONO_FONT_FAMILY: &str = "Cascadia Mono";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const MONO_FONT_FAMILY: &str = "JetBrains Mono";
+
+/// Canonical 5-step typography scale derived from the user's base UI font size (default `14px`).
+/// Converges scattered ad-hoc fractional sizes onto a consistent optical hierarchy.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TypeScale {
+    /// `11px` at `14px` base — badges, kbd keycaps, micro counters.
+    pub caption: gpui_kit::Pixels,
+    /// `12px` at `14px` base — secondary metadata, directory paths, table headers.
+    pub meta: gpui_kit::Pixels,
+    /// `13.5px–14px` at `14px` base — primary prose, list rows, controls.
+    pub body: gpui_kit::Pixels,
+    /// `16px` at `14px` base — card titles, dialog headers.
+    pub title: gpui_kit::Pixels,
+    /// `20px` at `14px` base — page / section display headings.
+    pub heading: gpui_kit::Pixels,
+}
+
+impl TypeScale {
+    pub fn from_base_px(base_px: f32) -> Self {
+        use gpui_kit::px;
+        let b = base_px.clamp(12.0, 20.0);
+        Self {
+            caption: px((b - 3.0).max(10.0)),
+            meta: px((b - 2.0).max(11.0)),
+            body: px(b),
+            title: px(b + 2.0),
+            heading: px(b + 6.0),
+        }
+    }
+}
+
+/// Enables OpenType tabular numerals (`tnum = 1`) so live timers, token counts,
+/// latencies, and `+N / -M` diff counters never jitter horizontally.
+pub fn tabular_nums() -> gpui_kit::FontFeatures {
+    gpui_kit::FontFeatures::new([("tnum".parse().expect("valid OpenType tnum tag"), 1)])
+}
+
+/// `--shadow-composer-soft` (`0 1px 3px 4%` + `0 6px 18px 4%`, converted to GPUI Gaussian sigma).
+pub fn composer_soft_shadows(is_dark: bool) -> Vec<gpui_kit::BoxShadow> {
+    use gpui_kit::{hsla, px, BoxShadow};
+    if is_dark {
+        vec![
+            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.26)).blur_radius(px(2.)),
+            BoxShadow::new(px(0.), px(8.), hsla(0., 0., 0., 0.32))
+                .blur_radius(px(12.))
+                .spread_radius(px(-2.)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.045)).blur_radius(px(1.5)),
+            BoxShadow::new(px(0.), px(6.), hsla(0., 0., 0., 0.05))
+                .blur_radius(px(9.))
+                .spread_radius(px(-1.)),
+        ]
+    }
+}
+
+/// Subtle ambient shadow framing the concentric inner stage panel against the darker sidebar shell.
+pub fn stage_frame_shadows(is_dark: bool) -> Vec<gpui_kit::BoxShadow> {
+    use gpui_kit::{hsla, px, BoxShadow};
+    if is_dark {
+        vec![BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.30)).blur_radius(px(6.))]
+    } else {
+        vec![BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.035)).blur_radius(px(4.))]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ThemeColors {
     pub root_bg: u32,
@@ -45,9 +132,9 @@ pub struct ThemeColors {
 impl ThemeColors {
     pub fn light() -> Self {
         Self {
-            root_bg: 0xf8f8f8,
-            sidebar_bg: 0xf0f0f0,
-            text_primary: 0x262626,
+            root_bg: 0xfafafb,
+            sidebar_bg: 0xf0f0f2,
+            text_primary: 0x0d0d0d,
             card_bg: 0xffffff,
             panel_bg: 0xffffff,
             inline_code_bg: 0xe6e6e680,
@@ -60,14 +147,14 @@ impl ThemeColors {
             accent_green: 0x1e8a3e,
             settings_border: 0x0d0d0d1a,
             hover: 0x0d0d0d0d,
-            selected: 0x0d0d0d0d,
-            menu_hover: 0xf0f0f0,
-            muted_foreground: 0x26262699,
+            selected: 0x0d0d0d12,
+            menu_hover: 0xf0f0f2,
+            muted_foreground: 0x0d0d0d9e,
             remote_foreground_muted: 0x595959,
             shortcut_bg: 0xe6e6e6,
             shortcut_foreground: 0x5c5c5c,
-            foreground_subtle: 0x26262699,
-            foreground_subtlest: 0x26262666,
+            foreground_subtle: 0x0d0d0d9e,
+            foreground_subtlest: 0x0d0d0d66,
             workflow_bg: 0xfdfdfd,
             workflow_node_bg: 0x0d0d0d08,
             workflow_node_hover: 0x0d0d0d0d,
@@ -84,13 +171,15 @@ impl ThemeColors {
     }
 
     pub fn dark() -> Self {
+        // Outer shell/sidebar (#141416) < Main stage (#1b1b1e) < Side panel (#202024) < Cards/Composer (#2b2b2b),
+        // paired with crisp high-contrast primary foreground (#ffffff).
         Self {
-            root_bg: 0x161616,
-            sidebar_bg: 0x2b2b2b,
-            text_primary: 0xd4d4d4,
+            root_bg: 0x1b1b1e,
+            sidebar_bg: 0x141416,
+            text_primary: 0xffffff,
             card_bg: 0x2b2b2b,
-            panel_bg: 0x202020,
-            inline_code_bg: 0x36363680,
+            panel_bg: 0x202024,
+            inline_code_bg: 0x38383e8c,
             link: 0x80beff,
             card_border: 0xffffff1a,
             card_user_bg: 0xffffff0d,
@@ -101,14 +190,14 @@ impl ThemeColors {
             settings_border: 0xffffff1a,
             hover: 0xffffff0d,
             selected: 0xffffff1a,
-            menu_hover: 0x363636,
-            muted_foreground: 0xd4d4d499,
+            menu_hover: 0x34343a,
+            muted_foreground: 0xffffff9e,
             remote_foreground_muted: 0xb3b3b3,
             shortcut_bg: 0x363636,
             shortcut_foreground: 0xadadad,
-            foreground_subtle: 0xd4d4d499,
-            foreground_subtlest: 0xd4d4d44d,
-            workflow_bg: 0x252525,
+            foreground_subtle: 0xffffff9e,
+            foreground_subtlest: 0xffffff59,
+            workflow_bg: 0x222226,
             workflow_node_bg: 0xffffff0d,
             workflow_node_hover: 0xffffff1a,
             workflow_active: 0xff8a30,
@@ -148,13 +237,6 @@ impl ThemeColors {
     }
 }
 
-#[cfg(target_os = "macos")]
-pub const MONO_FONT_FAMILY: &str = "Menlo";
-#[cfg(target_os = "windows")]
-pub const MONO_FONT_FAMILY: &str = "Consolas";
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub const MONO_FONT_FAMILY: &str = "DejaVu Sans Mono";
-
 #[derive(Clone, Copy)]
 pub struct SemanticColors {
     pub surface: gpui_kit::Hsla,
@@ -179,7 +261,50 @@ pub struct SemanticColors {
 
 #[cfg(test)]
 mod tests {
-    use super::ThemeColors;
+    use super::{composer_soft_shadows, ThemeColors, TypeScale};
+
+    fn luma(rgb_hex: u32) -> f32 {
+        let r = ((rgb_hex >> 16) & 0xff) as f32;
+        let g = ((rgb_hex >> 8) & 0xff) as f32;
+        let b = (rgb_hex & 0xff) as f32;
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    #[test]
+    fn dark_and_light_palettes_enforce_concentric_luminance_elevation() {
+        let dark = ThemeColors::dark();
+        assert!(
+            luma(dark.sidebar_bg) < luma(dark.root_bg),
+            "dark sidebar shell must be deeper than main stage"
+        );
+        assert!(
+            luma(dark.root_bg) < luma(dark.panel_bg),
+            "dark main stage must sit below side panel"
+        );
+        assert!(
+            luma(dark.panel_bg) < luma(dark.card_bg),
+            "dark interactive cards/composer must float above panels"
+        );
+        assert!(
+            luma(dark.text_primary) > 235.0,
+            "dark primary ink must stay crisp white"
+        );
+
+        let light = ThemeColors::light();
+        assert!(
+            luma(light.sidebar_bg) < luma(light.root_bg),
+            "light sidebar shell must frame brighter inner stage"
+        );
+        assert!(luma(light.root_bg) <= luma(light.card_bg));
+        assert_eq!(composer_soft_shadows(false).len(), 2);
+        assert_eq!(composer_soft_shadows(true).len(), 2);
+
+        let scale = TypeScale::from_base_px(14.0);
+        assert_eq!(f32::from(scale.caption), 11.0);
+        assert_eq!(f32::from(scale.meta), 12.0);
+        assert_eq!(f32::from(scale.body), 14.0);
+        assert_eq!(f32::from(scale.title), 16.0);
+    }
 
     #[test]
     fn shortcut_badges_follow_tooltip_tag_palette() {

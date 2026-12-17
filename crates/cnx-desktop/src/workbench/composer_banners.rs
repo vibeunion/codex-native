@@ -133,6 +133,10 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Div {
         dock.when_some(
+            self.render_composer_todo_panel(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
             self.render_active_bg_commands_bar(target_width, c, cx),
             |dock, el| dock.child(el),
         )
@@ -754,18 +758,40 @@ impl PiDesktopApp {
                                         .when(self.policy_hooks.dlp_redacted_count > 0, |row| {
                                             row.child(
                                                 div()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
                                                     .px(px(6.))
                                                     .py(px(2.))
                                                     .rounded(px(6.))
                                                     .bg(rgba(c.card_user_bg))
                                                     .text_size(px(10.))
+                                                    .font_features(crate::theme::tabular_nums())
                                                     .text_color(rgba(c.foreground_subtle))
+                                                    .child(crate::brand_icons::vector_micro_icon(
+                                                        crate::brand_icons::VectorMicroGlyph::Shield,
+                                                        10.,
+                                                        c.muted_foreground,
+                                                    ))
                                                     .child(format!(
-                                                        "🛡 DLP: {}",
+                                                        "DLP: {}",
                                                         self.policy_hooks.dlp_redacted_count
                                                     )),
                                             )
                                         })
+                                        .child(
+                                            Button::new("ctx-xray-trajectory")
+                                                .ghost()
+                                                .xsmall()
+                                                .tooltip(self.tr(
+                                                    "打开右侧 6 色模型轨迹时间轴检视器 (/trajectory)",
+                                                    "Open 6-color Model Trajectory Timeline inspector (/trajectory)",
+                                                ))
+                                                .child(self.tr("轨迹 ↗", "Trajectory ↗"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_trajectory_inspector_action(cx);
+                                                })),
+                                        )
                                         .child(
                                             Button::new("ctx-xray-compact")
                                                 .ghost()

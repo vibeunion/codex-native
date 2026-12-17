@@ -77,7 +77,16 @@ impl PiDesktopApp {
                     } else {
                         KindEmphasis::Quiet
                     };
-                    let (summary, _) = self.present_summary(copy, None, emphasis);
+                    let (mut summary, _) = self.present_summary(copy, None, emphasis);
+                    summary.id_key = call.id.clone().into();
+                    summary.is_dark = Theme::global(cx).is_dark();
+                    summary.file_path =
+                        tool_file_path_for_display(&call.name, Some(&call.arguments));
+                    summary.diff_counts = inline_diff_cards::extract_tool_edit_diff_stats(
+                        &call.name,
+                        Some(&call.arguments),
+                        None,
+                    );
                     view = view.child(tool_summary_content(&summary, c));
                     if self.is_executing {
                         if let Some(live_tail) = self

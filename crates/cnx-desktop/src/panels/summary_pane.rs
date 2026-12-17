@@ -82,12 +82,13 @@ impl PiDesktopApp {
         let (sources, artifacts) = collect_session_sources_and_artifacts(&self.session.messages);
         let task_state = self.task_states.get(&self.session.id);
 
-        let sections: [(u8, &str, &str); 5] = [
+        let sections: [(u8, &str, &str); 6] = [
             (0, "全部", "All"),
             (1, "计划", "Plan"),
             (2, "来源与记忆", "Sources"),
             (3, "产物", "Artifacts"),
             (4, "活动与草稿", "Activity"),
+            (5, "轨迹时间轴", "Trajectory"),
         ];
 
         div()
@@ -141,6 +142,9 @@ impl PiDesktopApp {
                     })
                     .when(filter == 0 || filter == 4, |col| {
                         col.child(self.render_summary_activity_and_drafts(is_zh, cx))
+                    })
+                    .when(filter == 0 || filter == 5, |col| {
+                        col.child(self.render_summary_trajectory_section(is_zh, cx))
                     }),
             )
             .into_any_element()

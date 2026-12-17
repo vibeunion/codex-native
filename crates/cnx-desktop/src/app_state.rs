@@ -474,10 +474,22 @@ pub(crate) struct ReviewUiState {
     pub(crate) review_rebase_in_progress: bool,
     pub(crate) review_rename_branch_input: Entity<InputState>,
     pub(crate) review_advanced_git_open: bool,
+    #[allow(dead_code)]
+    pub(crate) side_pane_detached: bool,
 }
 
 pub(crate) struct TerminalUiState {
     pub(crate) terminal_visible: bool,
+    #[allow(dead_code)]
+    pub(crate) terminal_detached: bool,
+    #[allow(dead_code)]
+    pub(crate) terminal_tools_drawer_open: bool,
+    #[allow(dead_code)]
+    pub(crate) terminal_workspaces: Vec<crate::terminal_split::TerminalWorkspaceTab>,
+    #[allow(dead_code)]
+    pub(crate) active_workspace_group_id: Option<String>,
+    #[allow(dead_code)]
+    pub(crate) next_terminal_seq: usize,
     pub(crate) terminal_input: Entity<InputState>,
     pub(crate) terminal_output_scroll: ScrollHandle,
     pub(crate) pty_poll_task: Option<Task<()>>,

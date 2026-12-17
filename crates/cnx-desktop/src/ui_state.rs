@@ -399,11 +399,59 @@ pub(crate) struct ScrollUiState {
     pub(crate) copy_reset: std::cell::RefCell<Option<Task<()>>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SplitterDragKind {
-    Sidebar { start_x: f32, start_w: u16 },
-    RightPanel { start_x: f32, start_w: u16 },
-    Terminal { start_y: f32, start_h: u16 },
+    Sidebar {
+        start_x: f32,
+        start_w: u16,
+    },
+    RightPanel {
+        start_x: f32,
+        start_w: u16,
+    },
+    Terminal {
+        start_y: f32,
+        start_h: u16,
+    },
+    #[allow(dead_code)]
+    TerminalPane {
+        group_id: String,
+        split_id: String,
+        axis: crate::terminal_split::SplitAxis,
+        start_pos: f32,
+        span_px: f32,
+        start_ratio: f32,
+    },
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PinnedInspectorTarget {
+    File {
+        rel_path: String,
+        line: Option<usize>,
+    },
+    DiffFile {
+        rel_path: Option<String>,
+        mode: cnx_app::review::ReviewMode,
+    },
+    Trajectory {
+        role_filter: u8,
+    },
+    Problems,
+    Artifact {
+        id: String,
+        title: String,
+        kind: String,
+        content: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PinnedInspectorTab {
+    pub(crate) id: String,
+    pub(crate) label: String,
+    pub(crate) target: PinnedInspectorTarget,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -434,6 +482,10 @@ pub(crate) struct OverlayUiState {
     pub(crate) expanded_trajectory_keys: HashSet<String>,
     pub(crate) terminal_more_open: bool,
     pub(crate) review_toolbar_more_open: bool,
+    #[allow(dead_code)]
+    pub(crate) pinned_inspector_tabs: Vec<PinnedInspectorTab>,
+    #[allow(dead_code)]
+    pub(crate) active_pinned_tab_id: Option<String>,
 }
 
 pub(crate) struct TranscriptUiState {

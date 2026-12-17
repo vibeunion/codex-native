@@ -5,9 +5,7 @@ use gpui_kit::base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack};
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_kit::component::notification::Notification;
 use gpui_kit::component::select::Select;
-use gpui_kit::component::WindowExt;
 use gpui_kit::prelude::FluentBuilder;
 mod activity;
 mod agentconfig;
@@ -630,6 +628,17 @@ pub(super) fn chip_button(
     primary: Hsla,
     c: &ThemeColors,
 ) -> Button {
+    let _ = primary;
+    let border_col = if active {
+        rgba(c.dock_border_active)
+    } else {
+        rgba(c.settings_border)
+    };
+    let text_col: Hsla = if active {
+        rgb(c.text_primary).into()
+    } else {
+        rgba(c.foreground_subtle).into()
+    };
     Button::new(id)
         .ghost()
         .small()
@@ -637,11 +646,7 @@ pub(super) fn chip_button(
         .px(px(10.))
         .rounded(px(7.))
         .border_1()
-        .border_color(if active {
-            primary
-        } else {
-            rgba(c.settings_border).into()
-        })
+        .border_color(border_col)
         .bg(if active {
             rgba(c.selected)
         } else {
@@ -650,8 +655,9 @@ pub(super) fn chip_button(
         .child(
             div()
                 .text_size(font_size)
-                .font_medium()
-                .text_color(rgb(c.text_primary))
+                .when(active, |d| d.font_semibold())
+                .when(!active, |d| d.font_medium())
+                .text_color(text_col)
                 .child(label.into()),
         )
 }

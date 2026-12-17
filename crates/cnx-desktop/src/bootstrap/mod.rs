@@ -50,6 +50,10 @@ impl PiDesktopApp {
         self.ui_text(base)
     }
 
+    pub(crate) fn type_scale(&self) -> crate::theme::TypeScale {
+        crate::theme::TypeScale::from_base_px(f32::from(self.preferences.ui_font_size_px))
+    }
+
     pub(crate) fn active_theme_colors(&self, cx: &gpui::App) -> ThemeColors {
         if Theme::global(cx).is_dark() {
             ThemeColors::dark()

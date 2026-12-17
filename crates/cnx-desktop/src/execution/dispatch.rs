@@ -768,8 +768,8 @@ impl PiDesktopApp {
                     let findings = crate::review::audit_diff_security_impact(&pairs);
                     let report = if findings.is_empty() {
                         self.tr(
-                            "**🛡 Diff 安全影响审查**：当前打开的变更未检测到硬编码凭证、TLS 校验绕过、高危动态执行或敏感钩子变更。",
-                            "**🛡 Diff Security Audit**: No hardcoded secrets, TLS bypasses, dynamic exec sinks, or hook surface edits detected in the active diff.",
+                            "**Diff 安全影响审查**：当前打开的变更未检测到硬编码凭证、TLS 校验绕过、高危动态执行或敏感钩子变更。",
+                            "**Diff Security Audit**: No hardcoded secrets, TLS bypasses, dynamic exec sinks, or hook surface edits detected in the active diff.",
                         )
                         .to_string()
                     } else {
@@ -792,7 +792,7 @@ impl PiDesktopApp {
                             })
                             .collect();
                         format!(
-                            "**🛡 Diff Security Impact Findings ({})**\n{}",
+                            "**Diff Security Impact Findings ({})**\n{}",
                             findings.len(),
                             bullets.join("\n")
                         )
@@ -956,8 +956,8 @@ impl PiDesktopApp {
                         .insert(self.session.id.clone());
                     let msg = self
                         .tr(
-                            "🎯 目标预备态已开启：请直接发送下一条任务消息，将自动设为本会话持续目标（可配合 `/persistent` 开启多轮自动推进）。",
-                            "🎯 Goal mode armed: send your task next to bind it as the active session goal (pair with `/persistent` for autonomous follow-through).",
+                            "目标预备态已开启：请直接发送下一条任务消息，将自动设为本会话持续目标（可配合 `/persistent` 开启多轮自动推进）。",
+                            "Goal mode armed: send your task next to bind it as the active session goal (pair with `/persistent` for autonomous follow-through).",
                         )
                         .to_string();
                     self.status_message = msg.clone();
@@ -1546,6 +1546,10 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
+                crate::workbench::SlashCommand::OpenTrajectory => {
+                    self.open_trajectory_inspector_action(cx);
+                    return;
+                }
                 crate::workbench::SlashCommand::OpenKeymap => {
                     self.toggle_shortcuts_modal(window, cx);
                     return;
@@ -1663,7 +1667,7 @@ impl PiDesktopApp {
                                 .iter()
                                 .take(10)
                                 .map(|m| {
-                                    let pin = if m.pinned { "📌 " } else { "" };
+                                    let pin = if m.pinned { "[Pinned] " } else { "" };
                                     format!("- {pin}**{}**: {}", m.title, m.content)
                                 })
                                 .collect();
@@ -1707,12 +1711,12 @@ impl PiDesktopApp {
                     }
                     let msg = if self.language == Language::Chinese {
                         if next {
-                            "🔄 已开启 Persistent 持续推进模式：当会话存在活动 `/goal` 时，每轮结束后将自动检查进度并驱动下一轮（运行中随时按 `⌘↵`/`Alt+↵` 纠偏，或输入 `/persistent off` 关闭）。".to_string()
+                            "已开启 Persistent 持续推进模式：当会话存在活动 `/goal` 时，每轮结束后将自动检查进度并驱动下一轮（运行中随时按 `⌘↵`/`Alt+↵` 纠偏，或输入 `/persistent off` 关闭）。".to_string()
                         } else {
                             "已关闭本会话的 Persistent 持续推进模式。".to_string()
                         }
                     } else if next {
-                        "🔄 Persistent mode ON: active `/goal` objectives will automatically continue across turns until completed (steer anytime mid-turn, or run `/persistent off` to stop).".to_string()
+                        "Persistent mode ON: active `/goal` objectives will automatically continue across turns until completed (steer anytime mid-turn, or run `/persistent off` to stop).".to_string()
                     } else {
                         "Persistent mode OFF for this thread.".to_string()
                     };

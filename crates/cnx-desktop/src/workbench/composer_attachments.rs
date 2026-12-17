@@ -329,6 +329,7 @@ impl PiDesktopApp {
                 let token_start = popup.file_mention_token.unwrap_or(0);
                 let cleaned_draft = mentions::strip_active_mention(draft_text, token_start);
                 let is_zh = self.language == Language::Chinese;
+                let is_dark_popup = Theme::global(cx).is_dark();
                 col.child(
                     div()
                         .id("file-mention-suggestions")
@@ -483,12 +484,11 @@ impl PiDesktopApp {
                                             .items_center()
                                             .gap(px(8.))
                                             .min_w_0()
-                                            .child(
-                                                Icon::new(Glyph::FileText)
-                                                    .size(px(14.))
-                                                    .flex_shrink_0()
-                                                    .text_color(rgba(c.foreground_subtle)),
-                                            )
+                                            .child(crate::brand_icons::file_type_icon(
+                                                &rel,
+                                                14.,
+                                                is_dark_popup,
+                                            ))
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
@@ -870,10 +870,15 @@ impl PiDesktopApp {
         let attached_files = self.active_draft_files();
         let attached_images = self.active_draft_images();
         let attached_pasted = self.active_draft_pasted_snippets();
+        let inline_draft_tokens = specialized_tool_cards::extract_inline_composer_tokens(
+            &self.input_state.read(cx).value(),
+        );
+        let is_dark_chips = Theme::global(cx).is_dark();
         let composer_inspect_hint = self.tr("点击查看说明", "Click to view instructions");
         let composer_remove_label = self.tr("移除技能", "Remove skill");
         let composer_remove_file_label = self.tr("移除文件", "Remove file");
         let composer_remove_image_label = self.tr("移除图片", "Remove image");
+        let composer_remove_token_label = self.tr("移除内联标记", "Remove inline token");
         let composer_busy = self.is_executing;
         let show_vision_guard =
             !attached_images.is_empty() && self.active_model_capabilities().vision.is_unsupported();
@@ -970,7 +975,8 @@ impl PiDesktopApp {
                 )
             })
                             .when(
-                                !attached_skills.is_empty()
+                                !inline_draft_tokens.is_empty()
+                                    || !attached_skills.is_empty()
                                     || !attached_files.is_empty()
                                     || !attached_images.is_empty()
                                     || !attached_pasted.is_empty(),
@@ -984,6 +990,161 @@ impl PiDesktopApp {
                                         .flex_wrap()
                                         .items_center()
                                         .gap(px(6.))
+                                        .children(inline_draft_tokens.into_iter().enumerate().map(
+                                            |(tidx, tok)| {
+                                                let rm_start = tok.start_byte;
+                                                let rm_end = tok.end_byte;
+                                                let kind = tok.kind;
+                                                let file_jump = (kind == specialized_tool_cards::InlineComposerTokenKind::FilePath)
+                                                    .then(|| tok.display_label.clone());
+                                                let short_disp = match kind {
+                                                    specialized_tool_cards::InlineComposerTokenKind::FilePath => tok
+                                                        .display_label
+                                                        .rsplit('/')
+                                                        .next()
+                                                        .unwrap_or(tok.display_label.as_str())
+                                                        .to_string(),
+                                                    _ => tok.display_label.clone(),
+                                                };
+                                                let tip = tok.raw_token.clone();
+                                                let border_col = match kind {
+                                                    specialized_tool_cards::InlineComposerTokenKind::SlashCommand
+                                                    | specialized_tool_cards::InlineComposerTokenKind::VirtualMention => rgba(c.dock_border_active),
+                                                    _ => rgba(c.dock_border),
+                                                };
+                                                let fg_col = match kind {
+                                                    specialized_tool_cards::InlineComposerTokenKind::SlashCommand
+                                                    | specialized_tool_cards::InlineComposerTokenKind::VirtualMention => rgb(c.link),
+                                                    _ => rgb(c.text_primary),
+                                                };
+                                                let icon_el: AnyElement = match kind {
+                                                    specialized_tool_cards::InlineComposerTokenKind::FilePath => {
+                                                        crate::brand_icons::file_type_icon(
+                                                            &tok.display_label,
+                                                            13.,
+                                                            is_dark_chips,
+                                                        )
+                                                        .into_any_element()
+                                                    }
+                                                    specialized_tool_cards::InlineComposerTokenKind::SkillMention => {
+                                                        Icon::new(Glyph::WandSparkles)
+                                                            .size(px(12.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .into_any_element()
+                                                    }
+                                                    specialized_tool_cards::InlineComposerTokenKind::SlashCommand => {
+                                                        Icon::new(Glyph::Terminal)
+                                                            .size(px(11.5))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(c.link))
+                                                            .into_any_element()
+                                                    }
+                                                    specialized_tool_cards::InlineComposerTokenKind::VirtualMention => {
+                                                        Icon::new(Glyph::Sparkles)
+                                                            .size(px(11.5))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(c.link))
+                                                            .into_any_element()
+                                                    }
+                                                };
+                                                let pill = div()
+                                                    .id(format!("composer-inline-tok-{tidx}"))
+                                                    .h(px(23.))
+                                                    .max_w(px(240.))
+                                                    .min_w_0()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .pl(px(8.))
+                                                    .pr(px(3.))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(border_col)
+                                                    .bg(rgba(c.selected))
+                                                    .tooltip(move |window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            tip.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap(px(4.))
+                                                            .min_w_0()
+                                                            .when(file_jump.is_some(), |d| d.cursor_pointer())
+                                                            .child(icon_el)
+                                                            .child(
+                                                                div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(self.ui_text(11.5))
+                                                                    .font_medium()
+                                                                    .text_color(fg_col)
+                                                                    .child(short_disp),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        Button::new(format!(
+                                                            "composer-inline-tok-rm-{tidx}"
+                                                        ))
+                                                        .ghost()
+                                                        .small()
+                                                        .h(px(17.))
+                                                        .w(px(17.))
+                                                        .p_0()
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .tooltip(composer_remove_token_label)
+                                                        .disabled(composer_busy)
+                                                        .child(
+                                                            Icon::new(Glyph::X)
+                                                                .size(px(11.))
+                                                                .text_color(rgba(c.foreground_subtle)),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                let cur = this
+                                                                    .input_state
+                                                                    .read(cx)
+                                                                    .value()
+                                                                    .to_string();
+                                                                let next = specialized_tool_cards::remove_inline_token_range(
+                                                                    &cur, rm_start, rm_end,
+                                                                );
+                                                                this.push_composer_undo_snapshot(&cur);
+                                                                this.input_state.update(cx, |inp, cx| {
+                                                                    inp.set_value(next.clone(), window, cx);
+                                                                    inp.focus(window, cx);
+                                                                });
+                                                                if next.is_empty() {
+                                                                    this.draft_state
+                                                                        .drafts
+                                                                        .remove(&this.session.id);
+                                                                } else {
+                                                                    this.draft_state.drafts.insert(
+                                                                        this.session.id.clone(),
+                                                                        next,
+                                                                    );
+                                                                }
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                    );
+                                                if let Some(fp) = file_jump {
+                                                    pill.on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.review_ui.review_visible = true;
+                                                        this.overlay_ui.right_panel_tab =
+                                                            RightPanelTab::Files;
+                                                        this.open_file_preview(fp.clone(), cx);
+                                                    }))
+                                                } else {
+                                                    pill
+                                                }
+                                            },
+                                        ))
                                         .children(attached_skills.iter().map(|skill_id| {
                                             let display_name = self.skill_display_name(skill_id);
                                             let inspect_id = skill_id.clone();
@@ -1112,21 +1273,19 @@ impl PiDesktopApp {
                                                         div()
                                                             .h_flex()
                                                             .items_center()
-                                                            .gap(px(4.))
+                                                            .gap(px(5.))
                                                             .min_w_0()
-                                                            .child(
-                                                                Icon::new(Glyph::FileText)
-                                                                    .size(px(12.))
-                                                                    .flex_shrink_0()
-                                                                    .text_color(rgba(
-                                                                        c.foreground_subtle,
-                                                                    )),
-                                                            )
+                                                            .child(crate::brand_icons::file_type_icon(
+                                                                rel_path,
+                                                                13.,
+                                                                is_dark_chips,
+                                                            ))
                                                             .child(
                                                                 div()
                                                                     .min_w_0()
                                                                     .truncate()
                                                                     .text_size(self.ui_text(12.))
+                                                                    .font_medium()
                                                                     .text_color(rgb(c.text_primary))
                                                                     .child(short_name),
                                                             ),
@@ -1481,5 +1640,135 @@ impl PiDesktopApp {
                                     )
                                 },
                             )
+    }
+    pub(super) fn composer_popup_data(
+        &self,
+        draft_text: &str,
+        active_slash_q: Option<&str>,
+        active_mention: Option<mentions::ActiveMention<'_>>,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<ComposerPopupData>> {
+        if active_slash_q.is_none() && active_mention.is_none() {
+            return None;
+        }
+        let is_zh = self.language == Language::Chinese;
+        let subagents_opt = if matches!(active_mention, Some(mentions::ActiveMention::File { .. }))
+        {
+            Some(self.cached_subagent_profiles(cx))
+        } else {
+            None
+        };
+        let subagents_ver = subagents_opt.as_ref().map_or(0, |(v, _)| *v);
+        let custom_prompts_len = self.skill_prompt.custom_prompts.len();
+        let skills_len = self.skill_registry.all().len();
+        let cached_docs_len = self.sync_remote.cached_docs.len();
+        let workspace_files_len = self.ws_index.workspace_files.len();
+        let workspace_symbols_len = self.ws_index.workspace_symbols.len();
+        let now = std::time::Instant::now();
+        let cached = {
+            let guard = self.caches.composer_popup_cache.borrow();
+            guard
+                .as_ref()
+                .filter(|c| {
+                    c.draft_text == draft_text
+                        && c.custom_prompts_len == custom_prompts_len
+                        && c.skills_len == skills_len
+                        && c.cached_docs_len == cached_docs_len
+                        && c.workspace_files_len == workspace_files_len
+                        && c.workspace_symbols_len == workspace_symbols_len
+                        && c.subagents_ver == subagents_ver
+                        && c.is_zh == is_zh
+                        && now.duration_since(c.built_at) < std::time::Duration::from_secs(2)
+                })
+                .map(|c| Arc::clone(&c.data))
+        };
+        if let Some(hit) = cached {
+            return Some(hit);
+        }
+        let mut data = ComposerPopupData::default();
+        if let Some(query) = active_slash_q {
+            data.slash_suggestions = filter_slash_commands(query).into_iter().take(6).collect();
+            let q = query.trim().to_lowercase();
+            data.custom_slash_suggestions = self
+                .skill_prompt
+                .custom_prompts
+                .iter()
+                .filter(|p| {
+                    q.is_empty()
+                        || contains_ignore_case(&p.name, &q)
+                        || contains_ignore_case(&p.description, &q)
+                })
+                .take(5)
+                .cloned()
+                .collect();
+            let check_mcp_prefix = q.starts_with("mcp") || q.contains(':');
+            data.mcp_slash_suggestions = self
+                .mcp_manager
+                .all_prompts()
+                .into_iter()
+                .filter(|(server_id, server_name, p)| {
+                    if q.is_empty() {
+                        return true;
+                    }
+                    contains_ignore_case(server_name, &q)
+                        || contains_ignore_case(&p.name, &q)
+                        || contains_ignore_case(&p.description, &q)
+                        || (check_mcp_prefix
+                            && contains_ignore_case(&format!("mcp:{}:{}", server_id, p.name), &q))
+                })
+                .take(6)
+                .collect();
+        }
+        if data.slash_suggestions.is_empty()
+            && data.custom_slash_suggestions.is_empty()
+            && data.mcp_slash_suggestions.is_empty()
+        {
+            match active_mention {
+                Some(mentions::ActiveMention::Skill { token_start, query }) => {
+                    data.skill_mention_token = Some(token_start);
+                    data.skill_suggestions =
+                        mentions::filter_skills(self.skill_registry.all(), query)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                }
+                Some(mentions::ActiveMention::File { token_start, query }) => {
+                    let dyn_hits = mentions::build_dynamic_at_suggestions(
+                        mentions::DynamicAtSuggestionInputs {
+                            query,
+                            is_zh,
+                            subagents: subagents_opt.as_ref().map(|(_, arc)| arc.0.as_slice()),
+                            cached_docs: &self.sync_remote.cached_docs,
+                            mcp_resources: self.mcp_manager.all_resources(),
+                            workspace_symbols: &self.ws_index.workspace_symbols,
+                            codex_plugins: self.codex_eco.codex_plugins.as_ref(),
+                        },
+                    );
+                    data.file_mention_token = Some(token_start);
+                    data.virtual_mention_suggestions = mentions::filter_virtual_mentions(query);
+                    data.dynamic_at_suggestions = dyn_hits;
+                    data.file_suggestions =
+                        mentions::filter_workspace_files(&self.ws_index.workspace_files, query)
+                            .into_iter()
+                            .map(str::to_string)
+                            .collect();
+                }
+                None => {}
+            }
+        }
+        let arc = Arc::new(data);
+        *self.caches.composer_popup_cache.borrow_mut() = Some(CachedComposerPopup {
+            draft_text: draft_text.to_string(),
+            custom_prompts_len,
+            skills_len,
+            cached_docs_len,
+            workspace_files_len,
+            workspace_symbols_len,
+            subagents_ver,
+            is_zh,
+            built_at: now,
+            data: Arc::clone(&arc),
+        });
+        Some(arc)
     }
 }

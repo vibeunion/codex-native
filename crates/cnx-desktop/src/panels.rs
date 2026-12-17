@@ -25,6 +25,7 @@ mod review_toolbar;
 mod review_view;
 mod rich_file_viewer;
 mod summary_pane;
+mod trajectory_pane;
 mod workspace_panels;
 
 #[allow(unused_imports)]

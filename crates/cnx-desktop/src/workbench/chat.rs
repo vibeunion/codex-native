@@ -66,6 +66,9 @@ impl PiDesktopApp {
         if sidebar_is_visible(self.sidebar.sidebar_visible, viewport_w) {
             width -=
                 crate::ui_primitives::effective_sidebar_width_px(self.preferences.sidebar_width_px);
+            if !self.settings_ui.show_settings {
+                width -= px(crate::theme::WORKBENCH_STAGE_INSET_PX + 2.);
+            }
         }
         let side_pane_open = self.review_ui.review_visible
             || self.workflow_pane_active()
@@ -1011,10 +1014,18 @@ impl PiDesktopApp {
                         .gap(px(4.))
                         .child(
                             div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(4.))
                                 .text_size(px(10.5))
                                 .font_medium()
                                 .text_color(rgba(c.foreground_subtle))
-                                .child(self.tr("📌 书签:", "📌 Pinned:")),
+                                .child(crate::brand_icons::vector_micro_icon(
+                                    crate::brand_icons::VectorMicroGlyph::Bookmark,
+                                    11.,
+                                    c.muted_foreground,
+                                ))
+                                .child(self.tr("书签:", "Pinned:")),
                         )
                         .children(pinned_pills.into_iter().take(8).map(|(mid, label)| {
                             let jump_id = mid.clone();
@@ -1310,6 +1321,19 @@ impl PiDesktopApp {
                                 window,
                                 cx,
                             ));
+                            if message.role == cnx_runtime::Role::Assistant
+                                && !message.content.is_empty()
+                            {
+                                if let Some(comment_cards) = this.render_assistant_code_comment_cards(
+                                    &message.id,
+                                    &message.content,
+                                    &colors_copy,
+                                    window,
+                                    cx,
+                                ) {
+                                    row = row.child(comment_cards);
+                                }
+                            }
                         }
                         if let Some(state) = this.task_states.get(&this.session.id) {
                             for workflow in state
@@ -1321,6 +1345,14 @@ impl PiDesktopApp {
                             }
                         }
                         if let Some(summary) = turn_summary {
+                            if let Some(deliverables) = this.render_turn_deliverable_cards(
+                                &summary.turn_id,
+                                &summary.changes,
+                                &colors_copy,
+                                cx,
+                            ) {
+                                row = row.child(deliverables);
+                            }
                             row = row.child(this.file_summary_panel(
                                 &summary.turn_id,
                                 &summary.changes,
@@ -1466,10 +1498,15 @@ impl PiDesktopApp {
             .unwrap_or_default();
         let label = summary_label(&kind, &copy.detail, &status);
         let summary = ToolSummary {
+            id_key: SharedString::default(),
             icon: copy.icon,
             kind: kind.into(),
             detail: copy.detail.into(),
             status: status.into(),
+            file_path: None,
+            diff_counts: None,
+            is_dark: false,
+            reduced_motion: self.preferences.reduced_motion,
             text_size: self.ui_text(14.),
             chevron_open,
             chevron_opacity: if chevron_open.is_some() { 1. } else { 0. },

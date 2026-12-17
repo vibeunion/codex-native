@@ -60,9 +60,41 @@ impl PiDesktopApp {
         };
         let drag_border = rgb(c.link);
         let drag_bg = rgba(c.card_user_bg);
+        let is_dark = Theme::global(cx).is_dark();
+        let reduced_motion = self.preferences.reduced_motion;
+        let active_provider_brand = {
+            if let Some(m) = self.provider_ui.provider_registry.active_model() {
+                match &m.source {
+                    cnx_runtime::provider_registry::ModelSource::Channel { channel_id } => self
+                        .provider_ui
+                        .provider_registry
+                        .channels
+                        .iter()
+                        .find(|ch| &ch.id == channel_id)
+                        .map(|ch| crate::brand_icons::infer_provider_brand(&ch.name, &ch.base_url))
+                        .unwrap_or_else(|| {
+                            crate::brand_icons::infer_provider_brand(&m.model_id, &self.api_base)
+                        }),
+                    cnx_runtime::provider_registry::ModelSource::Account { account_id } => self
+                        .provider_ui
+                        .provider_registry
+                        .accounts
+                        .iter()
+                        .find(|a| &a.id == account_id)
+                        .map(|a| crate::brand_icons::infer_oauth_brand(a.provider))
+                        .unwrap_or(crate::brand_icons::ProviderBrand::OpenAi),
+                    cnx_runtime::provider_registry::ModelSource::ProviderPool { provider } => {
+                        crate::brand_icons::infer_oauth_brand(*provider)
+                    }
+                }
+            } else {
+                crate::brand_icons::infer_provider_brand(&self.model_identifier, &self.api_base)
+            }
+        };
         let smart_paste_app = cx.entity().downgrade();
         let surface =
                         composer_input_surface(c)
+                            .shadow(crate::theme::composer_soft_shadows(is_dark))
                             .id("composer-shell")
                             .track_focus(&self.input_state.read(cx).focus_handle(cx))
                             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -82,6 +114,49 @@ impl PiDesktopApp {
                                 if this.handle_vim_composer_key_down(event, window, cx) {
                                     cx.stop_propagation();
                                     return;
+                                }
+                                if key == "backspace"
+                                    && !modifiers.control
+                                    && !modifiers.platform
+                                    && !modifiers.alt
+                                    && !modifiers.shift
+                                {
+                                    let (cur_val, sel) = {
+                                        let st = this.input_state.read(cx);
+                                        (st.value().to_string(), st.selected_range())
+                                    };
+                                    if sel.start == sel.end
+                                        && sel.end > 0
+                                        && sel.end <= cur_val.len()
+                                        && cur_val.is_char_boundary(sel.end)
+                                    {
+                                        if let Some(new_prefix) =
+                                            specialized_tool_cards::try_atomic_backspace_token(
+                                                &cur_val[..sel.end],
+                                            )
+                                        {
+                                            let next_cursor = new_prefix.len();
+                                            let next_val =
+                                                format!("{new_prefix}{}", &cur_val[sel.end..]);
+                                            this.push_composer_undo_snapshot(&cur_val);
+                                            this.input_state.update(cx, |inp, cx| {
+                                                inp.set_value(next_val.clone(), window, cx);
+                                                inp.set_selected_range(
+                                                    next_cursor..next_cursor,
+                                                    cx,
+                                                );
+                                            });
+                                            if next_val.is_empty() {
+                                                this.draft_state.drafts.remove(&this.session.id);
+                                            } else {
+                                                this.draft_state
+                                                    .drafts
+                                                    .insert(this.session.id.clone(), next_val);
+                                            }
+                                            cx.stop_propagation();
+                                            return;
+                                        }
+                                    }
                                 }
                                 if this.is_executing
                                     && key == "enter"
@@ -332,8 +407,8 @@ impl PiDesktopApp {
         };
         let tier_active = !tier_mode.is_empty();
         let tier_lbl = match tier_mode {
-            "ultrafast" => self.tr("⚡⚡ Ultrafast", "⚡⚡ Ultrafast"),
-            "priority" => self.tr("⚡ Fast", "⚡ Fast"),
+            "ultrafast" => self.tr("Ultrafast", "Ultrafast"),
+            "priority" => self.tr("Fast", "Fast"),
             "flex" => self.tr("Flex", "Flex"),
             _ => self.tr("Auto", "Auto"),
         };
@@ -433,15 +508,15 @@ impl PiDesktopApp {
                                                 })
                                                 .when(tier_active, |row| {
                                                     let chip_label = match tier_mode {
-                                                        "ultrafast" => self.tr("⚡⚡ Ultrafast ×", "⚡⚡ Ultrafast ×"),
-                                                        "priority" => self.tr("⚡ Fast ×", "⚡ Fast ×"),
+                                                        "ultrafast" => self.tr("Ultrafast ×", "Ultrafast ×"),
+                                                        "priority" => self.tr("Fast ×", "Fast ×"),
                                                         _ => self.tr("Flex ×", "Flex ×"),
                                                     };
                                                     row.child(
                                                         composer_toolbar::option_button("composer-fast-tier")
                                                             .ghost()
-                                                            .border_color(rgb(c.link))
-                                                            .bg(rgba(c.card_user_bg))
+                                                            .border_color(rgba(c.dock_border_active))
+                                                            .bg(rgba(c.selected))
                                                             .tooltip(self.tr(
                                                                 "点击恢复默认推理通道 (Auto)",
                                                                 "Click to reset service tier to Auto",
@@ -449,9 +524,18 @@ impl PiDesktopApp {
                                                             .disabled(self.is_executing)
                                                             .child(
                                                                 div()
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(4.))
                                                                     .whitespace_nowrap()
                                                                     .text_size(self.ui_text(11.))
+                                                                    .font_medium()
                                                                     .text_color(rgb(c.link))
+                                                                    .child(crate::brand_icons::vector_micro_icon(
+                                                                        crate::brand_icons::VectorMicroGlyph::Bolt,
+                                                                        11.,
+                                                                        c.link,
+                                                                    ))
                                                                     .child(chip_label),
                                                             )
                                                             .on_click(cx.listener(|this, _, _, cx| {
@@ -1044,8 +1128,8 @@ impl PiDesktopApp {
                                                                                         move |mut sub, _, _| {
                                                                                             for (val, lbl) in [
                                                                                                 ("", "Auto"),
-                                                                                                ("ultrafast", "⚡⚡ Ultrafast"),
-                                                                                                ("priority", "⚡ Fast (priority)"),
+                                                                                                ("ultrafast", "Ultrafast"),
+                                                                                                ("priority", "Fast (priority)"),
                                                                                                 ("flex", "Flex"),
                                                                                             ] {
                                                                                                 let tier_app = tier_app.clone();
@@ -1177,12 +1261,53 @@ impl PiDesktopApp {
                                                                 self.tr("选择模型", "Select model"),
                                                             )
                                                             .tooltip(model_label.clone())
-                                                            .child(composer_toolbar::model_content(
-                                                                model_label.clone(),
-                                                                toolbar_fit.model_compact,
-                                                                self.ui_text(14.),
-                                                                c,
-                                                            ))
+                                                            .child({
+                                                                let roll_id = SharedString::from(format!("model-roll-{}", model_label));
+                                                                let lbl_el = div()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .child(model_label.clone());
+                                                                let animated_lbl: AnyElement = if reduced_motion {
+                                                                    lbl_el.into_any_element()
+                                                                } else {
+                                                                    lbl_el
+                                                                        .with_animation(
+                                                                            roll_id,
+                                                                            gpui::Animation::new(std::time::Duration::from_millis(180))
+                                                                                .with_easing(gpui_kit::base::animation::cubic_bezier(0.4, 0.0, 0.2, 1.0)),
+                                                                            |el, delta| {
+                                                                                el.opacity(0.35 + 0.65 * delta)
+                                                                                    .mt(px((1.0 - delta) * 3.0))
+                                                                            },
+                                                                        )
+                                                                        .into_any_element()
+                                                                };
+                                                                div()
+                                                                    .h_flex()
+                                                                    .min_w_0()
+                                                                    .items_center()
+                                                                    .gap(px(5.))
+                                                                    .text_size(self.ui_text(13.5))
+                                                                    .line_height(relative(1.5))
+                                                                    .font_medium()
+                                                                    .whitespace_nowrap()
+                                                                    .text_color(rgb(c.text_primary))
+                                                                    .child(crate::brand_icons::provider_brand_badge(
+                                                                        active_provider_brand,
+                                                                        16.,
+                                                                        is_dark,
+                                                                    ))
+                                                                    .when(!toolbar_fit.model_compact, |content| {
+                                                                        content
+                                                                            .child(animated_lbl)
+                                                                            .child(
+                                                                                Icon::new(Glyph::ChevronDown)
+                                                                                    .size(px(13.))
+                                                                                    .flex_shrink_0()
+                                                                                    .text_color(rgba(c.foreground_subtlest)),
+                                                                            )
+                                                                    })
+                                                            })
                                                             .disabled(self.is_executing)
                                                             .dropdown_menu_with_anchor(
                                                                 Anchor::BottomCenter,
@@ -1220,26 +1345,35 @@ impl PiDesktopApp {
                                                                                     .map(|(_, id)| (*id).to_string())
                                                                                     .collect()
                                                                             };
-                                                                            let items: Vec<(String, String, String)> = enabled_models
+                                                                            let items: Vec<(String, String, String, String)> = enabled_models
                                                                                 .into_iter()
                                                                                 .map(|m| {
                                                                                     let src = read
                                                                                         .provider_ui
                                                                                         .provider_registry
                                                                                         .source_label(&m.source);
-                                                                                    let vision_mark = if read
-                                                                                        .model_capabilities_for(&m.model_id, Some(m))
-                                                                                        .vision
-                                                                                        .is_supported()
-                                                                                    {
-                                                                                        " 👁"
+                                                                                    let caps = read.model_capabilities_for(&m.model_id, Some(m));
+                                                                                    let mut meta_parts: Vec<String> = Vec::new();
+                                                                                    if let Some(ctx_win) = caps.context_window {
+                                                                                        if ctx_win >= 1_000_000 {
+                                                                                            meta_parts.push(format!("{}M", ctx_win / 1_000_000));
+                                                                                        } else if ctx_win >= 1_000 {
+                                                                                            meta_parts.push(format!("{}K", ctx_win / 1_000));
+                                                                                        }
+                                                                                    }
+                                                                                    if caps.vision.is_supported() {
+                                                                                        meta_parts.push(if is_zh { "视觉".into() } else { "Vision".into() });
+                                                                                    }
+                                                                                    let suffix = if meta_parts.is_empty() {
+                                                                                        String::new()
                                                                                     } else {
-                                                                                        ""
+                                                                                        format!(" · {}", meta_parts.join(" · "))
                                                                                     };
                                                                                     (
                                                                                         m.key.clone(),
                                                                                         m.model_id.clone(),
-                                                                                        format!("{}{} · {src}", m.display_name, vision_mark),
+                                                                                        src,
+                                                                                        format!("{}{suffix}", m.display_name),
                                                                                     )
                                                                                 })
                                                                                 .collect();
@@ -1316,39 +1450,66 @@ impl PiDesktopApp {
                                                                                 .as_deref()
                                                                                 .unwrap_or(fallback_id.as_str());
                                                                             if !items.is_empty() {
-                                                                                for (key, mid, label) in items {
-                                                                                    let app = app.clone();
-                                                                                    let checked = if thread_override.is_some() {
-                                                                                        effective_id.eq_ignore_ascii_case(&mid) || effective_id == key
+                                                                                type GroupedModelMenuRow =
+                                                                                    (String, String, String);
+                                                                                let mut groups: Vec<(
+                                                                                    String,
+                                                                                    Vec<GroupedModelMenuRow>,
+                                                                                )> = Vec::new();
+                                                                                for (key, mid, src, label) in items {
+                                                                                    if let Some((_, bucket)) = groups.iter_mut().find(|(g, _)| g == &src) {
+                                                                                        bucket.push((key, mid, label));
                                                                                     } else {
-                                                                                        active_key.as_deref() == Some(key.as_str())
-                                                                                    };
-                                                                                    menu = menu.item(
-                                                                                        PopupMenuItem::new(label)
-                                                                                            .checked(checked)
-                                                                                            .on_click(move |_, window, cx| {
-                                                                                                let key = key.clone();
-                                                                                                let mid = mid.clone();
-                                                                                                let _ = app.update(cx, |this, cx| {
-                                                                                                    if this.aux_ui.model_picker_try_in_thread {
-                                                                                                        this.set_thread_only_model_override(&mid, Some(key), cx);
-                                                                                                    } else {
-                                                                                                        this.session.model = None;
-                                                                                                        this.select_managed_model(&key, window, cx);
-                                                                                                    }
-                                                                                                });
-                                                                                            }),
-                                                                                    );
+                                                                                        groups.push((src, vec![(key, mid, label)]));
+                                                                                    }
+                                                                                }
+                                                                                let multi_group = groups.len() > 1;
+                                                                                for (g_idx, (group_name, group_items)) in groups.into_iter().enumerate() {
+                                                                                    if g_idx > 0 {
+                                                                                        menu = menu.item(PopupMenuItem::separator());
+                                                                                    }
+                                                                                    if multi_group {
+                                                                                        menu = menu.item(PopupMenuItem::label(group_name));
+                                                                                    }
+                                                                                    for (key, mid, label) in group_items {
+                                                                                        let app = app.clone();
+                                                                                        let checked = if thread_override.is_some() {
+                                                                                            effective_id.eq_ignore_ascii_case(&mid) || effective_id == key
+                                                                                        } else {
+                                                                                            active_key.as_deref() == Some(key.as_str())
+                                                                                        };
+                                                                                        menu = menu.item(
+                                                                                            PopupMenuItem::new(label)
+                                                                                                .checked(checked)
+                                                                                                .on_click(move |_, window, cx| {
+                                                                                                    let key = key.clone();
+                                                                                                    let mid = mid.clone();
+                                                                                                    let _ = app.update(cx, |this, cx| {
+                                                                                                        if this.aux_ui.model_picker_try_in_thread {
+                                                                                                            this.set_thread_only_model_override(&mid, Some(key), cx);
+                                                                                                        } else {
+                                                                                                            this.session.model = None;
+                                                                                                            this.select_managed_model(&key, window, cx);
+                                                                                                        }
+                                                                                                    });
+                                                                                                }),
+                                                                                        );
+                                                                                    }
                                                                                 }
                                                                                 if !catalog_models.is_empty() {
                                                                                     menu = menu.item(PopupMenuItem::separator());
+                                                                                    menu = menu.item(PopupMenuItem::label("Codex"));
                                                                                     for (name, id, has_vision) in catalog_models {
                                                                                         let app = app.clone();
                                                                                         let model = id.clone();
                                                                                         let display = name.clone();
-                                                                                        let vision_mark = if has_vision { " 👁" } else { "" };
+                                                                                        let vision_tag = if has_vision {
+                                                                                            if is_zh { " · 视觉" } else { " · Vision" }
+                                                                                        } else {
+                                                                                            ""
+                                                                                        };
                                                                                         menu = menu.item(
-                                                                                            PopupMenuItem::new(format!("{name}{vision_mark} · Codex"))
+                                                                                            PopupMenuItem::new(format!("{name}{vision_tag}"))
                                                                                                 .checked(effective_id == id)
                                                                                                 .on_click(move |_, window, cx| {
                                                                                                     let _ = app.update(cx, |this, cx| {
@@ -1369,7 +1530,16 @@ impl PiDesktopApp {
                                                                                     }
                                                                                 }
                                                                             } else {
+                                                                                let mut last_brand_group: Option<&'static str> = None;
                                                                                 for (name, id) in MODELS {
+                                                                                    let grp = crate::brand_icons::infer_provider_brand(name, id).display_group_label();
+                                                                                    if last_brand_group != Some(grp) {
+                                                                                        if last_brand_group.is_some() {
+                                                                                            menu = menu.item(PopupMenuItem::separator());
+                                                                                        }
+                                                                                        menu = menu.item(PopupMenuItem::label(grp));
+                                                                                        last_brand_group = Some(grp);
+                                                                                    }
                                                                                     let app = app.clone();
                                                                                     let model = id.to_string();
                                                                                     menu = menu.item(
@@ -1400,9 +1570,13 @@ impl PiDesktopApp {
                                                                                     let app = app.clone();
                                                                                     let model = id.clone();
                                                                                     let display = name.clone();
-                                                                                    let vision_mark = if has_vision { " 👁" } else { "" };
+                                                                                    let vision_tag = if has_vision {
+                                                                                        if is_zh { " · 视觉" } else { " · Vision" }
+                                                                                    } else {
+                                                                                        ""
+                                                                                    };
                                                                                     menu = menu.item(
-                                                                                        PopupMenuItem::new(format!("{name}{vision_mark} (Codex)"))
+                                                                                        PopupMenuItem::new(format!("{name}{vision_tag} · Codex"))
                                                                                             .checked(effective_id == id)
                                                                                             .on_click(move |_, window, cx| {
                                                                                                 let _ = app.update(cx, |this, cx| {
@@ -1422,6 +1596,24 @@ impl PiDesktopApp {
                                                                                     );
                                                                                 }
                                                                             }
+                                                                            let manage_app = app.clone();
+                                                                            let manage_lbl = if is_zh {
+                                                                                "管理供应商与自动获取模型…"
+                                                                            } else {
+                                                                                "Manage Providers & Auto-Fetch…"
+                                                                            };
+                                                                            menu = menu
+                                                                                .item(PopupMenuItem::separator())
+                                                                                .item(PopupMenuItem::new(manage_lbl).on_click(
+                                                                                    move |_, _, cx| {
+                                                                                        let _ = manage_app.update(cx, |this, cx| {
+                                                                                            this.settings_ui.show_settings = true;
+                                                                                            this.settings_ui.settings_section =
+                                                                                                SettingsSection::Providers;
+                                                                                            cx.notify();
+                                                                                        });
+                                                                                    },
+                                                                                ));
                                                                         }
                                                                         menu
                                                                     }
@@ -1442,7 +1634,24 @@ impl PiDesktopApp {
                                                                 .disabled(self.is_executing)
                                                                 .tooltip(self.tr("思考强度", "Reasoning effort"))
                                                                 .accessibility_label(self.tr("选择思考强度", "Select reasoning effort"))
-                                                                .child(
+                                                                .child({
+                                                                    let effort_roll_id = SharedString::from(format!("effort-roll-{}", reasoning_label));
+                                                                    let effort_el = div().child(reasoning_label);
+                                                                    let animated_effort: AnyElement = if reduced_motion {
+                                                                        effort_el.into_any_element()
+                                                                    } else {
+                                                                        effort_el
+                                                                            .with_animation(
+                                                                                effort_roll_id,
+                                                                                gpui::Animation::new(std::time::Duration::from_millis(180))
+                                                                                    .with_easing(gpui_kit::base::animation::cubic_bezier(0.4, 0.0, 0.2, 1.0)),
+                                                                                |el, delta| {
+                                                                                    el.opacity(0.35 + 0.65 * delta)
+                                                                                        .mt(px((1.0 - delta) * 3.0))
+                                                                                },
+                                                                            )
+                                                                            .into_any_element()
+                                                                    };
                                                                     div()
                                                                         .h_flex()
                                                                         .items_center()
@@ -1451,14 +1660,14 @@ impl PiDesktopApp {
                                                                         .line_height(relative(1.5))
                                                                         .whitespace_nowrap()
                                                                         .text_color(rgba(c.foreground_subtle))
-                                                                        .child(reasoning_label)
+                                                                        .child(animated_effort)
                                                                         .child(
                                                                             Icon::new(Glyph::ChevronDown)
                                                                                 .size(px(13.))
                                                                                 .flex_shrink_0()
                                                                                 .text_color(rgba(c.foreground_subtlest)),
-                                                                        ),
-                                                                )
+                                                                        )
+                                                                })
                                                                 .dropdown_menu_with_anchor(
                                                                     Anchor::BottomCenter,
                                                                     move |mut menu, _, _| {
@@ -1513,17 +1722,22 @@ impl PiDesktopApp {
                                                     .when(show_context_usage, |row| {
                                                         let pct = ctx_usage.usage_pct;
                                                         let warn = pct >= 75;
-                                                        let bar_color = if warn {
-                                                            rgb(c.workflow_error)
+                                                        let ring_rgb = if pct >= 85 {
+                                                            c.workflow_error
+                                                        } else if pct >= 70 {
+                                                            c.workflow_active
                                                         } else {
-                                                            rgb(c.link)
+                                                            c.link
                                                         };
-                                                        let fill_w = px(20. * (f32::from(pct) / 100.0).max(0.05));
+                                                        let ring_img = crate::brand_icons::context_ring_svg_image(pct, ring_rgb, is_dark);
+                                                        let mcp_list = self.mcp_manager.server_summaries();
+                                                        let mcp_connected = mcp_list.iter().filter(|s| s.3).count();
                                                         let tip = format!(
-                                                            "{} / {} tokens ({pct}%) · ~${:.4} ({})",
+                                                            "{} / {} tokens ({pct}%) · ~${:.4} · MCP {mcp_connected}/{} ({})",
                                                             compact_token_count(ctx_usage.estimated_tokens),
                                                             compact_token_count(ctx_usage.context_window),
                                                             ctx_usage.estimated_cost_usd,
+                                                            mcp_list.len(),
                                                             self.tr("点击展开上下文透视", "Click to inspect context")
                                                         );
                                                         row.child(
@@ -1541,22 +1755,15 @@ impl PiDesktopApp {
                                                                         .gap(px(5.))
                                                                         .whitespace_nowrap()
                                                                         .child(
-                                                                            div()
-                                                                                .w(px(20.))
-                                                                                .h(px(5.))
-                                                                                .rounded_full()
-                                                                                .bg(rgba(c.card_border))
-                                                                                .overflow_hidden()
-                                                                                .child(
-                                                                                    div()
-                                                                                        .w(fill_w)
-                                                                                        .h_full()
-                                                                                        .bg(bar_color),
-                                                                                ),
+                                                                            gpui_kit::img(ring_img)
+                                                                                .size(px(16.))
+                                                                                .flex_shrink_0(),
                                                                         )
                                                                         .child(
                                                                             div()
                                                                                 .text_size(self.ui_text(11.))
+                                                                                .font_medium()
+                                                                                .font_features(crate::theme::tabular_nums())
                                                                                 .text_color(if warn {
                                                                                     gpui::Hsla::from(rgb(c.workflow_error))
                                                                                 } else {

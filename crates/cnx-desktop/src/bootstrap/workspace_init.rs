@@ -504,6 +504,8 @@ impl PiDesktopApp {
                 expanded_trajectory_keys: HashSet::new(),
                 terminal_more_open: false,
                 review_toolbar_more_open: false,
+                pinned_inspector_tabs: Vec::new(),
+                active_pinned_tab_id: None,
             },
             transcript_ui: ui_state::TranscriptUiState {
                 expanded_tools: saved.expanded_tools,
