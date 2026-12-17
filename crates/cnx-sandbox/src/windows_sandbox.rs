@@ -24,6 +24,9 @@
 //!    - Direct `argv` (`DirectCommandSpec`) spawns `CreateProcessAsUserW` directly with `PATHEXT` (`.exe`/`.cmd`/`.bat`)
 //!      resolution and MSVCRT quoting, bypassing shell parsing altogether.
 
+pub use crate::brush_shell::{
+    quote_win32_arg, windows_cmd_invocation_tail, windows_cmd_raw_command_arg,
+};
 use crate::brush_shell::{
     is_windows_batch_script, resolve_windows_executable_in_env, run_brush_command_stdio_sync,
     DirectCommandSpec,
@@ -237,46 +240,6 @@ pub fn resolve_self_hosted_shell_executable() -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Quotes a single Win32 `CreateProcessW` argument following MSVCRT argv parsing rules.
-pub fn quote_win32_arg(arg: &str) -> String {
-    if !arg.is_empty()
-        && !arg
-            .chars()
-            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
-    {
-        return arg.to_string();
-    }
-    let mut out = String::with_capacity(arg.len() + 4);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in arg.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
-            out.push('"');
-            backslashes = 0;
-        } else {
-            out.extend(std::iter::repeat_n('\\', backslashes));
-            out.push(ch);
-            backslashes = 0;
-        }
-    }
-    out.extend(std::iter::repeat_n('\\', backslashes * 2));
-    out.push('"');
-    out
-}
-
-/// Formats a shell command string for Windows `cmd /S /C` passed via `raw_arg`.
-pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
-    format!("\"{command_str}\"")
-}
-
-/// The raw command-line tail for `cmd.exe` (`/D /S /C "<command>"`).
-pub fn windows_cmd_invocation_tail(command_str: &str) -> String {
-    format!("/D /S /C {}", windows_cmd_raw_command_arg(command_str))
 }
 
 /// Formats `(application_exe, full_win32_cmdline)` for Direct `argv` execution on Windows,
