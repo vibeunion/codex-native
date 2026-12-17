@@ -14,6 +14,9 @@ pub enum PaletteAction {
     CompactSession,
     PopoutDiff,
     PopoutThread,
+    ToggleDetachTerminal,
+    ToggleDetachSidePane,
+    CycleIslandFocus,
     OpenInIde,
     OpenInNewWindow,
     SetSandbox(cnx_runtime::SandboxMode),
@@ -245,6 +248,35 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
             .into(),
             badge: tr("窗口", "Window").into(),
             kind: PaletteItemKind::Action(PaletteAction::PopoutThread),
+        },
+        PaletteItem {
+            id: "act-detach-terminal".into(),
+            title: tr("撕离 / 归位独立终端窗口", "Tear Off / Dock Terminal Window").into(),
+            subtitle: crate::ui_primitives::default_detach_terminal_combo().into(),
+            badge: tr("窗口", "Window").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ToggleDetachTerminal),
+        },
+        PaletteItem {
+            id: "act-detach-side-pane".into(),
+            title: tr(
+                "撕离 / 归位独立检视窗口",
+                "Tear Off / Dock Inspector Window",
+            )
+            .into(),
+            subtitle: crate::ui_primitives::default_detach_review_combo().into(),
+            badge: tr("窗口", "Window").into(),
+            kind: PaletteItemKind::Action(PaletteAction::ToggleDetachSidePane),
+        },
+        PaletteItem {
+            id: "act-cycle-island-focus".into(),
+            title: tr(
+                "在对话岛 / 终端岛 / 检视岛之间切换焦点",
+                "Cycle Focus Across Workbench Islands",
+            )
+            .into(),
+            subtitle: crate::ui_primitives::default_focus_next_island_combo().into(),
+            badge: tr("导航", "Nav").into(),
+            kind: PaletteItemKind::Action(PaletteAction::CycleIslandFocus),
         },
         PaletteItem {
             id: "act-ide".into(),

@@ -812,6 +812,7 @@ impl PiDesktopApp {
                             ws.root.set_split_ratio(&sid, 0.5);
                         }
                         this.overlay_ui.active_splitter_drag = None;
+                        this.schedule_save(cx);
                         this.notify_terminal(cx);
                         return;
                     }

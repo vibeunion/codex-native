@@ -22,9 +22,11 @@ pub use preferences::{
     check_budget_threshold_warning_localized, commit_ui_font_size, current_local_hour,
     default_prompt_presets, export_safe_settings_bundle_json, is_in_quiet_hours,
     record_recent_reviewed_pr, toggle_pinned_message_id, ui_text_px, BudgetConfig,
-    DesktopSettingsBundle, ModelRoutingConfig, NavNumberShortcutTarget, Preferences,
-    ProjectOverrides, PromptPresetSlot, RecentReviewedPr, SavedTerminalAction, SideChatThread,
-    SidebarSortMode,
+    DesktopSettingsBundle, ModelRoutingConfig, NavNumberShortcutTarget,
+    PersistedPinnedInspectorTab, PersistedPinnedInspectorTarget, PersistedSplitAxis,
+    PersistedTerminalSplitLayout, PersistedTerminalWorkspaceLayout,
+    PersistedWorkspaceWorkbenchLayout, Preferences, ProjectOverrides, PromptPresetSlot,
+    RecentReviewedPr, SavedTerminalAction, SideChatThread, SidebarSortMode,
 };
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};

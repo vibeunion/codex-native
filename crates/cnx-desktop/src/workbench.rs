@@ -1505,6 +1505,26 @@ impl Render for PiDesktopApp {
             .on_action(
                 cx.listener(|this, _: &ZoomReset, _, cx| this.adjust_ui_zoom_action(None, cx)),
             )
+            .on_action(cx.listener(
+                |this, _: &crate::ui_primitives::ToggleDetachTerminal, _, cx| {
+                    this.toggle_detach_terminal_action(cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::ui_primitives::ToggleDetachReview, _, cx| {
+                    this.toggle_detach_side_pane_action(cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::ui_primitives::FocusNextIsland, window, cx| {
+                    this.cycle_workspace_island_focus(1, window, cx);
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::ui_primitives::FocusPrevIsland, window, cx| {
+                    this.cycle_workspace_island_focus(-1, window, cx);
+                },
+            ))
             .on_action(cx.listener(|this, _: &EmergencyStop, _, cx| {
                 if this.is_executing {
                     this.stop_run(cx);
@@ -1723,9 +1743,27 @@ impl Render for PiDesktopApp {
                         .bg(rgb(colors.root_bg))
                         .rounded(px(12.))
                         .border_1()
-                        .border_color(rgba(colors.card_border))
+                        .border_color(
+                            if (terminal_docked || side_pane_docked)
+                                && self.overlay_ui.focused_island_index == 0
+                            {
+                                gpui::Hsla::from(rgb(splitters::splitter_sky_hex(is_dark)))
+                                    .opacity(0.55)
+                            } else {
+                                rgba(colors.card_border).into()
+                            },
+                        )
                         .overflow_hidden()
                         .shadow(crate::theme::stage_frame_shadows(is_dark))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                if this.overlay_ui.focused_island_index != 0 {
+                                    this.overlay_ui.focused_island_index = 0;
+                                    cx.notify();
+                                }
+                            }),
+                        )
                         .child(self.header(window, compact, viewport_width, &colors, cx))
                         .when(!self.persistence.storage_error.is_empty(), |root| {
                             root.child(
@@ -1758,6 +1796,13 @@ impl Render for PiDesktopApp {
                         .child(conversation_island)
                         .when(terminal_docked, |col| {
                             let vp_h = window.viewport_size().height;
+                            let term_island_border: gpui::Hsla =
+                                if self.overlay_ui.focused_island_index == 1 {
+                                    gpui::Hsla::from(rgb(splitters::splitter_sky_hex(is_dark)))
+                                        .opacity(0.55)
+                                } else {
+                                    rgba(colors.card_border).into()
+                                };
                             let terminal_surface = self
                                 .sub_views
                                 .terminal_view
@@ -1781,7 +1826,7 @@ impl Render for PiDesktopApp {
                                     .bg(rgb(colors.root_bg))
                                     .rounded(px(12.))
                                     .border_1()
-                                    .border_color(rgba(colors.card_border))
+                                    .border_color(term_island_border)
                                     .overflow_hidden()
                                     .shadow(crate::theme::stage_frame_shadows(is_dark))
                                     .child(terminal_surface),
@@ -1804,6 +1849,13 @@ impl Render for PiDesktopApp {
                                 viewport_width,
                                 self.preferences.right_panel_width_px,
                             );
+                            let side_island_border: gpui::Hsla =
+                                if self.overlay_ui.focused_island_index == 2 {
+                                    gpui::Hsla::from(rgb(splitters::splitter_sky_hex(is_dark)))
+                                        .opacity(0.55)
+                                } else {
+                                    rgba(colors.card_border).into()
+                                };
                             let side_surface = self
                                 .sub_views
                                 .review_pane_view
@@ -1823,7 +1875,7 @@ impl Render for PiDesktopApp {
                                         .bg(rgb(colors.root_bg))
                                         .rounded(px(12.))
                                         .border_1()
-                                        .border_color(rgba(colors.card_border))
+                                        .border_color(side_island_border)
                                         .overflow_hidden()
                                         .shadow(crate::theme::stage_frame_shadows(is_dark))
                                         .child(side_surface),

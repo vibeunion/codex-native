@@ -261,6 +261,93 @@ pub struct Preferences {
     pub max_conversation_width_px: u16,
     #[serde(default)]
     pub statusline_mode: String,
+    #[serde(default)]
+    pub workspace_workbench_layouts: HashMap<String, PersistedWorkspaceWorkbenchLayout>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistedSplitAxis {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersistedTerminalSplitLayout {
+    Pane {
+        #[serde(default)]
+        cwd: Option<String>,
+    },
+    Split {
+        axis: PersistedSplitAxis,
+        ratio: f32,
+        first: Box<PersistedTerminalSplitLayout>,
+        second: Box<PersistedTerminalSplitLayout>,
+    },
+}
+
+impl Default for PersistedTerminalSplitLayout {
+    fn default() -> Self {
+        Self::Pane { cwd: None }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedTerminalWorkspaceLayout {
+    pub root: PersistedTerminalSplitLayout,
+    pub focused_leaf_index: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersistedPinnedInspectorTarget {
+    File {
+        rel_path: String,
+        #[serde(default)]
+        line: Option<usize>,
+    },
+    DiffFile {
+        #[serde(default)]
+        rel_path: Option<String>,
+        #[serde(default)]
+        mode_key: String,
+    },
+    Trajectory {
+        #[serde(default)]
+        role_filter: u8,
+    },
+    Problems,
+    Artifact {
+        id: String,
+        title: String,
+        artifact_kind: String,
+        content: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedPinnedInspectorTab {
+    pub id: String,
+    pub label: String,
+    pub target: PersistedPinnedInspectorTarget,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PersistedWorkspaceWorkbenchLayout {
+    pub review_visible: bool,
+    pub side_pane_detached: bool,
+    pub right_panel_tab_key: String,
+    pub terminal_visible: bool,
+    pub terminal_detached: bool,
+    pub terminal_tools_drawer_open: bool,
+    pub active_terminal_workspace_index: usize,
+    pub terminal_workspaces: Vec<PersistedTerminalWorkspaceLayout>,
+    pub pinned_inspector_tabs: Vec<PersistedPinnedInspectorTab>,
+    pub active_pinned_tab_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -726,6 +813,7 @@ impl Default for Preferences {
             voice_muted: false,
             max_conversation_width_px: 0,
             statusline_mode: String::new(),
+            workspace_workbench_layouts: HashMap::new(),
         }
     }
 }
@@ -998,5 +1086,60 @@ mod tests {
         let explicit_cap: Preferences =
             serde_json::from_str(r#"{"max_agent_iterations": 50}"#).expect("explicit 50");
         assert_eq!(explicit_cap.max_agent_iterations, 50);
+    }
+
+    #[test]
+    fn persisted_workspace_workbench_layout_roundtrips_splits_pins_and_detach_flags() {
+        let layout = PersistedWorkspaceWorkbenchLayout {
+            review_visible: true,
+            side_pane_detached: true,
+            right_panel_tab_key: "files".into(),
+            terminal_visible: true,
+            terminal_detached: false,
+            terminal_tools_drawer_open: false,
+            active_terminal_workspace_index: 0,
+            terminal_workspaces: vec![PersistedTerminalWorkspaceLayout {
+                root: PersistedTerminalSplitLayout::Split {
+                    axis: PersistedSplitAxis::Horizontal,
+                    ratio: 0.38,
+                    first: Box::new(PersistedTerminalSplitLayout::Pane {
+                        cwd: Some("/repo/crates".into()),
+                    }),
+                    second: Box::new(PersistedTerminalSplitLayout::Split {
+                        axis: PersistedSplitAxis::Vertical,
+                        ratio: 0.62,
+                        first: Box::new(PersistedTerminalSplitLayout::Pane { cwd: None }),
+                        second: Box::new(PersistedTerminalSplitLayout::Pane { cwd: None }),
+                    }),
+                },
+                focused_leaf_index: 2,
+            }],
+            pinned_inspector_tabs: vec![
+                PersistedPinnedInspectorTab {
+                    id: "pin-1".into(),
+                    label: "workbench.rs:42".into(),
+                    target: PersistedPinnedInspectorTarget::File {
+                        rel_path: "src/workbench.rs".into(),
+                        line: Some(42),
+                    },
+                },
+                PersistedPinnedInspectorTab {
+                    id: "pin-2".into(),
+                    label: "Trajectory".into(),
+                    target: PersistedPinnedInspectorTarget::Trajectory { role_filter: 3 },
+                },
+            ],
+            active_pinned_tab_id: Some("pin-1".into()),
+        };
+        let mut prefs = Preferences::default();
+        prefs
+            .workspace_workbench_layouts
+            .insert("/repo".into(), layout.clone());
+        let encoded = serde_json::to_string(&prefs).expect("encode prefs");
+        let decoded: Preferences = serde_json::from_str(&encoded).expect("decode prefs");
+        assert_eq!(
+            decoded.workspace_workbench_layouts.get("/repo"),
+            Some(&layout)
+        );
     }
 }
