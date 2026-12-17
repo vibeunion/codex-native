@@ -1455,4 +1455,65 @@ mod tests {
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(stdout.contains("space-path-ok"), "stdout: {stdout}");
     }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_direct_argv_and_brush_coreutils_runtime_smoke() {
+        crate::windows_sandbox::prepend_bundled_windows_coreutils_to_process_path(&[]);
+        let root = tempfile::tempdir().unwrap();
+        let shim_dir = root.path().join("Direct Tools");
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        let echo_shim = shim_dir.join("echo-arg.cmd");
+        std::fs::write(&echo_shim, "@echo off\r\necho arg1=[%~1] arg2=[%~2]\r\n").unwrap();
+
+        // 1. Direct `argv` onto `.cmd` shim with shell metacharacters & unexpanded env tokens
+        let direct_shim = crate::brush_shell::DirectCommandSpec::new(
+            echo_shim.to_string_lossy().into_owned(),
+            vec!["alpha & beta".into(), "spaced \"quote\" item".into()],
+        )
+        .unwrap();
+        let mut shim_cmd = build_sandboxed_direct_command(
+            root.path(),
+            &direct_shim,
+            SandboxConfig {
+                mode: SandboxMode::WorkspaceWrite,
+                allow_network: false,
+                ..Default::default()
+            },
+        );
+        let shim_out = shim_cmd.output().await.unwrap();
+        assert!(
+            shim_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&shim_out.stderr)
+        );
+        let shim_stdout = String::from_utf8_lossy(&shim_out.stdout);
+        assert!(
+            shim_stdout.contains("arg1=[alpha & beta]"),
+            "stdout: {shim_stdout}"
+        );
+
+        // 2. Embedded `brush` Bash + bundled Microsoft Coreutils (`cat`, `ls`) + `grep`
+        if crate::windows_sandbox::resolve_self_hosted_shell_executable().is_some() {
+            let mut brush_cmd = build_sandboxed_shell_command(
+                root.path(),
+                "set -euo pipefail; printf 'pear\\napple\\npear\\n' > items.txt; cat items.txt | grep -n 'pear' && ls items.txt",
+                SandboxConfig {
+                    mode: SandboxMode::WorkspaceWrite,
+                    allow_network: false,
+                    ..Default::default()
+                },
+            );
+            let brush_out = brush_cmd.output().await.unwrap();
+            assert!(
+                brush_out.status.success(),
+                "stderr: {}",
+                String::from_utf8_lossy(&brush_out.stderr)
+            );
+            let brush_stdout = String::from_utf8_lossy(&brush_out.stdout);
+            assert!(brush_stdout.contains("1:pear"), "stdout: {brush_stdout}");
+            assert!(brush_stdout.contains("3:pear"), "stdout: {brush_stdout}");
+            assert!(brush_stdout.contains("items.txt"), "stdout: {brush_stdout}");
+        }
+    }
 }

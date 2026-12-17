@@ -14,8 +14,8 @@ pub mod ssh_bridge;
 pub mod windows_sandbox;
 
 pub use brush_shell::{
-    extract_command_display_string, parse_shell_or_direct_arguments, DirectCommandSpec,
-    ShellOrDirectCommand,
+    extract_command_display_string, parse_shell_or_direct_arguments, run_brush_command_in_memory,
+    run_brush_command_with_stdin, BrushRunOutput, DirectCommandSpec, ShellOrDirectCommand,
 };
 pub use command_guard::{analyze_command_safety, CommandRiskFinding, CommandRiskLevel};
 pub use encoding::{decode_process_output, StreamingOutputDecoder};
