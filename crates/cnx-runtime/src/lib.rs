@@ -139,9 +139,10 @@ pub use hooks::{
     HookConfig, HookEvent, HookKind, HookRunOutcome,
 };
 pub use ide_context::{
-    default_ide_context_path, format_ide_context_prompt, inspect_ide_bridge_extensions,
-    install_ide_bridge_extension, jetbrains_bridge_script, read_ide_context_snapshot,
-    uninstall_ide_bridge_extension, write_ide_context_snapshot, IdeContextSnapshot, IdeDiagnostic,
+    build_ide_context_snapshot_from_args, default_ide_context_path, format_ide_context_prompt,
+    inspect_ide_bridge_extensions, install_ide_bridge_extension, jetbrains_bridge_script,
+    jetbrains_bridge_script_with_exe, read_ide_context_snapshot, uninstall_ide_bridge_extension,
+    write_ide_context_from_args, write_ide_context_snapshot, IdeContextSnapshot, IdeDiagnostic,
     IdeExtensionStatus, IdeExtensionTarget,
 };
 pub use identity::AppIdentity;

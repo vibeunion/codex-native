@@ -29,6 +29,8 @@ mod generative_ui;
 mod headless_platform;
 mod installer;
 mod interactions;
+#[cfg(target_os = "linux")]
+mod linux_tray;
 mod mermaid;
 mod native_tray;
 mod notifications;
