@@ -57,6 +57,7 @@ impl DetachedDockWindowView {
                         main_app.terminal_ui.terminal_detached = false;
                     }
                 }
+                main_app.schedule_save(cx);
                 cx.notify();
             });
         })
@@ -159,11 +160,32 @@ impl Render for DetachedDockWindowView {
 
         div()
             .id("detached-dock-window-root")
+            .key_context("Desktop")
             .v_flex()
             .size_full()
             .bg(rgb(c.root_bg))
             .font_family(crate::theme::UI_FONT_FAMILY)
             .text_color(rgb(c.text_primary))
+            .on_action(cx.listener(
+                |this, _: &crate::ui_primitives::ToggleDetachTerminal, window, cx| {
+                    if this.kind == DetachedDockKind::Terminal {
+                        this.dock_back_and_close(window, cx);
+                    } else {
+                        this.app
+                            .update(cx, |app, cx| app.toggle_detach_terminal_action(cx));
+                    }
+                },
+            ))
+            .on_action(cx.listener(
+                |this, _: &crate::ui_primitives::ToggleDetachReview, window, cx| {
+                    if this.kind == DetachedDockKind::SidePane {
+                        this.dock_back_and_close(window, cx);
+                    } else {
+                        this.app
+                            .update(cx, |app, cx| app.toggle_detach_side_pane_action(cx));
+                    }
+                },
+            ))
             .on_mouse_move(move |ev: &gpui::MouseMoveEvent, _window, cx| {
                 app_move.update(cx, |app, cx| {
                     let _ = app.update_terminal_pane_splitter_drag(

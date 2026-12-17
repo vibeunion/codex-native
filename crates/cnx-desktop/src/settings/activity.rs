@@ -1724,6 +1724,26 @@ impl PiDesktopApp {
                 Shortcut::PrimaryShift("D"),
             ),
             (
+                Some("detach_terminal"),
+                self.tr("撕离或归位终端窗口", "Tear off or dock terminal window"),
+                Shortcut::PrimaryAlt("J"),
+            ),
+            (
+                Some("detach_review"),
+                self.tr("撕离或归位检视窗口", "Tear off or dock inspector window"),
+                Shortcut::PrimaryAltShift("D"),
+            ),
+            (
+                Some("focus_next_island"),
+                self.tr("切换至下一工作台岛屿", "Focus next workbench island"),
+                Shortcut::PrimaryAlt("]"),
+            ),
+            (
+                Some("focus_prev_island"),
+                self.tr("切换至上一工作台岛屿", "Focus previous workbench island"),
+                Shortcut::PrimaryAlt("["),
+            ),
+            (
                 None,
                 self.tr("紧急停止自动化", "Emergency stop automation"),
                 Shortcut::EmergencyAbort,

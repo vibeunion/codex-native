@@ -268,6 +268,7 @@ impl PiDesktopApp {
             }
             self.start_pty_poller(cx);
         }
+        self.schedule_save(cx);
         self.notify_terminal(cx);
     }
 
@@ -292,6 +293,7 @@ impl PiDesktopApp {
         if let (Some(win), Some(fh)) = (window, focused.focus.as_ref()) {
             fh.focus(win, cx);
         }
+        self.schedule_save(cx);
         self.notify_terminal(cx);
     }
 
@@ -324,6 +326,7 @@ impl PiDesktopApp {
                 let _ = self.pty_manager.ensure_tab(&cwd);
                 self.sync_terminal_workspaces(cx);
             }
+            self.schedule_save(cx);
             cx.notify();
             return;
         }
@@ -339,6 +342,7 @@ impl PiDesktopApp {
             self.pty_manager.active_tab_id = Some(next_ws.focused_pane().pty_tab_id.clone());
         }
         self.sync_terminal_workspaces(cx);
+        self.schedule_save(cx);
         self.notify_terminal(cx);
     }
 
@@ -401,6 +405,7 @@ impl PiDesktopApp {
                 new_focus.focus(win, cx);
             }
             self.start_pty_poller(cx);
+            self.schedule_save(cx);
             self.notify_terminal(cx);
         }
     }
@@ -427,9 +432,11 @@ impl PiDesktopApp {
         ws.focused_pane_id = pane_id.to_string();
         self.terminal_ui.active_workspace_group_id = Some(group_id.to_string());
         self.pty_manager.active_tab_id = Some(pane.pty_tab_id);
+        self.overlay_ui.focused_island_index = 1;
         if let (Some(win), Some(fh)) = (window, pane.focus.as_ref()) {
             fh.focus(win, cx);
         }
+        self.schedule_save(cx);
         self.notify_terminal(cx);
     }
 
@@ -465,6 +472,7 @@ impl PiDesktopApp {
                 .pty_tab_id
                 .clone();
             self.pty_manager.active_tab_id = Some(next_tab_id);
+            self.schedule_save(cx);
             self.notify_terminal(cx);
         } else {
             self.close_terminal_workspace_tab(group_id, cx);
