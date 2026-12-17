@@ -1,3 +1,5 @@
+#![allow(clippy::upper_case_acronyms)] // Win32 FFI struct names mirror the Windows API.
+
 use super::{
     normalize_absolute_mouse_coord, ClickRequest, DesktopBackend, DesktopPermissionsReport,
     DesktopScreenshot, DesktopScreenshotOptions, DragRequest, HoverRequest, MouseButton,
@@ -256,7 +258,7 @@ fn ensure_per_monitor_dpi() {
         let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
         let module = GetModuleHandleW(user32.as_ptr());
         if module != 0 {
-            let proc = GetProcAddress(module, b"SetProcessDpiAwarenessContext\0".as_ptr().cast());
+            let proc = GetProcAddress(module, c"SetProcessDpiAwarenessContext".as_ptr().cast());
             if !proc.is_null() {
                 let func: extern "system" fn(isize) -> i32 = std::mem::transmute(proc);
                 let _ = func(-4);
@@ -672,7 +674,7 @@ impl DesktopBackend for WindowsDesktopBackend {
             let mut child = walker.get_first_child(&root).ok();
             while let Some(el) = child {
                 let name = el.get_name().unwrap_or_default();
-                let pid = el.get_process_id().unwrap_or(0) as u32;
+                let pid = el.get_process_id().unwrap_or(0);
                 let proc_name = unsafe { process_name_for_pid(pid) }.unwrap_or_default();
                 let matched = match &target_app {
                     Some(needle) => {
@@ -979,14 +981,14 @@ impl DesktopBackend for WindowsDesktopBackend {
                 let lparam = pack_lparam_point(req.x.round() as i32, req.y.round() as i32);
                 let wheel_y = (-req.delta_y.round()) as i16;
                 if wheel_y != 0 {
-                    let wparam = ((wheel_y as u16 as usize) << 16) as usize;
+                    let wparam = (wheel_y as u16 as usize) << 16;
                     unsafe {
                         let _ = PostMessageW(hwnd, WM_MOUSEWHEEL, wparam, lparam);
                     };
                 }
                 let wheel_x = req.delta_x.round() as i16;
                 if wheel_x != 0 {
-                    let wparam = ((wheel_x as u16 as usize) << 16) as usize;
+                    let wparam = (wheel_x as u16 as usize) << 16;
                     unsafe {
                         let _ = PostMessageW(hwnd, WM_MOUSEHWHEEL, wparam, lparam);
                     };
