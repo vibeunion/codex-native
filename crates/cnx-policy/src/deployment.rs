@@ -92,18 +92,11 @@ impl TrustedPolicyKey {
 pub struct PolicyTrustStore {
     #[serde(default)]
     pub keys: Vec<TrustedPolicyKey>,
-    /// Only used for local development/tests. Managed policies are always
-    /// signature-verified in production.
-    #[serde(default)]
-    pub allow_unsigned_managed: bool,
 }
 
 impl PolicyTrustStore {
     pub fn new(keys: Vec<TrustedPolicyKey>) -> Self {
-        Self {
-            keys,
-            allow_unsigned_managed: false,
-        }
+        Self { keys }
     }
 
     pub fn add_key(&mut self, key: TrustedPolicyKey) {
@@ -155,11 +148,7 @@ impl PolicyTrustStore {
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
             else {
-                return Err(if self.allow_unsigned_managed {
-                    PolicyFailureKind::MissingPolicy
-                } else {
-                    PolicyFailureKind::InvalidSignature
-                });
+                return Err(PolicyFailureKind::InvalidSignature);
             };
             let key = self
                 .keys
@@ -554,6 +543,10 @@ impl AuditOutbox {
         self.read_entries().len()
     }
 
+    pub fn is_full(&self) -> bool {
+        self.pending_count() >= self.max_entries
+    }
+
     pub fn append(
         &self,
         draft: AuditDraft,
@@ -921,6 +914,59 @@ mod tests {
         let _ = DeploymentPolicyStore::standalone();
     }
 
+    struct UnavailablePolicyAdapter;
+
+    impl ControlPlaneAdapter for UnavailablePolicyAdapter {
+        fn kind(&self) -> &'static str {
+            "unavailable-test"
+        }
+
+        fn fetch_policy(
+            &self,
+        ) -> futures::future::BoxFuture<'_, ControlPlaneResult<SignedPolicyEnvelope>> {
+            use futures::FutureExt as _;
+            async {
+                Err(ControlPlaneError::GatewayUnavailable(
+                    "simulated outage".into(),
+                ))
+            }
+            .boxed()
+        }
+    }
+
+    #[test]
+    fn gateway_outage_keeps_valid_cached_policy_instead_of_deadlocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy_path = dir.path().join("managed-policy.json");
+        let audit_path = dir.path().join("outbox.jsonl");
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[17u8; 32]);
+        let public = hex_encode(signing_key.verifying_key().as_bytes());
+        let trust = PolicyTrustStore::new(vec![TrustedPolicyKey::new("k1", public)]);
+        let mut policy = DeploymentPolicy::managed_preset(
+            NetworkMode::Intranet,
+            "https://gateway.corp.example.com/v1",
+            "v5",
+        );
+        policy.issued_at_ms = 500;
+        policy.expires_at_ms = 500_000;
+        let envelope = signed_policy("k1", &signing_key, policy);
+        std::fs::write(&policy_path, serde_json::to_vec_pretty(&envelope).unwrap()).unwrap();
+        let store = DeploymentPolicyStore::managed_from_file_with_audit(
+            &policy_path,
+            trust,
+            1_000,
+            &audit_path,
+            64,
+        );
+        let result = futures::executor::block_on(
+            store.reload_from_adapter(&UnavailablePolicyAdapter, 2_000),
+        );
+        assert_eq!(result, Err(PolicyFailureKind::GatewayUnavailable));
+        assert!(store.gateway_unreachable());
+        assert_eq!(store.effective_state(2_000), PolicyEnforcementState::Active);
+        let _ = DeploymentPolicyStore::standalone();
+    }
+
     #[test]
     fn outbox_fails_closed_when_full() {
         let dir = tempfile::tempdir().unwrap();
@@ -1060,11 +1106,20 @@ impl DeploymentPolicyStore {
     /// managed policy path when that file exists. No file means standalone mode.
     pub fn from_host_environment(app_name: &str) -> Arc<Self> {
         let explicit = std::env::var_os("CODEX_NATIVE_MANAGED_POLICY").map(PathBuf::from);
-        let path = explicit.unwrap_or_else(|| default_managed_policy_path(app_name));
-        if path.exists() {
-            Self::managed_from_file(path, PolicyTrustStore::from_env(), now_unix_ms())
-        } else {
-            Self::standalone()
+        match explicit {
+            Some(path) => {
+                // An explicitly configured managed policy that is missing must
+                // fail closed, never silently fall back to Standalone.
+                Self::managed_from_file(path, PolicyTrustStore::from_env(), now_unix_ms())
+            }
+            None => {
+                let path = default_managed_policy_path(app_name);
+                if path.exists() {
+                    Self::managed_from_file(path, PolicyTrustStore::from_env(), now_unix_ms())
+                } else {
+                    Self::standalone()
+                }
+            }
         }
     }
 
@@ -1261,7 +1316,10 @@ impl DeploymentPolicyStore {
                     let kind = map_control_plane_error(&err);
                     let mut guard = self.state.write().unwrap();
                     guard.last_sync_ms = now_ms;
-                    if kind == PolicyFailureKind::GatewayUnavailable && self.managed_cached_ok() {
+                    let cached_ok = guard.policy.mode == DeploymentMode::ManagedGateway
+                        && guard.fatal_error.is_none()
+                        && guard.policy.expires_at_ms > 0;
+                    if kind == PolicyFailureKind::GatewayUnavailable && cached_ok {
                         guard.gateway_unreachable = true;
                         drop(guard);
                         self.sync_provider_gate();
@@ -1331,13 +1389,6 @@ impl DeploymentPolicyStore {
         use futures::FutureExt as _;
         let adapter = self.adapter.read().unwrap().clone();
         async move { self.reload_from_adapter(adapter.as_ref(), now_ms).await }.boxed()
-    }
-
-    fn managed_cached_ok(&self) -> bool {
-        let guard = self.state.read().unwrap();
-        guard.policy.mode == DeploymentMode::ManagedGateway
-            && guard.fatal_error.is_none()
-            && guard.policy.expires_at_ms > 0
     }
 }
 

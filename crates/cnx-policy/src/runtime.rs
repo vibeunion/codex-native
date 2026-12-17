@@ -816,6 +816,11 @@ pub fn evaluate_tool_policy_with_options(
 ) -> ToolPolicyVerdict {
     let store = crate::deployment::global_deployment_store();
     let now_ms = crate::deployment::policy_now_ms();
+    if store.is_managed() && store.current_audit_outbox().is_full() {
+        return ToolPolicyVerdict::Deny {
+            reason: "审计发件箱已满，工具调用已按 fail-closed 暂停 / Audit outbox is full; tool calls are paused fail-closed".into(),
+        };
+    }
     match store.effective_state(now_ms) {
         crate::deployment::PolicyEnforcementState::Locked(kind) => {
             return ToolPolicyVerdict::Deny {
