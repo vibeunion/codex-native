@@ -1840,9 +1840,9 @@ mod tests {
             evaluate_tool_policy(
                 PolicyProfile::CodexStrict,
                 "kb_flywheel",
-                &json!({ "action": "upsert_rulebook", "vendor": "振华富", "category": "磁珠" }),
+                &json!({ "action": "upsert_schema", "issuer": "AuditOrg", "doc_type": "Schedule" }),
             ),
-            ToolPolicyVerdict::RequireApproval { approval_key, .. } if approval_key == "kb_flywheel:upsert_rulebook"
+            ToolPolicyVerdict::RequireApproval { approval_key, .. } if approval_key == "kb_flywheel:upsert_schema"
         ));
     }
 

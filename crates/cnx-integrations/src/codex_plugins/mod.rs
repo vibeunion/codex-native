@@ -674,4 +674,30 @@ source = "https://github.com/example/curated.git"
             vec!["plugins/openxml-word"]
         );
     }
+
+    #[test]
+    fn bundled_optional_vertical_plugin_packs_discover_cleanly() {
+        let workspace_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap()
+            .join("plugins");
+        let managed = tempfile::tempdir().unwrap();
+        let outcome = install_local_plugins_to_managed(
+            managed.path(),
+            Some("optional-verticals"),
+            &workspace_plugins,
+        )
+        .unwrap();
+        assert!(outcome
+            .installed_plugins
+            .contains(&"component-datasheet-sop@optional-verticals".to_string()));
+        let snap = discover_managed_and_external_codex_plugins(Some(managed.path()), None, false);
+        let p = snap
+            .plugins
+            .iter()
+            .find(|p| p.name == "component-datasheet-sop")
+            .expect("component-datasheet-sop discovered");
+        assert_eq!(p.skills.len(), 1);
+    }
 }

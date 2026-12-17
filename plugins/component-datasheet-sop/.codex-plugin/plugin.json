@@ -1,0 +1,15 @@
+{
+  "name": "component-datasheet-sop",
+  "version": "1.0.0",
+  "description": "Optional electronics vertical skill pack: component datasheet PDF physical-page verification, anti-gluing column alignment, human-confirmed case/schema flywheel, and Word (.docx) test SOP generation.",
+  "skills": "./skills/",
+  "keywords": ["electronics", "datasheet", "sop", "pdf-table", "vertical-pack"],
+  "interface": {
+    "display_name": "元器件手册解析与测试指导书 (可选行业包)",
+    "short_description": "基于通用 doc_inspect_pages 与 kb_flywheel 原语的电子元器件手册核对与 SOP 生成技能包",
+    "category": "Manufacturing & Hardware",
+    "default_prompt": [
+      "在元器件手册 PDF 中定位指定料号，按物理页视觉核对表格列粘连并生成测试作业指导书 Word 文档"
+    ]
+  }
+}
