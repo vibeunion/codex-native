@@ -474,8 +474,8 @@ pub(crate) struct ReviewUiState {
     pub(crate) review_rebase_in_progress: bool,
     pub(crate) review_rename_branch_input: Entity<InputState>,
     pub(crate) review_advanced_git_open: bool,
-    #[allow(dead_code)]
     pub(crate) side_pane_detached: bool,
+    pub(crate) side_pane_focus: FocusHandle,
 }
 
 pub(crate) struct TerminalUiState {

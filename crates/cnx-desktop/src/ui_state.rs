@@ -454,6 +454,146 @@ pub(crate) struct PinnedInspectorTab {
     pub(crate) target: PinnedInspectorTarget,
 }
 
+const MAX_PERSISTED_ARTIFACT_BYTES: usize = 32 * 1024;
+
+impl PinnedInspectorTab {
+    pub(crate) fn to_persisted(&self) -> cnx_app::desktop_state::PersistedPinnedInspectorTab {
+        use cnx_app::desktop_state::{PersistedPinnedInspectorTab, PersistedPinnedInspectorTarget};
+        let target = match &self.target {
+            PinnedInspectorTarget::File { rel_path, line } => {
+                PersistedPinnedInspectorTarget::File {
+                    rel_path: rel_path.clone(),
+                    line: *line,
+                }
+            }
+            PinnedInspectorTarget::DiffFile { rel_path, mode } => {
+                let mode_key = match mode {
+                    cnx_app::review::ReviewMode::Unstaged => "unstaged",
+                    cnx_app::review::ReviewMode::Staged => "staged",
+                    cnx_app::review::ReviewMode::Branch => "branch",
+                    cnx_app::review::ReviewMode::LastTurn => "last_turn",
+                    cnx_app::review::ReviewMode::Untracked => "untracked",
+                }
+                .to_string();
+                PersistedPinnedInspectorTarget::DiffFile {
+                    rel_path: rel_path.clone(),
+                    mode_key,
+                }
+            }
+            PinnedInspectorTarget::Trajectory { role_filter } => {
+                PersistedPinnedInspectorTarget::Trajectory {
+                    role_filter: *role_filter,
+                }
+            }
+            PinnedInspectorTarget::Problems => PersistedPinnedInspectorTarget::Problems,
+            PinnedInspectorTarget::Artifact {
+                id,
+                title,
+                kind,
+                content,
+            } => {
+                let bounded = if content.len() <= MAX_PERSISTED_ARTIFACT_BYTES {
+                    content.clone()
+                } else {
+                    let mut end = MAX_PERSISTED_ARTIFACT_BYTES;
+                    while !content.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    content[..end].to_string()
+                };
+                PersistedPinnedInspectorTarget::Artifact {
+                    id: id.clone(),
+                    title: title.clone(),
+                    artifact_kind: kind.clone(),
+                    content: bounded,
+                }
+            }
+        };
+        PersistedPinnedInspectorTab {
+            id: self.id.clone(),
+            label: self.label.clone(),
+            target,
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        saved: &cnx_app::desktop_state::PersistedPinnedInspectorTab,
+    ) -> Self {
+        use cnx_app::desktop_state::PersistedPinnedInspectorTarget;
+        let target = match &saved.target {
+            PersistedPinnedInspectorTarget::File { rel_path, line } => {
+                PinnedInspectorTarget::File {
+                    rel_path: rel_path.clone(),
+                    line: *line,
+                }
+            }
+            PersistedPinnedInspectorTarget::DiffFile { rel_path, mode_key } => {
+                let mode = match mode_key.as_str() {
+                    "staged" => cnx_app::review::ReviewMode::Staged,
+                    "branch" => cnx_app::review::ReviewMode::Branch,
+                    "last_turn" => cnx_app::review::ReviewMode::LastTurn,
+                    "untracked" => cnx_app::review::ReviewMode::Untracked,
+                    _ => cnx_app::review::ReviewMode::Unstaged,
+                };
+                PinnedInspectorTarget::DiffFile {
+                    rel_path: rel_path.clone(),
+                    mode,
+                }
+            }
+            PersistedPinnedInspectorTarget::Trajectory { role_filter } => {
+                PinnedInspectorTarget::Trajectory {
+                    role_filter: *role_filter,
+                }
+            }
+            PersistedPinnedInspectorTarget::Problems => PinnedInspectorTarget::Problems,
+            PersistedPinnedInspectorTarget::Artifact {
+                id,
+                title,
+                artifact_kind,
+                content,
+            } => PinnedInspectorTarget::Artifact {
+                id: id.clone(),
+                title: title.clone(),
+                kind: artifact_kind.clone(),
+                content: content.clone(),
+            },
+        };
+        Self {
+            id: saved.id.clone(),
+            label: saved.label.clone(),
+            target,
+        }
+    }
+}
+
+pub(crate) fn right_panel_tab_to_key(tab: RightPanelTab) -> &'static str {
+    match tab {
+        RightPanelTab::Summary => "summary",
+        RightPanelTab::Diff => "diff",
+        RightPanelTab::Files => "files",
+        RightPanelTab::Search => "search",
+        RightPanelTab::Preview => "preview",
+        RightPanelTab::GitHub => "github",
+        RightPanelTab::Worktrees => "worktrees",
+        RightPanelTab::Checkpoints => "checkpoints",
+        RightPanelTab::Problems => "problems",
+    }
+}
+
+pub(crate) fn right_panel_tab_from_key(key: &str) -> RightPanelTab {
+    match key.trim() {
+        "summary" => RightPanelTab::Summary,
+        "files" => RightPanelTab::Files,
+        "search" => RightPanelTab::Search,
+        "preview" => RightPanelTab::Preview,
+        "github" => RightPanelTab::GitHub,
+        "worktrees" => RightPanelTab::Worktrees,
+        "checkpoints" => RightPanelTab::Checkpoints,
+        "problems" => RightPanelTab::Problems,
+        _ => RightPanelTab::Diff,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EphemeralSlashCard {
     Status,
@@ -482,10 +622,9 @@ pub(crate) struct OverlayUiState {
     pub(crate) expanded_trajectory_keys: HashSet<String>,
     pub(crate) terminal_more_open: bool,
     pub(crate) review_toolbar_more_open: bool,
-    #[allow(dead_code)]
     pub(crate) pinned_inspector_tabs: Vec<PinnedInspectorTab>,
-    #[allow(dead_code)]
     pub(crate) active_pinned_tab_id: Option<String>,
+    pub(crate) focused_island_index: u8,
 }
 
 pub(crate) struct TranscriptUiState {

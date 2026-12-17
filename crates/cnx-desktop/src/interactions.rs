@@ -371,6 +371,7 @@ impl PiDesktopApp {
         HashMap<String, desktop_state::SessionSaveOp>,
         HashSet<String>,
     ) {
+        self.snapshot_active_workspace_workbench_layout();
         let (dirty_ops, removed_sessions) = self.collect_dirty_session_ops();
         let meta = self.desktop_meta_snapshot();
         (meta, dirty_ops, removed_sessions)
@@ -424,6 +425,8 @@ impl PiDesktopApp {
 
     #[allow(dead_code)]
     pub(crate) fn desktop_snapshot(&self) -> SavedDesktop {
+        let mut preferences = self.preferences.clone();
+        self.write_workbench_layout_into_preferences(&mut preferences);
         let mut sessions = self.session_history.clone();
         sessions.insert(self.session.id.clone(), self.session.clone());
         SavedDesktop {
@@ -436,7 +439,7 @@ impl PiDesktopApp {
             draft_images: self.draft_state.draft_images.clone(),
             plan_mode_sessions: self.plan_mode_sessions.clone(),
             expanded_tools: self.transcript_ui.expanded_tools.clone(),
-            preferences: self.preferences.clone(),
+            preferences,
             automations: self.auto_state.automations.clone(),
             automation_inbox: self.auto_state.automation_inbox.clone(),
             automation_runs: self.auto_state.automation_runs.clone(),

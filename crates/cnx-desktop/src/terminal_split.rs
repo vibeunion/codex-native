@@ -304,6 +304,112 @@ impl TerminalWorkspaceTab {
             .find_pane(&self.focused_pane_id)
             .unwrap_or_else(|| self.root.first_pane())
     }
+
+    pub(crate) fn to_persisted(
+        &self,
+        lookup_cwd: &dyn Fn(&str) -> Option<String>,
+    ) -> cnx_app::desktop_state::PersistedTerminalWorkspaceLayout {
+        let mut panes = Vec::new();
+        self.root.collect_panes(&mut panes);
+        let focused_leaf_index = panes
+            .iter()
+            .position(|p| p.pane_id == self.focused_pane_id)
+            .unwrap_or(0);
+        cnx_app::desktop_state::PersistedTerminalWorkspaceLayout {
+            root: self.root.to_persisted(0, lookup_cwd),
+            focused_leaf_index,
+        }
+    }
+}
+
+pub(crate) const MAX_PERSISTED_SPLIT_DEPTH: usize = 6;
+
+impl TerminalSplitNode {
+    pub(crate) fn to_persisted(
+        &self,
+        depth: usize,
+        lookup_cwd: &dyn Fn(&str) -> Option<String>,
+    ) -> cnx_app::desktop_state::PersistedTerminalSplitLayout {
+        use cnx_app::desktop_state::{PersistedSplitAxis, PersistedTerminalSplitLayout};
+        match self {
+            Self::Pane(pane) => PersistedTerminalSplitLayout::Pane {
+                cwd: lookup_cwd(&pane.pty_tab_id),
+            },
+            Self::Split {
+                axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => {
+                if depth >= MAX_PERSISTED_SPLIT_DEPTH {
+                    return PersistedTerminalSplitLayout::Pane {
+                        cwd: lookup_cwd(&first.first_pane().pty_tab_id),
+                    };
+                }
+                let persisted_axis = match axis {
+                    SplitAxis::Horizontal => PersistedSplitAxis::Horizontal,
+                    SplitAxis::Vertical => PersistedSplitAxis::Vertical,
+                };
+                PersistedTerminalSplitLayout::Split {
+                    axis: persisted_axis,
+                    ratio: ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO),
+                    first: Box::new(first.to_persisted(depth + 1, lookup_cwd)),
+                    second: Box::new(second.to_persisted(depth + 1, lookup_cwd)),
+                }
+            }
+        }
+    }
+
+    pub(crate) fn from_persisted(
+        layout: &cnx_app::desktop_state::PersistedTerminalSplitLayout,
+        depth: usize,
+        next_seq: &mut usize,
+        spawn_pane: &mut dyn FnMut(Option<&str>, usize) -> Option<TerminalPaneRuntime>,
+    ) -> Option<Self> {
+        use cnx_app::desktop_state::{PersistedSplitAxis, PersistedTerminalSplitLayout};
+        match layout {
+            PersistedTerminalSplitLayout::Pane { cwd } => {
+                let seq = *next_seq;
+                *next_seq = seq.saturating_add(1);
+                spawn_pane(cwd.as_deref(), seq).map(Self::Pane)
+            }
+            PersistedTerminalSplitLayout::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                if depth >= MAX_PERSISTED_SPLIT_DEPTH {
+                    let seq = *next_seq;
+                    *next_seq = seq.saturating_add(1);
+                    return spawn_pane(None, seq).map(Self::Pane);
+                }
+                let built_first = Self::from_persisted(first, depth + 1, next_seq, spawn_pane);
+                let built_second = Self::from_persisted(second, depth + 1, next_seq, spawn_pane);
+                match (built_first, built_second) {
+                    (Some(f), Some(s)) => {
+                        let seq = *next_seq;
+                        *next_seq = seq.saturating_add(1);
+                        let runtime_axis = match axis {
+                            PersistedSplitAxis::Horizontal => SplitAxis::Horizontal,
+                            PersistedSplitAxis::Vertical => SplitAxis::Vertical,
+                        };
+                        Some(Self::Split {
+                            split_id: format!("term-split-{seq}"),
+                            axis: runtime_axis,
+                            ratio: ratio.clamp(MIN_SPLIT_RATIO, MAX_SPLIT_RATIO),
+                            first: Box::new(f),
+                            second: Box::new(s),
+                            container_span_px: Rc::new(Cell::new(600.0)),
+                        })
+                    }
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
+                }
+            }
+        }
+    }
 }
 
 /// Computes `(rows, cols)` for `TIOCSWINSZ` from actual GPUI pixel bounds of a terminal pane.
@@ -443,5 +549,78 @@ mod tests {
         ws.root = ws.root.prune_missing_tabs(&alive).expect("pane-1 survives");
         assert_eq!(ws.root.pane_count(), 1);
         assert_eq!(ws.root.first_pane().pane_id, "pane-1");
+    }
+
+    #[test]
+    fn persisted_split_tree_roundtrips_nested_axes_ratios_cwds_and_focus_index() {
+        use super::{SplitAxis, TerminalPaneRuntime, TerminalSplitNode, TerminalWorkspaceTab};
+
+        let p1 = TerminalPaneRuntime::new_headless("p1".into(), "tab-a".into());
+        let p2 = TerminalPaneRuntime::new_headless("p2".into(), "tab-b".into());
+        let p3 = TerminalPaneRuntime::new_headless("p3".into(), "tab-c".into());
+
+        let mut ws = TerminalWorkspaceTab::new_single("ws-persist".into(), p1);
+        assert!(ws
+            .root
+            .split_pane("p1", "sp-1".into(), SplitAxis::Horizontal, p2));
+        assert!(ws.root.set_split_ratio("sp-1", 0.34));
+        assert!(ws
+            .root
+            .split_pane("p2", "sp-2".into(), SplitAxis::Vertical, p3));
+        assert!(ws.root.set_split_ratio("sp-2", 0.66));
+        ws.focused_pane_id = "p3".into();
+
+        let persisted = ws.to_persisted(&|tid| match tid {
+            "tab-a" => Some("/repo/a".into()),
+            "tab-b" => Some("/repo/b".into()),
+            "tab-c" => Some("/repo/c".into()),
+            _ => None,
+        });
+        assert_eq!(persisted.focused_leaf_index, 2);
+
+        let mut seq = 10usize;
+        let mut spawned_cwds = Vec::new();
+        let restored =
+            TerminalSplitNode::from_persisted(&persisted.root, 0, &mut seq, &mut |cwd, idx| {
+                spawned_cwds.push(cwd.map(str::to_string));
+                Some(TerminalPaneRuntime::new_headless(
+                    format!("restored-{idx}"),
+                    format!("pty-{idx}"),
+                ))
+            })
+            .expect("restored tree");
+
+        assert_eq!(restored.pane_count(), 3);
+        assert_eq!(
+            spawned_cwds,
+            vec![
+                Some("/repo/a".into()),
+                Some("/repo/b".into()),
+                Some("/repo/c".into()),
+            ]
+        );
+        if let TerminalSplitNode::Split {
+            axis,
+            ratio,
+            second,
+            ..
+        } = &restored
+        {
+            assert_eq!(*axis, SplitAxis::Horizontal);
+            assert!((*ratio - 0.34).abs() < 1e-5);
+            if let TerminalSplitNode::Split {
+                axis: inner_axis,
+                ratio: inner_ratio,
+                ..
+            } = second.as_ref()
+            {
+                assert_eq!(*inner_axis, SplitAxis::Vertical);
+                assert!((*inner_ratio - 0.66).abs() < 1e-5);
+            } else {
+                panic!("expected nested vertical split");
+            }
+        } else {
+            panic!("expected outer horizontal split");
+        }
     }
 }

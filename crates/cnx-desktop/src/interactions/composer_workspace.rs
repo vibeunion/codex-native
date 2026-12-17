@@ -2851,6 +2851,97 @@ impl PiDesktopApp {
                     "Review & Terminal"
                 },
                 if is_zh {
+                    "撕离 / 归位独立终端窗口"
+                } else {
+                    "Tear Off / Dock Terminal Window"
+                },
+                active(
+                    "detach_terminal",
+                    crate::ui_primitives::default_detach_terminal_combo(),
+                ),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
+                    "撕离 / 归位独立检视窗口"
+                } else {
+                    "Tear Off / Dock Inspector Window"
+                },
+                active(
+                    "detach_review",
+                    crate::ui_primitives::default_detach_review_combo(),
+                ),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
+                    "对话岛 / 终端岛 / 检视岛 循环切换焦点"
+                } else {
+                    "Cycle Focus: Conversation / Terminal / Inspector"
+                },
+                format!(
+                    "{} / {}",
+                    active(
+                        "focus_next_island",
+                        crate::ui_primitives::default_focus_next_island_combo(),
+                    ),
+                    active(
+                        "focus_prev_island",
+                        crate::ui_primitives::default_focus_prev_island_combo(),
+                    )
+                ),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
+                    "终端内左右 / 上下二叉分屏"
+                } else {
+                    "Terminal Binary Split (Right / Down)"
+                },
+                if cfg!(target_os = "macos") {
+                    "cmd-d / cmd-shift-d"
+                } else {
+                    "ctrl-shift-d / ctrl-alt-d"
+                }
+                .into(),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
+                    "终端分屏窗格焦点切换"
+                } else {
+                    "Cycle Terminal Split Pane Focus"
+                },
+                if cfg!(target_os = "macos") {
+                    "cmd-] / cmd-["
+                } else {
+                    "alt-] / alt-["
+                }
+                .into(),
+            ),
+            (
+                if is_zh {
+                    "代码审查与终端"
+                } else {
+                    "Review & Terminal"
+                },
+                if is_zh {
                     "Diff 上一/下一 Hunk"
                 } else {
                     "Prev / Next Diff Hunk"
@@ -3044,6 +3135,15 @@ impl PiDesktopApp {
                         self.language,
                         cx,
                     );
+                }
+                command_palette::PaletteAction::ToggleDetachTerminal => {
+                    self.toggle_detach_terminal_action(cx);
+                }
+                command_palette::PaletteAction::ToggleDetachSidePane => {
+                    self.toggle_detach_side_pane_action(cx);
+                }
+                command_palette::PaletteAction::CycleIslandFocus => {
+                    self.cycle_workspace_island_focus(1, window, cx);
                 }
                 command_palette::PaletteAction::OpenInIde => {
                     let targets = open_external::cached_available_targets();

@@ -418,6 +418,10 @@ impl PiDesktopApp {
     }
 
     pub fn toggle_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.review_ui.side_pane_detached {
+            self.dock_back_side_pane(cx);
+            return;
+        }
         if self.workflow_pane.is_some() {
             self.close_workflow_pane(window, cx);
         }
@@ -427,6 +431,7 @@ impl PiDesktopApp {
         if self.review_ui.review_visible {
             self.refresh_review(cx);
         }
+        self.schedule_save(cx);
         cx.notify();
     }
 
@@ -484,6 +489,7 @@ impl PiDesktopApp {
         } else if !self.terminal_ui.terminal_visible && !self.terminal_ui.terminal_detached {
             self.terminal_ui.pty_poll_task = None;
         }
+        self.schedule_save(cx);
         cx.notify();
     }
 

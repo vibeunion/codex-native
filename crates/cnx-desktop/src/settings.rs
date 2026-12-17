@@ -546,6 +546,8 @@ fn settings_select<T: Styled>(control: T, font_size: Pixels, c: &ThemeColors) ->
 enum Shortcut {
     Primary(&'static str),
     PrimaryShift(&'static str),
+    PrimaryAlt(&'static str),
+    PrimaryAltShift(&'static str),
     EmergencyAbort,
     Escape,
 }
@@ -557,6 +559,10 @@ impl Shortcut {
             (Self::Primary(key), false) => vec!["Ctrl", key],
             (Self::PrimaryShift(key), true) => vec!["⇧", "⌘", key],
             (Self::PrimaryShift(key), false) => vec!["Ctrl", "Shift", key],
+            (Self::PrimaryAlt(key), true) => vec!["⌥", "⌘", key],
+            (Self::PrimaryAlt(key), false) => vec!["Ctrl", "Alt", key],
+            (Self::PrimaryAltShift(key), true) => vec!["⌥", "⇧", "⌘", key],
+            (Self::PrimaryAltShift(key), false) => vec!["Ctrl", "Alt", "Shift", key],
             (Self::EmergencyAbort, true) => vec!["⇧", "⌘", "Esc"],
             (Self::EmergencyAbort, false) => vec!["Ctrl", "Alt", "Esc"],
             (Self::Escape, _) => vec!["Esc"],

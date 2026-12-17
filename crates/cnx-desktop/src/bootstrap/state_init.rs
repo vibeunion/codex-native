@@ -790,6 +790,7 @@ pub(super) fn init_review_ui_state(
         review_rename_branch_input: new_input("重命名当前分支 / Rename branch...", window, cx),
         review_advanced_git_open: false,
         side_pane_detached: false,
+        side_pane_focus: cx.focus_handle(),
     }
 }
 

@@ -16,6 +16,10 @@ gpui_kit::actions!(
         ToggleReview,
         ToggleBrowserPreview,
         ToggleTerminal,
+        ToggleDetachTerminal,
+        ToggleDetachReview,
+        FocusNextIsland,
+        FocusPrevIsland,
         EmergencyStop,
         PasteImage,
         TogglePlanMode,
@@ -49,6 +53,38 @@ macro_rules! primary_key {
 
 pub(crate) use primary_key;
 
+pub(crate) const fn default_detach_terminal_combo() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-alt-j"
+    } else {
+        "ctrl-alt-j"
+    }
+}
+
+pub(crate) const fn default_detach_review_combo() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-alt-shift-d"
+    } else {
+        "ctrl-alt-shift-d"
+    }
+}
+
+pub(crate) const fn default_focus_next_island_combo() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-alt-]"
+    } else {
+        "ctrl-alt-]"
+    }
+}
+
+pub(crate) const fn default_focus_prev_island_combo() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-alt-["
+    } else {
+        "ctrl-alt-["
+    }
+}
+
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(primary_key!("n"), NewTask, Some("Desktop")),
@@ -65,6 +101,28 @@ pub(crate) fn bind_keys(cx: &mut App) {
         ),
         KeyBinding::new(primary_key!("j"), ToggleTerminal, Some("Desktop")),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some("Desktop")),
+        KeyBinding::new(
+            default_detach_terminal_combo(),
+            ToggleDetachTerminal,
+            Some("Desktop"),
+        ),
+        KeyBinding::new(
+            default_detach_review_combo(),
+            ToggleDetachReview,
+            Some("Desktop"),
+        ),
+        KeyBinding::new(
+            default_focus_next_island_combo(),
+            FocusNextIsland,
+            Some("Desktop"),
+        ),
+        KeyBinding::new("ctrl-f6", FocusNextIsland, Some("Desktop")),
+        KeyBinding::new(
+            default_focus_prev_island_combo(),
+            FocusPrevIsland,
+            Some("Desktop"),
+        ),
+        KeyBinding::new("ctrl-shift-f6", FocusPrevIsland, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-v"), PasteImage, Some("Desktop")),
         KeyBinding::new(primary_key!("shift-p"), TogglePlanMode, Some("Desktop")),
         KeyBinding::new(primary_key!("f"), FindInThread, Some("Desktop")),
@@ -107,7 +165,7 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-pub(crate) fn shortcut_action_choices(chinese: bool) -> [(&'static str, &'static str); 9] {
+pub(crate) fn shortcut_action_choices(chinese: bool) -> [(&'static str, &'static str); 13] {
     if chinese {
         [
             ("new_task", "新任务"),
@@ -117,6 +175,10 @@ pub(crate) fn shortcut_action_choices(chinese: bool) -> [(&'static str, &'static
             ("focus_composer", "聚焦输入框"),
             ("toggle_review", "审查更改"),
             ("toggle_terminal", "命令输出"),
+            ("detach_terminal", "撕离/归位终端窗口"),
+            ("detach_review", "撕离/归位检视窗口"),
+            ("focus_next_island", "切换至下一工作台岛屿"),
+            ("focus_prev_island", "切换至上一工作台岛屿"),
             ("paste_image", "粘贴图片"),
             ("toggle_plan_mode", "切换计划模式"),
         ]
@@ -129,6 +191,10 @@ pub(crate) fn shortcut_action_choices(chinese: bool) -> [(&'static str, &'static
             ("focus_composer", "Focus Composer"),
             ("toggle_review", "Toggle Review"),
             ("toggle_terminal", "Toggle Terminal"),
+            ("detach_terminal", "Tear Off / Dock Terminal"),
+            ("detach_review", "Tear Off / Dock Inspector"),
+            ("focus_next_island", "Focus Next Workbench Island"),
+            ("focus_prev_island", "Focus Previous Workbench Island"),
             ("paste_image", "Paste Image"),
             ("toggle_plan_mode", "Toggle Plan Mode"),
         ]
@@ -170,6 +236,26 @@ pub(crate) fn apply_custom_keybindings(
                 ToggleTerminal,
                 Some("Desktop"),
             )),
+            "detach_terminal" => bindings.push(KeyBinding::new(
+                static_combo,
+                ToggleDetachTerminal,
+                Some("Desktop"),
+            )),
+            "detach_review" => bindings.push(KeyBinding::new(
+                static_combo,
+                ToggleDetachReview,
+                Some("Desktop"),
+            )),
+            "focus_next_island" => bindings.push(KeyBinding::new(
+                static_combo,
+                FocusNextIsland,
+                Some("Desktop"),
+            )),
+            "focus_prev_island" => bindings.push(KeyBinding::new(
+                static_combo,
+                FocusPrevIsland,
+                Some("Desktop"),
+            )),
             "paste_image" => {
                 bindings.push(KeyBinding::new(static_combo, PasteImage, Some("Desktop")))
             }
@@ -195,7 +281,7 @@ pub(crate) fn detect_shortcut_conflict(
     if normalized.is_empty() {
         return None;
     }
-    let defaults: [(&str, &str); 11] = [
+    let defaults: [(&str, &str); 15] = [
         ("new_task", primary_key!("n")),
         ("toggle_sidebar", primary_key!("b")),
         ("toggle_search", primary_key!("k")),
@@ -204,6 +290,10 @@ pub(crate) fn detect_shortcut_conflict(
         ("dismiss", "escape"),
         ("toggle_review", primary_key!("shift-d")),
         ("toggle_terminal", primary_key!("j")),
+        ("detach_terminal", default_detach_terminal_combo()),
+        ("detach_review", default_detach_review_combo()),
+        ("focus_next_island", default_focus_next_island_combo()),
+        ("focus_prev_island", default_focus_prev_island_combo()),
         ("paste_image", primary_key!("shift-v")),
         ("toggle_plan_mode", primary_key!("shift-p")),
         ("find_in_thread", primary_key!("f")),
@@ -600,4 +690,117 @@ pub(crate) fn icon_button(
 
 pub(crate) fn heading(title: impl Into<SharedString>) -> Div {
     div().text_size(px(18.)).font_semibold().child(title.into())
+}
+
+#[cfg(test)]
+mod keymap_and_layout_persistence_tests {
+    use super::{
+        default_detach_review_combo, default_detach_terminal_combo,
+        default_focus_next_island_combo, default_focus_prev_island_combo, detect_shortcut_conflict,
+        shortcut_action_choices,
+    };
+    use crate::ui_state::{
+        right_panel_tab_from_key, right_panel_tab_to_key, PinnedInspectorTab, PinnedInspectorTarget,
+    };
+    use crate::RightPanelTab;
+    use std::collections::HashMap;
+
+    #[test]
+    fn shortcut_choices_and_conflict_detection_cover_detach_and_island_focus_actions() {
+        let zh_keys: Vec<&str> = shortcut_action_choices(true)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        let en_keys: Vec<&str> = shortcut_action_choices(false)
+            .into_iter()
+            .map(|(k, _)| k)
+            .collect();
+        assert_eq!(zh_keys, en_keys);
+        for required in [
+            "detach_terminal",
+            "detach_review",
+            "focus_next_island",
+            "focus_prev_island",
+        ] {
+            assert!(zh_keys.contains(&required), "missing {required}");
+        }
+
+        let overrides = HashMap::new();
+        assert_eq!(
+            detect_shortcut_conflict("new_task", default_detach_terminal_combo(), &overrides),
+            Some("detach_terminal".to_string())
+        );
+        assert_eq!(
+            detect_shortcut_conflict("new_task", default_detach_review_combo(), &overrides),
+            Some("detach_review".to_string())
+        );
+        assert_eq!(
+            detect_shortcut_conflict("new_task", default_focus_next_island_combo(), &overrides),
+            Some("focus_next_island".to_string())
+        );
+        assert_eq!(
+            detect_shortcut_conflict("new_task", default_focus_prev_island_combo(), &overrides),
+            Some("focus_prev_island".to_string())
+        );
+        assert_eq!(
+            detect_shortcut_conflict(
+                "detach_terminal",
+                default_detach_terminal_combo(),
+                &overrides
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn pinned_inspector_tabs_and_right_panel_keys_roundtrip_cleanly() {
+        for tab in [
+            RightPanelTab::Summary,
+            RightPanelTab::Diff,
+            RightPanelTab::Files,
+            RightPanelTab::Search,
+            RightPanelTab::Preview,
+            RightPanelTab::GitHub,
+            RightPanelTab::Worktrees,
+            RightPanelTab::Checkpoints,
+            RightPanelTab::Problems,
+        ] {
+            assert_eq!(right_panel_tab_from_key(right_panel_tab_to_key(tab)), tab);
+        }
+
+        let samples = vec![
+            PinnedInspectorTab {
+                id: "pin-file".into(),
+                label: "workbench.rs:128".into(),
+                target: PinnedInspectorTarget::File {
+                    rel_path: "crates/cnx-desktop/src/workbench.rs".into(),
+                    line: Some(128),
+                },
+            },
+            PinnedInspectorTab {
+                id: "pin-diff".into(),
+                label: "Δ splitters.rs".into(),
+                target: PinnedInspectorTarget::DiffFile {
+                    rel_path: Some("crates/cnx-desktop/src/workbench/splitters.rs".into()),
+                    mode: cnx_app::review::ReviewMode::Staged,
+                },
+            },
+            PinnedInspectorTab {
+                id: "pin-traj".into(),
+                label: "Trajectory".into(),
+                target: PinnedInspectorTarget::Trajectory { role_filter: 4 },
+            },
+            PinnedInspectorTab {
+                id: "pin-prob".into(),
+                label: "Problems".into(),
+                target: PinnedInspectorTarget::Problems,
+            },
+        ];
+
+        for orig in samples {
+            let persisted = orig.to_persisted();
+            let restored = PinnedInspectorTab::from_persisted(&persisted);
+            assert_eq!(restored, orig);
+        }
+    }
 }
