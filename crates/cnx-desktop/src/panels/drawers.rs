@@ -1536,93 +1536,103 @@ impl PiDesktopApp {
                             .into_any_element();
                     }
                 }
-                let content_c = content.clone();
-                div()
-                    .flex_1()
-                    .p_3()
-                    .v_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w_full()
-                            .p_3()
-                            .rounded(px(10.))
-                            .bg(rgb(colors.card_bg))
-                            .border_1()
-                            .border_color(rgba(colors.card_border))
-                            .v_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(
-                                        div()
-                                            .text_size(self.ui_text(13.))
-                                            .font_semibold()
-                                            .text_color(rgb(colors.text_primary))
-                                            .child(self.tr("HTML 预览", "HTML Preview")),
-                                    )
-                                    .child(
-                                        div()
-                                            .px(px(6.))
-                                            .py(px(2.))
-                                            .rounded(px(4.))
-                                            .bg(rgba(colors.accent_green & 0x00ffffff | 0x20000000))
-                                            .text_size(self.ui_text(11.))
-                                            .text_color(rgb(colors.accent_green))
-                                            .child("HTML5"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(self.ui_text(12.))
-                                    .text_color(rgba(colors.foreground_subtle))
-                                    .child(format!(
-                                        "{} · {} bytes. {}",
-                                        kind.to_uppercase(),
-                                        content.len(),
-                                        self.tr(
-                                            "点击下方按钮，请求在默认浏览器中打开。",
-                                            "Use the button below to request opening in the default browser.",
+                if !is_web {
+                    div().flex_1().min_h_0().p_3().v_flex().child(
+                        self.render_pure_gpui_structured_inspector_card(
+                            pane,
+                            self.language == Language::Chinese,
+                            cx,
+                        ),
+                    )
+                } else {
+                    let content_c = content.clone();
+                    div()
+                        .flex_1()
+                        .p_3()
+                        .v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .w_full()
+                                .p_3()
+                                .rounded(px(10.))
+                                .bg(rgb(colors.card_bg))
+                                .border_1()
+                                .border_color(rgba(colors.card_border))
+                                .v_flex()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(13.))
+                                                .font_semibold()
+                                                .text_color(rgb(colors.text_primary))
+                                                .child(self.tr("HTML 预览", "HTML Preview")),
                                         )
-                                    )),
-                            )
-                            .child(
-                                Button::new("artifact-launch-btn")
-                                    .accessibility_label(
-                                        self.tr("在默认浏览器中打开", "Open in Default Browser"),
-                                    )
-                                    .h(px(30.))
-                                    .rounded(px(6.))
-                                    .secondary()
-                                    .child(
-                                        div()
-                                            .text_size(self.ui_text(12.))
-                                            .font_medium()
-                                            .child(self.tr("在默认浏览器中打开", "Open in Default Browser")),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_html_preview(&content_c, window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .p_3()
-                            .rounded(px(8.))
-                            .bg(rgba(colors.inline_code_bg))
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .text_size(self.ui_text(11.))
-                                    .font_family(".AppleSystemUIFontMonospaced")
-                                    .text_color(rgba(colors.foreground_subtle))
-                                    .child(content),
-                            ),
-                    )
+                                        .child(
+                                            div()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .bg(rgba(
+                                                    colors.accent_green & 0x00ffffff | 0x20000000,
+                                                ))
+                                                .text_size(self.ui_text(11.))
+                                                .text_color(rgb(colors.accent_green))
+                                                .child("HTML5"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(self.ui_text(12.))
+                                        .text_color(rgba(colors.foreground_subtle))
+                                        .child(format!(
+                                            "{} · {} bytes. {}",
+                                            kind.to_uppercase(),
+                                            content.len(),
+                                            self.tr(
+                                                "点击下方按钮，请求在默认浏览器中打开。",
+                                                "Use the button below to request opening in the default browser.",
+                                            )
+                                        )),
+                                )
+                                .child(
+                                    Button::new("artifact-launch-btn")
+                                        .accessibility_label(self.tr(
+                                            "在默认浏览器中打开",
+                                            "Open in Default Browser",
+                                        ))
+                                        .h(px(30.))
+                                        .rounded(px(6.))
+                                        .secondary()
+                                        .child(div().text_size(self.ui_text(12.)).font_medium().child(
+                                            self.tr("在默认浏览器中打开", "Open in Default Browser"),
+                                        ))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.open_html_preview(&content_c, window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .p_3()
+                                .rounded(px(8.))
+                                .bg(rgba(colors.inline_code_bg))
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .text_size(self.ui_text(11.))
+                                        .font_family(".AppleSystemUIFontMonospaced")
+                                        .text_color(rgba(colors.foreground_subtle))
+                                        .child(content),
+                                ),
+                        )
+                }
             }
             ArtifactViewMode::Code => {
                 let content_c = content.clone();

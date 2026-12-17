@@ -57,16 +57,14 @@ impl ProviderRegistry {
         for (display, model_id) in default_models_for_provider(provider) {
             let key = model_key_for(&source, model_id);
             if !self.models.iter().any(|m| m.key == key) {
-                self.models.push(ManagedModel {
-                    key: key.clone(),
-                    model_id: (*model_id).to_string(),
-                    display_name: (*display).to_string(),
-                    source: source.clone(),
-                    enabled: true,
-                    origin: ModelOrigin::Builtin,
-                    supports_vision: None,
-                    detected_vision: None,
-                });
+                self.models.push(ManagedModel::new(
+                    key.clone(),
+                    (*model_id).to_string(),
+                    (*display).to_string(),
+                    source.clone(),
+                    true,
+                    ModelOrigin::Builtin,
+                ));
                 if self.active_model_key.is_none() {
                     self.active_model_key = Some(key);
                 }
@@ -161,16 +159,14 @@ impl ProviderRegistry {
                 } else {
                     display.trim().to_string()
                 };
-                self.models.push(ManagedModel {
-                    key: key.clone(),
-                    model_id: clean_id.to_string(),
+                self.models.push(ManagedModel::new(
+                    key.clone(),
+                    clean_id.to_string(),
                     display_name,
-                    source: source.clone(),
-                    enabled: true,
-                    origin: ModelOrigin::Builtin,
-                    supports_vision: None,
-                    detected_vision: None,
-                });
+                    source.clone(),
+                    true,
+                    ModelOrigin::Builtin,
+                ));
                 if self.active_model_key.is_none() {
                     self.active_model_key = Some(key);
                 }
@@ -223,16 +219,14 @@ impl ProviderRegistry {
                     } else {
                         display.trim().to_string()
                     };
-                    self.models.push(ManagedModel {
-                        key: key.clone(),
-                        model_id: clean_id.to_string(),
+                    self.models.push(ManagedModel::new(
+                        key.clone(),
+                        clean_id.to_string(),
                         display_name,
-                        source: source.clone(),
-                        enabled: true,
-                        origin: ModelOrigin::Builtin,
-                        supports_vision: None,
-                        detected_vision: None,
-                    });
+                        source.clone(),
+                        true,
+                        ModelOrigin::Builtin,
+                    ));
                     if self.active_model_key.is_none() {
                         self.active_model_key = Some(key);
                     }
@@ -421,8 +415,7 @@ impl ProviderRegistry {
             .iter()
             .map(|id| crate::provider::FetchedModelInfo {
                 id: id.clone(),
-                supports_vision: None,
-                context_window: None,
+                ..Default::default()
             })
             .collect();
         self.merge_fetched_models_with_metadata(source, &fetched, enable_new)
@@ -448,23 +441,47 @@ impl ProviderRegistry {
             }
             let key = model_key_for(&source, clean_id);
             if let Some(&idx) = key_to_idx.get(&key) {
+                let existing = &mut self.models[idx];
                 if let Some(detected) = info.supports_vision {
-                    self.models[idx].detected_vision = Some(detected);
+                    existing.detected_vision = Some(detected);
+                }
+                if let Some(ctx) = info.context_window.filter(|&n| n > 0) {
+                    existing.detected_context_window = Some(ctx);
+                }
+                if let Some(out) = info.max_output_tokens.filter(|&n| n > 0) {
+                    existing.detected_max_output_tokens = Some(out);
+                }
+                if existing.display_name == existing.model_id {
+                    if let Some(ref disp) = info.display_name {
+                        let clean_disp = disp.trim();
+                        if !clean_disp.is_empty() {
+                            existing.display_name = clean_disp.to_string();
+                        }
+                    }
                 }
                 continue;
             }
             let new_idx = self.models.len();
             key_to_idx.insert(key.clone(), new_idx);
-            self.models.push(ManagedModel {
-                key: key.clone(),
-                model_id: clean_id.to_string(),
-                display_name: clean_id.to_string(),
-                source: source.clone(),
-                enabled: enable_new,
-                origin: ModelOrigin::Fetched,
-                supports_vision: None,
-                detected_vision: info.supports_vision,
-            });
+            let display_name = info
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(clean_id)
+                .to_string();
+            let mut created = ManagedModel::new(
+                key.clone(),
+                clean_id.to_string(),
+                display_name,
+                source.clone(),
+                enable_new,
+                ModelOrigin::Fetched,
+            );
+            created.detected_vision = info.supports_vision;
+            created.detected_context_window = info.context_window.filter(|&n| n > 0);
+            created.detected_max_output_tokens = info.max_output_tokens.filter(|&n| n > 0);
+            self.models.push(created);
             if enable_new && self.active_model_key.is_none() {
                 self.active_model_key = Some(key);
             }
@@ -478,6 +495,80 @@ impl ProviderRegistry {
             return false;
         };
         model.supports_vision = supports_vision;
+        true
+    }
+
+    pub fn update_model_personal_metadata(
+        &mut self,
+        key: &str,
+        display_name: Option<String>,
+        supports_vision: Option<bool>,
+        context_window: Option<usize>,
+        max_output_tokens: Option<usize>,
+    ) -> bool {
+        let Some(model) = self.models.iter_mut().find(|m| m.key == key) else {
+            return false;
+        };
+        if let Some(name) = display_name {
+            let trimmed = name.trim();
+            model.display_name = if trimmed.is_empty() {
+                model.model_id.clone()
+            } else {
+                trimmed.to_string()
+            };
+        }
+        model.supports_vision = supports_vision;
+        model.context_window = context_window.filter(|&n| n > 0);
+        model.max_output_tokens = max_output_tokens.filter(|&n| n > 0);
+        true
+    }
+
+    pub fn clear_model_personal_overrides(&mut self, key: &str) -> bool {
+        let Some(model) = self.models.iter_mut().find(|m| m.key == key) else {
+            return false;
+        };
+        model.display_name = model.model_id.clone();
+        model.supports_vision = None;
+        model.context_window = None;
+        model.max_output_tokens = None;
+        true
+    }
+
+    pub fn move_channel(&mut self, channel_id: &str, delta: isize) -> bool {
+        let Some(idx) = self.channels.iter().position(|c| c.id == channel_id) else {
+            return false;
+        };
+        let next = idx as isize + delta;
+        if next < 0 || next >= self.channels.len() as isize || next == idx as isize {
+            return false;
+        }
+        self.channels.swap(idx, next as usize);
+        true
+    }
+
+    pub fn move_model_within_source(&mut self, key: &str, delta: isize) -> bool {
+        let Some(cur_idx) = self.models.iter().position(|m| m.key == key) else {
+            return false;
+        };
+        let target_source = self.models[cur_idx].source.clone();
+        let peer_positions: Vec<usize> = self
+            .models
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| (m.source == target_source).then_some(i))
+            .collect();
+        let Some(pos_in_peers) = peer_positions.iter().position(|&i| i == cur_idx) else {
+            return false;
+        };
+        let next_peer = pos_in_peers as isize + delta;
+        if next_peer < 0
+            || next_peer >= peer_positions.len() as isize
+            || next_peer == pos_in_peers as isize
+        {
+            return false;
+        }
+        self.models
+            .swap(cur_idx, peer_positions[next_peer as usize]);
         true
     }
 
@@ -504,16 +595,14 @@ impl ProviderRegistry {
             .filter(|s| !s.is_empty())
             .unwrap_or(clean_id)
             .to_string();
-        self.models.push(ManagedModel {
-            key: key.clone(),
-            model_id: clean_id.to_string(),
-            display_name: name,
+        self.models.push(ManagedModel::new(
+            key.clone(),
+            clean_id.to_string(),
+            name,
             source,
-            enabled: true,
-            origin: ModelOrigin::Manual,
-            supports_vision: None,
-            detected_vision: None,
-        });
+            true,
+            ModelOrigin::Manual,
+        ));
         if self.active_model_key.is_none() {
             self.active_model_key = Some(key.clone());
         }

@@ -100,10 +100,7 @@ impl BashTool {
         arguments: Value,
         stream_tx: Option<tokio::sync::mpsc::Sender<String>>,
     ) -> Result<String> {
-        let command_str = arguments
-            .get("command")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| anyhow::anyhow!("Missing required 'command' argument"))?;
+        let parsed = cnx_sandbox::parse_shell_or_direct_arguments(&arguments)?;
 
         let timeout_secs = arguments
             .get("timeout_secs")
@@ -125,12 +122,24 @@ impl BashTool {
             None
         };
 
-        let mut cmd = cnx_sandbox::sandbox::build_sandboxed_shell_command_with_proxy(
-            &self.workspace_dir,
-            command_str,
-            self.sandbox.clone(),
-            proxy_guard.as_ref().map(|p| p.port()),
-        );
+        let mut cmd = match &parsed {
+            cnx_sandbox::ShellOrDirectCommand::Shell(command_str) => {
+                cnx_sandbox::sandbox::build_sandboxed_shell_command_with_proxy(
+                    &self.workspace_dir,
+                    command_str,
+                    self.sandbox.clone(),
+                    proxy_guard.as_ref().map(|p| p.port()),
+                )
+            }
+            cnx_sandbox::ShellOrDirectCommand::Direct(direct) => {
+                cnx_sandbox::sandbox::build_sandboxed_direct_command_with_proxy(
+                    &self.workspace_dir,
+                    direct,
+                    self.sandbox.clone(),
+                    proxy_guard.as_ref().map(|p| p.port()),
+                )
+            }
+        };
         cnx_sandbox::sandbox::apply_env_policy_preserving_sandbox(&mut cmd, &self.env_policy);
         if let Some(proxy) = &proxy_guard {
             let proxy_url = proxy.proxy_url();
@@ -282,7 +291,7 @@ impl Tool for BashTool {
     }
 
     fn description(&self) -> &str {
-        "Run a shell command inside the workspace directory. Output stdout and stderr will be returned."
+        "Execute an external program directly via `program` + `args` (Direct argv spawn, zero shell escaping) or run a Bash command string via `command` inside the workspace directory (uses POSIX Bash across macOS/Linux and embedded pure-Rust Bash + Coreutils on Windows; never wrap routine commands in `powershell -Command`)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -291,15 +300,23 @@ impl Tool for BashTool {
             "properties": {
                 "command": {
                     "type": "string",
-                    "description": "The exact shell command line string to execute"
+                    "description": "Bash command script string (for pipelines `|`, `&&`, redirections, `$(...)`, or heredocs `<< 'EOF'`). Optional when `program` is provided."
+                },
+                "program": {
+                    "type": "string",
+                    "description": "Preferred for single external binaries (`git`, `cargo`, `python`, `node`, `npm`, `rg`): executable name or path spawned directly via OS argv without any shell quoting or escaping."
+                },
+                "args": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Literal argument vector passed directly to `program` when using Direct argv spawn."
                 },
                 "timeout_secs": {
                     "type": "integer",
                     "description": "Optional timeout in seconds (default 60)",
                     "default": 60
                 }
-            },
-            "required": ["command"]
+            }
         })
     }
 
@@ -421,5 +438,26 @@ mod tests {
         assert!(worker.await.unwrap_err().is_cancelled());
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert!(!directory.path().join("escaped").exists());
+    }
+
+    #[tokio::test]
+    async fn direct_program_and_args_execute_without_shell_interpretation() {
+        let directory = tempfile::tempdir().unwrap();
+        let tool = BashTool::with_sandbox(
+            directory.path().into(),
+            cnx_sandbox::sandbox::SandboxConfig {
+                mode: cnx_sandbox::sandbox::SandboxMode::FullAccess,
+                allow_network: false,
+                ..Default::default()
+            },
+        );
+        let out = tool
+            .execute(serde_json::json!({
+                "program": "printf",
+                "args": ["%s|%s", "quote ' && ; $(uname)", "中文参数"]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(out, "quote ' && ; $(uname)|中文参数");
     }
 }

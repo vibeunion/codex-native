@@ -12,9 +12,11 @@ use crate::auth::AuthProvider;
 
 mod import;
 mod mutations;
+mod presets;
 mod resolution;
 mod store;
 
+pub use presets::*;
 pub use store::ProviderRegistryStore;
 
 pub use cnx_protocol::types::WireApi;
@@ -99,128 +101,59 @@ pub struct ManagedModel {
     pub supports_vision: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detected_vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_context_window: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_max_output_tokens: Option<usize>,
 }
 
-pub struct ChannelPreset {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub base_url: &'static str,
-    pub wire_api: WireApi,
-    pub default_models: &'static [(&'static str, &'static str)],
-}
+impl ManagedModel {
+    pub fn new(
+        key: String,
+        model_id: String,
+        display_name: String,
+        source: ModelSource,
+        enabled: bool,
+        origin: ModelOrigin,
+    ) -> Self {
+        Self {
+            key,
+            model_id,
+            display_name,
+            source,
+            enabled,
+            origin,
+            supports_vision: None,
+            detected_vision: None,
+            context_window: None,
+            detected_context_window: None,
+            max_output_tokens: None,
+            detected_max_output_tokens: None,
+        }
+    }
 
-pub const CHANNEL_PRESETS: &[ChannelPreset] = &[
-    ChannelPreset {
-        id: "openai",
-        name: "OpenAI",
-        base_url: "https://api.openai.com/v1",
-        wire_api: WireApi::Responses,
-        default_models: &[
-            ("GPT-6.3 Astra", "gpt-6.3-astra"),
-            ("GPT-6.2 Sol", "gpt-6.2-sol"),
-            ("GPT-6.2 Astra", "gpt-6.2-astra"),
-            ("GPT-5.4", "gpt-5.4"),
-            ("GPT-5.3 Codex", "gpt-5.3-codex"),
-            ("GPT-4o", "gpt-4o"),
-            ("o3", "o3"),
-        ],
-    },
-    ChannelPreset {
-        id: "deepseek",
-        name: "DeepSeek",
-        base_url: "https://api.deepseek.com/v1",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[
-            ("DeepSeek Chat", "deepseek-chat"),
-            ("DeepSeek Reasoner", "deepseek-reasoner"),
-        ],
-    },
-    ChannelPreset {
-        id: "sensenova",
-        name: "SenseNova",
-        base_url: "https://token.sensenova.cn/v1",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[
-            ("SenseNova 6.8 Flash", "sensenova-6.8-flash"),
-            ("SenseNova 6.8 Flash Lite", "sensenova-6.8-flash-lite"),
-        ],
-    },
-    ChannelPreset {
-        id: "kimi",
-        name: "Kimi (Moonshot)",
-        base_url: "https://api.moonshot.cn/v1",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[
-            ("Kimi K2.5", "kimi-k2.5"),
-            ("Moonshot v1 32k", "moonshot-v1-32k"),
-        ],
-    },
-    ChannelPreset {
-        id: "glm",
-        name: "GLM Coding Plan",
-        base_url: "https://open.bigmodel.cn/api/coding/paas/v4",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[("GLM-4.7", "glm-4.7"), ("GLM-5", "glm-5")],
-    },
-    ChannelPreset {
-        id: "openrouter",
-        name: "OpenRouter",
-        base_url: "https://openrouter.ai/api/v1",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[
-            ("Claude Sonnet 4", "anthropic/claude-sonnet-4"),
-            ("GPT-4o", "openai/gpt-4o"),
-        ],
-    },
-    ChannelPreset {
-        id: "anthropic",
-        name: "Anthropic (Claude)",
-        base_url: "https://api.anthropic.com/v1",
-        wire_api: WireApi::AnthropicMessages,
-        default_models: &[
-            ("Claude Sonnet 4.5", "claude-sonnet-4-5"),
-            ("Claude Opus 4.1", "claude-opus-4-1"),
-            ("Claude Haiku 4.5", "claude-haiku-4-5"),
-        ],
-    },
-    ChannelPreset {
-        id: "gemini",
-        name: "Google Gemini",
-        base_url: "https://generativelanguage.googleapis.com/v1beta",
-        wire_api: WireApi::GeminiNative,
-        default_models: &[
-            ("Gemini 2.5 Pro", "gemini-2.5-pro"),
-            ("Gemini 2.5 Flash", "gemini-2.5-flash"),
-        ],
-    },
-    ChannelPreset {
-        id: "azure_openai",
-        name: "Azure OpenAI",
-        base_url: "https://YOUR-RESOURCE.openai.azure.com/openai/v1",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[("GPT-4o (Azure)", "gpt-4o"), ("o3-mini (Azure)", "o3-mini")],
-    },
-    ChannelPreset {
-        id: "aws_bedrock",
-        name: "AWS Bedrock",
-        base_url: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[
-            (
-                "Claude Sonnet 4 (Bedrock)",
-                "anthropic.claude-sonnet-4-20250514-v1:0",
-            ),
-            ("DeepSeek R1 (Bedrock)", "deepseek.r1-v1:0"),
-        ],
-    },
-    ChannelPreset {
-        id: "ollama",
-        name: "Ollama (Local)",
-        base_url: "http://localhost:11434/v1",
-        wire_api: WireApi::ChatCompletions,
-        default_models: &[("Qwen 2.5 Coder 32B", "qwen2.5-coder:32b")],
-    },
-];
+    pub fn has_personal_overrides(&self) -> bool {
+        self.supports_vision.is_some()
+            || self.context_window.is_some()
+            || self.max_output_tokens.is_some()
+            || self.display_name.trim() != self.model_id.trim()
+    }
+
+    pub fn metadata_layer(&self) -> crate::model_capabilities::ModelMetadataLayer {
+        crate::model_capabilities::ModelMetadataLayer {
+            manual_vision: self.supports_vision,
+            detected_vision: self.detected_vision,
+            manual_context_window: self.context_window,
+            detected_context_window: self.detected_context_window,
+            manual_max_output_tokens: self.max_output_tokens,
+            detected_max_output_tokens: self.detected_max_output_tokens,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedAccountCandidate {
@@ -298,68 +231,6 @@ pub(super) fn random_suffix() -> String {
 
 pub fn normalize_base_url(raw: &str) -> String {
     crate::auth::normalize_api_base_url(raw)
-}
-
-pub fn default_endpoint_for_provider(provider: AuthProvider) -> (&'static str, WireApi) {
-    match provider {
-        AuthProvider::ChatGpt => ("https://chatgpt.com/backend-api/codex", WireApi::Responses),
-        AuthProvider::DeepSeek => ("https://api.deepseek.com/v1", WireApi::ChatCompletions),
-        AuthProvider::Anthropic => ("https://api.anthropic.com/v1", WireApi::AnthropicMessages),
-        AuthProvider::Gemini => (
-            "https://generativelanguage.googleapis.com/v1beta",
-            WireApi::GeminiNative,
-        ),
-        AuthProvider::AzureOpenAi => (
-            "https://YOUR-RESOURCE.openai.azure.com/openai/v1",
-            WireApi::ChatCompletions,
-        ),
-        AuthProvider::AwsBedrock => (
-            "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
-            WireApi::ChatCompletions,
-        ),
-        AuthProvider::Provider => (
-            "https://open.bigmodel.cn/api/coding/paas/v4",
-            WireApi::ChatCompletions,
-        ),
-        AuthProvider::Pi | AuthProvider::Custom => {
-            ("https://api.openai.com/v1", WireApi::ChatCompletions)
-        }
-    }
-}
-
-pub fn default_models_for_provider(
-    provider: AuthProvider,
-) -> &'static [(&'static str, &'static str)] {
-    match provider {
-        AuthProvider::ChatGpt => &[
-            ("GPT-6.3 Astra", "gpt-6.3-astra"),
-            ("GPT-6.2 Sol", "gpt-6.2-sol"),
-            ("GPT-6.2 Astra", "gpt-6.2-astra"),
-            ("GPT-5.4", "gpt-5.4"),
-            ("GPT-5.3 Codex", "gpt-5.3-codex"),
-            ("GPT-5.2 Codex", "gpt-5.2-codex"),
-            ("o3", "o3"),
-        ],
-        AuthProvider::DeepSeek => &[
-            ("DeepSeek Chat", "deepseek-chat"),
-            ("DeepSeek Reasoner", "deepseek-reasoner"),
-        ],
-        AuthProvider::Anthropic => &[
-            ("Claude Sonnet 4.5", "claude-sonnet-4-5"),
-            ("Claude Opus 4.1", "claude-opus-4-1"),
-        ],
-        AuthProvider::Gemini => &[
-            ("Gemini 2.5 Pro", "gemini-2.5-pro"),
-            ("Gemini 2.5 Flash", "gemini-2.5-flash"),
-        ],
-        AuthProvider::AzureOpenAi => &[("GPT-4o (Azure)", "gpt-4o")],
-        AuthProvider::AwsBedrock => &[(
-            "Claude Sonnet 4 (Bedrock)",
-            "anthropic.claude-sonnet-4-20250514-v1:0",
-        )],
-        AuthProvider::Provider => &[("GLM-4.7", "glm-4.7"), ("GLM-5", "glm-5")],
-        AuthProvider::Pi | AuthProvider::Custom => &[("GPT-4o", "gpt-4o")],
-    }
 }
 
 pub fn model_key_for(source: &ModelSource, model_id: &str) -> String {
@@ -998,12 +869,14 @@ mod tests {
             crate::provider::FetchedModelInfo {
                 id: "custom/vlm".into(),
                 supports_vision: Some(true),
-                context_window: None,
+                context_window: Some(256_000),
+                ..Default::default()
             },
             crate::provider::FetchedModelInfo {
                 id: "custom/text".into(),
                 supports_vision: Some(false),
-                context_window: None,
+                context_window: Some(64_000),
+                ..Default::default()
             },
         ];
         assert_eq!(
@@ -1012,11 +885,19 @@ mod tests {
         );
         let key_text = model_key_for(&source, "custom/text");
         assert!(reg.set_model_vision_override(&key_text, Some(true)));
+        assert!(reg.update_model_personal_metadata(
+            &key_text,
+            Some("My Custom Text".into()),
+            Some(true),
+            Some(128_000),
+            Some(16_384),
+        ));
 
         let fetched_2 = vec![crate::provider::FetchedModelInfo {
             id: "custom/text".into(),
             supports_vision: Some(false),
-            context_window: None,
+            context_window: Some(64_000),
+            ..Default::default()
         }];
         assert_eq!(
             reg.merge_fetched_models_with_metadata(source, &fetched_2, true),
@@ -1025,6 +906,16 @@ mod tests {
         let text_model = reg.models.iter().find(|m| m.key == key_text).unwrap();
         assert_eq!(text_model.supports_vision, Some(true));
         assert_eq!(text_model.detected_vision, Some(false));
+        assert_eq!(text_model.context_window, Some(128_000));
+        assert_eq!(text_model.detected_context_window, Some(64_000));
+        assert!(text_model.has_personal_overrides());
+
+        assert!(reg.clear_model_personal_overrides(&key_text));
+        let reset_model = reg.models.iter().find(|m| m.key == key_text).unwrap();
+        assert!(!reset_model.has_personal_overrides());
+        assert_eq!(reset_model.supports_vision, None);
+        assert_eq!(reset_model.detected_vision, Some(false));
+        assert_eq!(reset_model.detected_context_window, Some(64_000));
     }
 
     #[test]

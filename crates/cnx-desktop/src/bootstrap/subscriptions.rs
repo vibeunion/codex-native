@@ -294,6 +294,7 @@ impl PiDesktopApp {
             &self.settings_ui.settings_key_input,
             &self.settings_ui.settings_model_input,
             &self.provider_ui.model_search_input,
+            &self.provider_ui.discovery_search_input,
         ] {
             subscriptions.push(cx.subscribe(field, |this, _, event, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -301,6 +302,45 @@ impl PiDesktopApp {
                     cx.notify();
                 }
             }));
+        }
+        for channel_field in [
+            &self.provider_ui.channel_name_input,
+            &self.provider_ui.channel_base_input,
+            &self.provider_ui.channel_key_input,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                channel_field,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                        this.commit_selected_channel_inline(window, cx);
+                    }
+                },
+            ));
+        }
+        subscriptions.push(cx.subscribe_in(
+            &self.provider_ui.custom_model_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_custom_managed_model(window, cx);
+                }
+            },
+        ));
+        for meta_field in [
+            &self.provider_ui.meta_display_name_input,
+            &self.provider_ui.meta_context_window_input,
+            &self.provider_ui.meta_max_output_input,
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                meta_field,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        this.commit_editing_model_metadata(window, cx);
+                    }
+                },
+            ));
         }
         subscriptions.push(cx.on_app_quit(|this, cx| {
             this.draft_state.drafts.insert(

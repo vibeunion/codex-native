@@ -139,9 +139,6 @@ pub(super) fn init_settings_ui_state(
         settings_error: String::new(),
         extensions_tab: 0,
         usage_tab: 0,
-        channel_advanced_open: false,
-        oauth_panel_open: false,
-        codex_sync_drawer_open: false,
         subagent_form_open: false,
         custom_prompt_form_open: false,
         rule_form_open: false,
@@ -159,19 +156,80 @@ pub(super) fn init_provider_ui_state(
     cx: &mut Context<PiDesktopApp>,
 ) -> ui_state::ProviderUiState {
     let t = language.text();
-    let custom_model_target = provider_registry
-        .channels
-        .first()
-        .map(|c| cnx_runtime::provider_registry::ModelSource::Channel {
-            channel_id: c.id.clone(),
+    let selected_node = provider_registry
+        .active_model()
+        .and_then(|m| match &m.source {
+            cnx_runtime::provider_registry::ModelSource::Channel { channel_id } => {
+                Some(settings::ProviderNavSelection::Channel(channel_id.clone()))
+            }
+            cnx_runtime::provider_registry::ModelSource::Account { account_id } => {
+                provider_registry
+                    .accounts
+                    .iter()
+                    .find(|a| a.id == *account_id)
+                    .map(|a| settings::ProviderNavSelection::OAuthPool(a.provider))
+            }
+            cnx_runtime::provider_registry::ModelSource::ProviderPool { provider } => {
+                Some(settings::ProviderNavSelection::OAuthPool(*provider))
+            }
         })
         .or_else(|| {
-            provider_registry.accounts.first().map(|a| {
-                cnx_runtime::provider_registry::ModelSource::ProviderPool {
-                    provider: a.provider,
-                }
-            })
-        });
+            provider_registry
+                .channels
+                .first()
+                .map(|c| settings::ProviderNavSelection::Channel(c.id.clone()))
+        })
+        .or_else(|| {
+            provider_registry
+                .accounts
+                .first()
+                .map(|a| settings::ProviderNavSelection::OAuthPool(a.provider))
+        })
+        .unwrap_or(settings::ProviderNavSelection::AddTemplatePicker);
+
+    let (loaded_channel_id, init_name, init_base, init_wire, init_key) =
+        if let settings::ProviderNavSelection::Channel(ref ch_id) = selected_node {
+            if let Some(ch) = provider_registry.channels.iter().find(|c| c.id == *ch_id) {
+                let creds = CredentialStore::new(CredentialStore::default_path());
+                let saved_key = creds
+                    .get_channel_key(&ch.id)
+                    .ok()
+                    .flatten()
+                    .map(|k| k.api_key);
+                (
+                    Some(ch.id.clone()),
+                    Some(ch.name.clone()),
+                    Some(ch.base_url.clone()),
+                    ch.wire_api,
+                    saved_key,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    None,
+                    cnx_runtime::provider_registry::WireApi::ChatCompletions,
+                    None,
+                )
+            }
+        } else {
+            (
+                None,
+                None,
+                None,
+                cnx_runtime::provider_registry::WireApi::ChatCompletions,
+                None,
+            )
+        };
+
+    let channel_name_input = new_prefilled_input(t.ph_channel_name, init_name, window, cx);
+    let channel_base_input =
+        new_prefilled_input("https://api.example.com/v1", init_base, window, cx);
+    let channel_key_input = new_masked_input(t.api_key_placeholder, window, cx);
+    if let Some(secret) = init_key.filter(|s| !s.trim().is_empty()) {
+        channel_key_input.update(cx, |inp, cx| inp.set_value(secret, window, cx));
+    }
+
     let account_oauth_provider = cx.new(|cx| {
         SelectState::new(
             settings::settings_choices(settings::oauth_only_provider_labels(language)),
@@ -180,24 +238,39 @@ pub(super) fn init_provider_ui_state(
             cx,
         )
     });
+    let discovery_search_ph = match language {
+        Language::Chinese => "搜索远程模型 ID / 厂商（如 claude、gpt-5、deepseek）...",
+        Language::English => "Filter remote models by ID or vendor...",
+    };
     ui_state::ProviderUiState {
         provider_registry_store,
         provider_registry,
-        provider_tab: settings::ProviderTab::Accounts,
+        selected_node,
+        loaded_channel_id,
         account_label_input: new_input(t.ph_account_label, window, cx),
         account_oauth_provider,
-        channel_form_open: false,
-        channel_editing_id: None,
-        channel_name_input: new_input(t.ph_channel_name, window, cx),
-        channel_base_input: new_input("https://api.example.com/v1", window, cx),
-        channel_key_input: new_masked_input(t.api_key_placeholder, window, cx),
-        channel_models_input: new_input(t.ph_channel_models, window, cx),
-        channel_wire_api: cnx_runtime::provider_registry::WireApi::ChatCompletions,
+        channel_name_input,
+        channel_base_input,
+        channel_key_input,
+        channel_wire_api: init_wire,
         channel_fetching_id: None,
         model_search_input: new_input(t.ph_model_search, window, cx),
-        model_filter_source: settings::ModelFilter::All,
+        model_status_filter: settings::ModelStatusFilter::All,
         custom_model_input: new_input(t.ph_custom_model, window, cx),
-        custom_model_target,
+        discovery_open: false,
+        discovery_channel_id: None,
+        discovered_models: Vec::new(),
+        discovery_selected_ids: HashSet::new(),
+        discovery_search_input: new_input(discovery_search_ph, window, cx),
+        discovery_vendor_filter: None,
+        discovery_unadded_only: false,
+        probing_model_key: None,
+        model_probe_results: HashMap::new(),
+        editing_metadata_model_key: None,
+        meta_display_name_input: new_input("Display Name", window, cx),
+        meta_context_window_input: new_input("128000", window, cx),
+        meta_max_output_input: new_input("16384", window, cx),
+        meta_vision_override: None,
     }
 }
 
@@ -780,6 +853,7 @@ pub(super) fn init_automation_state(
 
 pub(super) fn init_mcp_ui_state() -> app_state::McpUiState {
     app_state::McpUiState {
+        selected_mcp_nav: String::new(),
         mcp_form_open: false,
         mcp_transport: cnx_runtime::mcp::McpTransport::StreamableHttp,
         mcp_notice: String::new(),

@@ -1,0 +1,55 @@
+{
+  "name": "mimosa-security-guard",
+  "version": "0.4.26",
+  "description": "Mimosa-inspired local workflow security soft-guardrail pack: pre-write sensitive path & secret protection, outbound prompt redaction warning, and Git commit/push safety gates complementing cnx-sandboxd hard isolation.",
+  "keywords": ["security", "hooks", "dlp", "git-gate", "mimosa"],
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Mimosa 本地安全护栏包",
+    "shortDescription": "写前敏感路径/密钥拦截、提示词脱敏告警与 Git 提交门禁",
+    "category": "Security & Governance",
+    "brandColor": "#10B981"
+  },
+  "hooks": {
+    "hooks": {
+      "PreToolUse": [
+        {
+          "matcher": "write_file|edit_file|apply_patch",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "sh \"${CODEX_PLUGIN_ROOT}/scripts/pre-write-guard.sh\"",
+              "timeout": 10,
+              "onFailure": "block",
+              "statusMessage": "Mimosa 写前敏感路径与密钥扫描"
+            }
+          ]
+        },
+        {
+          "matcher": "bash",
+          "hooks": [
+            {
+              "type": "command",
+              "command": "sh \"${CODEX_PLUGIN_ROOT}/scripts/git-gate.sh\"",
+              "timeout": 15,
+              "onFailure": "block",
+              "statusMessage": "Mimosa Git 提交与强推安全门禁"
+            }
+          ]
+        }
+      ],
+      "UserPromptSubmit": [
+        {
+          "hooks": [
+            {
+              "type": "command",
+              "command": "sh \"${CODEX_PLUGIN_ROOT}/scripts/prompt-redaction-check.sh\"",
+              "timeout": 5,
+              "statusMessage": "Mimosa 提示词凭据脱敏检查"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

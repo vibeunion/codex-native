@@ -143,8 +143,44 @@ impl McpManager {
         None
     }
 
+    pub fn register_invalid_server(
+        &self,
+        config: &McpServerConfig,
+        issues: Vec<McpConfigDiagnostic>,
+    ) {
+        let my_gen = self
+            .next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let mut guard = self.servers.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            config.id.clone(),
+            McpServerEntry {
+                server_name: config.name.clone(),
+                status: McpServerStatus::InvalidConfig(issues),
+                client: None,
+                proxies: Vec::new(),
+                default_approval: config.default_tools_approval_mode,
+                tool_approvals: HashMap::new(),
+                enabled_tools: config.enabled_tools.clone(),
+                disabled_tools: config.disabled_tools.clone(),
+                generation: my_gen,
+            },
+        );
+    }
+
     pub async fn connect_server(&self, config: McpServerConfig) -> Result<Vec<McpToolDescriptor>> {
         let config = crate::policy::prepare_mcp_config(config)?;
+        let strict_issues = config.validate_runtime_config();
+        if !strict_issues.is_empty() {
+            let summary = strict_issues
+                .iter()
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.register_invalid_server(&config, strict_issues);
+            anyhow::bail!("config_mcp_server_invalid (`{}`): {summary}", config.name);
+        }
         let my_gen = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -383,6 +419,16 @@ impl McpManager {
         config: McpServerConfig,
         cached: Option<Vec<McpToolDescriptor>>,
     ) -> Result<Option<Vec<McpToolDescriptor>>> {
+        let strict_issues = config.validate_runtime_config();
+        if !strict_issues.is_empty() {
+            let summary = strict_issues
+                .iter()
+                .map(|i| format!("{}: {}", i.field, i.message))
+                .collect::<Vec<_>>()
+                .join("; ");
+            self.register_invalid_server(&config, strict_issues);
+            anyhow::bail!("config_mcp_server_invalid (`{}`): {summary}", config.name);
+        }
         if matches!(config.transport, McpTransport::Stdio) {
             if let Some(tools) = cached.filter(|t| !t.is_empty()) {
                 self.register_lazy_cached_server(config, tools);

@@ -1,7 +1,7 @@
-//! Native Windows Restricted-Process Sandbox (`WindowsRestrictedProcess`).
+//! Native Windows Restricted-Process Sandbox (`WindowsRestrictedProcess`) & Embedded `brush` Launcher.
 //!
 //! Enforces OS-level process, privilege, UI, Integrity-Level, and network boundaries
-//! on Windows 10/11 without requiring Docker Desktop or WSL2:
+//! on Windows 10/11 without requiring Docker Desktop, WSL2, or system PowerShell 7:
 //! 1. **Win32 Job Object** (`CreateJobObjectW`):
 //!    - `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (zero orphan/escaped child processes),
 //!    - `JOB_OBJECT_LIMIT_ACTIVE_PROCESS = 256` (fork-bomb containment matching container `--pids-limit=256`),
@@ -18,7 +18,16 @@
 //!    - Wires `DomainFilterProxy` (`127.0.0.1:<port>`) into `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` when active,
 //!      or blackholes HTTP/HTTPS/Git/Package-manager egress to closed loopback `127.0.0.1:1` + offline flags
 //!      when `!allow_network`.
+//! 4. **Embedded Pure-Rust Bash (`brush-core`) & Direct `argv` Spawning**:
+//!    - Shell commands re-invoke `current_exe() --cnx-internal-brush-shell` inside the restricted token + Job Object,
+//!      delivering sub-10ms Bash execution with bundled `microsoft/coreutils` and built-in `grep`/`which`.
+//!    - Direct `argv` (`DirectCommandSpec`) spawns `CreateProcessAsUserW` directly with `PATHEXT` (`.exe`/`.cmd`/`.bat`)
+//!      resolution and MSVCRT quoting, bypassing shell parsing altogether.
 
+use crate::brush_shell::{
+    is_windows_batch_script, resolve_windows_executable_in_env, run_brush_command_stdio_sync,
+    DirectCommandSpec,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -41,6 +50,8 @@ impl WindowsRestrictionLevel {
 
 /// Internal CLI flag activating the early self-hosted Windows sandbox helper before GUI/Tokio startup.
 pub const WINDOWS_SANDBOX_HELPER_ARG: &str = "--cnx-internal-win-sandbox";
+/// Internal CLI flag activating the embedded pure-Rust `brush` Bash interpreter before GUI/Tokio startup.
+pub const WINDOWS_BRUSH_SHELL_ARG: &str = "--cnx-internal-brush-shell";
 
 pub const ENV_WIN_SANDBOX_CMD: &str = "CNX_WIN_SANDBOX_CMD";
 pub const ENV_WIN_SANDBOX_CWD: &str = "CNX_WIN_SANDBOX_CWD";
@@ -48,6 +59,12 @@ pub const ENV_WIN_SANDBOX_MODE: &str = "CNX_WIN_SANDBOX_MODE";
 pub const ENV_WIN_SANDBOX_ALLOW_NET: &str = "CNX_WIN_SANDBOX_ALLOW_NET";
 pub const ENV_WIN_SANDBOX_PROXY_PORT: &str = "CNX_WIN_SANDBOX_PROXY_PORT";
 pub const ENV_WIN_SANDBOX_WRITABLE_ROOTS: &str = "CNX_WIN_SANDBOX_WRITABLE_ROOTS";
+pub const ENV_WIN_SANDBOX_DIRECT_PROG: &str = "CNX_WIN_SANDBOX_DIRECT_PROG";
+pub const ENV_WIN_SANDBOX_DIRECT_ARGS_JSON: &str = "CNX_WIN_SANDBOX_DIRECT_ARGS_JSON";
+
+pub const ENV_BRUSH_SHELL_CMD: &str = "CNX_BRUSH_SHELL_CMD";
+pub const ENV_BRUSH_SHELL_CWD: &str = "CNX_BRUSH_SHELL_CWD";
+pub const ENV_SELF_HOSTED_SHELL_EXE: &str = "CNX_SELF_HOSTED_SHELL_EXE";
 
 /// Active child process cap inside the Win32 Job Object (matches container `--pids-limit=256`).
 pub const WINDOWS_JOB_ACTIVE_PROCESS_LIMIT: u32 = 256;
@@ -58,7 +75,7 @@ static SELF_HOSTED_HELPER_READY: AtomicBool = AtomicBool::new(false);
 
 /// Marks the current process binary (`codex-native.exe`, `cnx-cli.exe`, `cnx-exec.exe`, etc.)
 /// as having installed [`maybe_run_windows_sandbox_helper_from_args`] at startup so child commands
-/// can re-invoke `std::env::current_exe()` in restricted-token + Job-Object helper mode.
+/// can re-invoke `std::env::current_exe()` in restricted-token + Job-Object or embedded `brush` mode.
 pub fn enable_self_hosted_windows_sandbox() {
     SELF_HOSTED_HELPER_READY.store(true, Ordering::Release);
 }
@@ -67,26 +84,189 @@ pub fn is_self_hosted_windows_sandbox_enabled() -> bool {
     SELF_HOSTED_HELPER_READY.load(Ordering::Acquire)
 }
 
+/// Prepends bundled `coreutils\bin` (when present beside the executable or install directory)
+/// to the current process's `PATH` on Windows so embedded `brush` commands find POSIX utilities.
+pub fn prepend_bundled_windows_coreutils_to_process_path(extra_install_dirs: &[PathBuf]) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = extra_install_dirs;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut candidates = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(parent) = exe.parent() {
+                candidates.push(parent.join("coreutils").join("bin"));
+            }
+        }
+        for dir in extra_install_dirs {
+            candidates.push(dir.join("coreutils").join("bin"));
+        }
+        let brand = std::env::var("APP_BRAND_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Codex Native".to_string());
+        if let Some(lad) = std::env::var_os("LOCALAPPDATA").filter(|s| !s.is_empty()) {
+            candidates.push(
+                PathBuf::from(lad)
+                    .join("Programs")
+                    .join(&brand)
+                    .join("coreutils")
+                    .join("bin"),
+            );
+        }
+
+        let Some(bin_dir) = candidates.into_iter().find(|dir| {
+            dir.is_dir()
+                && (dir.join("coreutils-manager.exe").is_file() || dir.join("ls.exe").is_file())
+        }) else {
+            return;
+        };
+
+        let current_path = std::env::var_os("PATH").unwrap_or_default();
+        let existing: Vec<PathBuf> = std::env::split_paths(&current_path).collect();
+        let bin_str = bin_dir.to_string_lossy().into_owned();
+        if existing
+            .first()
+            .is_some_and(|first| first.to_string_lossy().eq_ignore_ascii_case(&bin_str))
+        {
+            return;
+        }
+        let mut updated = Vec::with_capacity(existing.len() + 1);
+        updated.push(bin_dir);
+        for entry in existing {
+            if !entry.to_string_lossy().eq_ignore_ascii_case(&bin_str) {
+                updated.push(entry);
+            }
+        }
+        if let Ok(joined) = std::env::join_paths(updated) {
+            // SAFETY: Invoked during single-threaded process startup before worker threads spawn.
+            unsafe { std::env::set_var("PATH", joined) };
+        }
+    }
+}
+
+fn run_embedded_brush_helper_from_env() -> i32 {
+    prepend_bundled_windows_coreutils_to_process_path(&[]);
+    let cmd_opt = std::env::var(ENV_BRUSH_SHELL_CMD).ok();
+    let cwd_opt = std::env::var_os(ENV_BRUSH_SHELL_CWD).map(PathBuf::from);
+    // SAFETY: Single-threaded helper entry before Tokio runtime starts; scrub internal vars
+    // so they never leak into child processes inspected by scripts.
+    unsafe {
+        std::env::remove_var(ENV_BRUSH_SHELL_CMD);
+        std::env::remove_var(ENV_BRUSH_SHELL_CWD);
+    }
+    let Some(command_str) = cmd_opt else {
+        eprintln!("cnx brush helper: missing {ENV_BRUSH_SHELL_CMD}");
+        return 126;
+    };
+    let cwd = cwd_opt
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    run_brush_command_stdio_sync(&cwd, &command_str)
+}
+
 /// Call at the very top of `main()` in desktop and CLI binaries.
+/// - If invoked with [`WINDOWS_BRUSH_SHELL_ARG`], executes the embedded `brush` Bash interpreter
+///   and returns `Some(exit_code)`.
 /// - If invoked with [`WINDOWS_SANDBOX_HELPER_ARG`], executes the sandboxed child command
 ///   and returns `Some(exit_code)` so `main()` can `std::process::exit(code)` immediately.
 /// - Otherwise, marks the current binary as helper-capable and returns `None`.
 pub fn maybe_run_windows_sandbox_helper_from_args() -> Option<i32> {
-    let is_helper = std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == WINDOWS_SANDBOX_HELPER_ARG);
-    if !is_helper {
-        enable_self_hosted_windows_sandbox();
-        return None;
-    }
-    #[cfg(target_os = "windows")]
+    let first_arg = std::env::args_os().nth(1);
+    if first_arg
+        .as_ref()
+        .is_some_and(|arg| arg == WINDOWS_BRUSH_SHELL_ARG)
     {
-        Some(imp::run_windows_sandbox_helper_from_env())
+        return Some(run_embedded_brush_helper_from_env());
     }
-    #[cfg(not(target_os = "windows"))]
+    if first_arg
+        .as_ref()
+        .is_some_and(|arg| arg == WINDOWS_SANDBOX_HELPER_ARG)
     {
-        Some(1)
+        #[cfg(target_os = "windows")]
+        {
+            return Some(imp::run_windows_sandbox_helper_from_env());
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            return Some(1);
+        }
     }
+    enable_self_hosted_windows_sandbox();
+    None
+}
+
+/// Locates a self-hosted helper executable capable of `--cnx-internal-brush-shell` /
+/// `--cnx-internal-win-sandbox` (either `current_exe()` when the startup hook is installed,
+/// `CNX_SELF_HOSTED_SHELL_EXE`, or a sibling `codex-native` / `cnx-cli` / `cnx-exec` binary).
+pub fn resolve_self_hosted_shell_executable() -> Option<PathBuf> {
+    if is_self_hosted_windows_sandbox_enabled() {
+        if let Ok(exe) = std::env::current_exe() {
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    if let Some(ov) = std::env::var_os(ENV_SELF_HOSTED_SHELL_EXE).map(PathBuf::from) {
+        if ov.is_file() {
+            return Some(ov);
+        }
+    }
+    let cur = std::env::current_exe().ok()?;
+    let parent = cur.parent()?;
+    let mut search_dirs = vec![parent.to_path_buf()];
+    // Inside `cargo test`, test binaries live in `target/{debug,release}/deps/`.
+    if parent.file_name().is_some_and(|n| n == "deps") {
+        if let Some(grand) = parent.parent() {
+            search_dirs.push(grand.to_path_buf());
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["codex-native.exe", "cnx-cli.exe", "cnx-exec.exe"]
+    } else {
+        &["codex-native", "cnx-cli", "cnx-exec"]
+    };
+    for dir in search_dirs {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Quotes a single Win32 `CreateProcessW` argument following MSVCRT argv parsing rules.
+pub fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.extend(std::iter::repeat_n('\\', backslashes));
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
 }
 
 /// Formats a shell command string for Windows `cmd /S /C` passed via `raw_arg`.
@@ -97,6 +277,41 @@ pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
 /// The raw command-line tail for `cmd.exe` (`/D /S /C "<command>"`).
 pub fn windows_cmd_invocation_tail(command_str: &str) -> String {
     format!("/D /S /C {}", windows_cmd_raw_command_arg(command_str))
+}
+
+/// Formats `(application_exe, full_win32_cmdline)` for Direct `argv` execution on Windows,
+/// wrapping `.cmd` / `.bat` scripts safely via `cmd.exe /D /S /C` and spawning native `.exe`
+/// binaries directly without any shell parser.
+pub fn format_win32_direct_command_line(
+    direct: &DirectCommandSpec,
+    cwd: &Path,
+    cmd_exe_fallback: &Path,
+    path_var: Option<&std::ffi::OsStr>,
+    pathext_var: Option<&std::ffi::OsStr>,
+) -> (PathBuf, String) {
+    let resolved = resolve_windows_executable_in_env(&direct.program, cwd, path_var, pathext_var)
+        .unwrap_or_else(|| PathBuf::from(&direct.program));
+    if is_windows_batch_script(&resolved) {
+        let mut inner_parts = Vec::with_capacity(1 + direct.args.len());
+        inner_parts.push(format!("\"{}\"", resolved.display()));
+        for a in &direct.args {
+            inner_parts.push(quote_win32_arg(a));
+        }
+        let inner = inner_parts.join(" ");
+        let full = format!(
+            "\"{}\" {}",
+            cmd_exe_fallback.display(),
+            windows_cmd_invocation_tail(&inner)
+        );
+        (cmd_exe_fallback.to_path_buf(), full)
+    } else {
+        let mut parts = Vec::with_capacity(1 + direct.args.len());
+        parts.push(quote_win32_arg(&resolved.to_string_lossy()));
+        for a in &direct.args {
+            parts.push(quote_win32_arg(a));
+        }
+        (resolved, parts.join(" "))
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -112,6 +327,111 @@ pub fn build_windows_cmd_command(command_str: &str) -> tokio::process::Command {
     let mut cmd = tokio::process::Command::new("cmd.exe");
     apply_windows_cmd_invocation(cmd.as_std_mut(), command_str);
     cmd
+}
+
+/// Builds an unsandboxed (`FullAccess`) Windows `tokio::process::Command` executing `command_str`
+/// via the embedded `brush` Bash runtime (falling back to `bash.exe` / `cmd.exe` only inside
+/// standalone unit-test binaries when no self-hosted helper binary has been built yet).
+#[cfg(target_os = "windows")]
+pub fn build_windows_brush_shell_command(
+    workspace_dir: &Path,
+    command_str: &str,
+) -> tokio::process::Command {
+    if let Some(helper_exe) = resolve_self_hosted_shell_executable() {
+        let mut std_cmd = std::process::Command::new(helper_exe);
+        cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+        std_cmd
+            .stdin(std::process::Stdio::null())
+            .arg(WINDOWS_BRUSH_SHELL_ARG)
+            .current_dir(workspace_dir)
+            .env(ENV_BRUSH_SHELL_CMD, command_str)
+            .env(ENV_BRUSH_SHELL_CWD, workspace_dir)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUNBUFFERED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+        return tokio::process::Command::from(std_cmd);
+    }
+
+    let path_var = std::env::var_os("PATH");
+    let pathext_var = std::env::var_os("PATHEXT");
+    if let Some(bash_exe) = resolve_windows_executable_in_env(
+        "bash.exe",
+        workspace_dir,
+        path_var.as_deref(),
+        pathext_var.as_deref(),
+    ) {
+        let mut std_cmd = std::process::Command::new(bash_exe);
+        cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+        std_cmd
+            .stdin(std::process::Stdio::null())
+            .arg("-c")
+            .arg(command_str)
+            .current_dir(workspace_dir)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUNBUFFERED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+        return tokio::process::Command::from(std_cmd);
+    }
+
+    let mut cmd = build_windows_cmd_command(command_str);
+    cmd.current_dir(workspace_dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
+    cmd
+}
+
+/// Builds an unsandboxed (`FullAccess`) Windows `tokio::process::Command` for Direct `argv` execution.
+#[cfg(target_os = "windows")]
+pub fn build_windows_direct_command(
+    workspace_dir: &Path,
+    direct: &DirectCommandSpec,
+) -> tokio::process::Command {
+    let path_var = std::env::var_os("PATH");
+    let pathext_var = std::env::var_os("PATHEXT");
+    let resolved = resolve_windows_executable_in_env(
+        &direct.program,
+        workspace_dir,
+        path_var.as_deref(),
+        pathext_var.as_deref(),
+    )
+    .unwrap_or_else(|| PathBuf::from(&direct.program));
+
+    if is_windows_batch_script(&resolved) {
+        let mut inner_parts = Vec::with_capacity(1 + direct.args.len());
+        inner_parts.push(format!("\"{}\"", resolved.display()));
+        for a in &direct.args {
+            inner_parts.push(quote_win32_arg(a));
+        }
+        let inner = inner_parts.join(" ");
+        let mut cmd = build_windows_cmd_command(&inner);
+        cmd.current_dir(workspace_dir)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUNBUFFERED", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GCM_INTERACTIVE", "never");
+        return cmd;
+    }
+
+    let mut std_cmd = std::process::Command::new(resolved);
+    cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+    std_cmd
+        .stdin(std::process::Stdio::null())
+        .args(&direct.args)
+        .current_dir(workspace_dir)
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUNBUFFERED", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never");
+    tokio::process::Command::from(std_cmd)
 }
 
 /// Computes deterministic environment overrides enforced for Windows sandboxed commands.
@@ -203,7 +523,7 @@ pub fn parse_windows_restriction_level(raw: &str) -> WindowsRestrictionLevel {
     }
 }
 
-/// Resolves the `tokio::process::Command` for Windows `ReadOnly` or `WorkspaceWrite`.
+/// Resolves the `tokio::process::Command` for Windows `ReadOnly` or `WorkspaceWrite` shell execution.
 #[cfg(target_os = "windows")]
 pub fn build_windows_restricted_command(
     workspace_dir: &Path,
@@ -221,47 +541,110 @@ pub fn build_windows_restricted_command(
         proxy_port,
     );
 
-    if is_self_hosted_windows_sandbox_enabled() {
-        if let Ok(exe) = std::env::current_exe() {
-            let mut std_cmd = std::process::Command::new(exe);
-            cnx_protocol::process::hide_std_console_window(&mut std_cmd);
-            std_cmd
-                .stdin(std::process::Stdio::null())
-                .arg(WINDOWS_SANDBOX_HELPER_ARG)
-                .current_dir(workspace_dir);
-            for (k, v) in env_overrides {
-                std_cmd.env(k, v);
-            }
-            std_cmd
-                .env(ENV_WIN_SANDBOX_CMD, command_str)
-                .env(ENV_WIN_SANDBOX_CWD, workspace_dir)
-                .env(ENV_WIN_SANDBOX_MODE, level.as_str())
-                .env(
-                    ENV_WIN_SANDBOX_ALLOW_NET,
-                    if allow_network { "1" } else { "0" },
-                );
-            if let Some(port) = proxy_port {
-                std_cmd.env(ENV_WIN_SANDBOX_PROXY_PORT, port.to_string());
-            } else {
-                std_cmd.env_remove(ENV_WIN_SANDBOX_PROXY_PORT);
-            }
-            if !writable_roots.is_empty() {
-                let joined = writable_roots
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    .join(";");
-                std_cmd.env(ENV_WIN_SANDBOX_WRITABLE_ROOTS, joined);
-            } else {
-                std_cmd.env_remove(ENV_WIN_SANDBOX_WRITABLE_ROOTS);
-            }
-            return tokio::process::Command::from(std_cmd);
+    if let Some(helper_exe) = resolve_self_hosted_shell_executable() {
+        let mut std_cmd = std::process::Command::new(helper_exe);
+        cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+        std_cmd
+            .stdin(std::process::Stdio::null())
+            .arg(WINDOWS_SANDBOX_HELPER_ARG)
+            .current_dir(workspace_dir);
+        for (k, v) in env_overrides {
+            std_cmd.env(k, v);
         }
+        std_cmd
+            .env(ENV_WIN_SANDBOX_CMD, command_str)
+            .env_remove(ENV_WIN_SANDBOX_DIRECT_PROG)
+            .env_remove(ENV_WIN_SANDBOX_DIRECT_ARGS_JSON)
+            .env(ENV_WIN_SANDBOX_CWD, workspace_dir)
+            .env(ENV_WIN_SANDBOX_MODE, level.as_str())
+            .env(
+                ENV_WIN_SANDBOX_ALLOW_NET,
+                if allow_network { "1" } else { "0" },
+            );
+        if let Some(port) = proxy_port {
+            std_cmd.env(ENV_WIN_SANDBOX_PROXY_PORT, port.to_string());
+        } else {
+            std_cmd.env_remove(ENV_WIN_SANDBOX_PROXY_PORT);
+        }
+        if !writable_roots.is_empty() {
+            let joined = writable_roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(";");
+            std_cmd.env(ENV_WIN_SANDBOX_WRITABLE_ROOTS, joined);
+        } else {
+            std_cmd.env_remove(ENV_WIN_SANDBOX_WRITABLE_ROOTS);
+        }
+        return tokio::process::Command::from(std_cmd);
     }
 
-    // Direct fallback (e.g. inside `cargo test` binaries that do not install the main() hook).
-    let mut cmd = build_windows_cmd_command(command_str);
-    cmd.current_dir(workspace_dir);
+    // Fallback inside bare `cargo test` binaries when no self-hosted helper exe exists yet.
+    let mut cmd = build_windows_brush_shell_command(workspace_dir, command_str);
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Resolves the `tokio::process::Command` for Windows `ReadOnly` or `WorkspaceWrite` Direct `argv` execution.
+#[cfg(target_os = "windows")]
+pub fn build_windows_restricted_direct_command(
+    workspace_dir: &Path,
+    direct: &DirectCommandSpec,
+    level: WindowsRestrictionLevel,
+    allow_network: bool,
+    writable_roots: &[PathBuf],
+    proxy_port: Option<u16>,
+) -> tokio::process::Command {
+    let env_overrides = build_windows_sandbox_env_overrides(
+        workspace_dir,
+        level,
+        allow_network,
+        writable_roots,
+        proxy_port,
+    );
+
+    if let Some(helper_exe) = resolve_self_hosted_shell_executable() {
+        let args_json = serde_json::to_string(&direct.args).unwrap_or_else(|_| "[]".to_string());
+        let mut std_cmd = std::process::Command::new(helper_exe);
+        cnx_protocol::process::hide_std_console_window(&mut std_cmd);
+        std_cmd
+            .stdin(std::process::Stdio::null())
+            .arg(WINDOWS_SANDBOX_HELPER_ARG)
+            .current_dir(workspace_dir);
+        for (k, v) in env_overrides {
+            std_cmd.env(k, v);
+        }
+        std_cmd
+            .env_remove(ENV_WIN_SANDBOX_CMD)
+            .env(ENV_WIN_SANDBOX_DIRECT_PROG, &direct.program)
+            .env(ENV_WIN_SANDBOX_DIRECT_ARGS_JSON, args_json)
+            .env(ENV_WIN_SANDBOX_CWD, workspace_dir)
+            .env(ENV_WIN_SANDBOX_MODE, level.as_str())
+            .env(
+                ENV_WIN_SANDBOX_ALLOW_NET,
+                if allow_network { "1" } else { "0" },
+            );
+        if let Some(port) = proxy_port {
+            std_cmd.env(ENV_WIN_SANDBOX_PROXY_PORT, port.to_string());
+        } else {
+            std_cmd.env_remove(ENV_WIN_SANDBOX_PROXY_PORT);
+        }
+        if !writable_roots.is_empty() {
+            let joined = writable_roots
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(";");
+            std_cmd.env(ENV_WIN_SANDBOX_WRITABLE_ROOTS, joined);
+        } else {
+            std_cmd.env_remove(ENV_WIN_SANDBOX_WRITABLE_ROOTS);
+        }
+        return tokio::process::Command::from(std_cmd);
+    }
+
+    let mut cmd = build_windows_direct_command(workspace_dir, direct);
     for (k, v) in env_overrides {
         cmd.env(k, v);
     }
@@ -755,7 +1138,10 @@ mod imp {
         })
     }
 
-    fn build_unicode_environment_block(scratch_temp: Option<&Path>) -> Vec<u16> {
+    fn build_unicode_environment_block(
+        scratch_temp: Option<&Path>,
+        extra_pairs: &[(String, String)],
+    ) -> Vec<u16> {
         let mut pairs: Vec<(String, String)> = Vec::new();
         for (k, v) in std::env::vars_os() {
             let key = k.to_string_lossy().into_owned();
@@ -767,11 +1153,21 @@ mod imp {
                     | ENV_WIN_SANDBOX_ALLOW_NET
                     | ENV_WIN_SANDBOX_PROXY_PORT
                     | ENV_WIN_SANDBOX_WRITABLE_ROOTS
+                    | ENV_WIN_SANDBOX_DIRECT_PROG
+                    | ENV_WIN_SANDBOX_DIRECT_ARGS_JSON
+                    | ENV_BRUSH_SHELL_CMD
+                    | ENV_BRUSH_SHELL_CWD
             ) {
                 continue;
             }
             if scratch_temp.is_some()
                 && (key.eq_ignore_ascii_case("TEMP") || key.eq_ignore_ascii_case("TMP"))
+            {
+                continue;
+            }
+            if extra_pairs
+                .iter()
+                .any(|(ek, _)| ek.eq_ignore_ascii_case(&key))
             {
                 continue;
             }
@@ -782,7 +1178,10 @@ mod imp {
             pairs.push(("TEMP".into(), s.clone()));
             pairs.push(("TMP".into(), s));
         }
-        pairs.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+        for (k, v) in extra_pairs {
+            pairs.push((k.clone(), v.clone()));
+        }
+        pairs.sort_by_key(|a| a.0.to_ascii_uppercase());
 
         let mut block: Vec<u16> = Vec::with_capacity(4096);
         for (k, v) in pairs {
@@ -815,10 +1214,7 @@ mod imp {
     }
 
     pub(super) fn run_windows_sandbox_helper_from_env() -> i32 {
-        let Some(command_str) = std::env::var(ENV_WIN_SANDBOX_CMD).ok() else {
-            eprintln!("cnx windows sandbox helper: missing {ENV_WIN_SANDBOX_CMD}");
-            return 126;
-        };
+        prepend_bundled_windows_coreutils_to_process_path(&[]);
         let cwd = std::env::var_os(ENV_WIN_SANDBOX_CWD)
             .map(PathBuf::from)
             .or_else(|| std::env::current_dir().ok())
@@ -827,22 +1223,77 @@ mod imp {
             .map(|m| parse_windows_restriction_level(&m))
             .unwrap_or(WindowsRestrictionLevel::WorkspaceWrite);
 
+        let direct_prog = std::env::var(ENV_WIN_SANDBOX_DIRECT_PROG)
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        let direct_args: Vec<String> = std::env::var(ENV_WIN_SANDBOX_DIRECT_ARGS_JSON)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let shell_cmd = std::env::var(ENV_WIN_SANDBOX_CMD).ok();
+
+        if direct_prog.is_none() && shell_cmd.is_none() {
+            eprintln!(
+                "cnx windows sandbox helper: missing {ENV_WIN_SANDBOX_CMD} or {ENV_WIN_SANDBOX_DIRECT_PROG}"
+            );
+            return 126;
+        }
+
         let Some(job) = create_hardened_job_object() else {
             eprintln!("cnx windows sandbox helper: failed creating hardened Win32 JobObject");
             return 125;
         };
 
         let scratch_guard = prepare_sandbox_temp_dir(level);
-        let env_block =
-            build_unicode_environment_block(scratch_guard.as_ref().map(|g| g.path.as_path()));
-
         let cmd_exe = resolve_cmd_exe_path();
-        let full_cmdline = format!(
-            "\"{}\" {}",
-            cmd_exe.display(),
-            windows_cmd_invocation_tail(&command_str)
+
+        let (target_exe, full_cmdline, extra_env): (PathBuf, String, Vec<(String, String)>) =
+            if let Some(prog) = direct_prog {
+                let spec = DirectCommandSpec {
+                    program: prog,
+                    args: direct_args,
+                };
+                let path_var = std::env::var_os("PATH");
+                let pathext_var = std::env::var_os("PATHEXT");
+                let (exe, cmdline) = format_win32_direct_command_line(
+                    &spec,
+                    &cwd,
+                    &cmd_exe,
+                    path_var.as_deref(),
+                    pathext_var.as_deref(),
+                );
+                (exe, cmdline, Vec::new())
+            } else {
+                let command_str = shell_cmd.unwrap_or_default();
+                if let Ok(self_exe) = std::env::current_exe() {
+                    let cmdline = format!(
+                        "{} {}",
+                        quote_win32_arg(&self_exe.to_string_lossy()),
+                        WINDOWS_BRUSH_SHELL_ARG
+                    );
+                    let extra = vec![
+                        (ENV_BRUSH_SHELL_CMD.into(), command_str),
+                        (
+                            ENV_BRUSH_SHELL_CWD.into(),
+                            cwd.to_string_lossy().into_owned(),
+                        ),
+                    ];
+                    (self_exe, cmdline, extra)
+                } else {
+                    let cmdline = format!(
+                        "\"{}\" {}",
+                        cmd_exe.display(),
+                        windows_cmd_invocation_tail(&command_str)
+                    );
+                    (cmd_exe, cmdline, Vec::new())
+                }
+            };
+
+        let env_block = build_unicode_environment_block(
+            scratch_guard.as_ref().map(|g| g.path.as_path()),
+            &extra_env,
         );
-        let app_w = to_wide_nul(cmd_exe.as_os_str());
+        let app_w = to_wide_nul(target_exe.as_os_str());
         let cwd_w = to_wide_nul(cwd.as_os_str());
 
         unsafe {
@@ -972,7 +1423,10 @@ mod imp {
             }
 
             if !spawned {
-                eprintln!("cnx windows sandbox helper: failed spawning sandboxed cmd.exe");
+                eprintln!(
+                    "cnx windows sandbox helper: failed spawning sandboxed target `{}`",
+                    target_exe.display()
+                );
                 return 127;
             }
 
@@ -1076,5 +1530,50 @@ mod tests {
             parse_windows_restriction_level("danger-full-access"),
             WindowsRestrictionLevel::FullAccess
         );
+    }
+
+    #[test]
+    fn direct_win32_cmdline_quotes_exe_args_and_wraps_cmd_shims() {
+        let dir = tempfile::tempdir().unwrap();
+        let npm_cmd = dir.path().join("npm.cmd");
+        let git_exe = dir.path().join("git.exe");
+        std::fs::write(&npm_cmd, b"@echo off\r\n").unwrap();
+        std::fs::write(&git_exe, b"MZ").unwrap();
+
+        let path_var = std::ffi::OsString::from(dir.path().as_os_str());
+        let pathext = std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD");
+        let cmd_fallback = Path::new(r"C:\Windows\System32\cmd.exe");
+
+        let git_spec = DirectCommandSpec {
+            program: "git".into(),
+            args: vec!["commit".into(), "-m".into(), "a \"quoted\" && msg".into()],
+        };
+        let (exe, cmdline) = format_win32_direct_command_line(
+            &git_spec,
+            dir.path(),
+            cmd_fallback,
+            Some(&path_var),
+            Some(pathext),
+        );
+        assert_eq!(exe, git_exe);
+        assert!(
+            cmdline.contains(r#""a \"quoted\" && msg""#),
+            "cmdline={cmdline}"
+        );
+
+        let npm_spec = DirectCommandSpec {
+            program: "npm".into(),
+            args: vec!["run".into(), "build".into()],
+        };
+        let (batch_exe, batch_cmdline) = format_win32_direct_command_line(
+            &npm_spec,
+            dir.path(),
+            cmd_fallback,
+            Some(&path_var),
+            Some(pathext),
+        );
+        assert_eq!(batch_exe, cmd_fallback);
+        assert!(batch_cmdline.contains("/D /S /C"));
+        assert!(batch_cmdline.contains("npm.cmd"));
     }
 }

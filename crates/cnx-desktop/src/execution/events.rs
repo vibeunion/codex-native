@@ -61,6 +61,9 @@ impl PiDesktopApp {
                 }
             }
             AgentEvent::TextDelta(text) => {
+                if let Some(run) = self.active_runs.get_mut(session_id) {
+                    run.active_retry = None;
+                }
                 self.finalize_active_reasoning_durations(session_id);
                 if let Some(target) = self.session_mut(session_id) {
                     if target.messages.last().is_none_or(|m| {
@@ -72,6 +75,9 @@ impl PiDesktopApp {
                 }
             }
             AgentEvent::Thought(text) => {
+                if let Some(run) = self.active_runs.get_mut(session_id) {
+                    run.active_retry = None;
+                }
                 let mut msg_id = None;
                 if let Some(target) = self.session_mut(session_id) {
                     if target.messages.last().is_none_or(|m| {
@@ -98,6 +104,7 @@ impl PiDesktopApp {
                 self.finalize_active_reasoning_durations(session_id);
                 let status = format!("{}: {name}", self.tr("运行工具", "Running tool"));
                 if let Some(run) = self.active_runs.get_mut(session_id) {
+                    run.active_retry = None;
                     run.status_message = status.clone();
                 }
                 if self.session.id == session_id {
@@ -333,6 +340,14 @@ impl PiDesktopApp {
                 delay_ms,
                 reason,
             } => {
+                if let Some(run) = self.active_runs.get_mut(session_id) {
+                    run.active_retry = Some(super::ActiveRetryStatus {
+                        attempt,
+                        max_retries,
+                        delay_ms,
+                        reason: reason.clone(),
+                    });
+                }
                 if self.session.id == session_id {
                     self.status_message = if self.language == Language::Chinese {
                         format!("连接重试 ({attempt}/{max_retries}, {delay_ms}ms): {reason}")
@@ -629,19 +644,21 @@ impl PiDesktopApp {
             });
         let mut persistent_continue_objective: Option<String> = None;
         if let Some(state) = self.task_states.get_mut(session_id) {
-            if let Some(goal) = &mut state.goal {
-                if was_stopped {
-                    goal.status = "paused".into();
-                } else if state.error.is_some() {
+            let already_paused = state.goal.as_ref().is_some_and(|g| g.is_paused());
+            if already_paused || was_stopped {
+                state.pause_goal();
+            } else if state.error.is_some() {
+                state.pause_goal();
+                if let Some(goal) = &mut state.goal {
                     goal.status = "failed".into();
+                }
+            } else if let Some(goal) = &mut state.goal {
+                goal.iteration += 1;
+                if is_persistent && !declared_done && goal.iteration < 8 {
+                    goal.status = "running".into();
+                    persistent_continue_objective = Some(goal.objective.clone());
                 } else {
-                    goal.iteration += 1;
-                    if is_persistent && !declared_done && goal.iteration < 8 {
-                        goal.status = "running".into();
-                        persistent_continue_objective = Some(goal.objective.clone());
-                    } else {
-                        goal.status = "completed".into();
-                    }
+                    let _ = state.complete_goal();
                 }
             }
         }

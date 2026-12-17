@@ -65,6 +65,8 @@ accessibility-sys = "0.2.0"
 core-foundation-sys = "0.8.7"
 uiautomation = "0.26.0"
 encoding_rs = "0.8.44"
+brush-core = "0.6.0"
+brush-builtins = "0.3.0"
 uuid = { version = "1.29.3", features = ["v5"] }
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 

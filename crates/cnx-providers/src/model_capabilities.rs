@@ -28,6 +28,41 @@ pub struct ModelCapabilities {
     pub default_reasoning_effort: Option<ReasoningEffort>,
     pub supports_tools: bool,
     pub context_window: Option<usize>,
+    pub max_output_tokens: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModelMetadataLayer {
+    pub manual_vision: Option<bool>,
+    pub detected_vision: Option<bool>,
+    pub manual_context_window: Option<usize>,
+    pub detected_context_window: Option<usize>,
+    pub manual_max_output_tokens: Option<usize>,
+    pub detected_max_output_tokens: Option<usize>,
+}
+
+pub fn format_token_count_badge(tokens: usize) -> String {
+    if tokens == 0 {
+        return String::new();
+    }
+    if tokens >= 1_000_000 {
+        if tokens.is_multiple_of(1_048_576) {
+            return format!("{}M", tokens / 1_048_576);
+        }
+        if tokens.is_multiple_of(1_000_000) {
+            return format!("{}M", tokens / 1_000_000);
+        }
+        return format!("{:.1}M", tokens as f64 / 1_000_000.0);
+    }
+    if tokens >= 1_000 {
+        let k = if tokens.is_multiple_of(1_024) && !tokens.is_multiple_of(1_000) {
+            tokens / 1_024
+        } else {
+            tokens / 1_000
+        };
+        return format!("{k}K");
+    }
+    tokens.to_string()
 }
 
 impl ModelCapabilities {
@@ -108,7 +143,6 @@ fn normalize_model_name(model_id: &str) -> String {
         }
     }
     if let Some((base, _variant)) = s.split_once(':') {
-        // Strip Ollama tag suffixes such as `:32b`, `:latest`, `:q4_k_m` while keeping prefix intact.
         if !base.is_empty() && !base.contains('/') {
             return base.to_string();
         }
@@ -125,6 +159,7 @@ fn caps(
     efforts: &[ReasoningEffort],
     default_effort: Option<ReasoningEffort>,
     context_window: Option<usize>,
+    max_output_tokens: Option<usize>,
 ) -> ModelCapabilities {
     ModelCapabilities {
         vision,
@@ -132,6 +167,7 @@ fn caps(
         default_reasoning_effort: default_effort,
         supports_tools: true,
         context_window,
+        max_output_tokens,
     }
 }
 
@@ -144,6 +180,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             default_reasoning_effort: None,
             supports_tools: true,
             context_window: None,
+            max_output_tokens: None,
         };
     }
 
@@ -184,6 +221,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H_XH,
             Some(default),
             Some(400_000),
+            Some(128_000),
         );
     }
     if contains_any(
@@ -202,6 +240,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(400_000),
+            Some(128_000),
         );
     }
 
@@ -212,6 +251,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(200_000),
+            Some(100_000),
         );
     }
     if id == "o1"
@@ -225,6 +265,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(200_000),
+            Some(100_000),
         );
     }
 
@@ -239,10 +280,26 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             "chatgpt-4o",
         ],
     ) {
-        return caps(VisionSupport::Supported, &[], None, Some(128_000));
+        let ctx = if id.contains("gpt-4.1") {
+            1_047_576
+        } else {
+            128_000
+        };
+        let out = if id.contains("gpt-4.1") {
+            32_768
+        } else {
+            16_384
+        };
+        return caps(VisionSupport::Supported, &[], None, Some(ctx), Some(out));
     }
     if id == "gpt-4" || id.starts_with("gpt-4-") || id.starts_with("gpt-3.5") {
-        return caps(VisionSupport::Unsupported, &[], None, Some(16_385));
+        return caps(
+            VisionSupport::Unsupported,
+            &[],
+            None,
+            Some(16_385),
+            Some(4_096),
+        );
     }
 
     // Anthropic Claude
@@ -252,6 +309,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H_XH,
             Some(ReasoningEffort::Medium),
             Some(200_000),
+            Some(32_000),
         );
     }
     if contains_any(
@@ -270,10 +328,17 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(200_000),
+            Some(64_000),
         );
     }
     if contains_any(&id, &["claude-3-5", "claude-3.5", "claude-3-"]) {
-        return caps(VisionSupport::Supported, &[], None, Some(200_000));
+        return caps(
+            VisionSupport::Supported,
+            &[],
+            None,
+            Some(200_000),
+            Some(8_192),
+        );
     }
 
     // Google Gemini
@@ -283,10 +348,17 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(1_048_576),
+            Some(65_536),
         );
     }
     if contains_any(&id, &["gemini-2.0", "gemini-1.5", "gemini-pro-vision"]) {
-        return caps(VisionSupport::Supported, &[], None, Some(1_048_576));
+        return caps(
+            VisionSupport::Supported,
+            &[],
+            None,
+            Some(1_048_576),
+            Some(8_192),
+        );
     }
 
     // SenseNova 6.8 Multimodal / Reasoning
@@ -296,12 +368,24 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
         } else {
             1_048_576
         };
-        return caps(VisionSupport::Supported, L_M_H, None, Some(ctx));
+        return caps(
+            VisionSupport::Supported,
+            L_M_H,
+            None,
+            Some(ctx),
+            Some(32_768),
+        );
     }
 
     // DeepSeek
     if contains_any(&id, &["deepseek-vl", "deepseek-flash"]) {
-        return caps(VisionSupport::Supported, L_M_H, None, Some(1_048_576));
+        return caps(
+            VisionSupport::Supported,
+            L_M_H,
+            None,
+            Some(1_048_576),
+            Some(32_768),
+        );
     }
     if contains_any(&id, &["deepseek-reasoner", "deepseek-r1"]) {
         return caps(
@@ -309,22 +393,41 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(128_000),
+            Some(64_000),
         );
     }
     if contains_any(&id, &["deepseek-chat", "deepseek-v3", "deepseek-coder"]) {
-        return caps(VisionSupport::Unsupported, &[], None, Some(128_000));
+        return caps(
+            VisionSupport::Unsupported,
+            &[],
+            None,
+            Some(128_000),
+            Some(8_192),
+        );
     }
 
     // GLM
     if contains_any(&id, &["glm-4v", "glm-4.5v", "glm-4.6v"]) {
-        return caps(VisionSupport::Supported, &[], None, Some(128_000));
+        return caps(
+            VisionSupport::Supported,
+            &[],
+            None,
+            Some(128_000),
+            Some(16_384),
+        );
     }
     if contains_any(&id, &["glm-5", "glm-4.7", "glm-4.6", "glm-4.5", "glm-z1"]) {
+        let ctx = if id.contains("glm-5") || id.contains("glm-4.7") {
+            200_000
+        } else {
+            128_000
+        };
         return caps(
             VisionSupport::Unsupported,
             L_M_H,
             Some(ReasoningEffort::Medium),
-            Some(128_000),
+            Some(ctx),
+            Some(65_536),
         );
     }
 
@@ -335,10 +438,17 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(256_000),
+            Some(32_768),
         );
     }
     if id.contains("moonshot-v1-vision") {
-        return caps(VisionSupport::Supported, &[], None, Some(128_000));
+        return caps(
+            VisionSupport::Supported,
+            &[],
+            None,
+            Some(128_000),
+            Some(8_192),
+        );
     }
     if contains_any(&id, &["kimi-k3", "kimi-k2-thinking"]) {
         return caps(
@@ -346,10 +456,24 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(256_000),
+            Some(32_768),
         );
     }
     if contains_any(&id, &["kimi-k2", "moonshot-v1"]) {
-        return caps(VisionSupport::Unsupported, &[], None, Some(128_000));
+        let ctx = if id.contains("8k") {
+            8_192
+        } else if id.contains("32k") {
+            32_768
+        } else {
+            128_000
+        };
+        return caps(
+            VisionSupport::Unsupported,
+            &[],
+            None,
+            Some(ctx),
+            Some(8_192),
+        );
     }
 
     // Qwen VL / Reasoning
@@ -363,6 +487,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             if reasoning { L_M_H } else { &[] },
             reasoning.then_some(ReasoningEffort::Medium),
             Some(128_000),
+            Some(16_384),
         );
     }
     if contains_any(&id, &["qwen3", "qwq"]) {
@@ -371,6 +496,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(128_000),
+            Some(32_768),
         );
     }
 
@@ -381,10 +507,17 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             L_M_H,
             Some(ReasoningEffort::Medium),
             Some(131_072),
+            Some(32_768),
         );
     }
     if id.contains("grok-2-vision") {
-        return caps(VisionSupport::Supported, &[], None, Some(32_768));
+        return caps(
+            VisionSupport::Supported,
+            &[],
+            None,
+            Some(32_768),
+            Some(8_192),
+        );
     }
 
     // Local / open VL models
@@ -413,7 +546,7 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             "_vl",
         ],
     ) {
-        return caps(VisionSupport::Supported, &[], None, None);
+        return caps(VisionSupport::Supported, &[], None, None, None);
     }
 
     // Known text-only local/open families
@@ -436,17 +569,16 @@ pub fn builtin_model_capabilities(model_id: &str) -> ModelCapabilities {
             "minimax",
         ],
     ) {
-        return caps(VisionSupport::Unsupported, &[], None, None);
+        return caps(VisionSupport::Unsupported, &[], None, None, None);
     }
 
     // Unknown custom model aliases remain permissive on both reasoning options and vision.
-    caps(VisionSupport::Unknown, L_M_H, None, None)
+    caps(VisionSupport::Unknown, L_M_H, None, None, None)
 }
 
-pub fn resolve_model_capabilities(
+pub fn resolve_model_capabilities_with_layer(
     model_id: &str,
-    manual_vision_override: Option<bool>,
-    detected_vision: Option<bool>,
+    layer: ModelMetadataLayer,
     catalog_entry: Option<&CodexModelCatalogEntry>,
 ) -> ModelCapabilities {
     let mut caps = builtin_model_capabilities(model_id);
@@ -480,8 +612,9 @@ pub fn resolve_model_capabilities(
         }
     }
 
-    // 4-layer vision priority: manual override -> upstream metadata (catalog or /models) -> builtin rule.
-    if let Some(manual) = manual_vision_override {
+    // 4-layer precedence (ZCode Personal Sparse Overlay model):
+    // 1. Personal manual override -> 2. Catalog / Remote /models detected metadata -> 3. Builtin rule chain.
+    if let Some(manual) = layer.manual_vision {
         caps.vision = if manual {
             VisionSupport::Supported
         } else {
@@ -489,7 +622,7 @@ pub fn resolve_model_capabilities(
         };
     } else if let Some(upstream) = catalog_entry
         .and_then(|e| e.supports_vision)
-        .or(detected_vision)
+        .or(layer.detected_vision)
     {
         caps.vision = if upstream {
             VisionSupport::Supported
@@ -498,7 +631,36 @@ pub fn resolve_model_capabilities(
         };
     }
 
+    if let Some(manual_ctx) = layer.manual_context_window.filter(|&n| n > 0) {
+        caps.context_window = Some(manual_ctx);
+    } else if let Some(detected_ctx) = layer.detected_context_window.filter(|&n| n > 0) {
+        caps.context_window = Some(detected_ctx);
+    }
+
+    if let Some(manual_out) = layer.manual_max_output_tokens.filter(|&n| n > 0) {
+        caps.max_output_tokens = Some(manual_out);
+    } else if let Some(detected_out) = layer.detected_max_output_tokens.filter(|&n| n > 0) {
+        caps.max_output_tokens = Some(detected_out);
+    }
+
     caps
+}
+
+pub fn resolve_model_capabilities(
+    model_id: &str,
+    manual_vision_override: Option<bool>,
+    detected_vision: Option<bool>,
+    catalog_entry: Option<&CodexModelCatalogEntry>,
+) -> ModelCapabilities {
+    resolve_model_capabilities_with_layer(
+        model_id,
+        ModelMetadataLayer {
+            manual_vision: manual_vision_override,
+            detected_vision,
+            ..Default::default()
+        },
+        catalog_entry,
+    )
 }
 
 #[cfg(test)]
@@ -506,10 +668,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resolves_four_layer_vision_precedence() {
+    fn resolves_four_layer_vision_and_token_limit_precedence() {
         let catalog = CodexModelCatalogEntry {
             slug: "custom-model".into(),
             supports_vision: Some(true),
+            context_window: Some(256_000),
             ..Default::default()
         };
 
@@ -529,6 +692,25 @@ mod tests {
         // Layer 2 detected /models metadata beats builtin.
         let from_detected = resolve_model_capabilities("my-custom-vlm", None, Some(false), None);
         assert_eq!(from_detected.vision, VisionSupport::Unsupported);
+
+        // Sparse personal overlay for context_window and max_output_tokens.
+        let layered = resolve_model_capabilities_with_layer(
+            "claude-sonnet-4-5",
+            ModelMetadataLayer {
+                manual_vision: None,
+                detected_vision: Some(true),
+                manual_context_window: Some(500_000),
+                detected_context_window: Some(200_000),
+                manual_max_output_tokens: None,
+                detected_max_output_tokens: Some(64_000),
+            },
+            None,
+        );
+        assert_eq!(layered.context_window, Some(500_000));
+        assert_eq!(layered.max_output_tokens, Some(64_000));
+        assert_eq!(format_token_count_badge(200_000), "200K");
+        assert_eq!(format_token_count_badge(131_072), "128K");
+        assert_eq!(format_token_count_badge(1_048_576), "1M");
 
         // Layer 3 builtin family rules & unknown fallback.
         assert_eq!(

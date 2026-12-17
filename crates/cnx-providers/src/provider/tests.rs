@@ -769,3 +769,208 @@ fn non_retryable_provider_error_classifier_fast_fails_hard_billing_and_missing_m
         "HTTP 429: Rate limit reached for TPM (tokens per min)",
     ));
 }
+
+async fn read_http_headers(socket: &mut TcpStream) -> String {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = socket.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&raw).into_owned()
+}
+
+#[tokio::test]
+async fn fetch_models_for_wire_api_supports_anthropic_with_bearer_relay_fallback() {
+    use cnx_protocol::types::WireApi;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let req1 = read_http_headers(&mut s1).await.to_ascii_lowercase();
+        assert!(req1.starts_with("get /v1/models "));
+        assert!(req1.contains("x-api-key: sk-relay-ant"));
+        assert!(req1.contains("anthropic-version:"));
+        let err_body = r#"{"error":"use bearer token on relay"}"#;
+        let resp1 = format!(
+            "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        s1.write_all(resp1.as_bytes()).await.unwrap();
+        let _ = s1.shutdown().await;
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let req2 = read_http_headers(&mut s2).await.to_ascii_lowercase();
+        assert!(req2.contains("authorization: bearer sk-relay-ant"));
+        let ok_body = r#"{"data":[{"id":"claude-sonnet-4-5","display_name":"Claude Sonnet 4.5","type":"model"}]}"#;
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            ok_body.len(),
+            ok_body
+        );
+        s2.write_all(resp2.as_bytes()).await.unwrap();
+        let _ = s2.shutdown().await;
+    });
+
+    let models = LlmClient::new()
+        .fetch_models_for_wire_api(&base, Some("sk-relay-ant"), WireApi::AnthropicMessages)
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "claude-sonnet-4-5");
+    assert_eq!(models[0].display_name.as_deref(), Some("Claude Sonnet 4.5"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn fetch_models_for_wire_api_parses_gemini_models_and_skips_embeddings() {
+    use cnx_protocol::types::WireApi;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1beta", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let req = read_http_headers(&mut s1).await.to_ascii_lowercase();
+        assert!(req.starts_with("get /v1beta/models?pagesize=100 "));
+        assert!(req.contains("x-goog-api-key: gk-gemini-secret"));
+        let body = r#"{
+            "models": [
+                {
+                    "name": "models/gemini-2.5-pro",
+                    "displayName": "Gemini 2.5 Pro",
+                    "inputTokenLimit": 1048576,
+                    "outputTokenLimit": 65536,
+                    "supportedGenerationMethods": ["generateContent", "countTokens"]
+                },
+                {
+                    "name": "models/text-embedding-004",
+                    "displayName": "Text Embedding 004",
+                    "supportedGenerationMethods": ["embedContent"]
+                }
+            ]
+        }"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s1.write_all(resp.as_bytes()).await.unwrap();
+        let _ = s1.shutdown().await;
+    });
+
+    let models = LlmClient::new()
+        .fetch_models_for_wire_api(&base, Some("gk-gemini-secret"), WireApi::GeminiNative)
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "gemini-2.5-pro");
+    assert_eq!(models[0].display_name.as_deref(), Some("Gemini 2.5 Pro"));
+    assert_eq!(models[0].context_window, Some(1_048_576));
+    assert_eq!(models[0].max_output_tokens, Some(65_536));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn fetch_models_for_wire_api_falls_back_to_ollama_api_tags_on_404() {
+    use cnx_protocol::types::WireApi;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let (mut s1, _) = listener.accept().await.unwrap();
+        let req1 = read_http_headers(&mut s1).await;
+        assert!(req1.starts_with("GET /v1/models "));
+        s1.write_all(
+            b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found",
+        )
+        .await
+        .unwrap();
+        let _ = s1.shutdown().await;
+
+        let (mut s2, _) = listener.accept().await.unwrap();
+        let req2 = read_http_headers(&mut s2).await;
+        assert!(req2.starts_with("GET /api/tags "));
+        let body = r#"{"models":[{"name":"qwen2.5-coder:32b","model":"qwen2.5-coder:32b","details":{"family":"qwen2"}}]}"#;
+        let resp2 = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        s2.write_all(resp2.as_bytes()).await.unwrap();
+        let _ = s2.shutdown().await;
+    });
+
+    let models = LlmClient::new()
+        .fetch_models_for_wire_api(&base, None, WireApi::ChatCompletions)
+        .await
+        .unwrap();
+    assert_eq!(models.len(), 1);
+    assert_eq!(models[0].id, "qwen2.5-coder:32b");
+    assert_eq!(models[0].owned_by.as_deref(), Some("qwen2"));
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn probe_model_connectivity_verifies_success_and_classifies_redacted_errors() {
+    use super::ModelProbeErrorKind;
+    use cnx_protocol::types::WireApi;
+
+    let (ok_base, ok_task) = http_response(
+        "200 OK",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+            .to_string(),
+    )
+    .await;
+    let ok_res = LlmClient::new()
+        .probe_model_connectivity(
+            &ok_base,
+            Some("sk-good"),
+            WireApi::ChatCompletions,
+            "gpt-4o",
+        )
+        .await;
+    assert!(ok_res.ok, "expected probe ok: {ok_res:?}");
+    assert_eq!(ok_res.status_code, Some(200));
+    assert!(ok_res.error_kind.is_none());
+    ok_task.await.unwrap();
+
+    const SECRET: &str = "sk-top-secret-probe-key";
+    let (auth_base, auth_task) = http_response(
+        "401 Unauthorized",
+        format!(r#"{{"error":{{"code":"invalid_api_key","message":"Bad key {SECRET}"}}}}"#),
+    )
+    .await;
+    let auth_res = LlmClient::new()
+        .probe_model_connectivity(&auth_base, Some(SECRET), WireApi::ChatCompletions, "gpt-4o")
+        .await;
+    assert!(!auth_res.ok);
+    assert_eq!(auth_res.error_kind, Some(ModelProbeErrorKind::AuthFailed));
+    assert!(!auth_res.message.contains(SECRET));
+    auth_task.await.unwrap();
+
+    let (nf_base, nf_task) = http_response(
+        "404 Not Found",
+        r#"{"error":{"code":"model_not_found","message":"The model `missing-v9` does not exist"}}"#
+            .to_string(),
+    )
+    .await;
+    let nf_res = LlmClient::new()
+        .probe_model_connectivity(
+            &nf_base,
+            Some("sk-ok"),
+            WireApi::ChatCompletions,
+            "missing-v9",
+        )
+        .await;
+    assert!(!nf_res.ok);
+    assert_eq!(nf_res.error_kind, Some(ModelProbeErrorKind::ModelNotFound));
+    nf_task.await.unwrap();
+}

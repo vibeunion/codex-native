@@ -458,7 +458,7 @@ impl PiDesktopApp {
             (&self.provider_ui.channel_key_input, t.api_key_placeholder),
             (&self.provider_ui.account_label_input, t.ph_account_label),
             (&self.provider_ui.channel_name_input, t.ph_channel_name),
-            (&self.provider_ui.channel_models_input, t.ph_channel_models),
+            (&self.provider_ui.discovery_search_input, t.ph_model_search),
             (&self.provider_ui.model_search_input, t.ph_model_search),
             (&self.provider_ui.custom_model_input, t.ph_custom_model),
             (&self.terminal_ui.terminal_input, t.ph_terminal_cmd),

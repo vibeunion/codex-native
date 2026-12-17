@@ -34,7 +34,7 @@ use buttons::{
 use command_motion::{CommandKind, SettingsCommand};
 use field_motion::SettingsField;
 pub(super) use providers::{
-    oauth_only_provider_labels, provider_display_name, ModelFilter, ProviderTab,
+    oauth_only_provider_labels, provider_display_name, ModelStatusFilter, ProviderNavSelection,
 };
 use select_motion::SettingsSelect;
 pub(super) use select_motion::{settings_choices, SettingsChoices};

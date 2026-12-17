@@ -1138,9 +1138,9 @@ fn build_compacted_summary(
                             }
                         }
                     }
-                    "bash" => {
-                        if let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str()) {
-                            commands.push(single_line_excerpt(cmd, 60));
+                    "bash" | "exec_command" => {
+                        if let Some(cmd) = crate::extract_command_display_string(&call.arguments) {
+                            commands.push(single_line_excerpt(&cmd, 60));
                         }
                     }
                     _ => {}

@@ -169,8 +169,8 @@ pub(crate) async fn authorize_tool_call_with(
     ) && enforce_dangerous_command_guard
         && !matches!(verdict, ToolPolicyVerdict::Deny { .. })
     {
-        if let Some(cmd) = tc.arguments.get("command").and_then(|v| v.as_str()) {
-            if let Some(finding) = crate::command_guard::analyze_command_safety(cmd) {
+        if let Some(cmd) = crate::extract_command_display_string(&tc.arguments) {
+            if let Some(finding) = crate::command_guard::analyze_command_safety(&cmd) {
                 if matches!(
                     finding.level,
                     crate::command_guard::CommandRiskLevel::High

@@ -1,6 +1,7 @@
 #[cfg(not(any(feature = "codex-harness", feature = "cnx-native")))]
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
+pub mod brush_shell;
 pub mod command_guard;
 pub mod container_runtime;
 pub mod devcontainer;
@@ -12,6 +13,10 @@ pub mod sandbox;
 pub mod ssh_bridge;
 pub mod windows_sandbox;
 
+pub use brush_shell::{
+    extract_command_display_string, parse_shell_or_direct_arguments, DirectCommandSpec,
+    ShellOrDirectCommand,
+};
 pub use command_guard::{analyze_command_safety, CommandRiskFinding, CommandRiskLevel};
 pub use encoding::{decode_process_output, StreamingOutputDecoder};
 pub use network_guard::{domain_matches_allowlist, DomainFilterProxy};
@@ -31,5 +36,6 @@ pub use ssh_bridge::{
 };
 pub use windows_sandbox::{
     enable_self_hosted_windows_sandbox, is_self_hosted_windows_sandbox_enabled,
-    maybe_run_windows_sandbox_helper_from_args, WINDOWS_SANDBOX_HELPER_ARG,
+    maybe_run_windows_sandbox_helper_from_args, prepend_bundled_windows_coreutils_to_process_path,
+    WINDOWS_BRUSH_SHELL_ARG, WINDOWS_SANDBOX_HELPER_ARG,
 };

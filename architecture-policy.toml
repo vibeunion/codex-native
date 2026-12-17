@@ -1,0 +1,75 @@
+# Codex Native Declarative Crate & Layer Boundary Policy
+# Enforced in CI (`scripts/check-architecture.mjs`) and offline Rust tests
+# (`crates/cnx-protocol/tests/architecture_policy_gate.rs`).
+
+[layers]
+# L0: Domain-agnostic foundation & protocol primitives (must NEVER depend on L1/L2)
+l0_foundation = [
+    "cnx-protocol",
+    "cnx-providers",
+    "cnx-sandbox",
+    "cnx-mcp",
+    "cnx-tools",
+    "cnx-policy",
+]
+
+# L1: Workspace, integrations, orchestration runtime & JSON-RPC harness (must NEVER depend on L2)
+l1_runtime = [
+    "cnx-integrations",
+    "cnx-workspace",
+    "cnx-runtime",
+    "cnx-harness",
+]
+
+# L2: End-user surfaces, stateful app ViewModel, daemons & OEM packaging
+l2_apps = [
+    "cnx-app",
+    "cnx-cli",
+    "cnx-desktop",
+    "cnx-sandboxd",
+    "cnx-relayd",
+    "cnx-oem",
+]
+
+[ui_boundary]
+# Pure-GPUI desktop client must communicate exclusively via protocol/runtime/app facades,
+# never reaching directly into L0 driver crates, SQLite persistence, or harness transports.
+ui_crates = ["cnx-desktop"]
+allowed_internal_deps = [
+    "cnx-protocol",
+    "cnx-runtime",
+    "cnx-app",
+]
+forbidden_direct_deps = [
+    "cnx-providers",
+    "cnx-sandbox",
+    "cnx-mcp",
+    "cnx-tools",
+    "cnx-policy",
+    "cnx-integrations",
+    "cnx-workspace",
+    "cnx-harness",
+    "cnx-sandboxd",
+    "cnx-relayd",
+    "rusqlite",
+]
+
+[zero_webview]
+# Strictly Pure-GPUI native rendering: zero embedded browser engines anywhere in the dependency tree.
+forbidden_crates = [
+    "wry",
+    "webkit2gtk",
+    "webview2",
+    "webview2-com",
+    "tauri",
+    "tauri-runtime-wry",
+    "cef",
+    "electron",
+]
+
+[domain_purity]
+# L0 foundation source files must remain 100% free of domain SOP plugin identifiers.
+l0_forbidden_tokens = [
+    "component-datasheet-sop",
+    "datasheet-table-sop",
+]

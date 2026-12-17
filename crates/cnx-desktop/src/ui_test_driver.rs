@@ -1420,7 +1420,7 @@ fn dispatch_foreground_rpc(
                     .unwrap_or("")
                     .to_string();
 
-                app.open_new_channel_form(None, window, cx);
+                app.create_provider_from_preset(None, window, cx);
                 app.provider_ui
                     .channel_name_input
                     .update(cx, |i, cx| i.set_value(ch_name, window, cx));
@@ -1432,12 +1432,19 @@ fn dispatch_foreground_rpc(
                         .channel_key_input
                         .update(cx, |i, cx| i.set_value(raw_key, window, cx));
                 }
+                app.commit_selected_channel_inline(window, cx);
                 if !raw_models.trim().is_empty() {
-                    app.provider_ui
-                        .channel_models_input
-                        .update(cx, |i, cx| i.set_value(raw_models, window, cx));
+                    for mid in raw_models
+                        .split([',', '\n', '，'])
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        app.provider_ui
+                            .custom_model_input
+                            .update(cx, |i, cx| i.set_value(mid.to_string(), window, cx));
+                        app.add_custom_managed_model(window, cx);
+                    }
                 }
-                app.save_channel_form(window, cx);
                 app.session.model = None;
             } else {
                 let resolved_base = if use_mock {
@@ -1516,7 +1523,7 @@ fn dispatch_foreground_rpc(
                             .map(|c| c.id.clone())
                     });
                 if let Some(cid) = target_ch {
-                    app.fetch_channel_models(cid, window, cx);
+                    app.fetch_channel_models(cid, false, window, cx);
                 }
             }
 

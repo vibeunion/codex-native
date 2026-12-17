@@ -1,5 +1,13 @@
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkSubClusterKind {
+    Explore,
+    Changes,
+    Terminal,
+    Desktop,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkGroupCluster {
     pub group_key: String,
@@ -8,6 +16,43 @@ pub(crate) struct WorkGroupCluster {
     pub step_count: usize,
     pub tool_count: usize,
     pub duration_ms: Option<u64>,
+    pub explore_count: usize,
+    pub change_count: usize,
+    pub terminal_count: usize,
+    pub desktop_count: usize,
+    pub first_changed_file: Option<String>,
+}
+
+pub(crate) fn classify_tool_call_semantic(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> (WorkSubClusterKind, Option<String>) {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "write_file" | "edit_file" => {
+            let path = arguments
+                .get("path")
+                .or_else(|| arguments.get("file"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            (WorkSubClusterKind::Changes, path)
+        }
+        "apply_patch" => {
+            let first_path = arguments
+                .get("patch")
+                .or_else(|| arguments.get("command"))
+                .and_then(|v| v.as_str())
+                .and_then(|raw| cnx_runtime::extract_patch_paths(raw).into_iter().next());
+            (WorkSubClusterKind::Changes, first_path)
+        }
+        "bash" | "exec_command" | "shell" => (WorkSubClusterKind::Terminal, None),
+        "desktop" | "browser" | "computer_use" | "render_nsh_ui" => {
+            (WorkSubClusterKind::Desktop, None)
+        }
+        _ => (WorkSubClusterKind::Explore, None),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +130,11 @@ pub(crate) fn compute_work_groups(
         let mut has_error = false;
         let mut step_count = 0usize;
         let mut tool_count = 0usize;
+        let mut explore_count = 0usize;
+        let mut change_count = 0usize;
+        let mut terminal_count = 0usize;
+        let mut desktop_count = 0usize;
+        let mut first_changed_file: Option<String> = None;
         let mut seen_call_ids: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut min_ts: Option<i64> = None;
         let mut max_ts: Option<i64> = None;
@@ -106,6 +156,14 @@ pub(crate) fn compute_work_groups(
                 if !seen_call_ids.contains(tr.tool_call_id.as_str()) {
                     step_count += 1;
                     tool_count += 1;
+                    let (bucket, _) =
+                        classify_tool_call_semantic(&tr.name, &serde_json::Value::Null);
+                    match bucket {
+                        WorkSubClusterKind::Explore => explore_count += 1,
+                        WorkSubClusterKind::Changes => change_count += 1,
+                        WorkSubClusterKind::Terminal => terminal_count += 1,
+                        WorkSubClusterKind::Desktop => desktop_count += 1,
+                    }
                 }
             } else if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
                 if msg.reasoning.as_ref().is_some_and(|r| !r.trim().is_empty()) {
@@ -115,6 +173,19 @@ pub(crate) fn compute_work_groups(
                 tool_count += calls.len();
                 for call in calls {
                     seen_call_ids.insert(call.id.as_str());
+                    let (bucket, maybe_path) =
+                        classify_tool_call_semantic(&call.name, &call.arguments);
+                    match bucket {
+                        WorkSubClusterKind::Explore => explore_count += 1,
+                        WorkSubClusterKind::Changes => {
+                            change_count += 1;
+                            if first_changed_file.is_none() {
+                                first_changed_file = maybe_path;
+                            }
+                        }
+                        WorkSubClusterKind::Terminal => terminal_count += 1,
+                        WorkSubClusterKind::Desktop => desktop_count += 1,
+                    }
                 }
             } else if msg.reasoning.as_ref().is_some_and(|r| !r.trim().is_empty()) {
                 step_count += 1;
@@ -156,6 +227,11 @@ pub(crate) fn compute_work_groups(
                 step_count: step_count.max(1),
                 tool_count,
                 duration_ms,
+                explore_count,
+                change_count,
+                terminal_count,
+                desktop_count,
+                first_changed_file,
             }),
         );
         for w_idx in (head_window_idx + 1)..=end_window_idx {
@@ -183,6 +259,7 @@ impl PiDesktopApp {
         let is_zh = self.language == Language::Chinese;
         let label = format_worked_summary_label(cluster.duration_ms, cluster.step_count, is_zh);
         let group_key = cluster.group_key.clone();
+        let group_key_toggle = cluster.group_key.clone();
         let hover_group: SharedString =
             format!("work-group-hover-{}", cluster.head_window_idx).into();
         let (_, chevron_radians) = disclosure_motion(
@@ -199,44 +276,128 @@ impl PiDesktopApp {
         );
         let muted = rgba(c.foreground_subtlest);
         let subtle = rgba(c.foreground_subtle);
+        let first_changed = cluster.first_changed_file.clone();
+
+        let render_static_pill = |txt: String, border: gpui::Rgba, fg: gpui::Rgba| {
+            div()
+                .flex_shrink_0()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(999.))
+                .border_1()
+                .border_color(border)
+                .bg(rgba(c.card_user_bg))
+                .text_size(self.ui_text(11.))
+                .text_color(fg)
+                .child(txt)
+        };
 
         div()
-            .id(ElementId::Name(
-                format!("wg-toggle-{}", cluster.group_key).into(),
-            ))
-            .group(hover_group.clone())
-            .role(gpui::Role::Button)
-            .aria_expanded(expanded)
-            .aria_label(label.clone())
             .w_full()
             .min_w_0()
             .py(px(2.))
             .h_flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(8.))
-            .cursor_pointer()
-            .rounded(px(8.))
-            .text_size(self.ui_text(13.5))
-            .text_color(subtle)
-            .hover(|s| s.text_color(rgb(c.text_primary)))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.toggle_tool_expansion(&group_key);
-                this.notify_transcript(cx);
-            }))
+            .gap(px(6.))
             .child(
-                Icon::new(Glyph::Sparkles)
-                    .size(px(15.))
-                    .flex_shrink_0()
-                    .text_color(muted),
+                div()
+                    .id(ElementId::Name(
+                        format!("wg-toggle-{}", cluster.group_key).into(),
+                    ))
+                    .group(hover_group)
+                    .role(gpui::Role::Button)
+                    .aria_expanded(expanded)
+                    .aria_label(label.clone())
+                    .min_w_0()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .rounded(px(8.))
+                    .text_size(self.ui_text(13.5))
+                    .text_color(subtle)
+                    .hover(|s| s.text_color(rgb(c.text_primary)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_tool_expansion(&group_key_toggle);
+                        this.notify_transcript(cx);
+                    }))
+                    .child(
+                        Icon::new(Glyph::Sparkles)
+                            .size(px(15.))
+                            .flex_shrink_0()
+                            .text_color(muted),
+                    )
+                    .child(div().min_w_0().truncate().font_medium().child(label))
+                    .child(
+                        Icon::new(Glyph::ChevronRight)
+                            .size(px(15.))
+                            .flex_shrink_0()
+                            .text_color(muted)
+                            .rotate(gpui::radians(chevron_radians)),
+                    ),
             )
-            .child(div().min_w_0().truncate().font_medium().child(label))
-            .child(
-                Icon::new(Glyph::ChevronRight)
-                    .size(px(15.))
-                    .flex_shrink_0()
-                    .text_color(muted)
-                    .rotate(gpui::radians(chevron_radians)),
-            )
+            .when(cluster.explore_count > 0, |row| {
+                let txt = if is_zh {
+                    format!("检索 {}", cluster.explore_count)
+                } else {
+                    format!("Explore {}", cluster.explore_count)
+                };
+                row.child(render_static_pill(txt, rgba(c.card_border), subtle))
+            })
+            .when(cluster.change_count > 0, |row| {
+                let txt = if is_zh {
+                    format!("变更 {} ↗", cluster.change_count)
+                } else {
+                    format!("Changes {} ↗", cluster.change_count)
+                };
+                let tip = if is_zh {
+                    "点击直跳右侧 Diff 代码审阅面板"
+                } else {
+                    "Open changed file in Code Review Diff pane"
+                };
+                row.child(
+                    Button::new(format!("wg-diff-jump-{}", cluster.group_key))
+                        .ghost()
+                        .xsmall()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .tooltip(tip)
+                        .child(
+                            div()
+                                .text_size(self.ui_text(11.))
+                                .text_color(rgb(c.accent_green))
+                                .child(txt),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.overlay_ui.right_panel_tab = RightPanelTab::Diff;
+                            if let Some(ref rel) = first_changed {
+                                this.open_review_file(rel.clone(), window, cx);
+                            } else {
+                                this.review_ui.review_visible = true;
+                                this.refresh_review(cx);
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
+            .when(cluster.terminal_count > 0, |row| {
+                let txt = if is_zh {
+                    format!("终端 {}", cluster.terminal_count)
+                } else {
+                    format!("Terminal {}", cluster.terminal_count)
+                };
+                row.child(render_static_pill(txt, rgba(c.card_border), subtle))
+            })
+            .when(cluster.desktop_count > 0, |row| {
+                let txt = if is_zh {
+                    format!("桌面 {}", cluster.desktop_count)
+                } else {
+                    format!("Desktop {}", cluster.desktop_count)
+                };
+                row.child(render_static_pill(txt, rgba(c.card_border), rgb(c.link)))
+            })
             .into_any_element()
     }
 }
@@ -246,7 +407,7 @@ mod tests {
     use super::{compute_work_groups, format_worked_summary_label, WorkGroupMembership};
 
     #[test]
-    fn groups_finished_work_cluster_and_formats_bilingual_labels() {
+    fn groups_finished_work_cluster_and_formats_bilingual_labels_with_semantic_buckets() {
         let mut u = cnx_runtime::Message::user("Inspect repo");
         u.id = "u1".into();
         u.timestamp = 1_000;
@@ -269,11 +430,22 @@ mod tests {
         let mut call2 = cnx_runtime::Message::assistant("");
         call2.id = "c2".into();
         call2.timestamp = 6_000;
-        call2.tool_calls = Some(vec![cnx_runtime::ToolCall {
-            id: "tc-2".into(),
-            name: "bash".into(),
-            arguments: serde_json::json!({"command": "cargo test"}),
-        }]);
+        call2.tool_calls = Some(vec![
+            cnx_runtime::ToolCall {
+                id: "tc-edit".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({"path": "src/lib.rs"}),
+            },
+            cnx_runtime::ToolCall {
+                id: "tc-2".into(),
+                name: "bash".into(),
+                arguments: serde_json::json!({"command": "cargo test"}),
+            },
+        ]);
+
+        let mut res_edit = cnx_runtime::Message::tool_result("tc-edit", "edit_file", "ok", false);
+        res_edit.id = "r_edit".into();
+        res_edit.timestamp = 9_000;
 
         let mut res2 = cnx_runtime::Message::tool_result("tc-2", "bash", "test result: ok", false);
         res2.id = "r2".into();
@@ -283,27 +455,36 @@ mod tests {
         reply.id = "a1".into();
         reply.timestamp = 15_000;
 
-        let all = vec![&u, &call1, &res1, &call2, &res2, &reply];
-        let completed: std::collections::HashSet<String> = ["tc-1".to_string(), "tc-2".to_string()]
-            .into_iter()
-            .collect();
+        let all = vec![&u, &call1, &res1, &call2, &res_edit, &res2, &reply];
+        let completed: std::collections::HashSet<String> = [
+            "tc-1".to_string(),
+            "tc-edit".to_string(),
+            "tc-2".to_string(),
+        ]
+        .into_iter()
+        .collect();
 
         let map = compute_work_groups("sess-1", &all, 0, all.len(), &completed, false);
-        assert_eq!(map.len(), 4);
+        assert_eq!(map.len(), 5);
         match map.get(&1) {
             Some(WorkGroupMembership::Head(cluster)) => {
                 assert_eq!(cluster.head_window_idx, 1);
-                assert_eq!(cluster.end_window_idx, 4);
-                assert_eq!(cluster.step_count, 3); // 1 reasoning + 2 tool calls
-                assert_eq!(cluster.tool_count, 2);
+                assert_eq!(cluster.end_window_idx, 5);
+                assert_eq!(cluster.step_count, 4); // 1 reasoning + 3 tool calls
+                assert_eq!(cluster.tool_count, 3);
+                assert_eq!(cluster.explore_count, 1);
+                assert_eq!(cluster.change_count, 1);
+                assert_eq!(cluster.terminal_count, 1);
+                assert_eq!(cluster.desktop_count, 0);
+                assert_eq!(cluster.first_changed_file.as_deref(), Some("src/lib.rs"));
                 assert_eq!(cluster.duration_ms, Some(12_000));
                 assert_eq!(
                     format_worked_summary_label(cluster.duration_ms, cluster.step_count, false),
-                    "Worked for 12s · 3 steps"
+                    "Worked for 12s · 4 steps"
                 );
                 assert_eq!(
                     format_worked_summary_label(cluster.duration_ms, cluster.step_count, true),
-                    "已工作 12 秒 · 3 个步骤"
+                    "已工作 12 秒 · 4 个步骤"
                 );
             }
             other => panic!("expected Head at index 1, got {other:?}"),
@@ -316,7 +497,7 @@ mod tests {
             })
         ));
         assert!(matches!(
-            map.get(&4),
+            map.get(&5),
             Some(WorkGroupMembership::Member {
                 head_window_idx: 1,
                 ..

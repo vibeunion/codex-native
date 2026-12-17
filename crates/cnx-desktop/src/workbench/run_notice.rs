@@ -1519,10 +1519,10 @@ mod tests {
         let current = PowerShellInfo::classify(Some(SemVer::new(7, 6, 0)), None);
         let none = PowerShellInfo::not_detected();
 
-        assert!(powershell_upgrade_notice_visible(true, &legacy, false));
+        assert!(!powershell_upgrade_notice_visible(true, &legacy, false));
         assert!(!powershell_upgrade_notice_visible(false, &legacy, false));
-        assert!(powershell_upgrade_notice_visible(false, &legacy, true));
-        assert!(powershell_upgrade_notice_visible(true, &outdated, false));
+        assert!(!powershell_upgrade_notice_visible(false, &legacy, true));
+        assert!(!powershell_upgrade_notice_visible(true, &outdated, false));
         assert!(!powershell_upgrade_notice_visible(true, &current, false));
         assert!(!powershell_upgrade_notice_visible(true, &none, false));
 

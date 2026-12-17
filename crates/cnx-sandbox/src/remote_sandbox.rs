@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const REMOTE_SANDBOX_PLUGIN_ID: &str = "remote-sandbox";
+pub const MIMOSA_SECURITY_PLUGIN_ID: &str = "mimosa-security-guard";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginCatalogItem {
@@ -50,16 +51,28 @@ impl Default for InstalledPluginState {
 }
 
 pub fn builtin_plugin_catalog() -> Vec<PluginCatalogItem> {
-    vec![PluginCatalogItem {
-        id: REMOTE_SANDBOX_PLUGIN_ID.into(),
-        name: "Remote Sandbox Client Plugin (Self-Hosted Codex Cloud)".into(),
-        name_zh: "远程容器沙箱客户端插件（自托管 Codex Cloud）".into(),
-        version: env!("CARGO_PKG_VERSION").into(),
-        description: "Optional execution plugin that forwards bash, file edits, grep, find, and git diff over HTTPS/Bearer Auth to your self-hosted cnx-sandboxd Docker/Podman server (supports closing laptop while container runs).".into(),
-        description_zh: "按需下载安装的可选插件：通过 HTTPS + Token 将代码执行、文件读写与 diff 转发到用户自建的 cnx-sandboxd 容器服务端，支持本地关机后远端继续运行。".into(),
-        download_url: String::new(),
-        sha256: String::new(),
-    }]
+    vec![
+        PluginCatalogItem {
+            id: REMOTE_SANDBOX_PLUGIN_ID.into(),
+            name: "Remote Sandbox Client Plugin (Self-Hosted Codex Cloud)".into(),
+            name_zh: "远程容器沙箱客户端插件（自托管 Codex Cloud）".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            description: "Optional execution plugin that forwards bash, file edits, grep, find, and git diff over HTTPS/Bearer Auth to your self-hosted cnx-sandboxd Docker/Podman server (supports closing laptop while container runs).".into(),
+            description_zh: "按需下载安装的可选插件：通过 HTTPS + Token 将代码执行、文件读写与 diff 转发到用户自建的 cnx-sandboxd 容器服务端，支持本地关机后远端继续运行。".into(),
+            download_url: String::new(),
+            sha256: String::new(),
+        },
+        PluginCatalogItem {
+            id: MIMOSA_SECURITY_PLUGIN_ID.into(),
+            name: "Mimosa Local Security Guard Pack (Pre-Write, DLP & Git Gate)".into(),
+            name_zh: "Mimosa 本地安全护栏包（写前检查 / 凭据脱敏 / Git 提交门禁）".into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            description: "Optional soft-guardrail hook & skill pack inspired by Mimosa: blocks automated writes to .git/hooks, .ssh, and private keys, rejects hardcoded API tokens/PEM keys, warns on sensitive prompt tokens, and gates git commit --no-verify / force-push to main.".into(),
+            description_zh: "互补于 cnx-sandboxd 硬隔离的可选开发流软护栏插件：拦截对 .git/hooks、.ssh 与私钥路径的自动覆写，阻断硬编码密钥写入，提供提示词凭据脱敏提醒与 Git 提交/强推门禁。".into(),
+            download_url: String::new(),
+            sha256: String::new(),
+        },
+    ]
 }
 
 pub fn default_plugins_root() -> PathBuf {

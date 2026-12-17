@@ -29,6 +29,7 @@ fn server_config(id: &str, transport: McpTransport) -> McpServerConfig {
         default_tools_approval_mode: None,
         tool_approval_modes: HashMap::new(),
         secret_env_bindings: HashMap::new(),
+        ..Default::default()
     }
 }
 

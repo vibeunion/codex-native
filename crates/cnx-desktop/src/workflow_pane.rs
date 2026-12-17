@@ -7,8 +7,11 @@ use crate::workflow_view::{
     role_badge, stage_marker, stage_roster, status_color, status_label, tally_item,
     workflow_status_label, NodeSurface, WorkflowScope,
 };
-use cnx_runtime::workflow::{Stage, Status};
+use cnx_runtime::workflow::{
+    SavedWorkflowSpec, Stage, Status, WorkflowArtifact, WorkflowArtifactKind, WorkflowSnapshot,
+};
 use gpui_kit::assets::IconName as Glyph;
+use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::prelude::FluentBuilder;
 use std::{
     cell::RefCell,
@@ -17,6 +20,8 @@ use std::{
 };
 
 mod roster_meter;
+
+const SAVED_TEMPLATES_DISCLOSURE_KEY: &str = "workflow-pane:saved-templates";
 
 // Browser-owned smooth-scroll timing is approximated like the digest camera.
 const LANDING_TRAVEL: Duration = Duration::from_millis(300);
@@ -278,6 +283,175 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    fn amend_and_resume_workflow_action(
+        &mut self,
+        session_id: &str,
+        workflow_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workflow) = self
+            .task_states
+            .get(session_id)
+            .and_then(|s| s.workflows.iter().find(|w| w.id == workflow_id))
+            .cloned()
+        else {
+            return;
+        };
+        let cache = cnx_runtime::workflow::build_imported_run_cache(&workflow);
+        let amended = cnx_runtime::workflow::build_amended_delegate_arguments(&workflow, None);
+        let spec_json = serde_json::to_string_pretty(&amended).unwrap_or_else(|_| "{}".into());
+        let prompt = if self.language == Language::Chinese {
+            format!(
+                "请基于工作流 `{}` 的断点缓存（已完成 {} 个切片，待续跑/修订 {} 个切片）调用 `delegate_agents` 继续执行，你可在下方修订具体任务要求：\n```json\n{spec_json}\n```",
+                cache.source_run_id, cache.completed_workers, cache.pending_or_failed_workers
+            )
+        } else {
+            format!(
+                "Amend and resume workflow `{}` from checkpoint ({} settled, {} remaining) via `delegate_agents`:\n```json\n{spec_json}\n```",
+                cache.source_run_id, cache.completed_workers, cache.pending_or_failed_workers
+            )
+        };
+        self.close_workflow_pane(window, cx);
+        self.input_state.update(cx, |input, cx| {
+            input.set_value(prompt.clone(), window, cx);
+        });
+        self.draft_state
+            .drafts
+            .insert(self.session.id.clone(), prompt);
+        self.status_message = self
+            .tr(
+                "已生成断点修订续跑草案，可在输入框调整后发送",
+                "Prepared checkpoint Amend & Resume draft in Composer",
+            )
+            .into();
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
+    fn export_and_inspect_workflow_fixture_action(
+        &mut self,
+        session_id: &str,
+        workflow_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workflow) = self
+            .task_states
+            .get(session_id)
+            .and_then(|s| s.workflows.iter().find(|w| w.id == workflow_id))
+            .cloned()
+        else {
+            return;
+        };
+        let ws = self.active_workspace_dir();
+        let fixture = cnx_runtime::workflow::export_snapshot_replay_fixture(&workflow, None);
+        let verification = cnx_runtime::workflow::verify_workflow_replay_fixture(&fixture).ok();
+        let saved_path = cnx_runtime::workflow::save_replay_fixture_to_workspace(&ws, &fixture)
+            .ok()
+            .map(|p| p.display().to_string());
+        let verified_ok = verification.as_ref().is_some_and(|r| r.ok);
+        self.status_message = if self.language == Language::Chinese {
+            format!(
+                "已导出回放 Fixture（校验{}）{}",
+                if verified_ok {
+                    "通过"
+                } else {
+                    "存在差异"
+                },
+                saved_path
+                    .as_deref()
+                    .map(|p| format!(": {p}"))
+                    .unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Exported replay fixture (verify={verified_ok}){}",
+                saved_path
+                    .as_deref()
+                    .map(|p| format!(": {p}"))
+                    .unwrap_or_default()
+            )
+        };
+        let payload = serde_json::to_string_pretty(&serde_json::json!({
+            "verified_ok": verified_ok,
+            "saved_path": saved_path,
+            "verification": verification,
+            "fixture": fixture,
+        }))
+        .unwrap_or_default();
+        self.open_side_inspector_artifact(
+            format!("fixture-{}", workflow.id),
+            format!("{} · Replay Fixture", workflow.title),
+            "replay_fixture".to_string(),
+            payload,
+            cx,
+        );
+    }
+
+    fn save_workflow_as_template_action(
+        &mut self,
+        session_id: &str,
+        workflow_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workflow) = self
+            .task_states
+            .get(session_id)
+            .and_then(|s| s.workflows.iter().find(|w| w.id == workflow_id))
+            .cloned()
+        else {
+            return;
+        };
+        let spec = cnx_runtime::workflow::snapshot_to_saved_workflow(&workflow);
+        let dir = self.active_workspace_dir().join(".codex").join("workflows");
+        if let Ok(path) = cnx_runtime::workflow::save_workflow_spec_to_dir(&dir, &spec) {
+            self.transcript_ui
+                .expanded_tools
+                .insert(SAVED_TEMPLATES_DISCLOSURE_KEY.to_string());
+            self.status_message = if self.language == Language::Chinese {
+                format!("已保存工作流模板至 {}", path.display())
+            } else {
+                format!("Saved workflow template to {}", path.display())
+            };
+            cx.notify();
+        }
+    }
+
+    fn apply_saved_workflow_template_to_composer(
+        &mut self,
+        spec: SavedWorkflowSpec,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let delegate_payload = serde_json::to_string_pretty(&serde_json::json!({
+            "title": spec.title,
+            "mode": spec.mode,
+            "review": spec.review_enabled,
+            "tasks": spec.tasks,
+        }))
+        .unwrap_or_default();
+        let prompt = if self.language == Language::Chinese {
+            format!(
+                "请按以下工作流模板 `{}` 调用 `delegate_agents` 并行执行（{}）：\n```json\n{delegate_payload}\n```",
+                spec.title, spec.description
+            )
+        } else {
+            format!(
+                "Run saved workflow template `{}` ({}) via `delegate_agents`:\n```json\n{delegate_payload}\n```",
+                spec.title, spec.description
+            )
+        };
+        self.close_workflow_pane(window, cx);
+        self.input_state.update(cx, |input, cx| {
+            input.set_value(prompt.clone(), window, cx);
+        });
+        self.draft_state
+            .drafts
+            .insert(self.session.id.clone(), prompt);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     pub(super) fn workflow_pane_view(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let Some(pane) = self.workflow_pane.as_ref() else {
             return div().into_any_element();
@@ -365,6 +539,16 @@ impl PiDesktopApp {
         };
         let stop_state = self.workflow_controls.stopping(&workflow.id);
         let workflow_id = workflow.id.clone();
+        let amend_sid = pane.session_id.clone();
+        let amend_wid = workflow.id.clone();
+        let fixture_sid = pane.session_id.clone();
+        let fixture_wid = workflow.id.clone();
+        let save_tpl_sid = pane.session_id.clone();
+        let save_tpl_wid = workflow.id.clone();
+        let templates_open = self
+            .transcript_ui
+            .expanded_tools
+            .contains(SAVED_TEMPLATES_DISCLOSURE_KEY);
         let measured_scroll = pane.scroll.clone();
         let measured_landing = pane.landing.clone();
         let wheel_landing = pane.landing.clone();
@@ -376,6 +560,16 @@ impl PiDesktopApp {
             .collect();
         let reduced_motion = self.preferences.reduced_motion;
         let entity_id = cx.entity_id();
+
+        let typed_artifacts: Vec<WorkflowArtifact> = if !workflow.artifacts().is_empty() {
+            workflow.artifacts().to_vec()
+        } else {
+            cnx_runtime::workflow::build_workflow_artifacts_for_snapshot(
+                workflow,
+                &workflow.delivery,
+            )
+        };
+
         view = view.child(
             div()
                 .flex_shrink_0()
@@ -399,6 +593,21 @@ impl PiDesktopApp {
                                 .font_medium()
                                 .child(workflow.title.clone()),
                         )
+                        .when_some(workflow.resumed_from(), |row, prev_run| {
+                            row.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(rgba(c.card_user_bg))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(c.link))
+                                    .child(format!(
+                                        "↺ {} {prev_run}",
+                                        self.tr("续跑自", "Resumed from")
+                                    )),
+                            )
+                        })
                         .when(workflow.status == Status::Running, |row| {
                             row.child(
                                 icon_button(
@@ -422,31 +631,192 @@ impl PiDesktopApp {
                 .child(
                     div()
                         .h_flex()
+                        .flex_wrap()
                         .items_center()
+                        .justify_between()
                         .gap_2()
-                        .child(stage_marker(
-                            workflow.status,
-                            c,
-                            self.preferences.reduced_motion,
-                        ))
-                        .child(workflow_status_label(
-                            workflow.status,
-                            self.language == Language::Chinese,
-                        )),
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .child(stage_marker(
+                                    workflow.status,
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))
+                                .child(workflow_status_label(
+                                    workflow.status,
+                                    self.language == Language::Chinese,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgba(c.foreground_subtlest))
+                                        .child(format!(
+                                            "· {} · {} {}",
+                                            workflow.model,
+                                            workflow.stages.len(),
+                                            self.tr("个阶段", "stages")
+                                        )),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    Button::new("wf-pane-amend-resume")
+                                        .secondary()
+                                        .xsmall()
+                                        .tooltip(self.tr(
+                                            "复用已完成切片缓存（ImportedRunCache），修订未完成任务并续跑",
+                                            "Reuse settled worker cache (ImportedRunCache) and amend remaining tasks",
+                                        ))
+                                        .child(self.tr("↺ 修订续跑", "↺ Amend & Resume"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.amend_and_resume_workflow_action(
+                                                &amend_sid,
+                                                &amend_wid,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("wf-pane-export-fixture")
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip(self.tr(
+                                            "导出确定性离线回放 Fixture 至 .codex/fixtures/ 并在侧栏校验检视",
+                                            "Export deterministic replay fixture to .codex/fixtures/ and inspect",
+                                        ))
+                                        .child(self.tr("导出 Fixture", "Export Fixture"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.export_and_inspect_workflow_fixture_action(
+                                                &fixture_sid,
+                                                &fixture_wid,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("wf-pane-save-template")
+                                        .ghost()
+                                        .xsmall()
+                                        .child(self.tr("存为模板", "Save Template"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.save_workflow_as_template_action(
+                                                &save_tpl_sid,
+                                                &save_tpl_wid,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                                .child(
+                                    Button::new("wf-pane-toggle-templates")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(templates_open)
+                                        .child(self.tr("模板库", "Templates"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toggle_tool_expansion(
+                                                SAVED_TEMPLATES_DISCLOSURE_KEY,
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 )
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgba(c.foreground_subtlest))
-                        .child(format!(
-                            "{} · {} {}",
-                            workflow.model,
-                            workflow.stages.len(),
-                            self.tr("个阶段", "stages")
-                        )),
-                ),
+                .when(templates_open, |hdr| {
+                    let ws = self.active_workspace_dir();
+                    let templates = cnx_runtime::workflow::list_saved_workflows(Some(&ws));
+                    hdr.child(
+                        div()
+                            .mt_1()
+                            .p_2()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.card_border))
+                            .bg(rgba(c.card_user_bg))
+                            .v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_semibold()
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "已保存工作流模板 (Saved Workflows · .codex/workflows)",
+                                        "Saved Workflow Templates (.codex/workflows)",
+                                    )),
+                            )
+                            .children(templates.into_iter().take(6).enumerate().map(
+                                |(tidx, spec)| {
+                                    let title = spec.title.clone();
+                                    let mode = spec.mode.clone();
+                                    let task_cnt = spec.tasks.len();
+                                    let spec_run = spec;
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_2()
+                                        .px_2()
+                                        .py(px(3.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(c.card_bg))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(px(11.5))
+                                                        .font_medium()
+                                                        .text_color(rgb(c.text_primary))
+                                                        .child(title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgba(c.shortcut_bg))
+                                                        .text_size(px(10.))
+                                                        .font_family(
+                                                            cx.theme().mono_font_family.clone(),
+                                                        )
+                                                        .text_color(rgba(c.foreground_subtle))
+                                                        .child(format!("{mode} · {task_cnt}")),
+                                                ),
+                                        )
+                                        .child(
+                                            Button::new(format!("wf-tpl-apply-{tidx}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("填入运行", "Load"))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.apply_saved_workflow_template_to_composer(
+                                                            spec_run.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                )),
+                                        )
+                                },
+                            )),
+                    )
+                }),
         );
         view.child(
             div()
@@ -468,8 +838,23 @@ impl PiDesktopApp {
                 .pt(px(10.))
                 .pb_3()
                 .children(workflow.stages.iter().enumerate().map(|(index, stage)| {
-                    self.workflow_pane_stage(scope, stage, index + 1 < workflow.stages.len(), c, cx)
+                    self.workflow_pane_stage(
+                        scope,
+                        workflow,
+                        stage,
+                        index + 1 < workflow.stages.len(),
+                        c,
+                        cx,
+                    )
                 }))
+                .when(!typed_artifacts.is_empty(), |list| {
+                    list.child(self.render_workflow_typed_artifacts_section(
+                        scope,
+                        &typed_artifacts,
+                        c,
+                        cx,
+                    ))
+                })
                 .when(!workflow.delivery.trim().is_empty(), |list| {
                     list.child(
                         div()
@@ -536,9 +921,155 @@ impl PiDesktopApp {
         .into_any_element()
     }
 
+    fn render_workflow_typed_artifacts_section(
+        &self,
+        scope: WorkflowScope<'_>,
+        artifacts: &[WorkflowArtifact],
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .px_4()
+            .py_3()
+            .v_flex()
+            .gap(px(6.))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .font_medium()
+                            .child(self.tr("类型化交付产物", "Typed Artifacts")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(format!(
+                                "{} {}",
+                                artifacts.len(),
+                                self.tr("项可检视", "inspectable")
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .v_flex()
+                    .gap(px(5.))
+                    .children(artifacts.iter().enumerate().map(|(aidx, art)| {
+                        let badge = art.kind.badge_label();
+                        let badge_fg = match art.kind {
+                            WorkflowArtifactKind::File => rgb(c.link),
+                            WorkflowArtifactKind::TestReport => rgb(c.accent_green),
+                            WorkflowArtifactKind::ReplayFixture => rgb(c.workflow_active),
+                            WorkflowArtifactKind::Metrics | WorkflowArtifactKind::Markdown => {
+                                rgba(c.foreground_subtle)
+                            }
+                        };
+                        let art_clone = art.clone();
+                        div()
+                            .id(scope.key(&["pane-artifact", &aidx.to_string()]))
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.card_border))
+                            .bg(rgba(c.card_user_bg))
+                            .hover(|s| s.bg(rgb(c.card_bg)))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if art_clone.kind == WorkflowArtifactKind::File {
+                                    if let Some(ref rel_path) = art_clone.path {
+                                        if art_clone
+                                            .content
+                                            .as_deref()
+                                            .is_none_or(|txt| txt.lines().count() <= 1)
+                                        {
+                                            this.close_workflow_pane(window, cx);
+                                            this.open_review_file(rel_path.clone(), window, cx);
+                                            return;
+                                        }
+                                    }
+                                }
+                                let body = art_clone
+                                    .content
+                                    .clone()
+                                    .unwrap_or_else(|| art_clone.summary.clone());
+                                this.open_side_inspector_artifact(
+                                    art_clone.id.clone(),
+                                    art_clone.title.clone(),
+                                    art_clone.kind.inspector_kind().to_string(),
+                                    body,
+                                    cx,
+                                );
+                            }))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .bg(rgba(c.shortcut_bg))
+                                                    .font_family(
+                                                        cx.theme().mono_font_family.clone(),
+                                                    )
+                                                    .text_size(px(9.5))
+                                                    .font_semibold()
+                                                    .text_color(badge_fg)
+                                                    .child(badge),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.5))
+                                                    .font_medium()
+                                                    .text_color(rgb(c.text_primary))
+                                                    .child(art.title.clone()),
+                                            ),
+                                    )
+                                    .when(!art.summary.trim().is_empty(), |col| {
+                                        col.child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(11.))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(art.summary.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(c.link))
+                                    .child(self.tr("检视 ↗", "Inspect ↗")),
+                            )
+                    })),
+            )
+            .into_any_element()
+    }
+
     fn workflow_pane_stage(
         &self,
         scope: WorkflowScope<'_>,
+        workflow: &WorkflowSnapshot,
         stage: &Stage,
         has_next: bool,
         c: &ThemeColors,
@@ -555,6 +1086,25 @@ impl PiDesktopApp {
         let session_id = scope.session.to_owned();
         let workflow_id = scope.workflow.to_owned();
         let ring = cx.theme().ring;
+        let stage_waiting_deps = if stage.status == Status::Waiting {
+            let direct = workflow.waiting_dependencies_for(&stage.id);
+            if !direct.is_empty() {
+                direct
+            } else {
+                let mut agg = Vec::new();
+                for n in stage.nodes.iter().filter(|n| n.status == Status::Waiting) {
+                    for dep in workflow.waiting_dependencies_for(&n.id) {
+                        if !agg.contains(&dep) {
+                            agg.push(dep);
+                        }
+                    }
+                }
+                agg
+            }
+        } else {
+            Vec::new()
+        };
+
         div()
             .id(scope.key(&["pane-stage", &stage.id]))
             .relative()
@@ -623,6 +1173,28 @@ impl PiDesktopApp {
                                     })
                                     .child(stage.label.clone()),
                             )
+                            .when(!stage_waiting_deps.is_empty(), |row| {
+                                let joined = stage_waiting_deps
+                                    .iter()
+                                    .take(2)
+                                    .cloned()
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(c.workflow_active))
+                                        .child(format!(
+                                            "⏳ {}: {joined}",
+                                            self.tr("等待上游", "Waiting on")
+                                        )),
+                                )
+                            })
                             .when(!open, |row| {
                                 if roster.is_some() {
                                     row.child(roster_meter::RosterMeter {
@@ -695,9 +1267,29 @@ impl PiDesktopApp {
                     .gap(px(6.))
                     .children(indexes.into_iter().map(|index| {
                         let node = &stage.nodes[index];
+                        let node_deps = if node.status == Status::Waiting {
+                            workflow.waiting_dependencies_for(&node.id)
+                        } else {
+                            Vec::new()
+                        };
+                        let node_el = self
+                            .workflow_node(scope, stage, node, NodeSurface::Pane, c, cx)
+                            .when(!node_deps.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .pl(px(10.))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(c.workflow_active))
+                                        .child(format!(
+                                            "↳ {}: {}",
+                                            self.tr("等待上游", "Waiting on"),
+                                            node_deps.join(", ")
+                                        )),
+                                )
+                            });
                         WorkflowEntrance::arrive(
                             scope.key(&["pane-node-enter", &stage.id, &node.id]),
-                            self.workflow_node(scope, stage, node, NodeSurface::Pane, c, cx),
+                            node_el,
                             Duration::ZERO,
                             self.preferences.reduced_motion,
                         )

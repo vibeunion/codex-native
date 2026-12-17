@@ -741,3 +741,98 @@ fn parse_mcp_json_applies_os_specific_command_and_args_overrides() {
         "/plugins/openxml-word/scripts/cnx-openxml.ps1"
     );
 }
+
+#[tokio::test]
+async fn strict_mcp_schema_isolates_invalid_servers_and_normalizes_legacy_fields() {
+    let toml_src = r#"
+[mcp_servers.healthy_remote]
+type = "remote"
+url = "https://mcp.example.com/v1"
+http_headers = { "X-Legacy" = "1", "X-Override" = "old" }
+headers = { "X-Override" = "new" }
+timeoutMs = 4500
+protocolVersion = "2026-07-28"
+
+[mcp_servers.typo_stdio]
+commnd = "npx"
+args = "-y @playwright/mcp"
+timeOut = 30
+"#;
+    let report = parse_codex_mcp_toml_with_report(toml_src);
+    assert_eq!(report.servers.len(), 2);
+    assert_eq!(report.invalid_servers.len(), 1);
+    assert_eq!(report.invalid_servers[0].0, "typo_stdio");
+
+    let healthy = report
+        .servers
+        .iter()
+        .find(|s| s.name == "healthy_remote")
+        .unwrap();
+    assert!(healthy.is_config_valid());
+    assert_eq!(healthy.transport, McpTransport::StreamableHttp);
+    assert_eq!(
+        healthy.headers.get("X-Legacy").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        healthy.headers.get("X-Override").map(String::as_str),
+        Some("new")
+    );
+    assert_eq!(healthy.tool_timeout_sec, Some(5));
+    assert_eq!(healthy.protocol_version.as_deref(), Some("2026-07-28"));
+
+    let broken = report
+        .servers
+        .iter()
+        .find(|s| s.name == "typo_stdio")
+        .unwrap();
+    assert!(!broken.is_config_valid());
+    assert!(broken.config_issues.iter().any(|d| {
+        d.code == "config_mcp_server_invalid"
+            && d.field == "commnd"
+            && d.suggestion.as_deref() == Some("command")
+    }));
+    assert!(broken.config_issues.iter().any(|d| d.field == "args"));
+
+    let json_src = r#"{
+        "mcpServers": {
+            "bad_proto": {
+                "type": "http",
+                "url": "https://api.example.com/mcp",
+                "protocolVersion": "1999-01-01"
+            },
+            "good_stdio": {
+                "command": "echo",
+                "args": ["ok"]
+            }
+        }
+    }"#;
+    let jrep = parse_mcp_json(json_src, None, "workspace_mcp_json");
+    assert_eq!(jrep.servers.len(), 2);
+    assert_eq!(jrep.invalid_servers.len(), 1);
+    assert_eq!(jrep.invalid_servers[0].0, "bad_proto");
+    let good = jrep
+        .servers
+        .iter()
+        .find(|s| s.name == "good_stdio")
+        .unwrap();
+    assert!(good.is_config_valid());
+
+    let mgr = Arc::new(McpManager::new());
+    let err = mgr
+        .boot_server_smart(
+            broken.clone(),
+            Some(vec![McpToolDescriptor {
+                name: "stale_cached".into(),
+                description: "must not load when config invalid".into(),
+                input_schema: json!({"type": "object"}),
+            }]),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("config_mcp_server_invalid"));
+    assert!(matches!(
+        mgr.status(&broken.id),
+        McpServerStatus::InvalidConfig(ref issues) if !issues.is_empty()
+    ));
+}

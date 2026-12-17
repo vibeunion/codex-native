@@ -1,0 +1,21 @@
+name: Architecture & Zero-WebView Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  architecture-gate:
+    name: Enforce L0/L1/L2 Crate Boundaries & Zero-WebView Invariant
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Declarative Architecture Policy Gate
+        run: node scripts/check-architecture.mjs
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run Rust Architecture & Protocol Guardrail Tests
+        run: cargo test -p cnx-protocol --tests

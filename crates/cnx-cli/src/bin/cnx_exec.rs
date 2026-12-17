@@ -42,6 +42,7 @@ async fn main() -> Result<()> {
     if let Some(exit_code) = cnx_runtime::maybe_run_windows_sandbox_helper_from_args() {
         std::process::exit(exit_code);
     }
+    cnx_runtime::prepend_bundled_windows_coreutils_to_process_path(&[]);
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     let parsed = parse_headless_args(raw_args)?;
 

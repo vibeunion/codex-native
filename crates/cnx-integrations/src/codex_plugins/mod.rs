@@ -692,6 +692,9 @@ source = "https://github.com/example/curated.git"
         assert!(outcome
             .installed_plugins
             .contains(&"component-datasheet-sop@optional-verticals".to_string()));
+        assert!(outcome
+            .installed_plugins
+            .contains(&"mimosa-security-guard@optional-verticals".to_string()));
         let snap = discover_managed_and_external_codex_plugins(Some(managed.path()), None, false);
         let p = snap
             .plugins
@@ -699,5 +702,12 @@ source = "https://github.com/example/curated.git"
             .find(|p| p.name == "component-datasheet-sop")
             .expect("component-datasheet-sop discovered");
         assert_eq!(p.skills.len(), 1);
+        let mimosa = snap
+            .plugins
+            .iter()
+            .find(|p| p.name == "mimosa-security-guard")
+            .expect("mimosa-security-guard discovered");
+        assert_eq!(mimosa.skills.len(), 1);
+        assert_eq!(mimosa.hooks.len(), 3);
     }
 }

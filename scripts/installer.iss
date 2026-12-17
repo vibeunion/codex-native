@@ -1,4 +1,4 @@
-; Codex Native / OEM White-Label Windows Installer Script (Inno Setup 6)
+; Codex Native / OEM White-Label Windows Installer Script (Inno Setup 7.1+)
 ; Build locally on Windows with:
 ;   iscc /DAppVersion=0.4.26 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
 ; OEM white-label overrides:
@@ -63,9 +63,10 @@ DefaultDirName={localappdata}\Programs\{#AppName}
 DefaultGroupName={#AppName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
+SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
-WizardStyle=modern
+WizardStyle=modern dynamic
 DisableWelcomePage=no
 DisableDirPage=no
 DisableProgramGroupPage=yes
@@ -82,19 +83,19 @@ OutputDir={#OutputDir}
 OutputBaseFilename={#OutputBaseFilename}
 
 [Languages]
-Name: "chinesesimplified"; MessagesFile: "compiler:Default.isl,windows\ChineseSimplified.isl"
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl,windows\ChineseSimplified.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
-PathIntegrationGroup=System & Terminal Integration:
-AddToPath=Add to User PATH (run {#AppSlug} from any terminal)
-RegisterAgentConfig=Register {#AppUrlScheme}:// URL protocol (optional)
-CoreutilsInitStatus=Initializing bundled Microsoft Coreutils...
+english.PathIntegrationGroup=System & Terminal Integration:
+english.AddToPath=Add to User PATH (run %1 from any terminal)
+english.RegisterAgentConfig=Register %1:// URL protocol (optional)
+english.CoreutilsInitStatus=Initializing bundled Microsoft Coreutils...
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
-Name: "addtopath"; Description: "{cm:AddToPath}"; GroupDescription: "{cm:PathIntegrationGroup}"
-Name: "registeragentconfig"; Description: "{cm:RegisterAgentConfig}"; GroupDescription: "{cm:PathIntegrationGroup}"; Flags: unchecked
+Name: "addtopath"; Description: "{cm:AddToPath,{#AppSlug}}"; GroupDescription: "{cm:PathIntegrationGroup}"
+Name: "registeragentconfig"; Description: "{cm:RegisterAgentConfig,{#AppUrlScheme}}"; GroupDescription: "{cm:PathIntegrationGroup}"; Flags: unchecked
 
 [Files]
 Source: "{#SourceDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
