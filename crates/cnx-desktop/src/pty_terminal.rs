@@ -809,7 +809,7 @@ impl PtyTab {
                     &mut slave_fd,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
-                    &mut ws,
+                    std::ptr::addr_of_mut!(ws),
                 )
             };
             anyhow::ensure!(rc == 0 && master_fd >= 0 && slave_fd >= 0, "openpty failed");
