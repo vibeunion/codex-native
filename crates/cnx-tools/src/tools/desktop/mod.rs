@@ -5,10 +5,7 @@ mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
-use crate::tools::image_utils::{
-    process_rgba_image, render_action_crosshair_receipt, SomMark, DEFAULT_JPEG_QUALITY,
-    DEFAULT_MAX_IMAGE_EDGE,
-};
+use crate::tools::image_utils::DEFAULT_MAX_IMAGE_EDGE;
 use crate::tools::{Tool, ToolExecutionOutput, WorkspacePath};
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -626,7 +623,7 @@ pub(crate) fn capture_screenshot_via_xcap(
         1.0
     };
 
-    let marks: Vec<SomMark> = options
+    let marks: Vec<crate::tools::image_utils::SomMark> = options
         .annotate_nodes
         .iter()
         .filter_map(|node| {
@@ -640,7 +637,7 @@ pub(crate) fn capture_screenshot_via_xcap(
             if x + w <= 0 || y + h <= 0 || x >= resized_w as i32 || y >= resized_h as i32 {
                 return None;
             }
-            Some(SomMark {
+            Some(crate::tools::image_utils::SomMark {
                 label: node.id.clone(),
                 x,
                 y,
@@ -657,11 +654,11 @@ pub(crate) fn capture_screenshot_via_xcap(
         .round()
         .max(1.0) as u32;
 
-    let processed = process_rgba_image(
+    let processed = crate::tools::image_utils::process_rgba_image(
         final_img,
         &options.format,
         options.max_edge,
-        DEFAULT_JPEG_QUALITY,
+        crate::tools::image_utils::DEFAULT_JPEG_QUALITY,
         (!marks.is_empty()).then_some(marks.as_slice()),
     )?;
 
@@ -1128,9 +1125,9 @@ impl DesktopTool {
                 }
                 let scaled_x = local_x * shot.scale_factor;
                 let scaled_y = local_y * shot.scale_factor;
-                if let Ok(marked) =
-                    render_action_crosshair_receipt(&raw_bytes, scaled_x, scaled_y, badge, "jpeg")
-                {
+                if let Ok(marked) = crate::tools::image_utils::render_action_crosshair_receipt(
+                    &raw_bytes, scaled_x, scaled_y, badge, "jpeg",
+                ) {
                     return Ok(ToolExecutionOutput::with_images(
                         format!("{message}\n[Visual receipt attached with crosshair at ({px:.0}, {py:.0})]"),
                         vec![ImageAttachment {
