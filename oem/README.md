@@ -14,6 +14,7 @@ Fork the repository and configure **Settings -> Secrets and variables -> Actions
 | `APP_AGENT_NAME` | `<APP_BRAND_NAME> Agent` | Assistant persona name in system prompt & UI |
 | `APP_DESCRIPTION` | `Native AI coding desktop` | Short product tagline |
 | `APP_SLUG` | Slugified `APP_BRAND_NAME` (e.g. `acme-studio`) | Release artifact prefix (`<slug>-macos-arm64.dmg`, `<slug>-windows-x64-setup.exe`, `<slug>-windows-x64.zip`) and `~/.<slug>/` runtime dot-directory |
+| `APP_EXE_NAME` | `oem/brand.toml` `brand.exe_name`, else `APP_SLUG` | Packaged executable name (`<exe_name>.exe` on Windows, `<exe_name>` inside the macOS bundle and PATH/wrapper scripts); Cargo inner binary stays `codex-native` |
 | `APP_BUNDLE_ID` | `com.<slug>.desktop` (`com.native.desktop` upstream) | macOS `CFBundleIdentifier` & `codesign` identifier |
 | `APP_PUBLISHER` | `<APP_BRAND_NAME> Team` | Windows Inno Setup publisher metadata |
 | `APP_URL_SCHEME` | `<slug>` without hyphens (`agentconfig` upstream) | Custom deep-link scheme (`<scheme>://`) registered on macOS & Windows |

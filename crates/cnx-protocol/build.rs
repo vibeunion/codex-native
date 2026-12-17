@@ -135,6 +135,13 @@ fn main() {
         slug.replace('-', "")
     };
     let url_scheme = non_empty_env("APP_URL_SCHEME").unwrap_or(default_scheme);
+    let toml_exe_name = toml_get("brand.exe_name", "");
+    let default_exe_name = if brand_name != toml_brand || toml_exe_name.is_empty() {
+        slug.clone()
+    } else {
+        toml_exe_name
+    };
+    let exe_name = slugify(&non_empty_env("APP_EXE_NAME").unwrap_or(default_exe_name));
 
     let toml_repo = toml_get("distribution.github_repo", UPSTREAM_GITHUB_REPO);
     let github_repo = non_empty_env("APP_GITHUB_REPO").unwrap_or_else(|| {
@@ -170,6 +177,7 @@ fn main() {
     emit_baked("APP_BUNDLE_ID", &bundle_id);
     emit_baked("APP_PUBLISHER", &publisher);
     emit_baked("APP_URL_SCHEME", &url_scheme);
+    emit_baked("APP_EXE_NAME", &exe_name);
     emit_baked("APP_GITHUB_REPO", &github_repo);
     emit_baked("APP_MARKETPLACE_REPO", &marketplace_repo);
     emit_baked("APP_HOMEPAGE_URL", &homepage_url);

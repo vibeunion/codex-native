@@ -118,6 +118,11 @@ def resolve_brand_config(repo_root: Path, config_path: Path) -> dict[str, str]:
         else sanitize_scheme(slug.replace("-", ""))
     )
     url_scheme = sanitize_scheme(env_or("APP_URL_SCHEME", default_scheme))
+    toml_exe_name = brand.get("exe_name", "").strip()
+    default_exe_name = (
+        toml_exe_name if (brand_name == toml_brand_name and toml_exe_name) else slug
+    )
+    exe_name = slugify(env_or("APP_EXE_NAME", default_exe_name))
 
     toml_gh_repo = dist.get("github_repo", UPSTREAM_GITHUB_REPO).strip()
     gh_repo_env = env_or("APP_GITHUB_REPO", "")
@@ -157,6 +162,7 @@ def resolve_brand_config(repo_root: Path, config_path: Path) -> dict[str, str]:
         "APP_BUNDLE_ID": bundle_id,
         "APP_PUBLISHER": publisher,
         "APP_URL_SCHEME": url_scheme,
+        "APP_EXE_NAME": exe_name,
         "APP_GITHUB_REPO": gh_repo_env,
         "APP_MARKETPLACE_REPO": marketplace_repo,
         "APP_HOMEPAGE_URL": homepage_url,

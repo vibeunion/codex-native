@@ -9,6 +9,7 @@ whisper_model_path="${4:-}"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 app_name="${APP_BRAND_NAME:-Codex Native}"
 app_slug="${APP_SLUG:-codex-native}"
+exe_name="${APP_EXE_NAME:-$app_slug}"
 bundle_id="${APP_BUNDLE_ID:-com.native.desktop}"
 url_scheme="${APP_URL_SCHEME:-agentconfig}"
 app_dir_name="${app_name//\//-}.app"
@@ -70,6 +71,7 @@ fi
 for binary in codex-native office-cli calc-cli; do
     [[ -x "$binary_dir/$binary" ]] || { printf '%s\n' "Missing executable: $binary" >&2; exit 1; }
 done
+[[ "$exe_name" != "" ]] || { printf '%s\n' "APP_EXE_NAME must not be empty" >&2; exit 1; }
 if [[ "$package_cnx_only" == "0" ]]; then
     [[ -x "$binary_dir/codex-harness" ]] || { printf '%s\n' "Missing executable: codex-harness (set CODEX_NATIVE_PACKAGE_VARIANT=cnx-only for CNX-only builds)" >&2; exit 1; }
     if [[ ! -x "$binary_dir/zstd-pack" ]] && ! command -v zstd >/dev/null 2>&1; then
@@ -103,7 +105,8 @@ if [[ -n "$signing_identity" ]]; then
 fi
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp "$binary_dir/codex-native" "$binary_dir/office-cli" "$binary_dir/calc-cli" "$app/Contents/MacOS/"
+cp "$binary_dir/codex-native" "$app/Contents/MacOS/$exe_name"
+cp "$binary_dir/office-cli" "$binary_dir/calc-cli" "$app/Contents/MacOS/"
 cp "$script_dir/macos/Info.plist" "$app/Contents/Info.plist"
 cp "$icon_path" "$app/Contents/Resources/AppIcon.icns"
 if [[ "$package_cnx_only" == "0" ]]; then
@@ -125,6 +128,7 @@ fi
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $app_name" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $app_name" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $exe_name" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :NSScreenCaptureUsageDescription $app_name captures desktop and window screenshots when you ask the assistant to inspect or automate on-screen interfaces." "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :NSAppleEventsUsageDescription $app_name sends Apple Events to focus or automate macOS applications when requested." "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription $app_name accesses the microphone for local Whisper voice dictation." "$app/Contents/Info.plist"
