@@ -140,20 +140,32 @@ pub fn resolve_brand_config(
         "APP_DESCRIPTION",
         &toml_str(table, "brand", "description", "Native AI coding desktop"),
     );
-    let default_bundle = if slug == "codex-native" {
-        toml_str(table, "brand", "bundle_id", UPSTREAM_BUNDLE_ID)
+    let toml_bundle = toml_str(table, "brand", "bundle_id", "");
+    let toml_bundle = toml_bundle.trim();
+    let default_bundle = if !toml_bundle.is_empty() && toml_bundle != UPSTREAM_BUNDLE_ID {
+        toml_bundle.to_string()
+    } else if slug == "codex-native" {
+        UPSTREAM_BUNDLE_ID.to_string()
     } else {
         format!("com.{}.desktop", slug.replace('-', ""))
     };
     let bundle_id = env_or("APP_BUNDLE_ID", &default_bundle);
-    let default_publisher = if brand_name == "Codex Native" {
-        toml_str(table, "brand", "publisher", "Codex Native Team")
+    let toml_publisher = toml_str(table, "brand", "publisher", "");
+    let toml_publisher = toml_publisher.trim();
+    let default_publisher = if !toml_publisher.is_empty() && toml_publisher != "Codex Native Team" {
+        toml_publisher.to_string()
+    } else if brand_name == "Codex Native" {
+        "Codex Native Team".to_string()
     } else {
         format!("{brand_name} Team")
     };
     let publisher = env_or("APP_PUBLISHER", &default_publisher);
-    let default_scheme = if slug == "codex-native" {
-        toml_str(table, "brand", "url_scheme", "agentconfig")
+    let toml_scheme = toml_str(table, "brand", "url_scheme", "");
+    let toml_scheme = toml_scheme.trim();
+    let default_scheme = if !toml_scheme.is_empty() && toml_scheme != "agentconfig" {
+        sanitize_scheme(toml_scheme)
+    } else if slug == "codex-native" {
+        "agentconfig".to_string()
     } else {
         sanitize_scheme(&slug.replace('-', ""))
     };
