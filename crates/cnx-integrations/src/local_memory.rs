@@ -66,6 +66,7 @@ fn read_non_symlink_bounded(path: &Path, max_bytes: usize) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn write_atomic_non_symlink(path: &Path, content: &[u8], secret_mode: bool) -> Result<()> {
     use std::io::Write as _;
     if let Ok(meta) = std::fs::symlink_metadata(path) {

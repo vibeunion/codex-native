@@ -425,8 +425,7 @@ impl PiDesktopApp {
 
     #[allow(dead_code)]
     pub(crate) fn desktop_snapshot(&self) -> SavedDesktop {
-        let mut preferences = self.preferences.clone();
-        self.write_workbench_layout_into_preferences(&mut preferences);
+        let preferences = self.preferences_with_workbench_layout();
         let mut sessions = self.session_history.clone();
         sessions.insert(self.session.id.clone(), self.session.clone());
         SavedDesktop {

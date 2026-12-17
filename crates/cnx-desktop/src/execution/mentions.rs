@@ -822,6 +822,7 @@ fn collect_bounded_folder_listing(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::collect_bounded_folder_listing;
 
     #[cfg(unix)]

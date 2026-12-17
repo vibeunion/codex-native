@@ -37,7 +37,7 @@ mod imp {
     use anyhow::{bail, Result};
     use core::ffi::c_void;
     use std::io::{BufRead, BufReader, Write};
-    use std::ptr::{null, null_mut};
+    use std::ptr::null;
     use std::sync::{Mutex, OnceLock};
 
     type Hwnd = isize;

@@ -1,7 +1,9 @@
 //! Region screenshot & macOS Window Appshot capture -> multimodal ImageAttachment helper.
 
 use anyhow::{Context, Result};
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use base64::Engine as _;
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use cnx_runtime::tools::image_utils::{
     process_encoded_image, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_IMAGE_EDGE,
 };
@@ -37,6 +39,7 @@ impl WindowAppshot {
 }
 
 /// Encodes raw PNG/JPEG screenshot bytes into a bounded, model-ready `ImageAttachment`.
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub fn encode_screenshot_bytes(raw: &[u8]) -> Result<ImageAttachment> {
     let processed =
         process_encoded_image(raw, "jpeg", DEFAULT_MAX_IMAGE_EDGE, DEFAULT_JPEG_QUALITY)
@@ -57,6 +60,7 @@ impl Drop for SnipDirGuard {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_capture_bytes_bounded(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let file =
@@ -116,6 +120,7 @@ fn probe_frontmost_macos_window_meta() -> (Option<String>, Option<String>) {
 /// Captures a single application window (`Appshot` on macOS via `screencapture -i -W -x`),
 /// returning `Ok(None)` if the user cancelled with Escape.
 pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
     let snip_dir = crate::desktop_state::state_root()
         .join("snips")
@@ -210,6 +215,7 @@ pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
 
 /// Captures an interactive desktop region screenshot and returns `Ok(None)` if the user cancelled.
 pub fn capture_region_screenshot() -> Result<Option<ImageAttachment>> {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
     let snip_dir = crate::desktop_state::state_root()
         .join("snips")
