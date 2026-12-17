@@ -1464,7 +1464,11 @@ mod tests {
         let shim_dir = root.path().join("Direct Tools");
         std::fs::create_dir_all(&shim_dir).unwrap();
         let echo_shim = shim_dir.join("echo-arg.cmd");
-        std::fs::write(&echo_shim, "@echo off\r\necho arg1=[%~1] arg2=[%~2]\r\n").unwrap();
+        std::fs::write(
+            &echo_shim,
+            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"arg1=%~1\"\r\necho arg1=[!arg1!]\r\n",
+        )
+        .unwrap();
 
         // 1. Direct `argv` onto `.cmd` shim with shell metacharacters & unexpanded env tokens
         let direct_shim = crate::brush_shell::DirectCommandSpec::new(
