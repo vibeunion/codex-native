@@ -1,10 +1,10 @@
-//! WorkBuddy-style Human-in-the-Loop Document Table Verification Flywheel,
-//! QNAP NAS -> Local Read-Only SMB Path Mapper, and Workspace Memory Sync.
+//! Domain-agnostic Human-in-the-Loop Structured Document Extraction Flywheel,
+//! Remote-to-Local Read-Only Mount Path Mapper, and Workspace Memory Sync.
 //!
 //! Layout under `<workspace>/.codex/kb/`:
-//! - `rules/<rule_slug>.json` — Manufacturer x Category Rulebooks (part-number naming rules + `COL01..COLnn` column semantics)
-//! - `cases/<case_slug>.json` — Extracted / human-reviewed item parameters (`review_status = pending | verified | rejected`)
-//! - `nas_mounts.json` — QNAP NAS share prefix (`/share/CACHEDEV1_DATA/...` or `/share/...`) -> local OS SMB mount path
+//! - `schemas/<schema_slug>.json` — Reusable table/document Extraction Schemas (`COL01..COLnn` column semantics & key syntax)
+//! - `cases/<case_slug>.json` — Extracted / human-reviewed ground-truth records (`review_status = pending | verified | rejected`)
+//! - `mounts.json` — Remote index path prefix (`/share/...`, `/volume1/...`, `smb://...`) -> local mounted path
 
 use crate::skill_recorder::redact_sensitive_text;
 use crate::tools::Tool;
@@ -44,29 +44,29 @@ impl ReviewStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleColumnSpec {
+pub struct SchemaColumnSpec {
     pub col_id: String,
     pub field_key: String,
     pub header_label: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub unit: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub gluing_hint: String,
+    pub extraction_hint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManualRulebook {
-    pub rule_id: String,
-    pub vendor: String,
-    pub category: String,
+pub struct ExtractionSchema {
+    pub schema_id: String,
+    pub issuer: String,
+    pub doc_type: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub series_prefix: String,
+    pub key_prefix: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub part_number_syntax: String,
+    pub key_syntax: String,
     #[serde(default)]
-    pub columns: Vec<RuleColumnSpec>,
+    pub columns: Vec<SchemaColumnSpec>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub default_conditions: String,
+    pub default_context: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_doc: String,
     pub updated_at: u64,
@@ -83,15 +83,15 @@ pub struct AlignedField {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManualCaseRecord {
+pub struct VerifiedCaseRecord {
     pub case_id: String,
     pub key: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub vendor: String,
+    pub issuer: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub category: String,
+    pub doc_type: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub rule_id: String,
+    pub schema_id: String,
     #[serde(default)]
     pub review_status: ReviewStatus,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -112,19 +112,19 @@ pub struct ManualCaseRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NasMountEntry {
-    pub nas_prefix: String,
-    pub local_smb_path: String,
+pub struct RemoteMountEntry {
+    pub remote_prefix: String,
+    pub local_path: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub nas_model: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NasMountConfig {
+pub struct RemoteMountConfig {
     #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub nas_host: String,
+    pub remote_host: String,
     #[serde(default)]
-    pub mounts: Vec<NasMountEntry>,
+    pub mounts: Vec<RemoteMountEntry>,
 }
 
 fn now_secs() -> u64 {
@@ -162,16 +162,16 @@ fn kb_root(workspace_dir: &Path) -> PathBuf {
     workspace_dir.join(".codex").join("kb")
 }
 
-fn rules_dir(workspace_dir: &Path) -> PathBuf {
-    kb_root(workspace_dir).join("rules")
+fn schemas_dir(workspace_dir: &Path) -> PathBuf {
+    kb_root(workspace_dir).join("schemas")
 }
 
 fn cases_dir(workspace_dir: &Path) -> PathBuf {
     kb_root(workspace_dir).join("cases")
 }
 
-fn nas_mounts_file(workspace_dir: &Path) -> PathBuf {
-    kb_root(workspace_dir).join("nas_mounts.json")
+fn mounts_file(workspace_dir: &Path) -> PathBuf {
+    kb_root(workspace_dir).join("mounts.json")
 }
 
 fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
@@ -213,36 +213,36 @@ fn read_json_dir<T: for<'de> Deserialize<'de>>(dir: &Path) -> Vec<T> {
         .collect()
 }
 
-pub fn load_all_rulebooks(workspace_dir: &Path) -> Vec<ManualRulebook> {
-    read_json_dir(&rules_dir(workspace_dir))
+pub fn load_all_schemas(workspace_dir: &Path) -> Vec<ExtractionSchema> {
+    read_json_dir(&schemas_dir(workspace_dir))
 }
 
-pub fn load_all_cases(workspace_dir: &Path) -> Vec<ManualCaseRecord> {
+pub fn load_all_cases(workspace_dir: &Path) -> Vec<VerifiedCaseRecord> {
     read_json_dir(&cases_dir(workspace_dir))
 }
 
-pub fn load_nas_mount_config(workspace_dir: &Path) -> NasMountConfig {
-    let path = nas_mounts_file(workspace_dir);
-    let mut cfg: NasMountConfig = std::fs::read_to_string(&path)
+pub fn load_mount_config(workspace_dir: &Path) -> RemoteMountConfig {
+    let path = mounts_file(workspace_dir);
+    let mut cfg: RemoteMountConfig = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok())
         .unwrap_or_default();
 
-    if let Ok(env_map) = std::env::var("CNX_NAS_PATH_MAP") {
+    if let Ok(env_map) = std::env::var("CNX_MOUNT_PATH_MAP") {
         for pair in env_map.split(';') {
-            let Some((nas_p, loc_p)) = pair.split_once('=') else {
+            let Some((rem_p, loc_p)) = pair.split_once('=') else {
                 continue;
             };
-            let nas_clean = nas_p.trim();
+            let rem_clean = rem_p.trim();
             let loc_clean = loc_p.trim();
-            if !nas_clean.is_empty()
+            if !rem_clean.is_empty()
                 && !loc_clean.is_empty()
-                && !cfg.mounts.iter().any(|m| m.nas_prefix == nas_clean)
+                && !cfg.mounts.iter().any(|m| m.remote_prefix == rem_clean)
             {
-                cfg.mounts.push(NasMountEntry {
-                    nas_prefix: nas_clean.to_string(),
-                    local_smb_path: loc_clean.to_string(),
-                    nas_model: String::new(),
+                cfg.mounts.push(RemoteMountEntry {
+                    remote_prefix: rem_clean.to_string(),
+                    local_path: loc_clean.to_string(),
+                    label: String::new(),
                 });
             }
         }
@@ -250,9 +250,9 @@ pub fn load_nas_mount_config(workspace_dir: &Path) -> NasMountConfig {
     cfg
 }
 
-/// Resolves a local path, SMB path, or QNAP NAS internal path (e.g.
-/// `/share/CACHEDEV1_DATA/Manuals/spec.pdf`, `/share/Public/a.docx`, or `smb://nas/Manuals/a.pdf`)
-/// to an accessible local or OS-mounted read-only SMB file path.
+/// Resolves a local path, SMB/NFS/UNC path, or remote search engine path
+/// (e.g. `/volume1/<Share>/...`, `/share/<Volume>/<Share>/...`, `smb://<host>/<Share>/...`)
+/// to an accessible local or OS-mounted file path.
 pub fn resolve_document_path(workspace_dir: &Path, raw_path: &str) -> Result<PathBuf> {
     let trimmed = raw_path.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
@@ -270,19 +270,23 @@ pub fn resolve_document_path(workspace_dir: &Path, raw_path: &str) -> Result<Pat
     }
 
     let normalized_slashes = trimmed.replace('\\', "/");
-    let cfg = load_nas_mount_config(workspace_dir);
+    let cfg = load_mount_config(workspace_dir);
 
-    // 2. Explicit NAS prefix mappings from `.codex/kb/nas_mounts.json` or `CNX_NAS_PATH_MAP`.
+    // 2. Explicit remote prefix mappings from `.codex/kb/mounts.json` or `CNX_MOUNT_PATH_MAP`.
     let mut sorted_mounts = cfg.mounts.clone();
-    sorted_mounts.sort_by_key(|b| std::cmp::Reverse(b.nas_prefix.len()));
+    sorted_mounts.sort_by_key(|b| std::cmp::Reverse(b.remote_prefix.len()));
     for m in &sorted_mounts {
-        let prefix = m.nas_prefix.trim().trim_end_matches('/').replace('\\', "/");
+        let prefix = m
+            .remote_prefix
+            .trim()
+            .trim_end_matches('/')
+            .replace('\\', "/");
         if prefix.is_empty() {
             continue;
         }
         if let Some(rel) = normalized_slashes.strip_prefix(&prefix) {
             let rel_clean = rel.trim_start_matches('/');
-            let mut candidate = PathBuf::from(&m.local_smb_path);
+            let mut candidate = PathBuf::from(&m.local_path);
             for seg in rel_clean.split('/').filter(|s| !s.is_empty() && *s != "..") {
                 candidate.push(seg);
             }
@@ -292,17 +296,39 @@ pub fn resolve_document_path(workspace_dir: &Path, raw_path: &str) -> Result<Pat
         }
     }
 
-    // 3. Automatic QNAP QTS / QuTS hero share path normalization:
-    //    `/share/CACHEDEV1_DATA/<Share>/<Rest>` or `/share/ZFS18_DATA/<Share>/<Rest>`
-    //    or `/share/<Share>/<Rest>` or `smb://<host>/<Share>/<Rest>`.
-    let share_and_rel: Option<(Option<String>, String, String)> = if let Some(after_smb) =
-        normalized_slashes.strip_prefix("smb://")
+    // 3. Universal network share URI / POSIX NAS volume normalization:
+    //    - `smb://<host>/<Share>/<Rest>` or `file://<host>/<Share>/<Rest>`
+    //    - `/volume1/<Share>/<Rest>`..`/volume9/<Share>/<Rest>`
+    //    - `/share/<Vol>_DATA/<Share>/<Rest>` or `/share/<Share>/<Rest>`
+    let share_and_rel: Option<(Option<String>, String, String)> = if let Some(after_uri) =
+        normalized_slashes
+            .strip_prefix("smb://")
+            .or_else(|| normalized_slashes.strip_prefix("file://"))
     {
-        let mut parts = after_smb.splitn(3, '/');
+        let mut parts = after_uri.splitn(3, '/');
         let host = parts.next().map(str::to_string).filter(|s| !s.is_empty());
         let share = parts.next().unwrap_or("").to_string();
         let rest = parts.next().unwrap_or("").to_string();
         (!share.is_empty()).then_some((host, share, rest))
+    } else if normalized_slashes.starts_with("/volume")
+        && normalized_slashes
+            .as_bytes()
+            .get(7)
+            .is_some_and(u8::is_ascii_digit)
+    {
+        let parts: Vec<&str> = normalized_slashes
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() >= 3 {
+            let share = parts[1].to_string();
+            let rest = parts[2..].join("/");
+            let host =
+                (!cfg.remote_host.trim().is_empty()).then(|| cfg.remote_host.trim().to_string());
+            Some((host, share, rest))
+        } else {
+            None
+        }
     } else if let Some(after_share) = normalized_slashes.strip_prefix("/share/") {
         let mut parts: Vec<&str> = after_share.split('/').filter(|s| !s.is_empty()).collect();
         if !parts.is_empty()
@@ -317,7 +343,8 @@ pub fn resolve_document_path(workspace_dir: &Path, raw_path: &str) -> Result<Pat
         if parts.len() >= 2 {
             let share = parts.remove(0).to_string();
             let rest = parts.join("/");
-            let host = (!cfg.nas_host.trim().is_empty()).then(|| cfg.nas_host.trim().to_string());
+            let host =
+                (!cfg.remote_host.trim().is_empty()).then(|| cfg.remote_host.trim().to_string());
             Some((host, share, rest))
         } else {
             None
@@ -332,7 +359,7 @@ pub fn resolve_document_path(workspace_dir: &Path, raw_path: &str) -> Result<Pat
             PathBuf::from("/mnt").join(&share),
             PathBuf::from("/media").join(&share),
         ];
-        if let Some(host) = host_opt.or_else(|| std::env::var("QNAP_NAS_HOST").ok()) {
+        if let Some(host) = host_opt.or_else(|| std::env::var("CNX_REMOTE_HOST").ok()) {
             let h = host.trim();
             if !h.is_empty() {
                 roots.push(PathBuf::from(format!(r"\\{h}\{share}")));
@@ -350,14 +377,14 @@ pub fn resolve_document_path(workspace_dir: &Path, raw_path: &str) -> Result<Pat
     }
 
     bail!(
-        "Document '{}' not found locally or via mounted SMB shares. If this path came from QNAP Qsirch/MCP, mount the read-only SMB share and register the prefix mapping via `kb_flywheel` (`action: \"configure_nas_mount\"`) or `CNX_NAS_PATH_MAP`.",
+        "Document '{}' not found locally or via mounted network shares. Mount the read-only share locally and register the path prefix via `kb_flywheel` (`action: \"configure_mount\"`) or `CNX_MOUNT_PATH_MAP`.",
         raw_path
     )
 }
 
-/// Detects common PDF table extraction defects such as glued adjacent numeric columns
-/// (e.g. `30001.2` from `3000` mA + `1.2` mm in ferrite bead datasheets), multi-decimal tokens
-/// (`0.051.20`), and unmapped bare columns (`COL01..COLnn`).
+/// Detects universal PDF/table extraction defects such as glued adjacent numeric columns
+/// (e.g. `30001.2` from `3000` + `1.2`, or `125000.35`), multi-decimal tokens (`0.051.20`),
+/// and unmapped bare column placeholders (`COL01..COLnn`).
 pub fn detect_table_anomalies(text: &str, raw_cells: &BTreeMap<String, String>) -> Vec<String> {
     let mut warnings = Vec::new();
 
@@ -398,7 +425,6 @@ pub fn detect_table_anomalies(text: &str, raw_cells: &BTreeMap<String, String>) 
                 && frac_part.len() <= 3
                 && frac_part.chars().all(|c| c.is_ascii_digit())
             {
-                // Classic datasheet column gluing pattern: e.g. `3000` + `1.2` -> `30001.2` or `1500` + `0.8` -> `15000.8`
                 let prefix = &int_part[..int_part.len() - 1];
                 let glued_lead = &int_part[int_part.len() - 1..];
                 if prefix.ends_with("00") {
@@ -450,7 +476,7 @@ fn default_memory_json_path() -> PathBuf {
 }
 
 /// Syncs a compact pointer note into Codex Native's durable Workspace Memory store
-/// (`~/.<slug>/memories.json`) so future sessions immediately recall available Rulebooks & NAS mounts.
+/// (`~/.<slug>/memories.json`) so future sessions immediately recall active Extraction Schemas & Mounts.
 pub fn sync_workspace_memory_pointer(
     workspace_dir: &Path,
     memory_path_override: Option<&Path>,
@@ -496,16 +522,15 @@ pub fn sync_workspace_memory_pointer(
     let _ = write_json_atomic(&store_path, &records);
 }
 
-pub fn match_rulebooks_for_hint(workspace_dir: &Path, hint: &str) -> Vec<ManualRulebook> {
+pub fn match_schemas_for_hint(workspace_dir: &Path, hint: &str) -> Vec<ExtractionSchema> {
     let lower = hint.to_lowercase();
-    load_all_rulebooks(workspace_dir)
+    load_all_schemas(workspace_dir)
         .into_iter()
         .filter(|rb| {
-            (!rb.vendor.is_empty() && lower.contains(&rb.vendor.to_lowercase()))
-                || (!rb.category.is_empty() && lower.contains(&rb.category.to_lowercase()))
-                || (!rb.series_prefix.is_empty()
-                    && lower.contains(&rb.series_prefix.to_lowercase()))
-                || lower.contains(&rb.rule_id.to_lowercase())
+            (!rb.issuer.is_empty() && lower.contains(&rb.issuer.to_lowercase()))
+                || (!rb.doc_type.is_empty() && lower.contains(&rb.doc_type.to_lowercase()))
+                || (!rb.key_prefix.is_empty() && lower.contains(&rb.key_prefix.to_lowercase()))
+                || lower.contains(&rb.schema_id.to_lowercase())
         })
         .collect()
 }
@@ -525,7 +550,7 @@ pub fn format_flywheel_priority_matches(workspace_dir: &Path, query: &str) -> Op
     for case in load_all_cases(workspace_dir) {
         let hay = format!(
             "{} {} {} {} {}",
-            case.key, case.case_id, case.vendor, case.category, case.notes
+            case.key, case.case_id, case.issuer, case.doc_type, case.notes
         )
         .to_lowercase();
         let matched = hay.contains(&q_lower)
@@ -535,9 +560,9 @@ pub fn format_flywheel_priority_matches(workspace_dir: &Path, query: &str) -> Op
             continue;
         }
         let badge = match case.review_status {
-            ReviewStatus::Verified => "VERIFIED CASE — Deterministic Ground Truth",
+            ReviewStatus::Verified => "VERIFIED RECORD — Deterministic Ground Truth",
             ReviewStatus::Pending => {
-                "PENDING CASE — review_status=pending (Confirm against physical page before formal use)"
+                "PENDING RECORD — review_status=pending (Confirm against physical page before formal use)"
             }
             ReviewStatus::Rejected => "REJECTED",
         };
@@ -561,19 +586,19 @@ pub fn format_flywheel_priority_matches(workspace_dir: &Path, query: &str) -> Op
             .map(|p| format!(" p{p}"))
             .unwrap_or_default();
         sections.push(format!(
-            "[{badge}] key=\"{}\" | vendor=\"{}\" | category=\"{}\" | source=\"{}{}\"\n{}",
-            case.key, case.vendor, case.category, case.source_path, page_str, fields_str
+            "[{badge}] key=\"{}\" | issuer=\"{}\" | doc_type=\"{}\" | source=\"{}{}\"\n{}",
+            case.key, case.issuer, case.doc_type, case.source_path, page_str, fields_str
         ));
     }
 
-    for rb in load_all_rulebooks(workspace_dir) {
+    for rb in load_all_schemas(workspace_dir) {
         let hay = format!(
             "{} {} {} {}",
-            rb.rule_id, rb.vendor, rb.category, rb.series_prefix
+            rb.schema_id, rb.issuer, rb.doc_type, rb.key_prefix
         )
         .to_lowercase();
         let matched = hay.contains(&q_lower)
-            || (!rb.series_prefix.is_empty() && q_lower.contains(&rb.series_prefix.to_lowercase()))
+            || (!rb.key_prefix.is_empty() && q_lower.contains(&rb.key_prefix.to_lowercase()))
             || (!tokens.is_empty() && tokens.iter().any(|t| t.len() >= 2 && hay.contains(t)));
         if !matched {
             continue;
@@ -591,18 +616,35 @@ pub fn format_flywheel_priority_matches(workspace_dir: &Path, query: &str) -> Op
             .collect::<Vec<_>>()
             .join(", ");
         sections.push(format!(
-            "[RULEBOOK] rule_id=\"{}\" | {} × {} (series: {})\n  Columns: {}\n  Naming: {}\n  Defaults: {}",
-            rb.rule_id,
-            rb.vendor,
-            rb.category,
-            if rb.series_prefix.is_empty() { "*" } else { &rb.series_prefix },
+            "[EXTRACTION SCHEMA] schema_id=\"{}\" | {} × {} (prefix: {})\n  Columns: {}\n  Key Syntax: {}\n  Defaults: {}",
+            rb.schema_id,
+            rb.issuer,
+            rb.doc_type,
+            if rb.key_prefix.is_empty() { "*" } else { &rb.key_prefix },
             cols,
-            rb.part_number_syntax,
-            rb.default_conditions
+            rb.key_syntax,
+            rb.default_context
         ));
     }
 
     (!sections.is_empty()).then(|| sections.join("\n\n"))
+}
+
+fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("Missing required non-empty parameter '{key}'"))
+}
+
+fn optional_str<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 pub struct KbFlywheelTool {
@@ -631,7 +673,7 @@ impl Tool for KbFlywheelTool {
     }
 
     fn description(&self) -> &str {
-        "Manage deterministic Knowledge Base Cases (`.codex/kb/cases/*.json` with `review_status = pending | verified | rejected`), Manufacturer/Template Rulebooks (`.codex/kb/rules/*.json` column & naming schemas), and QNAP NAS -> local SMB share path mappings (`.codex/kb/nas_mounts.json`). Automatically syncs durable pointers into workspace memory."
+        "Manage human-verified structured document records (`.codex/kb/cases/*.json` with `review_status = pending | verified | rejected`), reusable table/document Extraction Schemas (`.codex/kb/schemas/*.json` column & key definitions), and remote-to-local read-only share path mappings (`.codex/kb/mounts.json`). Automatically syncs durable pointers into workspace memory."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -640,26 +682,44 @@ impl Tool for KbFlywheelTool {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["lookup", "list", "upsert_case", "verify_case", "upsert_rulebook", "configure_nas_mount"],
+                    "enum": ["lookup", "list", "upsert_case", "verify_case", "upsert_schema", "configure_mount"],
                     "description": "Flywheel operation to run"
                 },
                 "query": {
                     "type": "string",
-                    "description": "For `lookup`: part number, model key, vendor, or series query"
+                    "description": "For `lookup`: record key, identifier, issuer, or document type query"
                 },
                 "key": {
                     "type": "string",
-                    "description": "For `upsert_case` / `verify_case`: canonical item/part identifier (e.g. 'PB2012-301/3A')"
+                    "description": "For `upsert_case` / `verify_case`: primary record identifier (e.g. clause ID, account code, SKU, approval number, or item key)"
                 },
-                "vendor": { "type": "string", "description": "Manufacturer or document issuer name" },
-                "category": { "type": "string", "description": "Component or document category (e.g. '磁珠', '钽电容', '接口规范')" },
-                "rule_id": { "type": "string", "description": "Rulebook slug/ID (auto-derived from vendor + category if omitted)" },
-                "series_prefix": { "type": "string", "description": "For `upsert_rulebook`: part-number prefix (e.g. 'PB')" },
-                "part_number_syntax": { "type": "string", "description": "For `upsert_rulebook`: naming rule breakdown" },
-                "default_conditions": { "type": "string", "description": "For `upsert_rulebook`: series-wide operating temperature or test conditions" },
+                "issuer": {
+                    "type": "string",
+                    "description": "Organization, publisher, template owner, or counterparty namespace"
+                },
+                "doc_type": {
+                    "type": "string",
+                    "description": "Document or table category (e.g. 'contract-schedule', 'audit-workpaper', 'specification', 'policy-table')"
+                },
+                "schema_id": {
+                    "type": "string",
+                    "description": "Extraction schema slug/ID (auto-derived from `issuer` + `doc_type` if omitted)"
+                },
+                "key_prefix": {
+                    "type": "string",
+                    "description": "For `upsert_schema`: optional record key prefix or family code"
+                },
+                "key_syntax": {
+                    "type": "string",
+                    "description": "For `upsert_schema`: identifier encoding or naming rule breakdown"
+                },
+                "default_context": {
+                    "type": "string",
+                    "description": "For `upsert_schema`: document-wide baseline conditions, scope, or assumptions"
+                },
                 "columns": {
                     "type": "array",
-                    "description": "For `upsert_rulebook`: ordered table column semantic definitions",
+                    "description": "For `upsert_schema`: ordered table column semantic definitions",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -667,16 +727,16 @@ impl Tool for KbFlywheelTool {
                             "field_key": { "type": "string" },
                             "header_label": { "type": "string" },
                             "unit": { "type": "string" },
-                            "gluing_hint": { "type": "string" }
+                            "extraction_hint": { "type": "string" }
                         },
                         "required": ["col_id", "header_label"]
                     }
                 },
-                "source_path": { "type": "string", "description": "Original PDF/DOCX file path on SMB/local disk" },
-                "physical_page": { "type": "integer", "minimum": 1, "description": "1-indexed physical page verified in source PDF" },
+                "source_path": { "type": "string", "description": "Source PDF/DOCX path on local disk or mounted network share" },
+                "physical_page": { "type": "integer", "minimum": 1, "description": "1-indexed physical page verified in source document" },
                 "raw_cells": {
                     "type": "object",
-                    "description": "Raw unaligned cells (e.g. {\"COL01\": \"300\", \"COL04\": \"30001.2\"})"
+                    "description": "Raw unaligned cells keyed by column ID (e.g. {\"COL01\": \"...\", \"COL04\": \"...\"})"
                 },
                 "aligned_fields": {
                     "type": "array",
@@ -696,48 +756,40 @@ impl Tool for KbFlywheelTool {
                 "review_status": {
                     "type": "string",
                     "enum": ["pending", "verified", "rejected"],
-                    "description": "Defaults to 'pending'. Setting 'verified' requires `user_confirmed: true`."
+                    "description": "Defaults to 'pending'. Promoting to 'verified' requires `user_confirmed: true`."
                 },
                 "user_confirmed": {
                     "type": "boolean",
-                    "description": "Must be true when promoting a case to `review_status: 'verified'` after user review"
+                    "description": "Must be true when promoting a record to `review_status: 'verified'` after user confirmation"
                 },
                 "notes": { "type": "string" },
-                "nas_host": { "type": "string", "description": "For `configure_nas_mount`: QNAP NAS IP/hostname (e.g. TS-673A LAN IP)" },
-                "nas_prefix": { "type": "string", "description": "For `configure_nas_mount`: QNAP path prefix (e.g. '/share/CACHEDEV1_DATA/Manuals' or '/share/Manuals')" },
-                "local_smb_path": { "type": "string", "description": "For `configure_nas_mount`: local read-only SMB mount directory (e.g. 'D:\\\\005-元器件厂家手册' or '/Volumes/Manuals')" },
-                "nas_model": { "type": "string", "description": "Optional NAS model note (e.g. 'QNAP TS-673A')" }
+                "remote_host": { "type": "string", "description": "For `configure_mount`: file server or NAS IP/hostname" },
+                "remote_prefix": { "type": "string", "description": "For `configure_mount`: remote index path prefix (e.g. '/volume1/Docs', '/share/Docs', or 'smb://server/Docs')" },
+                "local_path": { "type": "string", "description": "For `configure_mount`: local read-only mounted directory (e.g. '/Volumes/Docs', '/mnt/docs', or 'Z:\\\\Docs')" },
+                "label": { "type": "string", "description": "Optional storage/source label" }
             },
             "required": ["action"]
         })
     }
 
     async fn execute(&self, arguments: Value) -> Result<String> {
-        let action = arguments
-            .get("action")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .ok_or_else(|| anyhow!("kb_flywheel requires 'action'"))?;
+        let action = required_str(&arguments, "action")?;
 
         match action {
             "lookup" => {
-                let q = arguments
-                    .get("query")
-                    .or_else(|| arguments.get("key"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                let q = optional_str(&arguments, "query")
+                    .or_else(|| optional_str(&arguments, "key"))
                     .ok_or_else(|| anyhow!("kb_flywheel `lookup` requires 'query' or 'key'"))?;
                 Ok(
                     format_flywheel_priority_matches(&self.workspace_dir, q).unwrap_or_else(|| {
-                        format!("No verified/pending Cases or Rulebooks matched '{q}'.")
+                        format!("No verified/pending Records or Extraction Schemas matched '{q}'.")
                     }),
                 )
             }
             "list" => {
                 let cases = load_all_cases(&self.workspace_dir);
-                let rules = load_all_rulebooks(&self.workspace_dir);
-                let mounts = load_nas_mount_config(&self.workspace_dir);
+                let schemas = load_all_schemas(&self.workspace_dir);
+                let mounts = load_mount_config(&self.workspace_dir);
                 let verified = cases
                     .iter()
                     .filter(|c| c.review_status == ReviewStatus::Verified)
@@ -747,94 +799,66 @@ impl Tool for KbFlywheelTool {
                     .filter(|c| c.review_status == ReviewStatus::Pending)
                     .count();
                 let mut lines = vec![format!(
-                    "KB Flywheel Summary: {} case(s) ({} verified, {} pending), {} rulebook(s), {} NAS mount mapping(s).",
+                    "KB Flywheel Summary: {} record(s) ({} verified, {} pending), {} schema(s), {} mount mapping(s).",
                     cases.len(),
                     verified,
                     pending,
-                    rules.len(),
+                    schemas.len(),
                     mounts.mounts.len()
                 )];
-                for rb in &rules {
+                for rb in &schemas {
                     lines.push(format!(
-                        "- [Rulebook] `{}`: {} × {} ({} columns)",
-                        rb.rule_id,
-                        rb.vendor,
-                        rb.category,
+                        "- [Schema] `{}`: {} × {} ({} columns)",
+                        rb.schema_id,
+                        rb.issuer,
+                        rb.doc_type,
                         rb.columns.len()
                     ));
                 }
                 for c in &cases {
                     lines.push(format!(
-                        "- [Case:{}] `{}` ({} {}) — {}",
+                        "- [Record:{}] `{}` ({} {}) — {}",
                         c.review_status.as_str(),
                         c.key,
-                        c.vendor,
-                        c.category,
+                        c.issuer,
+                        c.doc_type,
                         c.source_path
                     ));
                 }
                 for m in &mounts.mounts {
                     lines.push(format!(
-                        "- [NAS Mount] `{}` -> `{}` {}",
-                        m.nas_prefix,
-                        m.local_smb_path,
-                        if m.nas_model.is_empty() {
+                        "- [Mount] `{}` -> `{}` {}",
+                        m.remote_prefix,
+                        m.local_path,
+                        if m.label.is_empty() {
                             String::new()
                         } else {
-                            format!("({})", m.nas_model)
+                            format!("({})", m.label)
                         }
                     ));
                 }
                 Ok(lines.join("\n"))
             }
-            "upsert_rulebook" => {
-                let vendor = arguments
-                    .get("vendor")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("`upsert_rulebook` requires 'vendor'"))?
-                    .to_string();
-                let category = arguments
-                    .get("category")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("`upsert_rulebook` requires 'category'"))?
-                    .to_string();
-                let rule_id = arguments
-                    .get("rule_id")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+            "upsert_schema" => {
+                let issuer = required_str(&arguments, "issuer")?.to_string();
+                let doc_type = required_str(&arguments, "doc_type")?.to_string();
+                let schema_id = optional_str(&arguments, "schema_id")
                     .map(sanitize_kb_id)
-                    .unwrap_or_else(|| sanitize_kb_id(&format!("{vendor}-{category}")));
-                let series_prefix = arguments
-                    .get("series_prefix")
-                    .and_then(Value::as_str)
+                    .unwrap_or_else(|| sanitize_kb_id(&format!("{issuer}-{doc_type}")));
+                let key_prefix = optional_str(&arguments, "key_prefix")
                     .unwrap_or("")
-                    .trim()
                     .to_string();
-                let part_number_syntax = arguments
-                    .get("part_number_syntax")
-                    .and_then(Value::as_str)
+                let key_syntax = optional_str(&arguments, "key_syntax")
                     .unwrap_or("")
-                    .trim()
                     .to_string();
-                let default_conditions = arguments
-                    .get("default_conditions")
-                    .and_then(Value::as_str)
+                let default_context = optional_str(&arguments, "default_context")
                     .unwrap_or("")
-                    .trim()
                     .to_string();
-                let source_doc = arguments
-                    .get("source_path")
-                    .and_then(Value::as_str)
+                let source_doc = optional_str(&arguments, "source_path")
                     .unwrap_or("")
-                    .trim()
                     .to_string();
 
-                let columns: Vec<RuleColumnSpec> = arguments
+                let columns: Vec<SchemaColumnSpec> = arguments
                     .get("columns")
                     .and_then(Value::as_array)
                     .map(|arr| {
@@ -858,7 +882,7 @@ impl Tool for KbFlywheelTool {
                                     .map(|s| s.trim().to_string())
                                     .filter(|s| !s.is_empty())
                                     .unwrap_or_else(|| sanitize_kb_id(&header_label));
-                                Some(RuleColumnSpec {
+                                Some(SchemaColumnSpec {
                                     col_id,
                                     field_key,
                                     header_label,
@@ -868,8 +892,8 @@ impl Tool for KbFlywheelTool {
                                         .unwrap_or("")
                                         .trim()
                                         .to_string(),
-                                    gluing_hint: item
-                                        .get("gluing_hint")
+                                    extraction_hint: item
+                                        .get("extraction_hint")
                                         .and_then(Value::as_str)
                                         .unwrap_or("")
                                         .trim()
@@ -880,21 +904,21 @@ impl Tool for KbFlywheelTool {
                     })
                     .unwrap_or_default();
 
-                let rb = ManualRulebook {
-                    rule_id: rule_id.clone(),
-                    vendor: vendor.clone(),
-                    category: category.clone(),
-                    series_prefix: series_prefix.clone(),
-                    part_number_syntax,
+                let schema = ExtractionSchema {
+                    schema_id: schema_id.clone(),
+                    issuer: issuer.clone(),
+                    doc_type: doc_type.clone(),
+                    key_prefix: key_prefix.clone(),
+                    key_syntax,
                     columns,
-                    default_conditions,
+                    default_context,
                     source_doc,
                     updated_at: now_secs(),
                 };
-                let target = rules_dir(&self.workspace_dir).join(format!("{rule_id}.json"));
-                write_json_atomic(&target, &rb)?;
+                let target = schemas_dir(&self.workspace_dir).join(format!("{schema_id}.json"));
+                write_json_atomic(&target, &schema)?;
 
-                let col_summary = rb
+                let col_summary = schema
                     .columns
                     .iter()
                     .map(|c| format!("{}={}", c.col_id, c.header_label))
@@ -903,28 +927,22 @@ impl Tool for KbFlywheelTool {
                 sync_workspace_memory_pointer(
                     &self.workspace_dir,
                     self.memory_store_override.as_deref(),
-                    &format!("rule-{rule_id}"),
-                    &format!("手册规则书: {vendor} × {category}"),
+                    &format!("schema-{schema_id}"),
+                    &format!("抽取模板 Schema: {issuer} × {doc_type}"),
                     &format!(
-                        "已固化规则书 `.codex/kb/rules/{rule_id}.json`（系列前缀: {}，列对位: {}）。解析该厂家手册时优先调用 `kb_flywheel` 复用列语义。",
-                        if series_prefix.is_empty() { "*" } else { &series_prefix },
+                        "已固化结构化抽取 Schema `.codex/kb/schemas/{schema_id}.json`（主键前缀: {}，列定义: {}）。解析同类文档时优先调用 `kb_flywheel` 复用列语义。",
+                        if key_prefix.is_empty() { "*" } else { &key_prefix },
                         col_summary
                     ),
                 );
                 Ok(format!(
-                    "Saved Rulebook `{rule_id}` ({vendor} × {category}, {} column definitions) to {} and synced pointer to Workspace Memory.",
-                    rb.columns.len(),
+                    "Saved Extraction Schema `{schema_id}` ({issuer} × {doc_type}, {} column definitions) to {} and synced pointer to Workspace Memory.",
+                    schema.columns.len(),
                     target.display()
                 ))
             }
             "upsert_case" => {
-                let key = arguments
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("`upsert_case` requires non-empty 'key'"))?
-                    .to_string();
+                let key = required_str(&arguments, "key")?.to_string();
                 let case_id = sanitize_kb_id(&key);
                 let mut raw_cells = BTreeMap::new();
                 if let Some(obj) = arguments.get("raw_cells").and_then(Value::as_object) {
@@ -997,41 +1015,27 @@ impl Tool for KbFlywheelTool {
                     && !user_confirmed
                 {
                     (
-                            ReviewStatus::Pending,
-                            " (kept as `review_status=pending` because `user_confirmed: true` was not set; ask user to confirm physical page values first)",
-                        )
+                        ReviewStatus::Pending,
+                        " (kept as `review_status=pending` because `user_confirmed: true` was not set; ask user to confirm physical page values first)",
+                    )
                 } else {
                     (requested_status, "")
                 };
 
                 let now = now_secs();
-                let record = ManualCaseRecord {
+                let record = VerifiedCaseRecord {
                     case_id: case_id.clone(),
                     key: key.clone(),
-                    vendor: arguments
-                        .get("vendor")
-                        .and_then(Value::as_str)
+                    issuer: optional_str(&arguments, "issuer").unwrap_or("").to_string(),
+                    doc_type: optional_str(&arguments, "doc_type")
                         .unwrap_or("")
-                        .trim()
                         .to_string(),
-                    category: arguments
-                        .get("category")
-                        .and_then(Value::as_str)
+                    schema_id: optional_str(&arguments, "schema_id")
                         .unwrap_or("")
-                        .trim()
-                        .to_string(),
-                    rule_id: arguments
-                        .get("rule_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
                         .to_string(),
                     review_status: effective_status,
-                    source_path: arguments
-                        .get("source_path")
-                        .and_then(Value::as_str)
+                    source_path: optional_str(&arguments, "source_path")
                         .unwrap_or("")
-                        .trim()
                         .to_string(),
                     physical_page: arguments
                         .get("physical_page")
@@ -1040,12 +1044,7 @@ impl Tool for KbFlywheelTool {
                     raw_cells,
                     aligned_fields,
                     anomalies: anomalies.clone(),
-                    notes: arguments
-                        .get("notes")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .trim()
-                        .to_string(),
+                    notes: optional_str(&arguments, "notes").unwrap_or("").to_string(),
                     updated_at: now,
                     verified_at: (effective_status == ReviewStatus::Verified).then_some(now),
                 };
@@ -1057,19 +1056,14 @@ impl Tool for KbFlywheelTool {
                     format!("\nDetected table anomalies:\n- {}", anomalies.join("\n- "))
                 };
                 Ok(format!(
-                    "Saved Case `{key}` (`review_status={}`){} to {}.{anomaly_msg}",
+                    "Saved Record `{key}` (`review_status={}`){} to {}.{anomaly_msg}",
                     effective_status.as_str(),
                     downgrade_notice,
                     target.display()
                 ))
             }
             "verify_case" => {
-                let key = arguments
-                    .get("key")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("`verify_case` requires 'key'"))?;
+                let key = required_str(&arguments, "key")?;
                 let user_confirmed = arguments
                     .get("user_confirmed")
                     .and_then(Value::as_bool)
@@ -1080,8 +1074,8 @@ impl Tool for KbFlywheelTool {
                 let case_id = sanitize_kb_id(key);
                 let target = cases_dir(&self.workspace_dir).join(format!("{case_id}.json"));
                 let raw = std::fs::read_to_string(&target)
-                    .with_context(|| format!("Case `{key}` not found at {}", target.display()))?;
-                let mut record: ManualCaseRecord = serde_json::from_str(&raw)?;
+                    .with_context(|| format!("Record `{key}` not found at {}", target.display()))?;
+                let mut record: VerifiedCaseRecord = serde_json::from_str(&raw)?;
                 let new_status = arguments
                     .get("review_status")
                     .and_then(Value::as_str)
@@ -1128,8 +1122,8 @@ impl Tool for KbFlywheelTool {
                         record.aligned_fields = updated;
                     }
                 }
-                if let Some(notes) = arguments.get("notes").and_then(Value::as_str) {
-                    record.notes = notes.trim().to_string();
+                if let Some(notes) = optional_str(&arguments, "notes") {
+                    record.notes = notes.to_string();
                 }
                 let now = now_secs();
                 record.review_status = new_status;
@@ -1139,69 +1133,50 @@ impl Tool for KbFlywheelTool {
                 }
                 write_json_atomic(&target, &record)?;
                 Ok(format!(
-                    "Updated Case `{}` -> `review_status={}` ({}). Future `kb_search` / `kb_flywheel` queries will route directly to this verified record.",
+                    "Updated Record `{}` -> `review_status={}` ({}). Future `kb_search` / `kb_flywheel` queries will route directly to this verified ground-truth record.",
                     record.key,
                     new_status.as_str(),
                     target.display()
                 ))
             }
-            "configure_nas_mount" => {
-                let nas_prefix = arguments
-                    .get("nas_prefix")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("`configure_nas_mount` requires 'nas_prefix'"))?
-                    .to_string();
-                let local_smb_path = arguments
-                    .get("local_smb_path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| anyhow!("`configure_nas_mount` requires 'local_smb_path'"))?
-                    .to_string();
-                let nas_model = arguments
-                    .get("nas_model")
-                    .and_then(Value::as_str)
-                    .unwrap_or("QNAP TS-673A")
-                    .trim()
+            "configure_mount" => {
+                let remote_prefix = required_str(&arguments, "remote_prefix")?.to_string();
+                let local_path = required_str(&arguments, "local_path")?.to_string();
+                let label = optional_str(&arguments, "label")
+                    .unwrap_or("read-only-share")
                     .to_string();
 
-                let path = nas_mounts_file(&self.workspace_dir);
-                let mut cfg: NasMountConfig = std::fs::read_to_string(&path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(&raw).ok())
-                    .unwrap_or_default();
-                if let Some(host) = arguments
-                    .get("nas_host")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    cfg.nas_host = host.to_string();
+                let path = mounts_file(&self.workspace_dir);
+                let mut cfg = load_mount_config(&self.workspace_dir);
+                if let Some(host) = optional_str(&arguments, "remote_host") {
+                    cfg.remote_host = host.to_string();
                 }
-                if let Some(existing) = cfg.mounts.iter_mut().find(|m| m.nas_prefix == nas_prefix) {
-                    existing.local_smb_path = local_smb_path.clone();
-                    existing.nas_model = nas_model.clone();
+                if let Some(existing) = cfg
+                    .mounts
+                    .iter_mut()
+                    .find(|m| m.remote_prefix == remote_prefix)
+                {
+                    existing.local_path = local_path.clone();
+                    existing.label = label.clone();
                 } else {
-                    cfg.mounts.push(NasMountEntry {
-                        nas_prefix: nas_prefix.clone(),
-                        local_smb_path: local_smb_path.clone(),
-                        nas_model: nas_model.clone(),
+                    cfg.mounts.push(RemoteMountEntry {
+                        remote_prefix: remote_prefix.clone(),
+                        local_path: local_path.clone(),
+                        label: label.clone(),
                     });
                 }
                 write_json_atomic(&path, &cfg)?;
                 sync_workspace_memory_pointer(
                     &self.workspace_dir,
                     self.memory_store_override.as_deref(),
-                    &format!("nas-mount-{}", sanitize_kb_id(&nas_prefix)),
-                    &format!("NAS 只读挂载映射 ({nas_model})"),
+                    &format!("mount-{}", sanitize_kb_id(&remote_prefix)),
+                    &format!("远端目录挂载映射 ({label})"),
                     &format!(
-                        "QNAP NAS 路径前缀 `{nas_prefix}` 已映射至本机只读 SMB 路径 `{local_smb_path}`。Qsirch MCP 检索命中后可直接调用 `doc_inspect_pages` 按页精读。"
+                        "远端索引路径前缀 `{remote_prefix}` 已映射至本机只读挂载路径 `{local_path}`。远端全文检索命中后可直接调用 `doc_inspect_pages` 按页精读。"
                     ),
                 );
                 Ok(format!(
-                    "Configured QNAP NAS mount mapping `{nas_prefix}` -> `{local_smb_path}` ({nas_model}) in {} and synced to Workspace Memory.",
+                    "Configured mount mapping `{remote_prefix}` -> `{local_path}` ({label}) in {} and synced to Workspace Memory.",
                     path.display()
                 ))
             }
@@ -1215,7 +1190,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn flywheel_detects_glued_columns_enforces_review_gate_and_syncs_memory() {
+    async fn flywheel_enforces_glued_cell_review_gate_and_syncs_schema_memory() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
@@ -1223,99 +1198,95 @@ mod tests {
 
         let tool = KbFlywheelTool::new(&ws).with_memory_store(&mem_file);
 
-        // 1. Save Manufacturer Rulebook (Zhenhuafu Ferrite Bead PB series)
-        let rb_res = tool
+        let schema_res = tool
             .execute(json!({
-                "action": "upsert_rulebook",
-                "vendor": "深圳振华富电子",
-                "category": "磁珠",
-                "series_prefix": "PB",
-                "part_number_syntax": "PB + 尺寸(2012) + 阻抗(301=300Ω) + 额定电流(3A=3000mA)",
-                "default_conditions": "工作温度 -55°C ~ +125°C",
+                "action": "upsert_schema",
+                "issuer": "集团内审中心",
+                "doc_type": "采购框架合同费率表",
+                "key_prefix": "FIN-2026",
+                "key_syntax": "FIN-年份-科目代码",
+                "default_context": "币种 CNY，含税上限",
                 "columns": [
-                    { "col_id": "COL01", "header_label": "阻抗 Z (Ω) ±25%" },
-                    { "col_id": "COL02", "header_label": "测试条件" },
-                    { "col_id": "COL03", "header_label": "直流电阻 RDC(max) (Ω)" },
-                    { "col_id": "COL04", "header_label": "额定电流 (mA) / 标称厚度 (mm)", "gluing_hint": "原始抽取易粘连为 30001.2" }
+                    { "col_id": "COL01", "header_label": "条款科目" },
+                    { "col_id": "COL02", "header_label": "年度预算上限 / 预付比例", "extraction_hint": "跨列数字易粘连" }
                 ]
             }))
             .await
             .unwrap();
-        assert!(rb_res.contains("Saved Rulebook"));
+        assert!(
+            schema_res.contains("Saved Extraction Schema"),
+            "res={schema_res}"
+        );
         assert!(
             mem_file.is_file(),
-            "Rulebook pointer should sync to memories.json"
+            "Schema pointer should sync to memories.json"
         );
 
-        // 2. Attempt to save Case with glued COL04=30001.2 claiming verified WITHOUT user_confirmed -> must stay pending!
-        let case_res = tool
+        let rec_res = tool
             .execute(json!({
                 "action": "upsert_case",
-                "key": "PB2012-301/3A",
-                "vendor": "深圳振华富电子",
-                "category": "磁珠",
-                "source_path": "D:\\005-元器件厂家手册\\深圳振华富电子 2024版产品手册.pdf",
-                "physical_page": 57,
+                "key": "FIN-2026-A09",
+                "issuer": "集团内审中心",
+                "doc_type": "采购框架合同费率表",
+                "source_path": "/Volumes/Archive/contracts_2026.pdf",
+                "physical_page": 14,
                 "review_status": "verified",
                 "raw_cells": {
-                    "COL01": "300",
-                    "COL02": "100/0.05",
-                    "COL03": "0.05",
-                    "COL04": "30001.2"
+                    "COL01": "云资源专项",
+                    "COL02": "500001.5"
                 },
                 "aligned_fields": [
-                    { "col_id": "COL01", "semantic_name": "阻抗 Z", "raw_value": "300", "clean_value": "300 Ω ±25%" },
-                    { "col_id": "COL04", "semantic_name": "额定电流 / 标称厚度", "raw_value": "30001.2", "clean_value": "3000 mA / 1.2 mm", "anomaly_note": "COL04 抽取粘连" }
+                    { "col_id": "COL01", "semantic_name": "条款科目", "raw_value": "云资源专项", "clean_value": "云资源专项" },
+                    { "col_id": "COL02", "semantic_name": "年度预算上限 / 费率", "raw_value": "500001.5", "clean_value": "50000 元 / 1.5%", "anomaly_note": "COL02 跨列粘连" }
                 ]
             }))
             .await
             .unwrap();
-        assert!(case_res.contains("review_status=pending"), "res={case_res}");
+        assert!(rec_res.contains("review_status=pending"), "res={rec_res}");
         assert!(
-            case_res.contains("30001.2"),
-            "should flag glued 30001.2: {case_res}"
+            rec_res.contains("500001.5"),
+            "should flag glued 500001.5: {rec_res}"
         );
 
-        let pending_lookup = format_flywheel_priority_matches(&ws, "PB2012-301/3A").unwrap();
-        assert!(pending_lookup.contains("PENDING CASE"));
+        let pending_lookup = format_flywheel_priority_matches(&ws, "FIN-2026-A09").unwrap();
+        assert!(pending_lookup.contains("PENDING RECORD"));
 
-        // 3. User confirms -> promote to verified
         let ver_res = tool
             .execute(json!({
                 "action": "verify_case",
-                "key": "PB2012-301/3A",
+                "key": "FIN-2026-A09",
                 "user_confirmed": true
             }))
             .await
             .unwrap();
         assert!(ver_res.contains("review_status=verified"));
 
-        let verified_lookup = format_flywheel_priority_matches(&ws, "PB2012-301/3A").unwrap();
-        assert!(verified_lookup.contains("VERIFIED CASE"));
+        let verified_lookup = format_flywheel_priority_matches(&ws, "FIN-2026-A09").unwrap();
+        assert!(verified_lookup.contains("VERIFIED RECORD"));
     }
 
     #[test]
-    fn resolves_qnap_nas_paths_via_configured_smb_mount() {
+    fn resolves_generic_network_mounts() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().join("ws");
-        let smb_share = tmp.path().join("smb_manuals");
+        let mounted_docs = tmp.path().join("mounted_docs");
         std::fs::create_dir_all(&ws).unwrap();
-        std::fs::create_dir_all(smb_share.join("振华富")).unwrap();
-        let pdf = smb_share.join("振华富").join("manual.pdf");
+        std::fs::create_dir_all(mounted_docs.join("legal")).unwrap();
+        let pdf = mounted_docs.join("legal").join("agreement.pdf");
         std::fs::write(&pdf, b"%PDF-1.4 mock").unwrap();
 
-        let cfg = NasMountConfig {
-            nas_host: "192.168.1.50".into(),
-            mounts: vec![NasMountEntry {
-                nas_prefix: "/share/CACHEDEV1_DATA/Manuals".into(),
-                local_smb_path: smb_share.to_string_lossy().into_owned(),
-                nas_model: "QNAP TS-673A".into(),
+        let cfg = RemoteMountConfig {
+            remote_host: "10.0.0.20".into(),
+            mounts: vec![RemoteMountEntry {
+                remote_prefix: "/volume1/EnterpriseDocs".into(),
+                local_path: mounted_docs.to_string_lossy().into_owned(),
+                label: "Intranet Archive".into(),
             }],
         };
-        write_json_atomic(&nas_mounts_file(&ws), &cfg).unwrap();
+        write_json_atomic(&mounts_file(&ws), &cfg).unwrap();
 
         let resolved =
-            resolve_document_path(&ws, "/share/CACHEDEV1_DATA/Manuals/振华富/manual.pdf").unwrap();
+            resolve_document_path(&ws, "/volume1/EnterpriseDocs/legal/agreement.pdf").unwrap();
         assert_eq!(resolved, pdf);
     }
 }

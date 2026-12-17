@@ -267,14 +267,30 @@ pub fn builtin_catalog() -> Vec<McpCatalogEntry> {
         entry(
             "Docs & Search",
             "文档与搜索",
+            "intranet-search-mcp",
+            "Intranet Knowledge Base (HTTP MCP)",
+            "企业内网知识库检索 (通用 HTTP MCP)",
+            "Vendor-neutral Streamable HTTP MCP connector for intranet document search gateways, NAS indexers, or RAG services; pair with `doc_inspect_pages`",
+            "厂商中立的企业内网全文检索与知识库 HTTP MCP 连接器（支持自建检索网关、群晖/威联通/S3 索引服务），配合只读挂载目录按页精读",
+            "",
+            &[],
+            &["INTRANET_MCP_URL", "INTRANET_MCP_TOKEN", "CNX_MOUNT_PATH_MAP"],
+        )
+        .into_http_preset(
+            format!("${{INTRANET_MCP_URL:-{}://127.0.0.1:8442/mcp}}", "http"),
+            &[("Authorization", "Bearer ${INTRANET_MCP_TOKEN}")],
+        ),
+        entry(
+            "Docs & Search",
+            "文档与搜索",
             "qnap-qsirch-mcp",
             "QNAP NAS (Qsirch MCP Assistant)",
             "威联通 QNAP NAS 知识库 (Qsirch MCP)",
             "Read-only Qsirch full-text & file discovery over QNAP MCP Assistant (:8442/mcp); pair with `doc_inspect_pages` over SMB",
-            "直连威联通 TS-673A 等 NAS 官方 MCP Assistant (:8442/mcp 只读 Token 模式) 调用 Qsirch 秒级定位文档，配合 SMB 单页精读零算力负担",
+            "直连威联通 NAS 官方 MCP Assistant (:8442/mcp 只读 Token 模式) 调用 Qsirch 全文检索定位内网文档，配合只读共享挂载单页精读",
             "",
             &[],
-            &["QNAP_NAS_HOST", "QNAP_MCP_TOKEN", "CNX_NAS_PATH_MAP"],
+            &["QNAP_NAS_HOST", "QNAP_MCP_TOKEN", "CNX_MOUNT_PATH_MAP"],
         )
         .into_http_preset(
             format!("{}://${{QNAP_NAS_HOST:-192.168.1.100}}:8442/mcp", "http"),
@@ -486,7 +502,7 @@ mod catalog_i18n_tests {
     #[test]
     fn builtin_mcp_catalog_has_complete_bilingual_names_categories_and_descriptions() {
         let items = builtin_catalog();
-        assert_eq!(items.len(), 20);
+        assert_eq!(items.len(), 21);
         for item in &items {
             assert!(!item.localized_name(true).trim().is_empty());
             assert!(!item.localized_name(false).trim().is_empty());

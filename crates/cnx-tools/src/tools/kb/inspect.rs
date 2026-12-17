@@ -1,18 +1,15 @@
-//! Low-token Dual-Track PDF & DOCX Page Locator and Multimodal Single-Page Table Inspector
-//! (`doc_inspect_pages`).
+//! Domain-agnostic Low-Token Dual-Track PDF & DOCX Page Locator and Multimodal
+//! Single-Page Table Inspector (`doc_inspect_pages`).
 //!
-//! Designed to prevent the 200-step / 50M-token / 0%-cache blowup common in script-based PDF
-//! workflows:
-//! 1. `action = "locate"`: Scans a PDF or DOCX (local or QNAP SMB mount) in milliseconds and returns
-//!    total page/section count plus 1-indexed physical pages matching `query` (`<= 400` tokens).
+//! 1. `action = "locate"`: Scans a PDF or DOCX (local or mounted network share) in milliseconds
+//!    and returns total page/section count plus 1-indexed physical pages matching `query` (`<= 400` tokens).
 //! 2. `action = "inspect"`: Extracts layout-aligned text + coordinate-separated OCR table rows for
 //!    `start_page..=end_page` (1..=5 pages), runs glued-column anomaly detection, attaches any
-//!    matching workspace Manufacturer Rulebook (`COL01..COLnn` schema), and attaches rendered
-//!    physical page PNG image(s) directly to `ToolExecutionOutput.images` so the multimodal LLM
-//!    visually cross-checks merged headers and cell borders.
+//!    matching workspace Extraction Schema (`COL01..COLnn`), and attaches rendered physical page PNG
+//!    image(s) to `ToolExecutionOutput.images` for multimodal visual table verification.
 
 use super::flywheel::{
-    detect_table_anomalies, format_flywheel_priority_matches, match_rulebooks_for_hint,
+    detect_table_anomalies, format_flywheel_priority_matches, match_schemas_for_hint,
     resolve_document_path,
 };
 use crate::tools::office::{locate_in_pdf, DocxReader};
@@ -129,7 +126,7 @@ fn inspect_pdf_dual_track(
         combined_text_for_checks.push('\n');
     }
 
-    let matched_rules = match_rulebooks_for_hint(
+    let matched_schemas = match_schemas_for_hint(
         workspace_dir,
         &format!("{file_hint} {combined_text_for_checks}"),
     );
@@ -146,24 +143,24 @@ fn inspect_pdf_dual_track(
         images.len()
     );
 
-    if !matched_rules.is_empty() {
-        out.push_str("\n[Matched Workspace Rulebook Schema]:\n");
-        for rb in matched_rules.iter().take(2) {
+    if !matched_schemas.is_empty() {
+        out.push_str("\n[Matched Workspace Extraction Schema]:\n");
+        for rb in matched_schemas.iter().take(2) {
             let cols = rb
                 .columns
                 .iter()
                 .map(|c| {
-                    if c.gluing_hint.is_empty() {
+                    if c.extraction_hint.is_empty() {
                         format!("{}={}", c.col_id, c.header_label)
                     } else {
-                        format!("{}={} [{}]", c.col_id, c.header_label, c.gluing_hint)
+                        format!("{}={} [{}]", c.col_id, c.header_label, c.extraction_hint)
                     }
                 })
                 .collect::<Vec<_>>()
                 .join(" | ");
             out.push_str(&format!(
                 "- `{}` ({} × {}): {}\n",
-                rb.rule_id, rb.vendor, rb.category, cols
+                rb.schema_id, rb.issuer, rb.doc_type, cols
             ));
         }
     }
@@ -196,7 +193,7 @@ impl Tool for DocInspectPagesTool {
     }
 
     fn description(&self) -> &str {
-        "Fast low-token PDF & DOCX physical page locator (`action: \"locate\"`) and Dual-Track page-range table inspector (`action: \"inspect\"`). Automatically maps QNAP NAS `/share/...` paths to local read-only SMB mounts, checks verified `.codex/kb/` Cases & Rulebooks first, detects glued numeric table columns, and attaches rendered PDF page PNGs for multimodal visual verification."
+        "Fast low-token PDF & DOCX physical page locator (`action: \"locate\"`) and Dual-Track page-range table inspector (`action: \"inspect\"`). Resolves local or network-mounted share paths via `.codex/kb/mounts.json`, checks verified `.codex/kb/` ground-truth records & extraction schemas first, detects glued numeric table columns, and attaches rendered PDF page PNGs for multimodal visual verification."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -210,11 +207,11 @@ impl Tool for DocInspectPagesTool {
                 },
                 "path": {
                     "type": "string",
-                    "description": "Local file path, SMB path (e.g. 'D:\\\\005-元器件厂家手册\\\\xxx.pdf' or '/Volumes/Manuals/xxx.pdf'), or QNAP NAS path ('/share/...')"
+                    "description": "Local file path, mounted share path (e.g. '/Volumes/Docs/report.pdf' or 'Z:\\\\Archive\\\\spec.pdf'), or remote index path ('/volume1/...', '/share/...', 'smb://...')"
                 },
                 "query": {
                     "type": "string",
-                    "description": "For `locate`: part number, parameter, or clause keywords (omit to list page/section outline)"
+                    "description": "For `locate`: target identifier, clause, heading, or keywords (omit to list page/section outline)"
                 },
                 "start_page": {
                     "type": "integer",
@@ -352,8 +349,7 @@ impl Tool for DocInspectPagesTool {
                                 continue;
                             }
                         }
-                        let preview: String =
-                            body.replace('\n', " ").chars().take(180).collect();
+                        let preview: String = body.replace('\n', " ").chars().take(180).collect();
                         out.push_str(&format!("- Section {idx} [{}]: {}\n", heading, preview));
                         shown += 1;
                         if shown >= 20 {
@@ -412,20 +408,20 @@ mod tests {
         let ws = tmp.path().join("ws");
         std::fs::create_dir_all(&ws).unwrap();
 
-        let pdf_path = ws.join("zhenhuafu_manual.pdf");
+        let pdf_path = ws.join("audit_schedule.pdf");
         let sample_pdf = b"%PDF-1.4\n\
 1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
 2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n\
 3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n\
-4 0 obj\n<< /Length 74 >>\nstream\nBT /F1 12 Tf 72 720 Td (PB2012-301/3A 300 100/0.05 0.05 30001.2) Tj ET\nendstream\nendobj\n%%EOF\n";
+4 0 obj\n<< /Length 74 >>\nstream\nBT /F1 12 Tf 72 720 Td (CLAUSE-2026-09 300 100/0.05 0.05 30001.2) Tj ET\nendstream\nendobj\n%%EOF\n";
         std::fs::write(&pdf_path, sample_pdf).unwrap();
 
         let tool = DocInspectPagesTool::new(&ws);
         let loc = tool
             .execute(json!({
                 "action": "locate",
-                "path": "zhenhuafu_manual.pdf",
-                "query": "PB2012-301/3A"
+                "path": "audit_schedule.pdf",
+                "query": "CLAUSE-2026-09"
             }))
             .await
             .unwrap();
@@ -434,7 +430,7 @@ mod tests {
         let inspected = tool
             .execute_rich(json!({
                 "action": "inspect",
-                "path": "zhenhuafu_manual.pdf",
+                "path": "audit_schedule.pdf",
                 "start_page": 1,
                 "end_page": 1,
                 "render_images": false,
@@ -443,7 +439,7 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            inspected.text.contains("PB2012-301/3A"),
+            inspected.text.contains("CLAUSE-2026-09"),
             "text={}",
             inspected.text
         );
@@ -453,10 +449,10 @@ mod tests {
             inspected.text
         );
 
-        let docx_path = ws.join("sop.docx");
+        let docx_path = ws.join("handbook.docx");
         DocxWriter::write_markdown_to_file(
             &docx_path,
-            "# 磁珠检验作业指导书\n\n| 型号 | 阻抗 | 额定电流 |\n|---|---|---|\n| PB2012-301/3A | 300Ω | 3000mA |\n",
+            "# 合规审查作业模板\n\n| 条款号 | 阈值 | 预算上限 |\n|---|---|---|\n| CLAUSE-2026-09 | 300 | 3000 |\n",
             &DocxWriteOptions::default(),
         )
         .unwrap();
@@ -464,8 +460,8 @@ mod tests {
         let docx_loc = tool
             .execute(json!({
                 "action": "locate",
-                "path": "sop.docx",
-                "query": "PB2012-301/3A"
+                "path": "handbook.docx",
+                "query": "CLAUSE-2026-09"
             }))
             .await
             .unwrap();
@@ -474,12 +470,12 @@ mod tests {
         let docx_ins = tool
             .execute(json!({
                 "action": "inspect",
-                "path": "sop.docx",
+                "path": "handbook.docx",
                 "start_page": 1,
                 "end_page": 1
             }))
             .await
             .unwrap();
-        assert!(docx_ins.contains("3000mA"), "docx_ins={docx_ins}");
+        assert!(docx_ins.contains("3000"), "docx_ins={docx_ins}");
     }
 }
