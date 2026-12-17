@@ -1,11 +1,11 @@
 ; Codex Native / OEM White-Label Windows Installer Script (Inno Setup 6)
 ; Build locally on Windows with:
-;   iscc /DAppVersion=0.4.22 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
+;   iscc /DAppVersion=0.4.23 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
 ; OEM white-label overrides:
 ;   iscc /DAppName="Acme Studio" /DAppPublisher="Acme Team" /DAppURL="https://github.com/acme/studio" /DAppId="{GUID}" /DAppUrlScheme="acmestudio" /DOutputBaseFilename="acme-studio-windows-x64-setup" ...
 
 #ifndef AppVersion
-  #define AppVersion "0.4.22"
+  #define AppVersion "0.4.23"
 #endif
 
 #ifndef SourceDir
@@ -51,7 +51,7 @@
 #endif
 
 [Setup]
-AppId={{#StringChange(AppId, '{', '{{')}
+AppId={{#AppId}
 AppName={#AppName}
 AppVerName={#AppName} {#AppVersion}
 AppVersion={#AppVersion}
