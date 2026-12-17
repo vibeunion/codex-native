@@ -31,26 +31,9 @@ pub fn slugify(value: &str) -> String {
     }
 }
 
-pub fn sanitize_scheme(value: &str) -> String {
-    let cleaned: String = value
-        .trim()
-        .to_ascii_lowercase()
-        .chars()
-        .filter(|ch| {
-            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '+' | '.' | '-')
-        })
-        .collect();
-    if cleaned.is_empty()
-        || !cleaned
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_alphabetic())
-    {
-        "agentconfig".to_string()
-    } else {
-        cleaned
-    }
-}
+#[path = "../../../oem/scheme.rs"]
+mod scheme;
+pub use scheme::sanitize_scheme;
 
 pub fn derive_windows_app_id(bundle_id: &str, explicit_guid: &str) -> String {
     let raw = explicit_guid.trim();
@@ -161,14 +144,7 @@ pub fn resolve_brand_config(
     };
     let publisher = env_or("APP_PUBLISHER", &default_publisher);
     let toml_scheme = toml_str(table, "brand", "url_scheme", "");
-    let toml_scheme = toml_scheme.trim();
-    let default_scheme = if !toml_scheme.is_empty() && toml_scheme != "agentconfig" {
-        sanitize_scheme(toml_scheme)
-    } else if slug == "codex-native" {
-        "agentconfig".to_string()
-    } else {
-        sanitize_scheme(&slug.replace('-', ""))
-    };
+    let default_scheme = scheme::default_scheme(&slug, &toml_scheme);
     let url_scheme = sanitize_scheme(&env_or("APP_URL_SCHEME", &default_scheme));
 
     let toml_gh_repo = toml_str(table, "distribution", "github_repo", UPSTREAM_GITHUB_REPO);
