@@ -2020,6 +2020,7 @@ mod tests {
     use crate::RightPanelTab;
     use cnx_runtime::{PolicyProfile, RemoteQrChannel};
     use serde_json::{json, Value};
+    #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
 
     #[test]
