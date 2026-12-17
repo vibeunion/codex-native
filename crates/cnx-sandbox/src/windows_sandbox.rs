@@ -1588,7 +1588,11 @@ mod tests {
         let spaced = root.path().join("Cmd Fallback Tools");
         std::fs::create_dir_all(&spaced).unwrap();
         let bat = spaced.join("probe.bat");
-        std::fs::write(&bat, "@echo off\r\necho fallback_arg=%~1\r\nexit /b 0\r\n").unwrap();
+        std::fs::write(
+            &bat,
+            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"arg1=%~1\"\r\necho fallback_arg=!arg1!\r\nexit /b 0\r\n",
+        )
+        .unwrap();
 
         let raw_cmd = format!(r#""{}" "hello & world""#, bat.display());
         let mut cmd = build_windows_cmd_command(&raw_cmd);
