@@ -3,6 +3,9 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+#[path = "../../oem/scheme.rs"]
+mod scheme;
+
 const UPSTREAM_BRAND_NAME: &str = "Codex Native";
 const UPSTREAM_GITHUB_REPO: &str = "vibeunion/codex-native";
 const UPSTREAM_HOMEPAGE_URL: &str = "https://github.com/vibeunion/codex-native";
@@ -136,14 +139,9 @@ fn main() {
         }
     });
     let toml_scheme = toml_get("brand.url_scheme", "");
-    let default_scheme = if !toml_scheme.is_empty() && toml_scheme != "agentconfig" {
-        toml_scheme
-    } else if slug == "codex-native" {
-        "agentconfig".to_string()
-    } else {
-        slug.replace('-', "")
-    };
-    let url_scheme = non_empty_env("APP_URL_SCHEME").unwrap_or(default_scheme);
+    let default_scheme = scheme::default_scheme(&slug, &toml_scheme);
+    let url_scheme =
+        scheme::sanitize_scheme(&non_empty_env("APP_URL_SCHEME").unwrap_or(default_scheme));
     let toml_exe_name = toml_get("brand.exe_name", "");
     let default_exe_name = if brand_name != toml_brand || toml_exe_name.is_empty() {
         slug.clone()
