@@ -67,17 +67,14 @@ impl PiDesktopApp {
             width -=
                 crate::ui_primitives::effective_sidebar_width_px(self.preferences.sidebar_width_px);
             if !self.settings_ui.show_settings {
-                width -= px(crate::theme::WORKBENCH_STAGE_INSET_PX + 2.);
+                width -= px(crate::theme::WORKBENCH_STAGE_INSET_PX + 4.);
             }
         }
-        let side_pane_open = self.review_ui.review_visible
-            || self.workflow_pane_active()
-            || (self.artifact_visible && self.artifact_pane.is_some());
-        if side_pane_open && !narrow_pane {
+        if self.is_side_pane_docked_open(viewport_w) {
             width -= crate::ui_primitives::effective_right_panel_width(
                 viewport_w,
                 self.preferences.right_panel_width_px,
-            );
+            ) + px(4.);
         }
         if self.aux_ui.side_chat_open {
             width -= crate::ui_primitives::SIDE_CHAT_DRAWER_WIDTH;

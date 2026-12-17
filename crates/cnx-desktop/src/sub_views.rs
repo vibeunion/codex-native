@@ -33,7 +33,7 @@ impl Render for ComposerView {
     }
 }
 
-/// Independent GPUI entity sub-view for the bottom PTY / command drawer.
+/// Independent GPUI entity sub-view for the bottom PTY / command island (or detached terminal window).
 /// High-frequency PTY polling notifies only this entity instead of the full window.
 pub(crate) struct TerminalDrawerView {
     app: Entity<PiDesktopApp>,
@@ -53,21 +53,32 @@ impl Render for TerminalDrawerView {
         } else {
             ThemeColors::light()
         };
-        let pref_h = self.app.read(cx).preferences.terminal_height_px;
-        let height = crate::ui_primitives::effective_terminal_drawer_height(
-            window.viewport_size().height,
-            pref_h,
-        );
+        let (detached, pref_h) = {
+            let app = self.app.read(cx);
+            (
+                app.terminal_ui.terminal_detached,
+                app.preferences.terminal_height_px,
+            )
+        };
+        let fixed_height = if detached {
+            None
+        } else {
+            Some(crate::ui_primitives::effective_terminal_drawer_height(
+                window.viewport_size().height,
+                pref_h,
+            ))
+        };
         self.app.update(cx, |app, cx| {
+            app.sync_terminal_workspaces(cx);
             if app.dev_preview.agent_proc_expanded_id.is_some() {
                 app.ensure_dev_preview_inputs(window, cx);
             }
-            app.terminal_drawer(&colors, height, cx)
+            app.terminal_drawer_surface(&colors, fixed_height, cx)
         })
     }
 }
 
-/// Independent GPUI entity sub-view for the right-hand Review / Files / Search / Preview pane.
+/// Independent GPUI entity sub-view for the right-hand Side-Pane Island (or detached side-pane window).
 pub(crate) struct ReviewPaneView {
     app: Entity<PiDesktopApp>,
 }
@@ -92,7 +103,7 @@ impl Render for ReviewPaneView {
                 RightPanelTab::Preview => app.ensure_dev_preview_inputs(window, cx),
                 _ => {}
             }
-            app.review_view(&colors, cx)
+            app.review_view_with_window(Some(window), &colors, cx)
         })
     }
 }

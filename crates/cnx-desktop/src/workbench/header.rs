@@ -1,6 +1,35 @@
 use super::*;
 
 impl PiDesktopApp {
+    #[inline]
+    pub(crate) fn is_side_pane_logically_open(&self) -> bool {
+        (self.review_ui.review_visible
+            || self.workflow_pane_active()
+            || (self.artifact_visible && self.artifact_pane.is_some()))
+            && !self.settings_ui.show_settings
+    }
+
+    #[inline]
+    pub(crate) fn is_side_pane_docked_open(&self, viewport_width: Pixels) -> bool {
+        self.is_side_pane_logically_open()
+            && !self.review_ui.side_pane_detached
+            && !crate::ui_primitives::review_uses_single_column(viewport_width)
+    }
+
+    #[inline]
+    pub(crate) fn is_side_pane_narrow_docked_open(&self, viewport_width: Pixels) -> bool {
+        self.is_side_pane_logically_open()
+            && !self.review_ui.side_pane_detached
+            && crate::ui_primitives::review_uses_single_column(viewport_width)
+    }
+
+    #[inline]
+    pub(crate) fn is_terminal_docked_open(&self) -> bool {
+        self.terminal_ui.terminal_visible
+            && !self.terminal_ui.terminal_detached
+            && !self.settings_ui.show_settings
+    }
+
     pub(crate) fn window_caption_controls(
         &self,
         window: &gpui::Window,
@@ -156,32 +185,30 @@ impl PiDesktopApp {
             }
         };
         let sidebar_open = self.sidebar.sidebar_visible && !self.settings_ui.show_settings;
-        let side_pane_shares_row = (self.review_ui.review_visible
-            || self.workflow_pane_active()
-            || (self.artifact_visible && self.artifact_pane.is_some()))
-            && !crate::ui_primitives::review_uses_single_column(viewport_width);
+        let side_pane_shares_row = self.is_side_pane_docked_open(viewport_width);
         let mut header_width = viewport_width;
         if sidebar_is_visible(sidebar_open, viewport_width) {
             header_width -=
                 crate::ui_primitives::effective_sidebar_width_px(self.preferences.sidebar_width_px);
             if !self.settings_ui.show_settings {
-                header_width -= px(crate::theme::WORKBENCH_STAGE_INSET_PX + 2.);
+                header_width -= px(crate::theme::WORKBENCH_STAGE_INSET_PX + 4.);
             }
         }
         if side_pane_shares_row {
             header_width -= crate::ui_primitives::effective_right_panel_width(
                 viewport_width,
                 self.preferences.right_panel_width_px,
-            );
+            ) + px(4.);
         }
         let chrome = header_chrome(header_width, compact);
         let has_messages = !self.session.messages.is_empty();
-        let has_custom_caption_controls = cfg!(target_os = "windows")
-            || (cfg!(target_os = "linux")
-                && matches!(
-                    window.window_decorations(),
-                    gpui::Decorations::Client { .. }
-                ));
+        let has_custom_caption_controls = !side_pane_shares_row
+            && (cfg!(target_os = "windows")
+                || (cfg!(target_os = "linux")
+                    && matches!(
+                        window.window_decorations(),
+                        gpui::Decorations::Client { .. }
+                    )));
 
         let has_note = self
             .preferences
@@ -1369,7 +1396,9 @@ impl PiDesktopApp {
                         },
                     ),
             )
-            .child(self.window_caption_controls(window, c))
+            .when(!side_pane_shares_row, |hdr| {
+                hdr.child(self.window_caption_controls(window, c))
+            })
             .into_any_element()
     }
     pub(super) fn side_chat_drawer(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {

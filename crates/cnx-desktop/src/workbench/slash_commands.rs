@@ -298,6 +298,13 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "打开 6 色模型轨迹时间轴检视器（按系统/用户/思考/工具调用/结果/助手逐跳检索与定位）",
         summary_en: "Open the 6-color Model Trajectory Timeline inspector (System/User/Reasoning/ToolCall/ToolResult/Assistant)",
     },
+    SlashCommandSpec {
+        name: "detach",
+        aliases: &["popout"],
+        usage: "/detach [side|terminal|trajectory|diff|thread|dock]",
+        summary_zh: "将右侧检视面板、二叉分屏终端、6 色轨迹、Git Diff 或当前会话撕离为原生零轮询独立子窗口（或 dock 归位）",
+        summary_en: "Tear off Side Pane, Binary-Split Terminal, 6-color Trajectory, Diff, or Thread into a zero-polling native sub-window (or dock back)",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -351,6 +358,7 @@ pub enum SlashCommand {
     TogglePersistent { enabled: Option<bool> },
     ConfigureStatusline { mode: Option<String> },
     OpenTrajectory,
+    DetachWindow { target: Option<String> },
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -493,6 +501,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         }
         "statusline" => Some(SlashCommand::ConfigureStatusline { mode: opt_rest }),
         "trajectory" | "trace" => Some(SlashCommand::OpenTrajectory),
+        "detach" | "popout" => Some(SlashCommand::DetachWindow { target: opt_rest }),
         _ => None,
     }
 }
@@ -814,6 +823,18 @@ mod tests {
         assert_eq!(
             parse_slash_command("/trace"),
             Some(SlashCommand::OpenTrajectory)
+        );
+        assert_eq!(
+            parse_slash_command("/detach terminal"),
+            Some(SlashCommand::DetachWindow {
+                target: Some("terminal".into())
+            })
+        );
+        assert_eq!(
+            parse_slash_command("/popout trajectory"),
+            Some(SlashCommand::DetachWindow {
+                target: Some("trajectory".into())
+            })
         );
     }
 

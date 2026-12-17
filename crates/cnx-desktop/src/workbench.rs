@@ -1364,11 +1364,8 @@ impl Render for PiDesktopApp {
             self.ensure_skill_prompt_inputs(window, cx);
             self.settings_view(window, &colors, cx)
         } else {
-            if (self.review_ui.review_visible
-                || workflow_pane
-                || (self.artifact_visible && self.artifact_pane.is_some()))
-                && narrow_review
-            {
+            let _ = workflow_pane;
+            if self.is_side_pane_narrow_docked_open(viewport_width) {
                 if self.overlay_ui.right_panel_tab == RightPanelTab::GitHub {
                     self.ensure_github_inputs(window, cx);
                 } else if self.overlay_ui.right_panel_tab == RightPanelTab::Preview {
@@ -1378,7 +1375,7 @@ impl Render for PiDesktopApp {
                     .review_pane_view
                     .clone()
                     .map(|v| v.into_any_element())
-                    .unwrap_or_else(|| self.review_view(&colors, cx))
+                    .unwrap_or_else(|| self.review_view_with_window(Some(window), &colors, cx))
             } else {
                 match self.sidebar.selected_nav {
                     "activity" => self.activity_center_view(&colors, cx),
@@ -1402,7 +1399,9 @@ impl Render for PiDesktopApp {
                             .review_pane_view
                             .clone()
                             .map(|v| v.into_any_element())
-                            .unwrap_or_else(|| self.review_view(&colors, cx))
+                            .unwrap_or_else(|| {
+                                self.review_view_with_window(Some(window), &colors, cx)
+                            })
                     }
                     _ => {
                         if !narrow_review && self.aux_ui.split_session_id.is_some() {
@@ -1662,7 +1661,7 @@ impl Render for PiDesktopApp {
                     this.handle_dropped_external_paths(&paths.0, window, cx);
                 },
             ))
-            .bg(rgb(if sidebar && !self.settings_ui.show_settings {
+            .bg(rgb(if !self.settings_ui.show_settings {
                 colors.sidebar_bg
             } else {
                 colors.root_bg
@@ -1681,111 +1680,156 @@ impl Render for PiDesktopApp {
                 .child(self.sidebar_resize_splitter(cx))
             })
             .child({
-                let concentric_stage = sidebar && !self.settings_ui.show_settings;
-                let is_dark = Theme::global(cx).is_dark();
-                let stage_inner = div()
-                    .v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .bg(rgb(colors.root_bg))
-                    .when(concentric_stage, |stage| {
-                        stage
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(rgba(colors.card_border))
-                            .overflow_hidden()
-                            .shadow(crate::theme::stage_frame_shadows(is_dark))
-                    })
-                    .when(!self.settings_ui.show_settings, |view| {
-                        view.child(self.header(window, compact, viewport_width, &colors, cx))
-                    })
-                    .when(!self.persistence.storage_error.is_empty(), |root| {
-                        root.child(
-                            div()
-                                .p_2()
-                                .text_size(px(12.))
-                                .text_color(rgb(colors.workflow_error))
-                                .child(self.persistence.storage_error.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_stretch()
-                            .flex_1()
-                            .min_h_0()
-                            .min_w_0()
-                            .child(body)
-                            .when(
-                                (self.review_ui.review_visible
-                                    || workflow_pane
-                                    || (self.artifact_visible && self.artifact_pane.is_some()))
-                                    && !narrow_review
-                                    && !self.settings_ui.show_settings,
-                                |root| {
-                                    let right_w = crate::ui_primitives::effective_right_panel_width(
-                                        viewport_width,
-                                        self.preferences.right_panel_width_px,
-                                    );
-                                    root.child(self.right_panel_resize_splitter(viewport_width, cx))
-                                        .child(
-                                            div()
-                                                .w(right_w)
-                                                .flex_shrink_0()
-                                                .h_full()
-                                                .border_l_1()
-                                                .border_color(rgba(colors.card_border))
-                                                .child(
-                                                    self.sub_views
-                                                        .review_pane_view
-                                                        .clone()
-                                                        .map(|v| v.into_any_element())
-                                                        .unwrap_or_else(|| {
-                                                            self.review_view(&colors, cx)
-                                                        }),
-                                                ),
-                                        )
-                                },
-                            )
-                            .when(
-                                self.aux_ui.side_chat_open && !self.settings_ui.show_settings,
-                                |root| root.child(self.side_chat_drawer(&colors, cx)),
-                            ),
-                    )
-                    .when(
-                        self.terminal_ui.terminal_visible && !self.settings_ui.show_settings,
-                        |root| {
-                            root.child(
-                                self.sub_views
-                                    .terminal_view
-                                    .clone()
-                                    .map(|v| v.into_any_element())
-                                    .unwrap_or_else(|| {
-                                        self.terminal_drawer(
-                                            &colors,
-                                            crate::ui_primitives::effective_terminal_drawer_height(
-                                                window.viewport_size().height,
-                                                self.preferences.terminal_height_px,
-                                            ),
-                                            cx,
-                                        )
-                                    }),
-                            )
-                        },
-                    );
-                if concentric_stage {
-                    let inset = px(crate::theme::WORKBENCH_STAGE_INSET_PX);
+                if self.settings_ui.show_settings {
                     div()
                         .v_flex()
                         .flex_1()
                         .min_w_0()
                         .h_full()
+                        .bg(rgb(colors.root_bg))
+                        .when(!self.persistence.storage_error.is_empty(), |root| {
+                            root.child(
+                                div()
+                                    .p_2()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors.workflow_error))
+                                    .child(self.persistence.storage_error.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_stretch()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .child(body),
+                        )
+                        .into_any_element()
+                } else {
+                    // Left Column = ConversationIsland + 4px Sky Splitter + TerminalIsland
+                    // Right Column = 4px Sky Splitter + Full-Height SidePaneIsland (100% height)
+                    let is_dark = Theme::global(cx).is_dark();
+                    let inset = px(crate::theme::WORKBENCH_STAGE_INSET_PX);
+                    let terminal_docked = self.is_terminal_docked_open();
+                    let side_pane_docked = self.is_side_pane_docked_open(viewport_width);
+
+                    let conversation_island = div()
+                        .id("workspace-conversation-island")
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .bg(rgb(colors.root_bg))
+                        .rounded(px(12.))
+                        .border_1()
+                        .border_color(rgba(colors.card_border))
+                        .overflow_hidden()
+                        .shadow(crate::theme::stage_frame_shadows(is_dark))
+                        .child(self.header(window, compact, viewport_width, &colors, cx))
+                        .when(!self.persistence.storage_error.is_empty(), |root| {
+                            root.child(
+                                div()
+                                    .p_2()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors.workflow_error))
+                                    .child(self.persistence.storage_error.clone()),
+                            )
+                        })
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_stretch()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .child(body)
+                                .when(self.aux_ui.side_chat_open, |root| {
+                                    root.child(self.side_chat_drawer(&colors, cx))
+                                }),
+                        );
+
+                    let left_column = div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .child(conversation_island)
+                        .when(terminal_docked, |col| {
+                            let vp_h = window.viewport_size().height;
+                            let terminal_surface = self
+                                .sub_views
+                                .terminal_view
+                                .clone()
+                                .map(|v| v.into_any_element())
+                                .unwrap_or_else(|| {
+                                    self.terminal_drawer(
+                                        &colors,
+                                        crate::ui_primitives::effective_terminal_drawer_height(
+                                            vp_h,
+                                            self.preferences.terminal_height_px,
+                                        ),
+                                        cx,
+                                    )
+                                });
+                            col.child(self.terminal_resize_splitter(vp_h, cx)).child(
+                                div()
+                                    .id("workspace-terminal-island")
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(colors.root_bg))
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(rgba(colors.card_border))
+                                    .overflow_hidden()
+                                    .shadow(crate::theme::stage_frame_shadows(is_dark))
+                                    .child(terminal_surface),
+                            )
+                        });
+
+                    div()
+                        .h_flex()
+                        .items_stretch()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
                         .py(inset)
                         .pr(inset)
-                        .child(stage_inner)
-                } else {
-                    stage_inner
+                        .when(!sidebar, |frame| frame.pl(inset))
+                        .child(left_column)
+                        .when(side_pane_docked, |frame| {
+                            let right_w = crate::ui_primitives::effective_right_panel_width(
+                                viewport_width,
+                                self.preferences.right_panel_width_px,
+                            );
+                            let side_surface = self
+                                .sub_views
+                                .review_pane_view
+                                .clone()
+                                .map(|v| v.into_any_element())
+                                .unwrap_or_else(|| {
+                                    self.review_view_with_window(Some(window), &colors, cx)
+                                });
+                            frame
+                                .child(self.right_panel_resize_splitter(viewport_width, cx))
+                                .child(
+                                    div()
+                                        .id("workspace-side-pane-island")
+                                        .w(right_w)
+                                        .flex_shrink_0()
+                                        .h_full()
+                                        .bg(rgb(colors.root_bg))
+                                        .rounded(px(12.))
+                                        .border_1()
+                                        .border_color(rgba(colors.card_border))
+                                        .overflow_hidden()
+                                        .shadow(crate::theme::stage_frame_shadows(is_dark))
+                                        .child(side_surface),
+                                )
+                        })
+                        .into_any_element()
                 }
             })
             .when(self.sidebar.search_open, |root| {
