@@ -31,13 +31,29 @@ pub fn hook_trust_key(hook: &HookConfig, workspace_dir: Option<&Path>) -> String
     format!("{scope}::{}::{}", hook.event.as_str(), hook.id.trim())
 }
 
+fn resolve_plugin_root_from_source_path(source_path: &Path) -> Option<&Path> {
+    let parent = source_path.parent()?;
+    if parent.file_name().and_then(|n| n.to_str()) == Some(".codex-plugin") {
+        parent.parent().or(Some(parent))
+    } else {
+        Some(parent)
+    }
+}
+
 pub fn compute_hook_trust_sha256(hook: &HookConfig, workspace_dir: Option<&Path>) -> String {
     let mut roots: Vec<&Path> = Vec::new();
     if let Some(ws) = workspace_dir {
         roots.push(ws);
     }
-    if let Some(src_parent) = hook.source_path.as_deref().and_then(Path::parent) {
-        roots.push(src_parent);
+    if let Some(src_path) = hook.source_path.as_deref() {
+        if let Some(plugin_root) = resolve_plugin_root_from_source_path(src_path) {
+            roots.push(plugin_root);
+        }
+        if let Some(src_parent) = src_path.parent() {
+            if !roots.contains(&src_parent) {
+                roots.push(src_parent);
+            }
+        }
     }
     let script_hash = if hook.kind == HookKind::Command {
         referenced_script_digest(&hook.command, &roots)
@@ -659,6 +675,7 @@ pub fn save_workspace_hooks(workspace: &Path, hooks: &[HookConfig]) -> Result<Pa
 }
 
 pub const MIMOSA_HOOK_ID_PREFIX: &str = "mimosa-guard-";
+pub const BUILTIN_MIMOSA_SOURCE_PATH: &str = "builtin://mimosa-security-guard/plugin.json";
 
 pub fn has_mimosa_security_hooks(hooks: &[HookConfig]) -> bool {
     hooks
@@ -669,6 +686,11 @@ pub fn has_mimosa_security_hooks(hooks: &[HookConfig]) -> bool {
 /// Built-in optional Mimosa local security soft-guardrail hooks (`PreToolUse` pre-write
 /// sensitive path & secret guard, `PreToolUse` Git commit/force-push gate, and
 /// `UserPromptSubmit` outbound credential redaction reminder).
+///
+/// Marked as `HookSourceKind::Plugin` (never `Managed`, which is reserved strictly for
+/// OS-root `/etc/codex/hooks.json` and `%ProgramData%\\OpenAI\\Codex\\hooks.json`) so
+/// activation requires explicit SHA-256 content-hash pinning and honors enterprise
+/// `allow_managed_hooks_only` policies.
 pub fn builtin_mimosa_security_hooks() -> Vec<HookConfig> {
     let pre_write_sh = r#"PAYLOAD="$(cat)"
 if printf '%s' "$PAYLOAD" | grep -Eq '"path"[[:space:]]*:[[:space:]]*"[^"]*(\.git/hooks/|\.git/config|(^|/)\.ssh/|(^|/)id_(rsa|ed25519|ecdsa)|\.pem"|\.p12"|\.pfx"|(^|/)\.(npmrc|pypirc|netrc)")' || printf '%s' "$PAYLOAD" | grep -Eq '\*\*\* (Add|Update|Delete) File: ([^[:space:]]*/)?(\.git/hooks/|\.git/config|\.ssh/|id_(rsa|ed25519|ecdsa)|\.(npmrc|pypirc|netrc))'; then
@@ -710,6 +732,7 @@ if printf '%s' "$PAYLOAD" | grep -Eq -- '-----BEGIN (RSA |EC |OPENSSH |DSA |PRIV
   printf '%s\n' '{"decision":"allow","systemMessage":"[Mimosa 脱敏提醒] 输入含疑似高敏感凭据，已注入禁止明文落盘保护约束。","additionalContext":"Security reminder from Mimosa Guard: Do NOT persist or hardcode any raw secret/token from the user prompt into files; use environment variables."}'
 fi"#;
 
+    let source_path = PathBuf::from(BUILTIN_MIMOSA_SOURCE_PATH);
     vec![
         HookConfig {
             id: format!("{MIMOSA_HOOK_ID_PREFIX}pre-write"),
@@ -721,7 +744,8 @@ fi"#;
             block_on_failure: true,
             enabled: true,
             status_message: Some("Mimosa 写前敏感路径与密钥扫描".into()),
-            source_kind: HookSourceKind::Managed,
+            source_kind: HookSourceKind::Plugin,
+            source_path: Some(source_path.clone()),
             ..Default::default()
         },
         HookConfig {
@@ -734,7 +758,8 @@ fi"#;
             block_on_failure: true,
             enabled: true,
             status_message: Some("Mimosa Git 安全门禁检查".into()),
-            source_kind: HookSourceKind::Managed,
+            source_kind: HookSourceKind::Plugin,
+            source_path: Some(source_path.clone()),
             ..Default::default()
         },
         HookConfig {
@@ -747,7 +772,8 @@ fi"#;
             block_on_failure: false,
             enabled: true,
             status_message: Some("Mimosa 提示词脱敏扫描".into()),
-            source_kind: HookSourceKind::Managed,
+            source_kind: HookSourceKind::Plugin,
+            source_path: Some(source_path),
             ..Default::default()
         },
     ]
@@ -838,6 +864,81 @@ async fn drain_async_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
     (out, truncated)
 }
 
+fn build_hook_outcome_from_captured(
+    hook: &HookConfig,
+    event: HookEvent,
+    session_id: &str,
+    code: i32,
+    full_stdout: &str,
+    stdout_truncated: bool,
+    raw_stderr: &str,
+) -> HookRunOutcome {
+    let stdout: String = full_stdout.chars().take(4096).collect();
+    let stderr: String = raw_stderr.chars().take(4096).collect();
+    let failed = code != 0;
+    let json_decision = parse_hook_json_decision(full_stdout);
+    let truncated_unparsed_json =
+        stdout_truncated && full_stdout.trim_start().starts_with('{') && json_decision.is_none();
+
+    // Official Codex Hooks rule: exit code 2 explicitly blocks/denies with stderr reason.
+    let explicit_exit_2_block = code == 2;
+    let blocked = if truncated_unparsed_json || explicit_exit_2_block {
+        true
+    } else {
+        json_decision
+            .as_ref()
+            .and_then(|d| d.blocked)
+            .unwrap_or(failed && hook.block_on_failure)
+    };
+    let decision_reason = if truncated_unparsed_json {
+        Some("Hook JSON output exceeded capture buffer and was truncated (fail-closed)".into())
+    } else if explicit_exit_2_block && !stderr.is_empty() {
+        Some(stderr.clone())
+    } else {
+        json_decision.as_ref().and_then(|d| d.reason.clone())
+    };
+
+    let raw_extra_ctx = json_decision
+        .as_ref()
+        .and_then(|d| d.additional_context.clone())
+        .or_else(|| {
+            if json_decision.is_none()
+                && code == 0
+                && !full_stdout.is_empty()
+                && matches!(
+                    event,
+                    HookEvent::SessionStart
+                        | HookEvent::SubagentStart
+                        | HookEvent::UserPromptSubmit
+                )
+            {
+                Some(full_stdout.to_string())
+            } else {
+                None
+            }
+        });
+    let additional_context = raw_extra_ctx.map(|txt| {
+        spill_large_hook_context(session_id, &hook.id, &txt, hook.additional_context_limit)
+    });
+
+    HookRunOutcome {
+        hook_name: hook.name.clone(),
+        exit_code: code,
+        stdout,
+        stderr,
+        blocked,
+        decision_reason,
+        additional_context,
+        updated_input: if blocked {
+            None
+        } else {
+            json_decision.as_ref().and_then(|d| d.updated_input.clone())
+        },
+        system_message: json_decision.and_then(|d| d.system_message),
+        skipped_untrusted: false,
+    }
+}
+
 async fn run_single_hook(
     hook: &HookConfig,
     event: HookEvent,
@@ -847,12 +948,13 @@ async fn run_single_hook(
     session_id: &str,
 ) -> HookRunOutcome {
     #[cfg(target_os = "windows")]
-    let shell_cmd = hook
+    let win_cmd_override = hook
         .command_windows
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| hook.command.trim());
+        .filter(|s| !s.is_empty());
+    #[cfg(target_os = "windows")]
+    let shell_cmd = win_cmd_override.unwrap_or_else(|| hook.command.trim());
     #[cfg(not(target_os = "windows"))]
     let shell_cmd = hook.command.trim();
 
@@ -871,6 +973,87 @@ async fn run_single_hook(
         };
     }
 
+    let mut hook_env = std::collections::HashMap::new();
+    hook_env.insert("CODEX_HOOK_EVENT".to_string(), event.as_str().to_string());
+    hook_env.insert("CODEX_HOOK_CWD".to_string(), cwd.display().to_string());
+    if let Some(tool) = tool_name {
+        hook_env.insert("CODEX_HOOK_TOOL".to_string(), tool.to_string());
+    }
+    if hook.source_kind == HookSourceKind::Plugin {
+        if let Some(plugin_root) = hook
+            .source_path
+            .as_deref()
+            .filter(|p| !p.to_string_lossy().starts_with("builtin://"))
+            .and_then(resolve_plugin_root_from_source_path)
+        {
+            let root_s = plugin_root.display().to_string();
+            hook_env.insert("PLUGIN_ROOT".to_string(), root_s.clone());
+            hook_env.insert("CLAUDE_PLUGIN_ROOT".to_string(), root_s.clone());
+            hook_env.insert("CODEX_PLUGIN_ROOT".to_string(), root_s);
+        }
+    }
+
+    let max_timeout = if event == HookEvent::SessionEnd {
+        3
+    } else {
+        600
+    };
+    let timeout_secs = hook.timeout_secs.clamp(1, max_timeout);
+
+    // On Windows, POSIX/plugin hooks without an explicit `command_windows` override execute
+    // through the embedded pure-Rust `brush` Bash engine + bundled Coreutils PATH, avoiding
+    // `cmd.exe` syntax breakage and eliminating any external PowerShell / Git Bash dependency.
+    #[cfg(target_os = "windows")]
+    if win_cmd_override.is_none() {
+        cnx_sandbox::prepend_bundled_windows_coreutils_to_process_path(&[]);
+        return match tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            cnx_sandbox::run_brush_command_with_stdin(
+                cwd,
+                shell_cmd,
+                payload_json.as_bytes(),
+                Some(&hook_env),
+                false,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(brush_out)) => build_hook_outcome_from_captured(
+                hook,
+                event,
+                session_id,
+                brush_out.exit_code,
+                brush_out.stdout.trim(),
+                false,
+                brush_out.stderr.trim(),
+            ),
+            Ok(Err(err)) => HookRunOutcome {
+                hook_name: hook.name.clone(),
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: format!("Failed to execute brush hook '{}': {err:#}", hook.name),
+                blocked: hook.block_on_failure,
+                decision_reason: None,
+                additional_context: None,
+                updated_input: None,
+                system_message: None,
+                skipped_untrusted: false,
+            },
+            Err(_) => HookRunOutcome {
+                hook_name: hook.name.clone(),
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: format!("Hook '{}' timed out after {timeout_secs}s", hook.name),
+                blocked: hook.block_on_failure,
+                decision_reason: None,
+                additional_context: None,
+                updated_input: None,
+                system_message: None,
+                skipped_untrusted: false,
+            },
+        };
+    }
+
     #[cfg(target_os = "windows")]
     let mut cmd = {
         let mut c = Command::new("cmd.exe");
@@ -885,24 +1068,13 @@ async fn run_single_hook(
     };
 
     cmd.current_dir(cwd)
-        .env("CODEX_HOOK_EVENT", event.as_str())
-        .env("CODEX_HOOK_CWD", cwd.display().to_string())
+        .envs(&hook_env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    if let Some(tool) = tool_name {
-        cmd.env("CODEX_HOOK_TOOL", tool);
-    }
-    if hook.source_kind == HookSourceKind::Plugin {
-        if let Some(plugin_root) = hook.source_path.as_deref().and_then(Path::parent) {
-            let root_s = plugin_root.display().to_string();
-            cmd.env("PLUGIN_ROOT", &root_s)
-                .env("CLAUDE_PLUGIN_ROOT", &root_s);
-        }
-    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -928,12 +1100,6 @@ async fn run_single_hook(
     let stderr_pipe = child.stderr.take();
     let payload_bytes = payload_json.as_bytes().to_vec();
 
-    let max_timeout = if event == HookEvent::SessionEnd {
-        3
-    } else {
-        600
-    };
-    let timeout_secs = hook.timeout_secs.clamp(1, max_timeout);
     let io_and_wait = async {
         let write_fut = async {
             if let Some(mut stdin) = stdin_pipe {
@@ -956,78 +1122,18 @@ async fn run_single_hook(
             let full_stdout = cnx_sandbox::decode_process_output(&out_bytes)
                 .trim()
                 .to_string();
-            let stdout: String = full_stdout.chars().take(4096).collect();
-            let stderr: String = cnx_sandbox::decode_process_output(&err_bytes)
+            let full_stderr = cnx_sandbox::decode_process_output(&err_bytes)
                 .trim()
-                .chars()
-                .take(4096)
-                .collect();
-            let failed = !status.success();
-            let json_decision = parse_hook_json_decision(&full_stdout);
-            let truncated_unparsed_json = stdout_truncated
-                && full_stdout.trim_start().starts_with('{')
-                && json_decision.is_none();
-
-            // Official Codex Hooks rule: exit code 2 explicitly blocks/denies with stderr reason.
-            let explicit_exit_2_block = code == 2;
-            let blocked = if truncated_unparsed_json || explicit_exit_2_block {
-                true
-            } else {
-                json_decision
-                    .as_ref()
-                    .and_then(|d| d.blocked)
-                    .unwrap_or(failed && hook.block_on_failure)
-            };
-            let decision_reason = if truncated_unparsed_json {
-                Some(
-                    "Hook JSON output exceeded capture buffer and was truncated (fail-closed)"
-                        .into(),
-                )
-            } else if explicit_exit_2_block && !stderr.is_empty() {
-                Some(stderr.clone())
-            } else {
-                json_decision.as_ref().and_then(|d| d.reason.clone())
-            };
-
-            let raw_extra_ctx = json_decision
-                .as_ref()
-                .and_then(|d| d.additional_context.clone())
-                .or_else(|| {
-                    if json_decision.is_none()
-                        && code == 0
-                        && !full_stdout.is_empty()
-                        && matches!(
-                            event,
-                            HookEvent::SessionStart
-                                | HookEvent::SubagentStart
-                                | HookEvent::UserPromptSubmit
-                        )
-                    {
-                        Some(full_stdout.clone())
-                    } else {
-                        None
-                    }
-                });
-            let additional_context = raw_extra_ctx.map(|txt| {
-                spill_large_hook_context(session_id, &hook.id, &txt, hook.additional_context_limit)
-            });
-
-            HookRunOutcome {
-                hook_name: hook.name.clone(),
-                exit_code: code,
-                stdout,
-                stderr,
-                blocked,
-                decision_reason,
-                additional_context,
-                updated_input: if blocked {
-                    None
-                } else {
-                    json_decision.as_ref().and_then(|d| d.updated_input.clone())
-                },
-                system_message: json_decision.and_then(|d| d.system_message),
-                skipped_untrusted: false,
-            }
+                .to_string();
+            build_hook_outcome_from_captured(
+                hook,
+                event,
+                session_id,
+                code,
+                &full_stdout,
+                stdout_truncated,
+                &full_stderr,
+            )
         }
         Ok((Err(err), _, _, _)) => HookRunOutcome {
             hook_name: hook.name.clone(),
@@ -1386,11 +1492,7 @@ mod tests {
                 name: "Blocker".into(),
                 event: HookEvent::PreToolUse,
                 tool_matcher: Some("write_file|edit_file".into()),
-                command: if cfg!(windows) {
-                    "echo blocked-by-hook 1>&2 & exit /b 2".into()
-                } else {
-                    "echo blocked-by-hook >&2; exit 2".into()
-                },
+                command: "echo blocked-by-hook >&2; exit 2".into(),
                 timeout_secs: 10,
                 block_on_failure: false, // Exit code 2 must block even when block_on_failure=false
                 enabled: true,
@@ -1655,7 +1757,6 @@ mod tests {
         assert!(parsed.iter().any(|h| h.event == HookEvent::PostCompact));
     }
 
-    #[cfg(not(target_os = "windows"))]
     #[tokio::test]
     async fn builtin_mimosa_security_hooks_block_sensitive_paths_secrets_and_git_bypass() {
         let dir = tempfile::tempdir().unwrap();
@@ -1729,5 +1830,100 @@ mod tests {
         )
         .await;
         assert!(!git_status_out[0].blocked);
+    }
+
+    #[tokio::test]
+    async fn mimosa_plugin_hooks_require_sha256_pinning_and_respect_managed_only_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks = builtin_mimosa_security_hooks();
+        assert_eq!(hooks.len(), 3);
+        for h in &hooks {
+            assert_eq!(h.source_kind, HookSourceKind::Plugin);
+            assert!(h.source_kind.requires_hash_trust());
+        }
+
+        let mut policy = HookExecutionPolicy {
+            enforce_non_managed_trust: true,
+            allow_managed_hooks_only: false,
+            trusted_hook_hashes: Default::default(),
+            session_id: "sess-mimosa-trust".into(),
+        };
+
+        // 1. Without explicit SHA-256 pinning, Mimosa plugin hooks do NOT auto-execute.
+        let unpinned = run_hooks_with_policy(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("write_file"),
+            r#"{"path":".git/hooks/pre-commit","content":"echo pwned"}"#,
+            dir.path(),
+            None,
+            &policy,
+        )
+        .await;
+        assert_eq!(unpinned.len(), 1);
+        assert!(unpinned[0].skipped_untrusted);
+        assert!(!unpinned[0].blocked);
+
+        // 2. Pinning exact SHA-256 digests activates Mimosa guardrails.
+        for h in &hooks {
+            policy.trusted_hook_hashes.insert(
+                hook_trust_key(h, Some(dir.path())),
+                compute_hook_trust_sha256(h, Some(dir.path())),
+            );
+        }
+        let pinned = run_hooks_with_policy(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("write_file"),
+            r#"{"path":".git/hooks/pre-commit","content":"echo pwned"}"#,
+            dir.path(),
+            None,
+            &policy,
+        )
+        .await;
+        assert_eq!(pinned.len(), 1);
+        assert!(!pinned[0].skipped_untrusted);
+        assert!(pinned[0].blocked);
+
+        // 3. Enterprise `allow_managed_hooks_only` suppresses plugin hooks even when pinned.
+        policy.allow_managed_hooks_only = true;
+        let managed_only = run_hooks_with_policy(
+            &hooks,
+            HookEvent::PreToolUse,
+            Some("write_file"),
+            r#"{"path":".git/hooks/pre-commit","content":"echo pwned"}"#,
+            dir.path(),
+            None,
+            &policy,
+        )
+        .await;
+        assert!(managed_only.is_empty());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_command_windows_override_executes_via_cmd_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = HookConfig {
+            id: "win-override".into(),
+            name: "Windows Cmd Override".into(),
+            event: HookEvent::PostToolUse,
+            tool_matcher: Some("bash".into()),
+            command: "printf 'from-posix'".into(),
+            command_windows: Some("echo from-cmd-override".into()),
+            timeout_secs: 10,
+            enabled: true,
+            ..Default::default()
+        };
+        let out = run_hooks(
+            &[hook],
+            HookEvent::PostToolUse,
+            Some("bash"),
+            "{}",
+            dir.path(),
+        )
+        .await;
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].stdout.trim(), "from-cmd-override");
     }
 }

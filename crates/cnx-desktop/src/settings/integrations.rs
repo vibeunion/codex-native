@@ -1610,13 +1610,27 @@ impl PiDesktopApp {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(self.ui_text(14.))
-                            .font_medium()
-                            .text_color(rgb(c.text_primary))
-                            .child(self.tr(
-                                "可选插件扩展（按需下载安装）",
-                                "Optional Extension Plugins (On-Demand Install)",
-                            )),
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(14.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "可选插件扩展（安装包核心纯净 · 按需导入安装）",
+                                        "Optional Extension Plugins (Domain-Pure Core · On-Demand Install)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "主安装包保持通用纯净（仅内置离线 MV3 浏览器桥接扩展）；行业 SOP 与本地安全护栏包（如 mimosa-security-guard、component-datasheet-sop）随 Release 独立伴生包 `*-optional-plugins.zip` 分发，解压后可在「MCP 与插件 → 导入本地目录」一键托管至 `~/.codex-native/plugins/`，所有插件 Hook 强制执行 SHA-256 指纹审批。",
+                                        "Core installers stay domain-pure (bundling only the offline MV3 Browser Bridge); optional packs (`mimosa-security-guard`, `component-datasheet-sop`) ship in `*-optional-plugins.zip` for on-demand import into `~/.codex-native/plugins/` with mandatory SHA-256 hook hash pinning.",
+                                    )),
+                            ),
                     )
                     .children(catalog.into_iter().map(|item| {
                         let pid_install = item.id.clone();

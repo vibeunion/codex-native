@@ -197,22 +197,24 @@ pub(super) fn parse_manifest(root_dir: &Path) -> Option<(CodexPluginManifest, Va
             continue;
         };
         let iface = val.get("interface").and_then(Value::as_object).map(|obj| {
-            let str_opt = |k: &str| {
-                obj.get(k)
+            let str_opt = |k1: &str, k2: &str| {
+                obj.get(k1)
+                    .or_else(|| obj.get(k2))
                     .and_then(Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
             };
             CodexPluginInterface {
-                display_name: str_opt("displayName"),
-                short_description: str_opt("shortDescription"),
-                long_description: str_opt("longDescription"),
-                developer_name: str_opt("developerName"),
-                category: str_opt("category"),
-                brand_color: str_opt("brandColor"),
+                display_name: str_opt("displayName", "display_name"),
+                short_description: str_opt("shortDescription", "short_description"),
+                long_description: str_opt("longDescription", "long_description"),
+                developer_name: str_opt("developerName", "developer_name"),
+                category: str_opt("category", "category"),
+                brand_color: str_opt("brandColor", "brand_color"),
                 default_prompt: obj
                     .get("defaultPrompt")
+                    .or_else(|| obj.get("default_prompt"))
                     .and_then(Value::as_array)
                     .map(|arr| {
                         arr.iter()
@@ -392,6 +394,31 @@ fn load_plugin_connector_ids(root_dir: &Path, apps_rel: Option<&str>) -> Vec<Str
     ids
 }
 
+fn load_external_plugin_hooks_json(root_dir: &Path, rel_override: Option<&str>) -> Option<Value> {
+    let candidates: Vec<&str> = match rel_override {
+        Some(rel) if !rel.trim().is_empty() => vec![rel],
+        _ => vec!["hooks.json", "hooks/hooks.json"],
+    };
+    for rel in candidates {
+        let Some(path) = super::resolve_contained_plugin_subpath(root_dir, rel) else {
+            continue;
+        };
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > 512 * 1024 {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            return Some(val);
+        }
+    }
+    None
+}
+
 fn parse_plugin_hooks(
     plugin_id: &str,
     manifest_val: &Value,
@@ -400,13 +427,34 @@ fn parse_plugin_hooks(
     let mut hooks = Vec::new();
     let mut uses_node_repl = false;
     let root_str = root_dir.to_string_lossy();
+    let manifest_path = {
+        let dot_codex = root_dir.join(".codex-plugin").join("plugin.json");
+        if dot_codex.is_file() {
+            dot_codex
+        } else {
+            root_dir.join("plugin.json")
+        }
+    };
 
-    let Some(hooks_obj) = manifest_val
-        .get("hooks")
+    let external_hooks_val = match manifest_val.get("hooks") {
+        Some(Value::String(rel)) => load_external_plugin_hooks_json(root_dir, Some(rel)),
+        None => load_external_plugin_hooks_json(root_dir, None),
+        _ => None,
+    };
+    let hooks_root = external_hooks_val
+        .as_ref()
+        .or_else(|| manifest_val.get("hooks"));
+    let Some(hooks_obj) = hooks_root
         .and_then(|h| h.get("hooks").or(Some(h)))
         .and_then(Value::as_object)
     else {
         return (hooks, false);
+    };
+
+    let expand_roots = |raw: &str| -> String {
+        raw.replace("${CLAUDE_PLUGIN_ROOT}", root_str.as_ref())
+            .replace("${CODEX_PLUGIN_ROOT}", root_str.as_ref())
+            .replace("${PLUGIN_ROOT}", root_str.as_ref())
     };
 
     for (event_name, entries_val) in hooks_obj {
@@ -415,6 +463,11 @@ fn parse_plugin_hooks(
         };
         let Some(groups) = entries_val.as_array() else {
             continue;
+        };
+        let default_timeout = if matches!(event, HookEvent::SessionEnd) {
+            3
+        } else {
+            30
         };
         for (g_idx, group) in groups.iter().enumerate() {
             let matcher = group
@@ -432,6 +485,43 @@ fn parse_plugin_hooks(
                     .and_then(Value::as_str)
                     .unwrap_or("command");
                 let id = format!("plugin-{plugin_id}-{event_name}-{g_idx}-{h_idx}");
+                let timeout_secs = item
+                    .get("timeout")
+                    .or_else(|| item.get("timeout_secs"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(default_timeout);
+                let async_bg = item.get("async").and_then(Value::as_bool).unwrap_or(false)
+                    && event != HookEvent::SessionEnd;
+                let block_on_failure = item
+                    .get("onFailure")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("block"))
+                    || item
+                        .get("block_on_failure")
+                        .or_else(|| item.get("blockOnFailure"))
+                        .or_else(|| item.get("onFailureBlock"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                let additional_context_limit = item
+                    .get("additionalContextLimit")
+                    .or_else(|| item.get("additional_context_limit"))
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize);
+                let status_message = item
+                    .get("statusMessage")
+                    .or_else(|| item.get("status_message"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let command_windows = item
+                    .get("commandWindows")
+                    .or_else(|| item.get("command_windows"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(expand_roots);
+
                 if kind_str == "mcp_tool" {
                     let server = item
                         .get("server")
@@ -455,13 +545,17 @@ fn parse_plugin_hooks(
                             name: format!("{plugin_id} ({event_name}: {server}.{tool})"),
                             event,
                             tool_matcher: matcher.clone(),
-                            timeout_secs: 30,
+                            timeout_secs,
+                            block_on_failure,
                             kind: HookKind::McpTool,
                             mcp_server: Some(server),
                             mcp_tool: Some(tool),
                             mcp_input_template: item.get("input").cloned(),
+                            async_bg: false,
+                            additional_context_limit,
+                            status_message,
                             source_kind: cnx_policy::HookSourceKind::Plugin,
-                            source_path: Some(root_dir.join("plugin.json")),
+                            source_path: Some(manifest_path.clone()),
                             ..Default::default()
                         });
                     }
@@ -471,20 +565,21 @@ fn parse_plugin_hooks(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    let expanded_command = command
-                        .replace("${CLAUDE_PLUGIN_ROOT}", root_str.as_ref())
-                        .replace("${CODEX_PLUGIN_ROOT}", root_str.as_ref())
-                        .replace("${PLUGIN_ROOT}", root_str.as_ref());
                     hooks.push(HookConfig {
                         id,
                         name: format!("{plugin_id} ({event_name})"),
                         event,
                         tool_matcher: matcher.clone(),
-                        command: expanded_command,
-                        timeout_secs: 30,
+                        command: expand_roots(command),
+                        command_windows,
+                        timeout_secs,
+                        block_on_failure,
                         kind: HookKind::Command,
+                        async_bg,
+                        additional_context_limit,
+                        status_message,
                         source_kind: cnx_policy::HookSourceKind::Plugin,
-                        source_path: Some(root_dir.join("plugin.json")),
+                        source_path: Some(manifest_path.clone()),
                         ..Default::default()
                     });
                 }
@@ -824,8 +919,12 @@ impl CodexPluginSnapshot {
 
 #[cfg(test)]
 mod tests {
-    use super::compare_semver_like;
+    use super::{compare_semver_like, discover_managed_plugins};
+    use crate::codex_plugins::install_local_plugins_to_managed;
+    use cnx_policy::hooks::{compute_hook_trust_sha256, HookEvent};
+    use cnx_policy::HookSourceKind;
     use std::cmp::Ordering;
+    use std::path::Path;
 
     #[test]
     fn compare_semver_like_sorts_numerically_and_ranks_release_above_prerelease() {
@@ -835,5 +934,59 @@ mod tests {
             Ordering::Greater
         );
         assert_eq!(compare_semver_like("1.2.3", "1.2.3"), Ordering::Equal);
+    }
+
+    #[test]
+    fn optional_plugin_packs_discover_hooks_metadata_and_pin_script_sha256_even_with_spaces() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+        let plugins_dir = repo_root.join("plugins");
+        let mimosa_src = plugins_dir.join("mimosa-security-guard");
+
+        let tmp = tempfile::tempdir().unwrap();
+        // Use a path containing spaces to exercise quote-aware script SHA-256 resolution.
+        let managed_root = tmp.path().join("Codex Managed Plugins");
+        let outcome =
+            install_local_plugins_to_managed(&managed_root, Some("optional-pack"), &mimosa_src)
+                .unwrap();
+        assert_eq!(
+            outcome.installed_plugins,
+            vec!["mimosa-security-guard@optional-pack"]
+        );
+
+        let snap = discover_managed_plugins(&managed_root);
+        assert_eq!(snap.plugins.len(), 1);
+        let mimosa = &snap.plugins[0];
+        assert_eq!(mimosa.skills.len(), 1);
+        assert_eq!(mimosa.hooks.len(), 3);
+
+        let pre_write = mimosa
+            .hooks
+            .iter()
+            .find(|h| h.event == HookEvent::PreToolUse && h.command.contains("pre-write-guard.sh"))
+            .expect("pre-write hook");
+        assert_eq!(pre_write.source_kind, HookSourceKind::Plugin);
+        assert!(pre_write.block_on_failure);
+        assert_eq!(pre_write.timeout_secs, 10);
+        assert!(pre_write.status_message.is_some());
+        assert!(pre_write
+            .source_path
+            .as_ref()
+            .is_some_and(|p| p.ends_with(".codex-plugin/plugin.json")));
+
+        let digest_before = compute_hook_trust_sha256(pre_write, Some(tmp.path()));
+        let installed_script = mimosa.root_dir.join("scripts").join("pre-write-guard.sh");
+        assert!(installed_script.is_file());
+        let mut modified = std::fs::read_to_string(&installed_script).unwrap();
+        modified.push_str("\n# disk modification check\n");
+        std::fs::write(&installed_script, modified).unwrap();
+        let digest_after = compute_hook_trust_sha256(pre_write, Some(tmp.path()));
+        assert_ne!(
+            digest_before, digest_after,
+            "Modifying a plugin hook script on disk must change its SHA-256 trust digest"
+        );
     }
 }

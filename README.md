@@ -229,6 +229,17 @@ iscc /DAppVersion=0.4.6 /DSourceDir=dist\windows /DOutputDir=dist scripts\instal
 
 ---
 
+## 🧩 可选插件分发与 Hook 信任策略 (Optional Plugins & Hook Trust Policy)
+
+* **核心安装包领域纯净 (Core Domain Purity)**：主分发安装包（`*-windows-x64-setup.exe`、`*-windows-x64.zip`、`*-macos-arm64.dmg`）仅内置通用浏览器会话桥接扩展（`plugins/browser-bridge`），不捆绑特定行业 SOP 或可选软护栏插件，符合 `architecture-policy.toml` 领域纯净门禁。
+* **独立伴生插件包 (`*-optional-plugins.zip`)**：可选 Codex 标准插件包（`mimosa-security-guard` 本地安全软护栏包、`component-datasheet-sop` 电子元器件手册核对与测试指导书技能包）随每次 Release 打包为独立伴生资产 `*-optional-plugins.zip`（同步写入 `SHA256SUMS`、`latest.json` 与 CTFile 下载表）。解压后可在 **设置 → MCP 与插件 → Codex 插件与生态兼容 → 导入本地目录** 一键离线托管至 `~/.codex-native/plugins/`。
+* **零越权 SHA-256 指纹强制信任 (`HookSourceKind::Plugin`)**：
+  * `HookSourceKind::Managed` 严格保留给操作系统级企业托管路径（`/etc/codex/hooks.json` 与 `%ProgramData%\OpenAI\Codex\hooks.json`）；
+  * 所有工作区钩子（`.codex/hooks.json`）与插件钩子（含 `mimosa-security-guard` 及桌面端 Mimosa 快捷开关）统一归类为需哈希信任的 `Workspace` / `Plugin` 来源，必须经用户显式开启或审批并将命令及底层脚本内容的精确 **SHA-256 指纹**锁定至 `trusted_hook_hashes` 后方可执行；底层脚本一旦在磁盘上发生变更，信任状态自动失效并拦截待审，且严格服从企业策略 `allow_managed_hooks_only`。
+  * Windows 下未显式指定 `commandWindows` 的 POSIX / 插件 Hook 默认通过嵌入式 `brush-core` Bash + 内置 Coreutils 执行，无需系统安装 PowerShell 或 Git Bash。
+
+---
+
 ## 📜 License
 GNU Affero General Public License v3.0 only (AGPL-3.0-only). See [LICENSE](LICENSE)
 for the license notice and the complete terms at
@@ -241,7 +252,7 @@ https://www.gnu.org/licenses/agpl-3.0.html.
 `cargo test --locked --workspace`. Use `--locked` when building release artifacts.
 
 Pushing a `v*` tag runs the checks and builds, then publishes the Windows Inno Setup installer (`*-windows-x64-setup.exe`),
-Windows portable bundle (`*-windows-x64.zip`), macOS arm64 DMG (`*-macos-arm64.dmg`), and `SHA256SUMS` as GitHub Release assets.
+Windows portable bundle (`*-windows-x64.zip`), macOS arm64 DMG (`*-macos-arm64.dmg`), optional plugins companion archive (`*-optional-plugins.zip`), and `SHA256SUMS` as GitHub Release assets.
 
 ### 国内下载（CTFile）
 
