@@ -170,6 +170,46 @@ pub fn extract_command_display_string(arguments: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+/// Quotes a single Win32 `CreateProcessW` argument following MSVCRT argv parsing rules.
+pub fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && !arg
+            .chars()
+            .any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '"'))
+    {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            out.extend(std::iter::repeat_n('\\', backslashes * 2 + 1));
+            out.push('"');
+            backslashes = 0;
+        } else {
+            out.extend(std::iter::repeat_n('\\', backslashes));
+            out.push(ch);
+            backslashes = 0;
+        }
+    }
+    out.extend(std::iter::repeat_n('\\', backslashes * 2));
+    out.push('"');
+    out
+}
+
+/// Formats a shell command string for Windows `cmd /S /C` passed via `raw_arg`.
+pub fn windows_cmd_raw_command_arg(command_str: &str) -> String {
+    format!("\"{command_str}\"")
+}
+
+/// The raw command-line tail for `cmd.exe` (`/D /S /C "<command>"`).
+pub fn windows_cmd_invocation_tail(command_str: &str) -> String {
+    format!("/D /S /C {}", windows_cmd_raw_command_arg(command_str))
+}
+
 /// Returns `true` when `path` is a Windows batch script (`.cmd` or `.bat`).
 pub fn is_windows_batch_script(path: &Path) -> bool {
     path.extension()
@@ -321,10 +361,10 @@ impl ProcessLauncher for CnxProcessLauncher {
                     let mut inner_parts = Vec::with_capacity(1 + request.args.len());
                     inner_parts.push(format!("\"{}\"", resolved.display()));
                     for a in &request.args {
-                        inner_parts.push(crate::windows_sandbox::quote_win32_arg(a));
+                        inner_parts.push(quote_win32_arg(a));
                     }
                     let inner = inner_parts.join(" ");
-                    cmd.raw_arg(crate::windows_sandbox::windows_cmd_invocation_tail(&inner));
+                    cmd.raw_arg(windows_cmd_invocation_tail(&inner));
                 }
                 cmd
             } else {
