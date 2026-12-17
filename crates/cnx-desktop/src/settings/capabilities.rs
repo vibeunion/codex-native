@@ -6,35 +6,37 @@ impl PiDesktopApp {
         self.policy_hooks
             .lifecycle_hooks
             .retain(|h| !h.id.starts_with(cnx_runtime::MIMOSA_HOOK_ID_PREFIX));
+        let mimosa_key_needle = format!("::{}", cnx_runtime::MIMOSA_HOOK_ID_PREFIX);
+        self.preferences
+            .trusted_hook_hashes
+            .retain(|k, _| !k.contains(&mimosa_key_needle));
         if !active {
             let ws = self.active_workspace_dir();
-            let plugin_root = ws
-                .join("plugins")
-                .join(cnx_runtime::MIMOSA_SECURITY_PLUGIN_ID);
-            let mut builtin_hooks = cnx_runtime::builtin_mimosa_security_hooks();
-            if plugin_root.is_dir() {
-                for hook in &mut builtin_hooks {
-                    hook.command = hook.command.replace(
-                        "plugins/mimosa-security-guard/",
-                        &format!("{}/", plugin_root.display()),
-                    );
-                }
+            let builtin_hooks = cnx_runtime::builtin_mimosa_security_hooks();
+            for hook in &builtin_hooks {
+                let trust_key = cnx_runtime::hook_trust_key(hook, Some(&ws));
+                let digest = cnx_runtime::compute_hook_trust_sha256(hook, Some(&ws));
+                self.preferences
+                    .trusted_hook_hashes
+                    .insert(trust_key, digest);
             }
             self.policy_hooks.lifecycle_hooks.extend(builtin_hooks);
             self.status_message = self
                 .tr(
-                    "已启用 Mimosa 本地安全护栏包（写前检查 + 出站脱敏审计 + Git 门禁）",
-                    "Enabled Mimosa Local Security Guard Pack (pre-write + DLP + Git gate)",
+                    "已启用 Mimosa 本地安全护栏包并锁定 SHA-256 Hook 指纹（写前检查 + 出站脱敏审计 + Git 门禁）",
+                    "Enabled Mimosa Local Security Guard Pack with SHA-256 hook hash pinning (pre-write + DLP + Git gate)",
                 )
                 .into();
         } else {
             self.status_message = self
                 .tr(
-                    "已停用 Mimosa 本地安全护栏包",
-                    "Disabled Mimosa Local Security Guard Pack",
+                    "已停用 Mimosa 本地安全护栏包并撤销对应 Hook 指纹授权",
+                    "Disabled Mimosa Local Security Guard Pack and revoked pinned hook hashes",
                 )
                 .into();
         }
+        self.invalidate_hook_trust_cache();
+        self.schedule_save(cx);
         self.persist_active_session();
         cx.notify();
     }

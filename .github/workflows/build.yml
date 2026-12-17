@@ -1335,6 +1335,26 @@ jobs:
           name: windows-x64-bundle
           path: dist
 
+      - name: Package optional plugins companion archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage_root="$(mktemp -d)"
+          trap 'rm -rf "$stage_root"' EXIT
+          pack_dir="$stage_root/optional-plugins"
+          mkdir -p "$pack_dir" dist
+          for plugin_name in mimosa-security-guard component-datasheet-sop; do
+            if [[ ! -f "plugins/${plugin_name}/.codex-plugin/plugin.json" ]]; then
+              echo "::error::Optional plugin manifest missing: plugins/${plugin_name}/.codex-plugin/plugin.json"
+              exit 1
+            fi
+            cp -R "plugins/${plugin_name}" "${pack_dir}/${plugin_name}"
+          done
+          out_zip="$PWD/dist/${APP_SLUG}-optional-plugins.zip"
+          rm -f "$out_zip"
+          (cd "$stage_root" && zip -qr "$out_zip" optional-plugins)
+          test -s "$out_zip"
+
       - name: Prepare release assets
         shell: bash
         run: |
@@ -1344,7 +1364,8 @@ jobs:
           sha256sum \
             "${APP_SLUG}-macos-arm64.dmg" \
             "${APP_SLUG}-windows-x64-setup.exe" \
-            "${APP_SLUG}-windows-x64.zip" > SHA256SUMS
+            "${APP_SLUG}-windows-x64.zip" \
+            "${APP_SLUG}-optional-plugins.zip" > SHA256SUMS
           "$oem_bin" --release-manifest .
 
       - name: Set up Bun for CTFile publishing
@@ -1390,6 +1411,7 @@ jobs:
             --file "dist/${APP_SLUG}-macos-arm64.dmg" \
             --file "dist/${APP_SLUG}-windows-x64-setup.exe" \
             --file "dist/${APP_SLUG}-windows-x64.zip" \
+            --file "dist/${APP_SLUG}-optional-plugins.zip" \
             --file dist/SHA256SUMS && [[ -s dist/ctfile-links.md ]]; then
             {
               echo "published=true"
@@ -1413,6 +1435,7 @@ jobs:
             dist/${{ env.APP_SLUG }}-macos-arm64.dmg
             dist/${{ env.APP_SLUG }}-windows-x64-setup.exe
             dist/${{ env.APP_SLUG }}-windows-x64.zip
+            dist/${{ env.APP_SLUG }}-optional-plugins.zip
             dist/SHA256SUMS
             ${{ steps.ctfile.outputs.links_file }}
 

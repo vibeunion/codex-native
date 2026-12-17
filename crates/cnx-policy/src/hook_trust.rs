@@ -150,22 +150,77 @@ pub fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
+fn split_shell_command_tokens(command: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                } else if ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            cur.push(next);
+                            chars.next();
+                            continue;
+                        }
+                    }
+                    cur.push(ch);
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => {
+                if ch == '\'' || ch == '"' {
+                    quote = Some(ch);
+                } else if ch.is_whitespace() || ch == ';' {
+                    if !cur.is_empty() {
+                        tokens.push(std::mem::take(&mut cur));
+                    }
+                } else {
+                    cur.push(ch);
+                }
+            }
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 pub(crate) fn referenced_script_digest(command: &str, roots: &[&Path]) -> Option<String> {
-    for raw_tok in command.split_whitespace() {
+    for raw_tok in split_shell_command_tokens(command) {
         let cleaned = raw_tok
             .trim_matches(|c| c == '"' || c == '\'' || c == ';')
             .replace("$(git rev-parse --show-toplevel)/", "")
+            .replace("${CODEX_PLUGIN_ROOT}/", "")
             .replace("${CLAUDE_PLUGIN_ROOT}/", "")
             .replace("${PLUGIN_ROOT}/", "");
         if cleaned.is_empty() || cleaned.starts_with('-') {
             continue;
         }
-        let looks_like_script = cleaned.contains(".codex/hooks/")
-            || cleaned.contains("hooks/")
-            || cleaned.ends_with(".sh")
-            || cleaned.ends_with(".py")
-            || cleaned.ends_with(".js")
-            || cleaned.ends_with(".ps1");
+        let norm = cleaned.replace('\\', "/");
+        let looks_like_script = norm.contains(".codex/hooks/")
+            || norm.contains("hooks/")
+            || norm.contains("scripts/")
+            || norm.ends_with(".sh")
+            || norm.ends_with(".py")
+            || norm.ends_with(".js")
+            || norm.ends_with(".cmd")
+            || norm.ends_with(".bat")
+            || norm.ends_with(".ps1");
         if !looks_like_script {
             continue;
         }
