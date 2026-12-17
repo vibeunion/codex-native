@@ -324,7 +324,6 @@ impl PiDesktopApp {
             }
         }
         let headless_test = crate::headless_platform::is_headless_requested();
-        let show_pwsh_banner = !preferences.dismissed_powershell_banner;
         let native_tray = native_tray::NativeTrayController::new();
         if preferences.native_tray_enabled && !headless_test {
             let _ = native_tray.start();
@@ -497,6 +496,12 @@ impl PiDesktopApp {
                 composer_prediction: None,
                 summary_section_filter: 0,
                 summary_draft_input,
+                trajectory_search_input: cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .placeholder("搜索轨迹节点或工具参数 / Filter trajectory...")
+                }),
+                trajectory_role_filter: 0,
+                expanded_trajectory_keys: HashSet::new(),
                 terminal_more_open: false,
                 review_toolbar_more_open: false,
             },
@@ -516,12 +521,7 @@ impl PiDesktopApp {
                 native_tray,
                 native_helper_poller: None,
                 show_onboard_banner: true,
-                show_powershell_upgrade_banner: show_pwsh_banner,
                 show_quick_actions: true,
-                powershell_info: installer::windows_tools::PowerShellInfo::not_detected(),
-                pwsh_downloading: false,
-                pwsh_downloaded_path: None,
-                pwsh_download_error: None,
                 coreutils_status: installer::InstallInfo::new()
                     .ok()
                     .map(|info| {

@@ -1,14 +1,15 @@
 //! Native OS menu bar / system tray companion helper.
 //!
 //! macOS uses a lightweight Swift `NSStatusBar` helper cached under
-//! `~/.codex-native/helpers/`; Windows uses PowerShell; Linux runs the pure-Rust
-//! StatusNotifierItem D-Bus helper in `linux_tray.rs`.
+//! `~/.codex-native/helpers/`; Windows runs the pure-Rust Win32 `Shell_NotifyIconW`
+//! helper in `windows_tray.rs`; Linux runs the pure-Rust StatusNotifierItem D-Bus
+//! helper in `linux_tray.rs`.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::{BufRead, BufReader, Write};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(target_os = "macos")]
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -111,17 +112,17 @@ impl NativeTrayController {
             }
             #[cfg(target_os = "windows")]
             {
-                let script = ensure_windows_tray_helper()?;
-                let mut cmd = Command::new("powershell");
+                let exe = std::env::current_exe()
+                    .context("Failed to resolve current executable for Windows tray helper")?;
+                let mut cmd = Command::new(&exe);
                 cnx_protocol::process::hide_std_console_window(&mut cmd);
-                cmd.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
-                    .arg(&script)
+                cmd.arg("--windows-tray-helper")
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn()
                     .with_context(|| {
-                        format!("Failed to launch Windows tray helper {}", script.display())
+                        format!("Failed to launch Windows tray helper {}", exe.display())
                     })?
             }
             #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
@@ -320,57 +321,4 @@ app.setActivationPolicy(.accessory)
 let del = TrayDelegate()
 app.delegate = del
 app.run()
-"##;
-
-#[cfg(target_os = "windows")]
-fn ensure_windows_tray_helper() -> Result<PathBuf> {
-    let dir = cnx_runtime::default_managed_data_dir()
-        .context("Managed data directory unavailable for tray helper")?
-        .join("helpers");
-    std::fs::create_dir_all(&dir)?;
-    let script_path = dir.join("codex-tray-v1.ps1");
-    std::fs::write(&script_path, WINDOWS_TRAY_PS1)?;
-    Ok(script_path)
-}
-
-#[cfg(target_os = "windows")]
-const WINDOWS_TRAY_PS1: &str = r##"Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$icon = New-Object System.Windows.Forms.NotifyIcon
-$icon.Icon = [System.Drawing.SystemIcons]::Information
-$icon.Text = "Codex Native · Idle"
-$icon.Visible = $true
-
-$menu = New-Object System.Windows.Forms.ContextMenuStrip
-function Emit-Act($act) {
-    [Console]::Out.WriteLine((@{ action = $act } | ConvertTo-Json -Compress))
-    [Console]::Out.Flush()
-}
-$items = @(
-    @("Show Codex Native", "show_main_window"),
-    @("Quick Ask", "open_quick_ask"),
-    @("Pending Approvals", "open_approvals"),
-    @("Voice Dictation", "toggle_voice")
-)
-foreach ($pair in $items) {
-    $mi = $menu.Items.Add($pair[0])
-    $act = $pair[1]
-    $mi.Add_Click({ Emit-Act $act }.GetNewClosure())
-}
-$q = $menu.Items.Add("Quit Companion")
-$q.Add_Click({ Emit-Act "quit"; $icon.Visible = $false; [System.Windows.Forms.Application]::Exit() })
-$icon.ContextMenuStrip = $menu
-
-[System.Threading.Tasks.Task]::Run([Action]{
-    while ($line = [Console]::In.ReadLine()) {
-        try { $obj = $line | ConvertFrom-Json } catch { continue }
-        $r = [int]$obj.running; $p = [int]$obj.pending_approvals
-        if ($p -gt 0) { $icon.Text = "Running: $r · Approvals: $p" }
-        elseif ($r -gt 0) { $icon.Text = "Running threads: $r" }
-        else { $icon.Text = "Codex Native · Idle" }
-    }
-    [System.Windows.Forms.Application]::Exit()
-}) | Out-Null
-
-[System.Windows.Forms.Application]::Run()
 "##;

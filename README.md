@@ -213,33 +213,19 @@ iscc /DAppVersion=0.4.6 /DSourceDir=dist\windows /DOutputDir=dist scripts\instal
 # 便携模式直接运行（与直接双击相同）
 .\codex-native.exe --portable
 
-# 查看当前安装、Coreutils 与 PowerShell 状态
+# 查看当前安装、Coreutils 与内置 brush Agent Shell 状态
 .\codex-native.exe --install-status
 
 # 清理快捷方式、环境变量与安装文件
 .\codex-native.exe --uninstall
 ```
 
-### 3. PowerShell 一键远程/本地快速安装
-通过一行 PowerShell 命令自动安装并启动：
-```powershell
-# 本地脚本安装
-.\scripts\install.ps1
+### 3. 图形界面内一键修复与集成
+打开 Codex Native 桌面端后，点击左下角 **设置 (Settings) -> Windows 安装与系统集成**，即可随时一键修复快捷方式与用户 `PATH`（纯 Win32 COM/注册表直连，零系统 PowerShell 依赖），并查看 Coreutils 与 Agent Shell 运行时状态。
 
-# 远程一键部署
-irm https://raw.githubusercontent.com/vibeunion/codex-native/main/scripts/install.ps1 | iex
-```
-
-### 4. 图形界面内一键修复与集成
-打开 Codex Native 桌面端后，点击左下角 **设置 (Settings) -> Windows 安装与系统集成**，即可随时一键修复快捷方式，并查看 Coreutils 与 PowerShell 状态。
-
-### 4. 默认附带 Microsoft Coreutils 与 PowerShell 7 升级建议
-* **默认安装 Coreutils**：Windows 安装包默认包含微软签名版 [`microsoft/coreutils`](https://github.com/microsoft/coreutils)（MIT License）。安装脚本与自安装器会自动将其免提权部署至 `%LOCALAPPDATA%\Programs\<AppName>\coreutils\bin`（通过 NTFS 硬链接提供 `ls`、`cat`、`grep`、`find` 等 UNIX 常用命令）并加入用户 `PATH`；如不需要可在运行 `install.ps1` 时传入 `-NoCoreutils`。
-* **建议升级到最新版 PowerShell 7**：Coreutils 要求 **PowerShell 7.4+**（推荐升级到 **PowerShell 7.6+ / 最新版** 以支持 `~` 路径展开与完整字节流管道）。如果当前仍在使用 Windows PowerShell 5.x，安装器、命令行状态检查与桌面端都会提示你升级，可通过以下命令一键安装/升级：
-```powershell
-winget install --id Microsoft.PowerShell --source winget
-# 或从官方发布页下载最新版：https://github.com/PowerShell/PowerShell/releases/latest
-```
+### 4. 内置纯 Rust Bash (`brush-core`) + Direct `argv` + Microsoft Coreutils（零 PowerShell 依赖）
+* **内置纯 Rust Bash 与 Direct `argv`**：Agent 命令默认通过嵌入式 `brush-core` Bash 解释器与 Direct `argv` 进程直连执行，结合 Windows Job Object + 受限/低完整性令牌（Low-Integrity Token）实现免提权 OS 沙箱隔离，完全不依赖系统 Windows PowerShell 5.1 或 PowerShell 7。
+* **默认安装 Coreutils**：Windows 安装包（`setup.exe` 与便携 `.zip`）默认附带微软签名版 [`microsoft/coreutils`](https://github.com/microsoft/coreutils)（MIT License）。Inno Setup 安装器与 `--install` 自安装器会自动将其免提权部署至 `%LOCALAPPDATA%\Programs\<AppName>\coreutils\bin`（通过 NTFS 硬链接提供 `ls`、`cat`、`sort`、`uniq`、`wc`、`head`、`tail` 等 POSIX 工具）并加入运行时 `PATH`，与内置 `grep`/`which`/`sh`/`bash` 无缝协同。
 
 ---
 
@@ -254,11 +240,8 @@ https://www.gnu.org/licenses/agpl-3.0.html.
 `cargo clippy --locked --workspace --all-targets -- -D warnings`, and
 `cargo test --locked --workspace`. Use `--locked` when building release artifacts.
 
-Pushing a `v*` tag runs the checks and builds, then publishes the Windows executable,
-Windows bundle and macOS arm64 archive as GitHub Release assets. The PowerShell installer
-resolves `latest` to one tag and checks the executable SHA256 before installation.
-`-Version 0.1.0` selects tag `v0.1.0`. A remote installation requires a successfully
-published release; local builds remain usable via `-LocalExePath`.
+Pushing a `v*` tag runs the checks and builds, then publishes the Windows Inno Setup installer (`*-windows-x64-setup.exe`),
+Windows portable bundle (`*-windows-x64.zip`), macOS arm64 DMG (`*-macos-arm64.dmg`), and `SHA256SUMS` as GitHub Release assets.
 
 ### 国内下载（CTFile）
 

@@ -39,8 +39,6 @@ pub(super) use providers::{
 use select_motion::SettingsSelect;
 pub(super) use select_motion::{settings_choices, SettingsChoices};
 
-struct SettingsPowerShellCopyNotice;
-
 /// Application-owned geometry with the library's native switch semantics.
 type SwitchChangeHandler = Box<dyn Fn(&bool, &mut Window, &mut App)>;
 

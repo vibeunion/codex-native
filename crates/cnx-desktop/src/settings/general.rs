@@ -415,114 +415,16 @@ impl PiDesktopApp {
                     ))
                     .child(div().h(px(1.)).bg(rgba(c.settings_border)))
                     .child(setting_row(
-                        "PowerShell",
-                        if self.native_ui.pwsh_downloading {
-                            self.tr(
-                                "正在经由 gh-proxy 国内镜像加速下载最新版 PowerShell 7 安装包（含 SHA-256 校验）…",
-                                "Downloading PowerShell 7 installer via gh-proxy mirrors (with SHA-256 check)…",
-                            )
-                            .to_string()
-                        } else if let Some(p) = self
-                            .native_ui
-                            .pwsh_downloaded_path
-                            .as_ref()
-                            .filter(|p| p.is_file())
-                        {
-                            if self.language == Language::Chinese {
-                                format!("安装包已下载并校验就绪：{}（双击完成安装）", p.display())
-                            } else {
-                                format!("Installer downloaded & verified: {}", p.display())
-                            }
-                        } else {
-                            self.native_ui.powershell_info.status_summary(self.language)
-                        },
+                        self.tr("Agent Shell 运行时", "Agent Shell Runtime"),
+                        installer::windows_tools::agent_shell_runtime_summary(self.language),
                         div()
-                            .h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.))
-                            .child(SettingsCommand::new(
-                                "settings-open-pwsh-download",
-                                settings_secondary_button(
-                                    "settings-open-pwsh-download",
-                                    self.tr("gh-proxy 直链下载 (.msi)", "gh-proxy Direct (.msi)"),
-                                    Glyph::Download,
-                                    self.ui_text(14.),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_pwsh_mirror_download_url(cx);
-                                })),
-                                CommandKind::Neutral,
-                                c,
-                                self.preferences.reduced_motion,
-                            ))
-                            .child(SettingsCommand::new(
-                                "settings-download-pwsh-pkg",
-                                settings_secondary_button(
-                                    "settings-download-pwsh-pkg",
-                                    if self.native_ui.pwsh_downloading {
-                                        self.tr("下载中…", "Downloading…")
-                                    } else if self
-                                        .native_ui
-                                        .pwsh_downloaded_path
-                                        .as_ref()
-                                        .is_some_and(|p| p.is_file())
-                                    {
-                                        self.tr("启动安装", "Run Installer")
-                                    } else {
-                                        self.tr("应用内下载", "In-App Download")
-                                    },
-                                    Glyph::ExternalLink,
-                                    self.ui_text(14.),
-                                )
-                                .disabled(self.native_ui.pwsh_downloading)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.download_pwsh_installer_action(cx);
-                                })),
-                                CommandKind::Neutral,
-                                c,
-                                self.preferences.reduced_motion,
-                            ))
-                            .when(self.native_ui.powershell_info.needs_upgrade_notice(), |controls| {
-                                let fallback_cmd = self.native_ui.powershell_info.upgrade_command();
-                                controls.child(SettingsCommand::new(
-                                    "settings-copy-pwsh-upgrade",
-                                    settings_secondary_button(
-                                        "settings-copy-pwsh-upgrade",
-                                        self.tr("复制命令", "Copy cmd"),
-                                        Glyph::Copy,
-                                        self.ui_text(14.),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let use_domestic = this.language == Language::Chinese
-                                            || !this.preferences.proxy.gh_clone_proxy.trim().is_empty()
-                                            || this.preferences.proxy.enable_builtin_gh_mirrors;
-                                        let cmd = if use_domestic {
-                                            installer::windows_tools::pwsh_domestic_install_command(
-                                                installer::windows_tools::PWSH_FALLBACK_MSI_VERSION,
-                                                installer::windows_tools::current_pwsh_windows_arch_slug(),
-                                                &this.preferences.proxy,
-                                            )
-                                        } else {
-                                            fallback_cmd.to_string()
-                                        };
-                                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                                        window.push_notification(
-                                            Notification::new()
-                                                .id::<SettingsPowerShellCopyNotice>()
-                                                .message(this.tr(
-                                                    "已复制 gh-proxy 镜像一键安装命令",
-                                                    "PowerShell upgrade command copied",
-                                                )),
-                                            cx,
-                                        );
-                                    })),
-                                    CommandKind::Neutral,
-                                    c,
-                                    self.preferences.reduced_motion,
-                                ))
-                            })
+                            .px(px(8.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgba(c.card_user_bg))
+                            .text_size(self.ui_text(12.))
+                            .text_color(rgb(c.accent_green))
+                            .child("brush-core · Direct argv")
                             .into_any_element(),
                         false,
                         c,

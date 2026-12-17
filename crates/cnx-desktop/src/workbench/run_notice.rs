@@ -17,7 +17,6 @@ use gpui_kit::{
 use std::time::Duration;
 
 struct CopyErrorNotice;
-struct CopyPowerShellNotice;
 
 fn column(width: Pixels, empty: bool) -> Div {
     div()
@@ -260,44 +259,6 @@ fn codex_import_notice_visible(
     has_candidate: bool,
 ) -> bool {
     show && api_key.trim().is_empty() && !dismissed && has_candidate
-}
-
-fn powershell_upgrade_notice_visible(
-    show: bool,
-    info: &crate::installer::windows_tools::PowerShellInfo,
-    downloading: bool,
-) -> bool {
-    (show || downloading) && info.needs_upgrade_notice()
-}
-
-fn powershell_copy_button(label: &'static str, font_size: Pixels, colors: &ThemeColors) -> Button {
-    outline_button("copy-pwsh-upgrade", false, colors)
-        .px(px(8.))
-        .accessibility_label(label)
-        .child(icon_action_content(Glyph::Copy, label, font_size))
-}
-
-fn powershell_in_app_download_button(
-    label: &'static str,
-    font_size: Pixels,
-    disabled: bool,
-    colors: &ThemeColors,
-) -> Button {
-    outline_button("download-pwsh-pkg", disabled, colors)
-        .px(px(8.))
-        .accessibility_label(label)
-        .child(icon_action_content(Glyph::Download, label, font_size))
-}
-
-fn powershell_mirror_link_button(
-    label: &'static str,
-    font_size: Pixels,
-    colors: &ThemeColors,
-) -> Button {
-    outline_button("open-pwsh-download", false, colors)
-        .px(px(8.))
-        .accessibility_label(label)
-        .child(icon_action_content(Glyph::Download, label, font_size))
 }
 
 fn codex_import_message(
@@ -768,169 +729,6 @@ impl PiDesktopApp {
                                     })),
                                     colors: *colors,
                                     disabled: installing,
-                                    reduced_motion: self.preferences.reduced_motion,
-                                }),
-                        ),
-                )
-                .into_any_element(),
-        )
-    }
-
-    pub(super) fn powershell_upgrade_notice(
-        &self,
-        width: Pixels,
-        empty: bool,
-        colors: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let downloading = self.native_ui.pwsh_downloading;
-        if !powershell_upgrade_notice_visible(
-            self.native_ui.show_powershell_upgrade_banner,
-            &self.native_ui.powershell_info,
-            downloading,
-        ) {
-            return None;
-        }
-        let downloaded_ready = self
-            .native_ui
-            .pwsh_downloaded_path
-            .as_ref()
-            .is_some_and(|p| p.is_file());
-        let text = if downloading {
-            self.tr(
-                "正在经由 gh-proxy 国内镜像加速下载最新版 PowerShell 7 安装包（自动校验 SHA-256）…",
-                "Downloading latest PowerShell 7 installer via gh-proxy mirrors (verifying SHA-256)…",
-            )
-            .to_string()
-        } else if downloaded_ready {
-            self.tr(
-                "PowerShell 7 安装包已下载并校验完成，点击“启动安装”即可升级（完成后重启应用）。",
-                "PowerShell 7 installer downloaded & verified; click Run Installer to upgrade.",
-            )
-            .to_string()
-        } else if let Some(ref err) = self.native_ui.pwsh_download_error {
-            if self.language == Language::Chinese {
-                format!("应用内下载失败：{err}（请直接点击“gh-proxy 直链下载”拉起浏览器下载 .msi）")
-            } else {
-                format!("In-app download failed: {err} (click gh-proxy Direct .msi to download)")
-            }
-        } else {
-            self.native_ui
-                .powershell_info
-                .banner_message(self.language)?
-        };
-        let in_app_label = if downloading {
-            self.tr("下载中…", "Downloading…")
-        } else if downloaded_ready {
-            self.tr("启动安装", "Run Installer")
-        } else if self.native_ui.pwsh_download_error.is_some() {
-            self.tr("重试应用内下载", "Retry In-App")
-        } else {
-            self.tr("应用内下载", "In-App Download")
-        };
-        let wrapper = if empty {
-            setup_wrapper()
-        } else {
-            div()
-                .w_full()
-                .min_w_0()
-                .flex_shrink_0()
-                .h_flex()
-                .justify_center()
-        };
-        Some(
-            wrapper
-                .child(
-                    column(width.min(px(672.)), empty)
-                        .id("powershell-upgrade-notice")
-                        .role(Role::Status)
-                        .child(
-                            surface(self.ui_text(14.), colors)
-                                .child(message(ErrorBannerTone::Failure, text, colors))
-                                .child(NoticeAction {
-                                    id: "open-pwsh-download",
-                                    button: powershell_mirror_link_button(
-                                        self.tr("gh-proxy 直链下载 (.msi)", "gh-proxy Direct (.msi)"),
-                                        self.ui_text(14.),
-                                        colors,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_pwsh_mirror_download_url(cx);
-                                    })),
-                                    colors: *colors,
-                                    disabled: false,
-                                    reduced_motion: self.preferences.reduced_motion,
-                                })
-                                .child(NoticeAction {
-                                    id: "download-pwsh-pkg",
-                                    button: powershell_in_app_download_button(
-                                        in_app_label,
-                                        self.ui_text(14.),
-                                        downloading,
-                                        colors,
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.download_pwsh_installer_action(cx);
-                                    })),
-                                    colors: *colors,
-                                    disabled: downloading,
-                                    reduced_motion: self.preferences.reduced_motion,
-                                })
-                                .child(NoticeAction {
-                                    id: "copy-pwsh-upgrade",
-                                    button: powershell_copy_button(
-                                        self.tr("复制命令", "Copy cmd"),
-                                        self.ui_text(14.),
-                                        colors,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let use_domestic = this.language == Language::Chinese
-                                            || !this.preferences.proxy.gh_clone_proxy.trim().is_empty()
-                                            || this.preferences.proxy.enable_builtin_gh_mirrors;
-                                        let cmd = if use_domestic {
-                                            crate::installer::windows_tools::pwsh_domestic_install_command(
-                                                crate::installer::windows_tools::PWSH_FALLBACK_MSI_VERSION,
-                                                crate::installer::windows_tools::current_pwsh_windows_arch_slug(),
-                                                &this.preferences.proxy,
-                                            )
-                                        } else {
-                                            this.native_ui
-                                                .powershell_info
-                                                .upgrade_command()
-                                                .to_string()
-                                        };
-                                        cx.write_to_clipboard(ClipboardItem::new_string(cmd));
-                                        window.push_notification(
-                                            Notification::new()
-                                                .id::<CopyPowerShellNotice>()
-                                                .message(this.tr(
-                                                    "已复制 gh-proxy 镜像一键安装命令",
-                                                    "PowerShell upgrade command copied",
-                                                )),
-                                            cx,
-                                        );
-                                    })),
-                                    colors: *colors,
-                                    disabled: false,
-                                    reduced_motion: self.preferences.reduced_motion,
-                                })
-                                .child(NoticeAction {
-                                    id: "dismiss-pwsh-notice",
-                                    button: dismiss_button(
-                                        "dismiss-pwsh-notice",
-                                        self.tr("不再提示", "Don't show again"),
-                                        downloading,
-                                        colors,
-                                    )
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.native_ui.show_powershell_upgrade_banner = false;
-                                        this.preferences.dismissed_powershell_banner = true;
-                                        this.persist_active_session();
-                                        this.scroll_ui.root_focus.focus(window, cx);
-                                        cx.notify();
-                                    })),
-                                    colors: *colors,
-                                    disabled: downloading,
                                     reduced_motion: self.preferences.reduced_motion,
                                 }),
                         ),
@@ -1508,39 +1306,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn powershell_upgrade_notice_visibility_and_action_keys() {
-        use crate::installer::windows_tools::{PowerShellInfo, SemVer};
-
-        let legacy = PowerShellInfo::classify(None, Some(SemVer::new(5, 1, 22621)));
-        let outdated = PowerShellInfo::classify(Some(SemVer::new(7, 4, 6)), None);
-        let current = PowerShellInfo::classify(Some(SemVer::new(7, 6, 0)), None);
-        let none = PowerShellInfo::not_detected();
-
-        assert!(!powershell_upgrade_notice_visible(true, &legacy, false));
-        assert!(!powershell_upgrade_notice_visible(false, &legacy, false));
-        assert!(!powershell_upgrade_notice_visible(false, &legacy, true));
-        assert!(!powershell_upgrade_notice_visible(true, &outdated, false));
-        assert!(!powershell_upgrade_notice_visible(true, &current, false));
-        assert!(!powershell_upgrade_notice_visible(true, &none, false));
-
-        let phases = ["pointer", "pointer-observer", "background", "border"];
-        let keys: std::collections::HashSet<_> = [
-            "copy-run-error",
-            "retry-run",
-            "dismiss-run-notice",
-            "onboard-settings",
-            "onboard-dismiss",
-            "download-pwsh-pkg",
-            "copy-pwsh-upgrade",
-            "open-pwsh-download",
-            "dismiss-pwsh-notice",
-        ]
-        .into_iter()
-        .flat_map(|id| phases.into_iter().map(move |phase| action_key(id, phase)))
-        .collect();
-        assert_eq!(keys.len(), 36);
     }
 }
