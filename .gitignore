@@ -29,3 +29,8 @@ docs/visual-parity/runs/
 .env.*
 !.env.example
 .cargo/
+
+# Generated OEM custom watermark asset & Python bytecode
+crates/cnx-desktop/assets/oem-logo.png
+__pycache__/
+*.py[cod]

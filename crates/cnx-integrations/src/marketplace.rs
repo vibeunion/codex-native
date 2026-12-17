@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MARKETPLACE_REPO: &str = "vibeunion/codex-native-marketplace";
 
+pub fn default_marketplace_repo() -> String {
+    cnx_protocol::AppIdentity::marketplace_repo()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MarketplaceItemKind {
@@ -162,8 +166,9 @@ pub fn validate_safe_marketplace_http_url(raw: &str) -> Result<reqwest::Url> {
 
 pub fn parse_marketplace_repo(input: &str) -> Result<MarketplaceSource> {
     let trimmed = input.trim();
+    let fallback = default_marketplace_repo();
     let effective = if trimmed.is_empty() {
-        DEFAULT_MARKETPLACE_REPO
+        fallback.as_str()
     } else {
         trimmed
     };
@@ -366,15 +371,16 @@ fn sanitize_marketplace_index_for_build(index: &mut MarketplaceIndex) {
 /// Curated bilingual starter catalog embedded in the binary so first-launch users without
 /// `~/.codex` or GitHub connectivity still have ready-to-use skills, prompts, agents and MCPs.
 pub fn builtin_offline_marketplace_index() -> MarketplaceIndex {
+    let brand = cnx_protocol::AppIdentity::from_environment().brand_name;
     let mut index = MarketplaceIndex {
         schema_version: 1,
-        name: "Codex Native Starter Catalog (Offline)".into(),
-        name_zh: "Codex Native 内置精选目录（离线可用）".into(),
-        name_en: "Codex Native Starter Catalog (Offline)".into(),
+        name: format!("{brand} Starter Catalog (Offline)"),
+        name_zh: format!("{brand} 内置精选目录（离线可用）"),
+        name_en: format!("{brand} Starter Catalog (Offline)"),
         description: "Embedded starter skills, prompts, agents and MCP templates.".into(),
         description_zh: "内置离线可用的精选技能、命令模板、子代理与常用 MCP 预设。".into(),
         description_en: "Embedded starter skills, prompts, agents and MCP templates.".into(),
-        repository: DEFAULT_MARKETPLACE_REPO.into(),
+        repository: default_marketplace_repo(),
         generated_at: "builtin".into(),
         items: vec![
             MarketplaceItem {

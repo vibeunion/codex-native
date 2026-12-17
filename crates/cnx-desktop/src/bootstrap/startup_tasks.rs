@@ -640,7 +640,9 @@ impl PiDesktopApp {
             }
         })
         .detach();
-        if self.preferences.auto_check_updates && !self.preferences.update_repo.trim().is_empty() {
+        let has_default_update_repo = !self.preferences.update_repo.trim().is_empty()
+            || !cnx_runtime::AppIdentity::github_repo().trim().is_empty();
+        if self.preferences.auto_check_updates && has_default_update_repo {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(5))

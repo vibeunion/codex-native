@@ -8,6 +8,9 @@ version="${3:?version required}"
 whisper_model_path="${4:-}"
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 app_name="${APP_BRAND_NAME:-Codex Native}"
+app_slug="${APP_SLUG:-codex-native}"
+bundle_id="${APP_BUNDLE_ID:-com.native.desktop}"
+url_scheme="${APP_URL_SCHEME:-agentconfig}"
 app_dir_name="${app_name//\//-}.app"
 app="$output_dir/$app_dir_name"
 signing_identity="${MACOS_SIGNING_IDENTITY:-}"
@@ -74,7 +77,7 @@ if [[ "$package_cnx_only" == "0" ]]; then
         exit 1
     fi
 fi
-icon_path="$script_dir/macos/AppIcon.icns"
+icon_path="${APP_MACOS_ICON_PATH:-$script_dir/macos/AppIcon.icns}"
 [[ -f "$icon_path" ]] || { printf '%s\n' "Missing app icon: $icon_path" >&2; exit 1; }
 entitlements_path="$script_dir/macos/entitlements.plist"
 [[ -f "$entitlements_path" ]] || { printf '%s\n' "Missing entitlements: $entitlements_path" >&2; exit 1; }
@@ -117,10 +120,16 @@ if [[ -n "$whisper_model_path" ]]; then
     mkdir -p "$app/Contents/Resources/models"
     cp "$whisper_model_path" "$app/Contents/Resources/models/ggml-base-q5_1.bin"
 fi
+/usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $bundle_id" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleName $app_name" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName $app_name" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :NSScreenCaptureUsageDescription $app_name captures desktop and window screenshots when you ask the assistant to inspect or automate on-screen interfaces." "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :NSAppleEventsUsageDescription $app_name sends Apple Events to focus or automate macOS applications when requested." "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription $app_name accesses the microphone for local Whisper voice dictation." "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLName $app_name Config Bundle" "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 $url_scheme" "$app/Contents/Info.plist"
 plutil -lint "$app/Contents/Info.plist"
 
 if [[ -n "$signing_identity" ]]; then
@@ -129,12 +138,12 @@ if [[ -n "$signing_identity" ]]; then
         --sign "$signing_identity" "$app"
 elif [[ "$adhoc_sign" == "1" ]]; then
     codesign --force --deep --sign - \
-        --identifier com.native.desktop \
+        --identifier "$bundle_id" \
         --entitlements "$entitlements_path" "$app"
 fi
 
 if [[ "$notarization_requested" == "1" ]]; then
-    notarization_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-native-notarization.XXXXXX")"
+    notarization_dir="$(mktemp -d "${TMPDIR:-/tmp}/${app_slug}-notarization.XXXXXX")"
     cleanup_dirs+=("$notarization_dir")
     notarization_zip="$notarization_dir/${app_dir_name%.app}.zip"
     ditto -c -k --keepParent "$app" "$notarization_zip"
@@ -147,8 +156,8 @@ if [[ "$notarization_requested" == "1" ]]; then
     codesign --verify --deep --strict --verbose=2 "$app"
 fi
 
-dmg_path="$output_dir/codex-native-macos-arm64.dmg"
-dmg_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/codex-native-dmg.XXXXXX")"
+dmg_path="$output_dir/${app_slug}-macos-arm64.dmg"
+dmg_work_dir="$(mktemp -d "${TMPDIR:-/tmp}/${app_slug}-dmg.XXXXXX")"
 cleanup_dirs+=("$dmg_work_dir")
 dmg_staging_dir="$dmg_work_dir/staging"
 rw_dmg="$dmg_work_dir/rw.dmg"

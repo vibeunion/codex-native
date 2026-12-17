@@ -1856,9 +1856,11 @@ pub(super) fn message_time_label(timestamp_ms: i64, chinese: bool) -> Option<Str
     ))
 }
 
+#[cfg(not(has_oem_logo))]
 pub(super) const LIGHT_EMPTY_LOGO_PATH: &str =
     "M336 62C284 24 220 12 163 26C83 46 34 98 34 160C34 222 83 274 163 294C220 308 284 296 336 258";
 
+#[cfg(not(has_oem_logo))]
 pub(super) fn light_empty_logo_svg(color: u32) -> String {
     let channel_r = (color >> 24) & 0xff;
     let channel_g = (color >> 16) & 0xff;
@@ -1870,26 +1872,42 @@ pub(super) fn light_empty_logo_svg(color: u32) -> String {
 }
 
 pub(super) fn empty_logo_image(dark: bool, subtlest: u32) -> Arc<gpui::Image> {
-    if dark {
-        static DARK: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-        return DARK
+    #[cfg(has_oem_logo)]
+    {
+        let _ = (dark, subtlest);
+        static OEM_LOGO: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+        return OEM_LOGO
             .get_or_init(|| {
                 Arc::new(gpui::Image::from_bytes(
-                    gpui::ImageFormat::Svg,
-                    include_bytes!("../../assets/empty-state-dark.svg").to_vec(),
+                    gpui::ImageFormat::Png,
+                    include_bytes!("../../assets/oem-logo.png").to_vec(),
                 ))
             })
             .clone();
     }
-    static LIGHT: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
-    LIGHT
-        .get_or_init(|| {
-            Arc::new(gpui::Image::from_bytes(
-                gpui::ImageFormat::Svg,
-                light_empty_logo_svg(subtlest).into_bytes(),
-            ))
-        })
-        .clone()
+    #[cfg(not(has_oem_logo))]
+    {
+        if dark {
+            static DARK: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+            return DARK
+                .get_or_init(|| {
+                    Arc::new(gpui::Image::from_bytes(
+                        gpui::ImageFormat::Svg,
+                        include_bytes!("../../assets/empty-state-dark.svg").to_vec(),
+                    ))
+                })
+                .clone();
+        }
+        static LIGHT: std::sync::OnceLock<Arc<gpui::Image>> = std::sync::OnceLock::new();
+        LIGHT
+            .get_or_init(|| {
+                Arc::new(gpui::Image::from_bytes(
+                    gpui::ImageFormat::Svg,
+                    light_empty_logo_svg(subtlest).into_bytes(),
+                ))
+            })
+            .clone()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

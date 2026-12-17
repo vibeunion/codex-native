@@ -60,6 +60,19 @@ const BRIDGE_README_MD: &str = include_str!(concat!(
     "/../../plugins/browser-bridge/README.md"
 ));
 
+fn rendered_bridge_manifest_json() -> String {
+    let brand = cnx_protocol::AppIdentity::from_environment().brand_name;
+    if brand == cnx_protocol::identity::DEFAULT_BRAND_NAME {
+        return BRIDGE_MANIFEST_JSON.to_string();
+    }
+    BRIDGE_MANIFEST_JSON
+        .replace(
+            "Codex Native Browser Bridge",
+            &format!("{brand} Browser Bridge"),
+        )
+        .replace("Codex Native", &brand)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BridgeConfig {
     pub port: u16,
@@ -192,11 +205,13 @@ fn start_lock() -> &'static AsyncMutex<()> {
 }
 
 pub fn bridge_dir() -> PathBuf {
+    let slug = cnx_protocol::AppIdentity::compiled_slug();
+    let dot_dir = format!(".{slug}");
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
-        .join(".codex-native")
+        .join(dot_dir)
         .join("browser-bridge")
 }
 
@@ -557,7 +572,7 @@ fn handle_extension_message(client: &BridgeClient, raw: String) {
 /// Writes the embedded unpacked MV3 extension plus the generated localhost config.
 pub fn release_bridge_extension(dir: &Path, cfg: &BridgeConfig) -> Result<()> {
     ensure_bridge_dir(dir)?;
-    std::fs::write(dir.join("manifest.json"), BRIDGE_MANIFEST_JSON)
+    std::fs::write(dir.join("manifest.json"), rendered_bridge_manifest_json())
         .context("Failed to write embedded bridge manifest.json")?;
     std::fs::write(dir.join("service_worker.js"), BRIDGE_SERVICE_WORKER_JS)
         .context("Failed to write embedded bridge service_worker.js")?;
@@ -600,7 +615,7 @@ pub fn ensure_bridge_runtime_sync() -> Result<BridgeInstallInfo> {
         });
     }
     ensure_bridge_dir(&dir)?;
-    std::fs::write(dir.join("manifest.json"), BRIDGE_MANIFEST_JSON)?;
+    std::fs::write(dir.join("manifest.json"), rendered_bridge_manifest_json())?;
     std::fs::write(dir.join("service_worker.js"), BRIDGE_SERVICE_WORKER_JS)?;
     std::fs::write(dir.join("README.md"), BRIDGE_README_MD)?;
     if !dir.join("bridge-config.js").exists() {
@@ -787,14 +802,16 @@ pub fn open_browser_url(url: &str) -> Result<String> {
 
 pub fn open_native_remote_debug_page() -> Result<String> {
     let browser = open_browser_url("chrome://inspect/#remote-debugging")?;
+    let brand = cnx_protocol::AppIdentity::from_environment().brand_name;
     Ok(format!(
-        "Opened chrome://inspect/#remote-debugging in {browser}. On Chrome 144+, enable the native remote debugging toggle and click Allow once when Codex Native connects (paste ws/http endpoint or use :9222)."
+        "Opened chrome://inspect/#remote-debugging in {browser}. On Chrome 144+, enable the native remote debugging toggle and click Allow once when {brand} connects (paste ws/http endpoint or use :9222)."
     ))
 }
 
 pub async fn run_bridge_install_wizard() -> Result<BridgeInstallInfo> {
     let mut info = ensure_bridge_runtime().await?;
     let dir = bridge_dir();
+    let brand = cnx_protocol::AppIdentity::from_environment().brand_name;
     rotate_bridge_token_in_dir(&dir)?;
     info.copied_to_clipboard = copy_to_clipboard(&info.extension_dir);
     info.folder_revealed = reveal_folder_in_file_manager(&dir);
@@ -807,7 +824,7 @@ pub async fn run_bridge_install_wizard() -> Result<BridgeInstallInfo> {
     }
     if info.notice.is_empty() {
         info.notice = format!(
-            "Released Codex Native Browser Bridge to {}. Path copied to clipboard{}; chrome://extensions/ opened. Enable Developer mode, click 'Load unpacked', choose this folder, then click the bridge icon (ON) on the tab you want to share.",
+            "Released {brand} Browser Bridge to {}. Path copied to clipboard{}; chrome://extensions/ opened. Enable Developer mode, click 'Load unpacked', choose this folder, then click the bridge icon (ON) on the tab you want to share.",
             info.extension_dir,
             if info.copied_to_clipboard { "" } else { " (copy failed)" }
         );
@@ -1064,8 +1081,9 @@ pub async fn auto_guide_bridge_extension_install() -> Result<String> {
     let _ = backend.hotkey(&enter_keys).await;
     sleep(Duration::from_millis(500)).await;
 
+    let brand = cnx_protocol::AppIdentity::from_environment().brand_name;
     Ok(format!(
-        "Auto-guided Chrome extension install: Developer mode enabled, Load unpacked opened, and folder {} selected{}. Confirm the native dialog if it is still open, then click the Codex Native Browser Bridge toolbar icon (ON) on the tab to share.",
+        "Auto-guided Chrome extension install: Developer mode enabled, Load unpacked opened, and folder {} selected{}. Confirm the native dialog if it is still open, then click the {brand} Browser Bridge toolbar icon (ON) on the tab to share.",
         info.extension_dir,
         if copied { " (path copied to clipboard)" } else { "" }
     ))

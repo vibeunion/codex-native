@@ -1,9 +1,11 @@
-; Codex Native Windows Installer Script (Inno Setup 6)
+; Codex Native / OEM White-Label Windows Installer Script (Inno Setup 6)
 ; Build locally on Windows with:
-;   iscc /DAppVersion=0.4.6 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
+;   iscc /DAppVersion=0.4.20 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
+; OEM white-label overrides:
+;   iscc /DAppName="Acme Studio" /DAppPublisher="Acme Team" /DAppURL="https://github.com/acme/studio" /DAppId="{GUID}" /DAppUrlScheme="acmestudio" /DOutputBaseFilename="acme-studio-windows-x64-setup" ...
 
 #ifndef AppVersion
-  #define AppVersion "0.4.19"
+  #define AppVersion "0.4.20"
 #endif
 
 #ifndef SourceDir
@@ -14,19 +16,42 @@
   #define OutputDir "..\dist"
 #endif
 
+#ifndef AppSlug
+  #define AppSlug "codex-native"
+#endif
+
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "codex-native-windows-x64-setup"
+  #define OutputBaseFilename AppSlug + "-windows-x64-setup"
 #endif
 
 ; CNX-only builds pass /DNoCodexHarness=1 and omit codex-harness.zst.
 
-#define AppName "Codex Native"
-#define AppExeName "codex-native.exe"
-#define AppPublisher "Codex Native Team"
-#define AppURL "https://github.com/vibeunion/codex-native"
+#ifndef AppName
+  #define AppName "Codex Native"
+#endif
+
+#ifndef AppExeName
+  #define AppExeName "codex-native.exe"
+#endif
+
+#ifndef AppPublisher
+  #define AppPublisher "Codex Native Team"
+#endif
+
+#ifndef AppURL
+  #define AppURL "https://github.com/vibeunion/codex-native"
+#endif
+
+#ifndef AppId
+  #define AppId "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
+#endif
+
+#ifndef AppUrlScheme
+  #define AppUrlScheme "agentconfig"
+#endif
 
 [Setup]
-AppId={{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}
+AppId={{#StringChange(AppId, '{', '{{')}
 AppName={#AppName}
 AppVerName={#AppName} {#AppVersion}
 AppVersion={#AppVersion}
@@ -62,8 +87,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [CustomMessages]
 PathIntegrationGroup=System & Terminal Integration:
-AddToPath=Add to User PATH (run codex-native from any terminal)
-RegisterAgentConfig=Register agentconfig:// URL protocol (optional)
+AddToPath=Add to User PATH (run {#AppSlug} from any terminal)
+RegisterAgentConfig=Register {#AppUrlScheme}:// URL protocol (optional)
 CoreutilsInitStatus=Initializing bundled Microsoft Coreutils...
 
 [Tasks]
@@ -88,9 +113,9 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: 
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; WorkingDir: "{app}"; IconFilename: "{app}\AppIcon.ico"; Comment: "{#AppName} AI Coding Assistant"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Classes\agentconfig"; ValueType: string; ValueName: ""; ValueData: "URL:AgentConfig Bundle"; Flags: uninsdeletekey; Tasks: registeragentconfig
-Root: HKCU; Subkey: "Software\Classes\agentconfig"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: registeragentconfig
-Root: HKCU; Subkey: "Software\Classes\agentconfig\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: registeragentconfig
+Root: HKCU; Subkey: "Software\Classes\{#AppUrlScheme}"; ValueType: string; ValueName: ""; ValueData: "URL:{#AppName} Config Bundle"; Flags: uninsdeletekey; Tasks: registeragentconfig
+Root: HKCU; Subkey: "Software\Classes\{#AppUrlScheme}"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: registeragentconfig
+Root: HKCU; Subkey: "Software\Classes\{#AppUrlScheme}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Tasks: registeragentconfig
 
 [Run]
 Filename: "{app}\coreutils\coreutils.exe"; Parameters: "coreutils-manager refresh"; WorkingDir: "{app}\coreutils"; StatusMsg: "{cm:CoreutilsInitStatus}"; Flags: runhidden waituntilterminated skipifdoesntexist

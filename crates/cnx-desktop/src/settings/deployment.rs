@@ -72,12 +72,12 @@ impl PiDesktopApp {
         } else if is_zh {
             format!(
                 "未检测到企业托管策略文件（{}）；当前使用个人模式。可通过 CODEX_NATIVE_MANAGED_POLICY 指定策略文件。",
-                cnx_app::default_managed_policy_path("codex-native").display()
+                cnx_app::default_managed_policy_path(&self.identity.slug()).display()
             )
         } else {
             format!(
                 "No managed policy file detected ({}); running in standalone mode. Set CODEX_NATIVE_MANAGED_POLICY to a signed policy file to enroll.",
-                cnx_app::default_managed_policy_path("codex-native").display()
+                cnx_app::default_managed_policy_path(&self.identity.slug()).display()
             )
         };
         let network_summary = if policy.managed {

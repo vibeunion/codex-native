@@ -294,8 +294,8 @@ async fn slide_counts_include_all_fixed_slides() {
 
 #[test]
 fn docx_entities_decode_once_and_stats_use_document_text() {
-    let text =
-        DocxReader::extract_text_from_bytes(include_bytes!("fixtures/xml-entities.docx")).unwrap();
+    let bytes = include_bytes!("../fixtures/xml-entities.docx");
+    let text = DocxReader::extract_text_from_bytes(bytes).unwrap();
     assert_eq!(text, "R&D <demo> \"quoted\" 'apostrophe' A 中 🙂 &amp;\n\n");
     let stats = DocxReader::compute_doc_stats(&text);
     assert_eq!(stats["characters_no_whitespace"], 37);
