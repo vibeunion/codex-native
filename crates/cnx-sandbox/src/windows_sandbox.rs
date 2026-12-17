@@ -691,8 +691,8 @@ mod imp {
 
     const CREATE_SUSPENDED: Dword = 0x0000_0004;
     const CREATE_UNICODE_ENVIRONMENT: Dword = 0x0000_0400;
-    const CREATE_NO_WINDOW: Dword = 0x0800_0000;
 
+    const STARTF_USESHOWWINDOW: Dword = 0x0000_0001;
     const STARTF_USESTDHANDLES: Dword = 0x0000_0100;
     const HANDLE_FLAG_INHERIT: Dword = 0x0000_0001;
 
@@ -1317,7 +1317,7 @@ mod imp {
                 dw_x_count_chars: 0,
                 dw_y_count_chars: 0,
                 dw_fill_attribute: 0,
-                dw_flags: if valid_stdio { STARTF_USESTDHANDLES } else { 0 },
+                dw_flags: STARTF_USESHOWWINDOW | if valid_stdio { STARTF_USESTDHANDLES } else { 0 },
                 w_show_window: 0,
                 cb_reserved2: 0,
                 lp_reserved2: null_mut(),
@@ -1326,7 +1326,10 @@ mod imp {
                 h_std_error: if valid_stdio { stderr_h } else { null_mut() },
             };
 
-            let creation_flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+            // CREATE_NO_WINDOW causes the child loader to fail with STATUS_DLL_INIT_FAILED
+            // (0xC0000142) under a restricted token on some Windows hosts; hide the window
+            // via STARTF_USESHOWWINDOW (SW_HIDE) instead.
+            let creation_flags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
             let inherit_flag: Bool = if valid_stdio { 1 } else { 0 };
 
             let mut pi = ProcessInformation {
@@ -1588,7 +1591,11 @@ mod tests {
         let spaced = root.path().join("Cmd Fallback Tools");
         std::fs::create_dir_all(&spaced).unwrap();
         let bat = spaced.join("probe.bat");
-        std::fs::write(&bat, "@echo off\r\necho fallback_arg=%~1\r\nexit /b 0\r\n").unwrap();
+        std::fs::write(
+            &bat,
+            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"arg1=%~1\"\r\necho fallback_arg=!arg1!\r\nexit /b 0\r\n",
+        )
+        .unwrap();
 
         let raw_cmd = format!(r#""{}" "hello & world""#, bat.display());
         let mut cmd = build_windows_cmd_command(&raw_cmd);

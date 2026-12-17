@@ -570,7 +570,8 @@ jobs:
             Remove-Item Env:CNX_BRUSH_SHELL_CMD -ErrorAction SilentlyContinue
             Remove-Item Env:CNX_BRUSH_SHELL_CWD -ErrorAction SilentlyContinue
             $shimPath = Join-Path $smokeWs "ci-shim.cmd"
-            Set-Content -LiteralPath $shimPath -Value "@echo off`r`necho direct_shim_arg=[%~1]`r`n" -Encoding Ascii
+            $shimLines = @('@echo off','setlocal EnableDelayedExpansion','set "arg1=%~1"','echo direct_shim_arg=[!arg1!]')
+            Set-Content -LiteralPath $shimPath -Value (($shimLines -join "`r`n") + "`r`n") -Encoding Ascii
             $env:CNX_WIN_SANDBOX_CWD = $smokeWs
             $env:CNX_WIN_SANDBOX_MODE = "workspace_write"
             $env:CNX_WIN_SANDBOX_ALLOW_NET = "0"

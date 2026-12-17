@@ -21,6 +21,8 @@ mod review_diff;
 mod review_file_pane;
 mod review_git_footer;
 mod review_git_tools;
+mod review_inspector;
+mod review_layout;
 mod review_toolbar;
 mod review_view;
 mod rich_file_viewer;
