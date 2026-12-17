@@ -15,6 +15,7 @@ pub mod lsp;
 pub mod memory_tool;
 #[cfg(feature = "nsh-ui")]
 pub mod nsh_ui;
+pub mod ocr;
 pub mod office;
 pub mod schedule_followup;
 pub mod search;

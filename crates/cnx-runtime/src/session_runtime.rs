@@ -24,6 +24,7 @@ use crate::tools::ask_user::{UserQuestionItem, UserQuestionRequest, UserQuestion
 use crate::types::{
     AgentEvent, Message, ModelConfig, ReasoningEffort, ReasoningSummaryMode, ToolCall,
 };
+use crate::VisionSupport;
 
 /// Resolves a `ModelConfig` from saved credentials, explicit CLI/UI overrides, and an
 /// optional Codex profile name. Explicit non-empty `model` overrides the profile's model.
@@ -200,6 +201,8 @@ fn parse_sandbox_mode_str(raw: &str) -> Option<SandboxMode> {
 pub struct AgentAssemblySpec {
     pub workspace_dir: PathBuf,
     pub model_config: ModelConfig,
+    /// Optional host-resolved vision capability override (e.g. desktop model settings).
+    pub vision_capability: Option<VisionSupport>,
     pub client: Option<LlmClient>,
     pub extra_headers: Vec<(String, String)>,
     pub prompt_cache_retention: Option<String>,
@@ -351,6 +354,9 @@ impl AgentAssembler {
         }
 
         let mut agent = builder.build();
+        if let Some(vision) = spec.vision_capability {
+            agent.vision_capability = vision;
+        }
         for tool in extra_tools {
             agent.tools.register(tool);
         }

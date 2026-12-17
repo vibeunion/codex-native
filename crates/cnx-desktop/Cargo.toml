@@ -7,12 +7,13 @@ license.workspace = true
 description = "Codex Native configurable AI coding desktop interface"
 
 [features]
-default = ["codex-harness", "cnx-native", "nsh-ui"]
+default = ["codex-harness", "cnx-native", "nsh-ui", "elygate"]
 codex-harness = ["cnx-app/codex-harness", "cnx-runtime/codex-harness", "cnx-protocol/codex-harness"]
 cnx-native = ["cnx-app/cnx-native", "cnx-runtime/cnx-native", "cnx-protocol/cnx-native"]
-codex-only = ["codex-harness", "nsh-ui"]
-cnx-only = ["cnx-native", "nsh-ui"]
+codex-only = ["codex-harness", "nsh-ui", "elygate"]
+cnx-only = ["cnx-native", "nsh-ui", "elygate"]
 nsh-ui = ["cnx-runtime/nsh-ui", "dep:nsh-platform-gpui", "dep:nsh-core"]
+elygate = ["cnx-app/elygate", "cnx-runtime/elygate", "cnx-protocol/elygate"]
 
 [[bin]]
 name = "codex-native"

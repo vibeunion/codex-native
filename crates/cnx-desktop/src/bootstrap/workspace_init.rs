@@ -9,6 +9,7 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let identity = AppIdentity::from_environment();
+        let deployment_store = cnx_app::init_host_deployment_policy("codex-native");
         let store = desktop_state::Store::for_workspace(&workspace_dir);
         let store_sessions_dir = store.sessions_dir();
         let (
@@ -161,6 +162,21 @@ impl PiDesktopApp {
         if !preferences.engine.is_compiled() {
             preferences.engine = EngineKind::default();
             preferences.policy_profile = PolicyProfile::PiUnrestricted;
+        }
+        {
+            let policy = deployment_store.policy();
+            if policy.managed {
+                if policy.security.force_dlp {
+                    preferences.dlp_guard_enabled = true;
+                }
+                if policy.network.mode == cnx_protocol::NetworkMode::AirGapped {
+                    preferences.sandbox_allow_network = false;
+                }
+                if policy.network.restrict_to_allow_hosts || !policy.network.allow_hosts.is_empty()
+                {
+                    preferences.sandbox_allowed_domains = policy.network.allow_hosts.clone();
+                }
+            }
         }
         let language = preferences.language;
         let t = language.text();

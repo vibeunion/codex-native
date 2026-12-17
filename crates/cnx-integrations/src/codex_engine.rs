@@ -2,7 +2,7 @@
 //! Marketplace + `gh-proxy` multi-mirror one-click installer.
 //!
 //! Compiled ONLY when `feature = "codex-harness"` is enabled; physically
-//! absent from `cnx-only` (Pi-Only 信创) builds.
+//! absent from `cnx-only` (Pi-Only) builds.
 
 use anyhow::{bail, Context, Result};
 use cnx_providers::codex_config::default_managed_data_dir;
@@ -942,7 +942,7 @@ mod tests {
             let spec = codex_platform_asset_for(os, arch).unwrap();
             assert!(spec.upstream_tar_asset.ends_with(".tar.gz"));
         }
-        // LoongArch64 / RISC-V 信创 machines cleanly report no upstream proprietary/OpenAI prebuilt binary.
+        // LoongArch64 / RISC-V Linux machines cleanly report no upstream proprietary/OpenAI prebuilt binary.
         assert!(codex_platform_asset_for("linux", "loongarch64").is_err());
     }
 }

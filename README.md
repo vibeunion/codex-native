@@ -69,6 +69,42 @@ For slim builds without `nsh-ui`, use `--no-default-features --features codex-ha
 When only one runtime is compiled, the Settings page removes the runtime
 selector and persisted sessions/preferences are normalized to that runtime.
 
+### Bundled codex-harness and CNX-only packaging
+
+Release packages ship `codex-harness` as a zstd archive (`codex-harness.zst`, about
+13 MB for the 42 MB binary). On startup the desktop app extracts it to
+`~/.codex-native/bin/codex-harness[.exe]` when the app version or archive changes.
+For `codex_compatible` sessions, first launch also auto-installs the official
+`codex app-server` binary via the existing managed installer and `gh-proxy`
+mirrors when no local Codex binary is found.
+
+CNX-only builds (`--no-default-features --features cnx-only`) compile out the
+official Codex engine and bundled-harness wiring. Set
+`CODEX_NATIVE_PACKAGE_VARIANT=cnx-only` (or `CODEX_NATIVE_CNX_ONLY=1`, or the
+matching GitHub repository variable) for packaging so release scripts and
+installers omit `codex-harness.zst` entirely.
+
+### Managed deployment policy (Elygate)
+
+Standalone mode remains the default. Point `CODEX_NATIVE_MANAGED_POLICY` at a
+signed `agent-policy/v1` JSON file (or place one at the platform default managed
+path) together with `CODEX_NATIVE_POLICY_PUBLIC_KEYS` to enroll a device in
+ManagedGateway mode. Model requests then route through the Elygate gateway with
+short-lived credentials and trace headers, network egress is governed by the
+shared self-resolved-domain/IP-pinning policy, MCP tools are filtered and schema
+pinned, DLP is enforced, and signed audit events are queued and uploaded.
+
+See [docs/managed-deployment-policy.md](docs/managed-deployment-policy.md) for the
+schema, fail-closed matrix, gateway endpoints, offline grace/cache behavior, and
+configuration variables.
+
+### Common document inputs
+
+PDF (text layer + OS-native OCR fallback), DOCX, XLSX, PPTX, and image files are
+accepted in chat attachments, `@` workspace file references, and the `read_file`
+tool. Images are sent as native multimodal input for vision-capable models, with
+OS OCR text fallback for explicitly text-only models.
+
 ---
 
 ## 📁 Workspace Layout

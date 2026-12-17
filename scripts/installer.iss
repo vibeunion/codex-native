@@ -3,7 +3,7 @@
 ;   iscc /DAppVersion=0.4.6 /DSourceDir=..\dist\windows /DOutputDir=..\dist scripts\installer.iss
 
 #ifndef AppVersion
-  #define AppVersion "0.4.18"
+  #define AppVersion "0.4.19"
 #endif
 
 #ifndef SourceDir
@@ -17,6 +17,8 @@
 #ifndef OutputBaseFilename
   #define OutputBaseFilename "codex-native-windows-x64-setup"
 #endif
+
+; CNX-only builds pass /DNoCodexHarness=1 and omit codex-harness.zst.
 
 #define AppName "Codex Native"
 #define AppExeName "codex-native.exe"
@@ -73,6 +75,9 @@ Name: "registeragentconfig"; Description: "{cm:RegisterAgentConfig}"; GroupDescr
 Source: "{#SourceDir}\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\office-cli.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\calc-cli.exe"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+#ifndef NoCodexHarness
+Source: "{#SourceDir}\codex-harness.zst"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
+#endif
 Source: "{#SourceDir}\README.md"; DestDir: "{app}"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#SourceDir}\models\*"; DestDir: "{app}\models"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "{#SourceDir}\coreutils\*"; DestDir: "{app}\coreutils"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist

@@ -7,7 +7,7 @@ license.workspace = true
 description = "Workspace file browser, git review/diff engine, and GitHub DevOps integration (zero UI, zero cnx-runtime deps)"
 
 [features]
-default = ["codex-harness", "cnx-native"]
+default = ["codex-harness", "cnx-native", "elygate"]
 codex-harness = [
     "cnx-protocol/codex-harness",
     "cnx-providers/codex-harness",
@@ -22,6 +22,7 @@ cnx-native = [
     "cnx-policy/cnx-native",
     "cnx-integrations/cnx-native",
 ]
+elygate = ["cnx-protocol/elygate", "cnx-providers/elygate", "cnx-sandbox/elygate", "cnx-policy/elygate", "cnx-integrations/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }

@@ -540,8 +540,8 @@ impl PiDesktopApp {
                                                                     .dropdown_menu_with_anchor(Anchor::BottomLeft, {
                                                                         let app = cx.entity().downgrade();
                                                                         let attach_files_label = self.tr(
-                                                                            "添加文件或图片…",
-                                                                            "Attach files or images…",
+                                                                            "添加文件、文件夹或图片…",
+                                                                            "Attach files, folders, or images…",
                                                                         );
                                                                         let paste_img_label = self.tr(
                                                                             "粘贴剪贴板图片 (⌘⇧V)",

@@ -14,6 +14,11 @@ pub mod workflow;
 pub mod workflow_control;
 
 #[cfg(feature = "codex-harness")]
+pub use cnx_integrations::bundled_harness::{
+    bundled_harness_archive_path_for_exe, ensure_bundled_codex_harness_installed,
+    managed_harness_binary_path, BUNDLED_HARNESS_ARCHIVE_NAME,
+};
+#[cfg(feature = "codex-harness")]
 pub use cnx_integrations::codex_engine::{
     self, detect_codex_engine, install_managed_codex_engine, managed_codex_binary_path,
     uninstall_managed_codex_engine, CodexBinarySource, CodexEngineStatus,
@@ -63,6 +68,8 @@ pub use audit_log::{default_audit_log_path, export_audit_csv, read_audit_entries
 pub use cli_handoff::{
     default_shared_sessions_dir, list_shared_sessions, load_shared_session, save_shared_session,
 };
+pub use cnx_policy::deployment;
+pub use cnx_policy::receipts;
 pub use cnx_sandbox::encoding;
 pub use cnx_sandbox::{decode_process_output, StreamingOutputDecoder};
 pub use codebase_index::{CodeSearchHit, CodebaseIndex, EmbeddingConfig, IndexSyncStats};
@@ -235,23 +242,28 @@ pub use tools::ask_user::{
 };
 pub use tools::browser::{
     activate_live_cdp_tab, apply_live_cdp_style_adjust, audit_live_cdp_dom_health,
-    audit_live_cdp_network_and_perf, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
+    audit_live_cdp_network_and_perf, auto_guide_bridge_extension_install, bridge_dir,
+    browser_bridge_status, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
     chrome_debug_launch_command, close_live_cdp_preview, close_live_cdp_tab,
-    extract_browser_site_origin, inspect_cdp_element_at, interact_cdp_preview,
-    is_browser_user_takeover, launch_chrome_with_debugging, list_live_cdp_tabs, new_live_cdp_tab,
-    probe_chrome_cdp, remembered_browser_download_dir, set_browser_site_download_policies,
+    detect_browser_native_debug_support, ensure_bridge_runtime, extract_browser_site_origin,
+    inspect_cdp_element_at, interact_cdp_preview, is_bridge_endpoint, is_browser_user_takeover,
+    launch_chrome_with_bridge, launch_chrome_with_debugging, list_bridge_tabs, list_live_cdp_tabs,
+    new_live_cdp_tab, open_browser_url, open_native_remote_debug_page, probe_chrome_cdp,
+    remembered_browser_download_dir, run_bridge_install_wizard, set_browser_site_download_policies,
     set_browser_user_takeover, set_remembered_browser_download_dir,
-    set_single_browser_site_download_policy, site_download_policy_for_url,
-    BrowserSiteDownloadPolicy, CdpDomHit, CdpInteractionKind, CdpPreviewCapture,
-    CdpStyleAdjustPatch, CdpTabInfo, ChromeCdpProbe, ChromeCdpTab, PreviewViewport,
+    set_single_browser_site_download_policy, site_download_policy_for_url, BridgeConfig,
+    BridgeInstallInfo, BrowserBridgeStatus, BrowserNativeDebugInfo, BrowserSiteDownloadPolicy,
+    CdpDomHit, CdpInteractionKind, CdpPreviewCapture, CdpStyleAdjustPatch, CdpTabInfo,
+    ChromeCdpProbe, ChromeCdpTab, PreviewViewport, BRIDGE_ENDPOINT,
 };
 pub use tools::image_gen::GenerateImageTool;
 pub use tools::image_utils::render_visual_pins_overlay;
 pub use tools::image_utils::VisualPin;
 pub use tools::office::{
-    extract_pdf_preview, DocxReader, DocxWriteOptions, DocxWriter, PdfPreview, PptxDeckPreview,
-    PptxReader, PptxSlideContent, PptxSlideInput, PptxSlideLayout, PptxWriteOptions, PptxWriter,
-    TableData, XlsxReader, XlsxSheetInput, XlsxWorkbookPreview, XlsxWriteOptions, XlsxWriter,
+    extract_office_document_text, extract_pdf_preview, is_supported_office_document_path,
+    DocxReader, DocxWriteOptions, DocxWriter, PdfPreview, PptxDeckPreview, PptxReader,
+    PptxSlideContent, PptxSlideInput, PptxSlideLayout, PptxWriteOptions, PptxWriter, TableData,
+    XlsxReader, XlsxSheetInput, XlsxWorkbookPreview, XlsxWriteOptions, XlsxWriter,
 };
 pub use tools::schedule_followup::{
     drain_scheduled_followups, enqueue_scheduled_followup, ScheduledFollowupRequest,

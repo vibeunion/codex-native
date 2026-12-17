@@ -14,6 +14,11 @@ signing_identity="${MACOS_SIGNING_IDENTITY:-}"
 adhoc_sign="${MACOS_ADHOC_SIGN:-0}"
 require_signing="${MACOS_REQUIRE_SIGNING:-0}"
 require_notarization="${MACOS_REQUIRE_NOTARIZATION:-0}"
+package_variant="${CODEX_NATIVE_PACKAGE_VARIANT:-default}"
+package_cnx_only=0
+if [[ "$package_variant" == "cnx-only" || "${CODEX_NATIVE_CNX_ONLY:-0}" == "1" ]]; then
+    package_cnx_only=1
+fi
 notarization_requested=0
 cleanup_dirs=()
 dmg_mount_dir=""
@@ -62,6 +67,13 @@ fi
 for binary in codex-native office-cli calc-cli; do
     [[ -x "$binary_dir/$binary" ]] || { printf '%s\n' "Missing executable: $binary" >&2; exit 1; }
 done
+if [[ "$package_cnx_only" == "0" ]]; then
+    [[ -x "$binary_dir/codex-harness" ]] || { printf '%s\n' "Missing executable: codex-harness (set CODEX_NATIVE_PACKAGE_VARIANT=cnx-only for CNX-only builds)" >&2; exit 1; }
+    if [[ ! -x "$binary_dir/zstd-pack" ]] && ! command -v zstd >/dev/null 2>&1; then
+        printf '%s\n' "Missing codex-harness compressor: zstd-pack (build workspace bins) or zstd CLI" >&2
+        exit 1
+    fi
+fi
 icon_path="$script_dir/macos/AppIcon.icns"
 [[ -f "$icon_path" ]] || { printf '%s\n' "Missing app icon: $icon_path" >&2; exit 1; }
 entitlements_path="$script_dir/macos/entitlements.plist"
@@ -91,6 +103,16 @@ mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_dir/codex-native" "$binary_dir/office-cli" "$binary_dir/calc-cli" "$app/Contents/MacOS/"
 cp "$script_dir/macos/Info.plist" "$app/Contents/Info.plist"
 cp "$icon_path" "$app/Contents/Resources/AppIcon.icns"
+if [[ "$package_cnx_only" == "0" ]]; then
+    mkdir -p "$app/Contents/Resources/bin"
+    harness_archive="$app/Contents/Resources/bin/codex-harness.zst"
+    if [[ -x "$binary_dir/zstd-pack" ]]; then
+        "$binary_dir/zstd-pack" "$binary_dir/codex-harness" "$harness_archive" 19
+    else
+        zstd -19 -f -q "$binary_dir/codex-harness" -o "$harness_archive"
+    fi
+    [[ -s "$harness_archive" ]] || { printf '%s\n' "Failed to compress bundled codex-harness" >&2; exit 1; }
+fi
 if [[ -n "$whisper_model_path" ]]; then
     mkdir -p "$app/Contents/Resources/models"
     cp "$whisper_model_path" "$app/Contents/Resources/models/ggml-base-q5_1.bin"

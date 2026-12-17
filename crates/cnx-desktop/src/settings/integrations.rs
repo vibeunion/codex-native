@@ -911,51 +911,328 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let launch_hint = cnx_runtime::chrome_debug_launch_command(9222);
+        let status = self
+            .sync_remote
+            .browser_bridge_status
+            .clone()
+            .unwrap_or_else(cnx_runtime::browser_bridge_status);
+        let native = self
+            .sync_remote
+            .browser_native_debug
+            .clone()
+            .unwrap_or_else(|| cnx_runtime::BrowserNativeDebugInfo {
+                browser_name: "Chrome".into(),
+                major_version: None,
+                zero_plugin_supported: false,
+                notice: "Detecting installed Chrome/Edge version…".into(),
+            });
+        let busy = self.sync_remote.browser_bridge_busy;
+        let bridge_state_line = if status.extension_connected {
+            if let Some(tab_id) = status.authorized_tab_id.as_ref() {
+                format!(
+                    "Bridge server: ON (127.0.0.1:{}) | extension connected | authorized tab #{}: {} — {}",
+                    status.port,
+                    tab_id,
+                    if status.authorized_tab_title.trim().is_empty() {
+                        "(untitled)"
+                    } else {
+                        status.authorized_tab_title.trim()
+                    },
+                    status.authorized_tab_url
+                )
+            } else {
+                format!(
+                    "Bridge server: ON (127.0.0.1:{}) | extension connected | no tab authorized yet — click the extension icon on the target tab until it shows ON",
+                    status.port
+                )
+            }
+        } else if status.server_running {
+            format!(
+                "Bridge server: ON (127.0.0.1:{}) | extension not connected yet — load/reload the unpacked extension or launch the dedicated browser",
+                status.port
+            )
+        } else {
+            "Bridge server: idle — release/start it with the offline wizard below".to_string()
+        };
+        let endpoint_line = format!(
+            "Extension dir: {} | endpoint: {} | ws: {}",
+            status.extension_dir,
+            status.endpoint,
+            if status.ws_url.is_empty() {
+                "(not started)"
+            } else {
+                status.ws_url.as_str()
+            }
+        );
+        let native_note = if native.zero_plugin_supported {
+            format!(
+                "{} (major {}) — {}",
+                native.browser_name,
+                native.major_version.unwrap_or(0),
+                native.notice
+            )
+        } else {
+            native.notice.clone()
+        };
+        let auth_line = status
+            .authorized_tab_id
+            .as_ref()
+            .map(|id| {
+                format!(
+                    "Authorized tab #{}: {} — {}",
+                    id, status.authorized_tab_title, status.authorized_tab_url
+                )
+            })
+            .unwrap_or_default();
+
         card(c)
             .child(
                 div()
                     .px(px(16.))
                     .py(px(12.))
                     .v_flex()
-                    .gap(px(8.))
+                    .gap(px(10.))
                     .child(
                         div()
-                            .h_flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
+                            .v_flex()
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .v_flex()
-                                    .gap(px(2.))
+                                    .text_size(self.ui_text(14.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "浏览器会话桥接（内置离线 MV3 插件 · 三通道接入）",
+                                        "Browser Session Bridge (Built-in Offline MV3 Extension · 3 Channels)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "纯离线、零 Node.js 依赖：支持 Chrome 144+ 原生直连、专用持久化浏览器自动挂载，以及一键释放插件接管已登录的日常 Chrome 标签页。",
+                                        "Fully offline, zero Node.js: Chrome 144+ native remote debugging, dedicated persistent browser auto-mount, and one-click unpacked extension for your logged-in daily Chrome tab.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(6.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.settings_border))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "通道 1 · Chrome 144+ 零插件原生直连",
+                                        "Channel 1 · Chrome 144+ Zero-Plugin Native Remote Debugging",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(native_note),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .items_center()
                                     .child(
-                                        div()
-                                            .text_size(self.ui_text(14.))
-                                            .font_medium()
-                                            .text_color(rgb(c.text_primary))
+                                        Button::new("chrome-native-debug-btn")
+                                            .secondary()
+                                            .small()
                                             .child(self.tr(
-                                                "Chrome 已登录会话桥接 (本地 CDP & 伴侣扩展)",
-                                                "Chrome Logged-In Session Bridge (Local CDP & Extension)",
-                                            )),
+                                                "打开 chrome://inspect 原生开关",
+                                                "Open chrome://inspect toggle",
+                                            ))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_chrome_native_remote_debug(cx);
+                                            })),
                                     )
                                     .child(
                                         div()
-                                            .text_size(self.ui_text(12.))
+                                            .text_size(px(11.))
                                             .text_color(rgba(c.foreground_subtle))
                                             .child(self.tr(
-                                                "复用你已登录状态与 Cookies 的 Chrome Profile；可点击启动专用调试实例，或在 chrome://extensions 加载 plugins/chrome-session-bridge。",
-                                                "Reuse an authenticated Chrome profile via localhost CDP, or load plugins/chrome-session-bridge in chrome://extensions.",
+                                                "开启后无需任何扩展；连接时 Chrome 原生弹窗点一次「允许」。",
+                                                "No extension needed; click Allow once in Chrome's native prompt when connecting.",
                                             )),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(6.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.settings_border))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "通道 2 · 专用持久化浏览器（100% 全自动 · 零点击）",
+                                        "Channel 2 · Dedicated Persistent Browser (Fully Automatic · Zero Clicks)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "自动释放内置插件到 ~/.codex-native/browser-bridge/ 并通过 --load-extension 注入；独立 Profile 登录一次永久保留 Cookies，同时开放浏览器桥接。",
+                                        "Auto-releases the built-in extension to ~/.codex-native/browser-bridge/ and injects --load-extension; persistent profile keeps login cookies and also exposes bridge://local.",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        Button::new("chrome-cdp-launch-btn")
+                                            .primary()
+                                            .small()
+                                            .disabled(busy)
+                                            .child(self.tr(
+                                                "一键启动工作浏览器（自动挂载插件）",
+                                                "Launch Dedicated Browser (Auto-Mount Extension)",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.launch_chrome_cdp_browser(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .truncate()
+                                            .child(format!("CLI: {launch_hint}")),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(6.))
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgba(c.settings_border))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "通道 3 · 一键释放 + 半自动离线安装向导（接管已登录日常 Chrome）",
+                                        "Channel 3 · One-Click Release + Offline Install Wizard (Daily Chrome)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "把随机鉴权端口与 Token 写入插件配置，自动打开 chrome://extensions/、在 Finder/资源管理器中高亮文件夹，并把路径复制到剪贴板。",
+                                        "Writes the random localhost port/token into the extension config, opens chrome://extensions/, reveals the folder in Finder/Explorer, and copies the path to the clipboard.",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(bridge_state_line),
+                            )
+                            .when(!auth_line.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(auth_line),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(endpoint_line),
+                            )
+                            .when(!status.last_error.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(format!("Bridge error: {}", status.last_error)),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap(px(6.))
+                                    .items_center()
+                                    .child(
+                                        Button::new("chrome-bridge-wizard-btn")
+                                            .secondary()
+                                            .small()
+                                            .disabled(busy)
+                                            .child(self.tr(
+                                                "一键释放并打开离线安装向导",
+                                                "Release + Open Offline Install Wizard",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.run_browser_bridge_wizard(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("chrome-bridge-auto-guide-btn")
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .child(self.tr(
+                                                "自动代点安装（需辅助功能权限）",
+                                                "Auto-Guided Install (Accessibility)",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.auto_guide_browser_bridge_install(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("chrome-bridge-use-endpoint-btn")
+                                            .ghost()
+                                            .small()
+                                            .disabled(busy)
+                                            .child(self.tr(
+                                                "使用扩展桥接 bridge://local",
+                                                "Use Extension Bridge bridge://local",
+                                            ))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.use_browser_bridge_endpoint(window, cx);
+                                            })),
                                     ),
                             )
                             .child(
-                                Button::new("chrome-cdp-launch-btn")
-                                    .primary()
-                                    .small()
-                                    .child(self.tr("启动调试 Chrome (:9222)", "Launch Chrome (:9222)"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.launch_chrome_cdp_browser(window, cx);
-                                    })),
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "安全模型：必须先在目标标签页点击插件图标显示 ON 才授权单标签 CDP；点击 OFF 立即断开。",
+                                        "Security model: click the extension icon on the target tab until it shows ON to authorize single-tab CDP; click OFF to detach instantly.",
+                                    )),
                             ),
                     )
                     .when_some(self.sync_remote.inputs.as_ref(), |col, sr_inputs| {
@@ -979,19 +1256,12 @@ impl PiDesktopApp {
                                         .ghost()
                                         .small()
                                         .child(self.tr("探测标签页", "Probe Tabs"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.test_chrome_cdp_bridge(cx);
-                                    })),
-                            ),
-                    )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.test_chrome_cdp_bridge(cx);
+                                        })),
+                                ),
+                        )
                     })
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgba(c.foreground_subtlest))
-                            .truncate()
-                            .child(format!("CLI: {launch_hint}")),
-                    )
                     .when(!self.sync_remote.browser_cdp_notice.is_empty(), |col| {
                         col.child(
                             div()

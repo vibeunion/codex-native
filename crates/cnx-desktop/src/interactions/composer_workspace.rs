@@ -3,6 +3,10 @@ use super::*;
 const MAX_IMAGE_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_EXTERNAL_TEXT_READ_BYTES: u64 = 128 * 1024;
 const MAX_EXTERNAL_TEXT_CHARS: usize = 24_000;
+const MAX_DIRECTORY_ATTACHMENT_FILES: usize = 64;
+const MAX_DIRECTORY_ATTACHMENT_DEPTH: usize = 16;
+const IGNORED_DIRECTORY_NAMES: &[&str] = &[".git", ".hg", ".svn", "node_modules", "target"];
+const IGNORED_ATTACHMENT_FILE_NAMES: &[&str] = &[".DS_Store", "Thumbs.db"];
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum ClassifiedAttachment {
@@ -20,7 +24,7 @@ pub(crate) enum ClassifiedAttachment {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct AttachmentBatch {
     pub(crate) items: Vec<ClassifiedAttachment>,
-    pub(crate) skipped_directories: usize,
+    pub(crate) skipped_folder_entries: usize,
     pub(crate) skipped_oversized_images: usize,
     pub(crate) skipped_unsupported: usize,
 }
@@ -64,141 +68,231 @@ pub(crate) fn try_wrap_selection_with_pasted_url(
     Some((out, cursor))
 }
 
+fn classify_file_entry(
+    canonical_ws: Option<&PathBuf>,
+    path: &std::path::Path,
+    display_name: String,
+    batch: &mut AttachmentBatch,
+) {
+    let Ok(meta) = fs::metadata(path) else {
+        batch.skipped_unsupported += 1;
+        return;
+    };
+    if !meta.is_file() {
+        batch.skipped_unsupported += 1;
+        return;
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
+    ) {
+        if meta.len() > MAX_IMAGE_ATTACHMENT_BYTES {
+            batch.skipped_oversized_images += 1;
+            return;
+        }
+        if let Ok(bytes) =
+            crate::execution::read_file_bytes_bounded(path, MAX_IMAGE_ATTACHMENT_BYTES as usize)
+        {
+            if !bytes.is_empty() {
+                let fmt = if ext == "jpg" {
+                    "jpeg".to_string()
+                } else {
+                    ext
+                };
+                batch.items.push(ClassifiedAttachment::Image { bytes, fmt });
+                return;
+            }
+        }
+        batch.skipped_unsupported += 1;
+        return;
+    }
+    if let (Some(ws_root), Ok(canon)) = (canonical_ws, fs::canonicalize(path)) {
+        if let Ok(rel) = canon.strip_prefix(ws_root) {
+            batch.items.push(ClassifiedAttachment::WorkspaceFile(
+                rel.to_string_lossy().replace('\\', "/"),
+            ));
+            return;
+        }
+    }
+    let extracted_office = if cnx_runtime::is_supported_office_document_path(path) {
+        cnx_runtime::extract_office_document_text(path, MAX_EXTERNAL_TEXT_CHARS)
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+    } else {
+        None
+    };
+    if let Some(office_text) = extracted_office {
+        let char_count = office_text.chars().count();
+        let mut content: String = office_text.chars().take(MAX_EXTERNAL_TEXT_CHARS).collect();
+        if char_count > MAX_EXTERNAL_TEXT_CHARS {
+            content.push_str("\n... [truncated]");
+        }
+        batch.items.push(ClassifiedAttachment::ExternalTextChip {
+            display_name,
+            content,
+        });
+        return;
+    }
+    if let Ok(file) = fs::File::open(path) {
+        use std::io::Read;
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_EXTERNAL_TEXT_READ_BYTES)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && !buf.is_empty()
+            && !buf.contains(&0)
+        {
+            let text = String::from_utf8_lossy(&buf);
+            if !text.trim().is_empty() {
+                let char_count = text.chars().count();
+                let mut content: String = text.chars().take(MAX_EXTERNAL_TEXT_CHARS).collect();
+                if char_count > MAX_EXTERNAL_TEXT_CHARS || meta.len() > MAX_EXTERNAL_TEXT_READ_BYTES
+                {
+                    content.push_str("\n... [truncated]");
+                }
+                batch.items.push(ClassifiedAttachment::ExternalTextChip {
+                    display_name,
+                    content,
+                });
+                return;
+            }
+        }
+    }
+    batch.skipped_unsupported += 1;
+}
+
+fn collect_directory_files(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    depth: usize,
+    file_budget: &mut usize,
+    batch: &mut AttachmentBatch,
+    out: &mut Vec<(PathBuf, String)>,
+) {
+    if *file_budget == 0 {
+        batch.skipped_folder_entries += 1;
+        return;
+    }
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        batch.skipped_folder_entries += 1;
+        return;
+    };
+    let mut entries: Vec<_> = read_dir.flatten().collect();
+    entries.sort_by_key(|entry| entry.file_name());
+    let root_name = root
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("folder");
+    for entry in entries {
+        let name_os = entry.file_name();
+        let name = name_os.to_string_lossy();
+        if IGNORED_ATTACHMENT_FILE_NAMES.contains(&name.as_ref()) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            batch.skipped_folder_entries += 1;
+            continue;
+        };
+        let entry_path = entry.path();
+        if file_type.is_dir() {
+            if IGNORED_DIRECTORY_NAMES.contains(&name.as_ref()) {
+                continue;
+            }
+            if depth >= MAX_DIRECTORY_ATTACHMENT_DEPTH {
+                batch.skipped_folder_entries += 1;
+                continue;
+            }
+            collect_directory_files(root, &entry_path, depth + 1, file_budget, batch, out);
+        } else if file_type.is_file() {
+            if *file_budget == 0 {
+                batch.skipped_folder_entries += 1;
+                return;
+            }
+            *file_budget -= 1;
+            let rel = entry_path.strip_prefix(root).unwrap_or(&entry_path);
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let display_name = if rel_str.is_empty() {
+                root_name.to_string()
+            } else {
+                format!("{root_name}/{rel_str}")
+            };
+            out.push((entry_path, display_name));
+        } else {
+            batch.skipped_unsupported += 1;
+        }
+    }
+}
+
 pub(crate) fn classify_attachment_paths(
     ws: &std::path::Path,
     paths: &[PathBuf],
 ) -> AttachmentBatch {
     let canonical_ws = fs::canonicalize(ws).ok();
     let mut batch = AttachmentBatch::default();
+    let mut directory_file_budget = MAX_DIRECTORY_ATTACHMENT_FILES;
     for path in paths {
         let Ok(meta) = fs::metadata(path) else {
             batch.skipped_unsupported += 1;
             continue;
         };
         if meta.is_dir() {
-            batch.skipped_directories += 1;
+            let skipped_before = batch.skipped_folder_entries;
+            let mut files = Vec::new();
+            collect_directory_files(
+                path,
+                path,
+                0,
+                &mut directory_file_budget,
+                &mut batch,
+                &mut files,
+            );
+            if files.is_empty() && batch.skipped_folder_entries == skipped_before {
+                batch.skipped_folder_entries += 1;
+            }
+            for (file_path, display_name) in files {
+                classify_file_entry(canonical_ws.as_ref(), &file_path, display_name, &mut batch);
+            }
             continue;
         }
         if !meta.is_file() {
             batch.skipped_unsupported += 1;
             continue;
         }
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
-        if matches!(
-            ext.as_str(),
-            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
-        ) {
-            if meta.len() > MAX_IMAGE_ATTACHMENT_BYTES {
-                batch.skipped_oversized_images += 1;
-                continue;
-            }
-            if let Ok(bytes) =
-                crate::execution::read_file_bytes_bounded(path, MAX_IMAGE_ATTACHMENT_BYTES as usize)
-            {
-                if !bytes.is_empty() {
-                    let fmt = if ext == "jpg" {
-                        "jpeg".to_string()
-                    } else {
-                        ext
-                    };
-                    batch.items.push(ClassifiedAttachment::Image { bytes, fmt });
-                    continue;
-                }
-            }
-            batch.skipped_unsupported += 1;
-            continue;
-        }
-        if let (Some(ws_root), Ok(canon)) = (canonical_ws.as_ref(), fs::canonicalize(path)) {
-            if let Ok(rel) = canon.strip_prefix(ws_root) {
-                batch.items.push(ClassifiedAttachment::WorkspaceFile(
-                    rel.to_string_lossy().replace('\\', "/"),
-                ));
-                continue;
-            }
-        }
         let display_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("dropped-file")
             .to_string();
-        let extracted_office = match ext.as_str() {
-            "pdf" => cnx_runtime::extract_pdf_preview(path, MAX_EXTERNAL_TEXT_CHARS)
-                .ok()
-                .map(|p| p.text)
-                .filter(|t| !t.trim().is_empty()),
-            "docx" => cnx_runtime::DocxReader::extract_text_from_file(path)
-                .ok()
-                .filter(|t| !t.trim().is_empty()),
-            "xlsx" => cnx_runtime::XlsxReader::extract_markdown_summary(path, 120)
-                .ok()
-                .filter(|t| !t.trim().is_empty()),
-            _ => None,
-        };
-        if let Some(office_text) = extracted_office {
-            let char_count = office_text.chars().count();
-            let mut content: String = office_text.chars().take(MAX_EXTERNAL_TEXT_CHARS).collect();
-            if char_count > MAX_EXTERNAL_TEXT_CHARS {
-                content.push_str("\n... [truncated]");
-            }
-            batch.items.push(ClassifiedAttachment::ExternalTextChip {
-                display_name,
-                content,
-            });
-            continue;
-        }
-        if let Ok(file) = fs::File::open(path) {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            if file
-                .take(MAX_EXTERNAL_TEXT_READ_BYTES)
-                .read_to_end(&mut buf)
-                .is_ok()
-                && !buf.is_empty()
-                && !buf.contains(&0)
-            {
-                let text = String::from_utf8_lossy(&buf);
-                if !text.trim().is_empty() {
-                    let char_count = text.chars().count();
-                    let mut content: String = text.chars().take(MAX_EXTERNAL_TEXT_CHARS).collect();
-                    if char_count > MAX_EXTERNAL_TEXT_CHARS
-                        || meta.len() > MAX_EXTERNAL_TEXT_READ_BYTES
-                    {
-                        content.push_str("\n... [truncated]");
-                    }
-                    batch.items.push(ClassifiedAttachment::ExternalTextChip {
-                        display_name,
-                        content,
-                    });
-                    continue;
-                }
-            }
-        }
-        batch.skipped_unsupported += 1;
+        classify_file_entry(canonical_ws.as_ref(), path, display_name, &mut batch);
     }
     batch
 }
 
 pub(crate) fn format_attachment_feedback(
     attached: usize,
-    skipped_dirs: usize,
+    skipped_folder_entries: usize,
     skipped_oversized: usize,
     skipped_unsupported: usize,
     is_zh: bool,
 ) -> Option<String> {
-    if skipped_dirs + skipped_oversized + skipped_unsupported == 0 {
+    if skipped_folder_entries + skipped_oversized + skipped_unsupported == 0 {
         return None;
     }
     let mut reasons = Vec::new();
-    if skipped_dirs > 0 {
+    if skipped_folder_entries > 0 {
         reasons.push(if is_zh {
-            format!("{skipped_dirs} 个文件夹（暂不支持直接附加文件夹，请选择具体文件）")
+            format!(
+                "{skipped_folder_entries} 个文件夹条目（空文件夹、无法读取或超出单次 {MAX_DIRECTORY_ATTACHMENT_FILES} 个文件上限）"
+            )
         } else {
             format!(
-                "{skipped_dirs} folder(s) (folders cannot be attached directly; select individual files)"
+                "{skipped_folder_entries} folder item(s) (empty, unreadable, or exceeded the {MAX_DIRECTORY_ATTACHMENT_FILES}-file limit)"
             )
         });
     }
@@ -211,10 +305,10 @@ pub(crate) fn format_attachment_feedback(
     }
     if skipped_unsupported > 0 {
         reasons.push(if is_zh {
-            format!("{skipped_unsupported} 个不支持的二进制或空文件（支持图片及文本/代码文件）")
+            format!("{skipped_unsupported} 个不支持的二进制或空文件（支持图片、PDF/DOCX/XLSX/PPTX 及文本/代码文件）")
         } else {
             format!(
-                "{skipped_unsupported} unsupported binary or empty file(s) (images and text/code files are supported)"
+                "{skipped_unsupported} unsupported binary or empty file(s) (images, PDF/DOCX/XLSX/PPTX, and text/code files are supported)"
             )
         });
     }
@@ -1203,11 +1297,14 @@ impl PiDesktopApp {
         }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: true,
             multiple: true,
             prompt: Some(
-                self.tr("选择要附加的文件或图片", "Select files or images to attach")
-                    .into(),
+                self.tr(
+                    "选择要附加的文件、文件夹或图片",
+                    "Select files, folders, or images to attach",
+                )
+                .into(),
             ),
         });
         let target_session_id = self.session.id.clone();
@@ -1273,7 +1370,7 @@ impl PiDesktopApp {
                 let is_zh = this.language == Language::Chinese;
                 if let Some(feedback) = format_attachment_feedback(
                     attached,
-                    batch.skipped_directories,
+                    batch.skipped_folder_entries,
                     batch.skipped_oversized_images,
                     batch.skipped_unsupported,
                     is_zh,
@@ -2166,6 +2263,21 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn set_sandbox_allow_network(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let store = cnx_app::global_deployment_store();
+        let policy = store.policy();
+        if policy.managed
+            && (policy.is_field_locked("network")
+                || (policy.network.mode == cnx_protocol::NetworkMode::AirGapped && allow))
+        {
+            self.settings_ui.settings_error = self
+                .tr(
+                    "该设置已被企业部署策略锁定",
+                    "This setting is locked by the managed deployment policy",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
         self.preferences.sandbox_allow_network = allow;
         self.persist_active_session();
         cx.notify();
@@ -2182,16 +2294,37 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn apply_sandbox_allowed_domains(&mut self, cx: &mut Context<Self>) {
+        let store = cnx_app::global_deployment_store();
+        let policy = store.policy();
+        if policy.managed && policy.is_field_locked("network") {
+            self.settings_ui.settings_error = self
+                .tr(
+                    "该设置已被企业部署策略锁定",
+                    "This setting is locked by the managed deployment policy",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
         let Some(ph) = self.policy_hooks.inputs.as_ref() else {
             return;
         };
         let raw = ph.sandbox_domains_input.read(cx).value().to_string();
-        let domains: Vec<String> = raw
+        let mut domains: Vec<String> = raw
             .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase())
             .collect();
+        if policy.managed && !policy.network.allow_hosts.is_empty() {
+            domains.retain(|domain| {
+                policy
+                    .network
+                    .allow_hosts
+                    .iter()
+                    .any(|rule| cnx_protocol::host_matches_rule(domain, rule))
+            });
+        }
         self.preferences.sandbox_allowed_domains = domains;
         self.settings_ui.settings_saved = true;
         self.settings_ui.settings_error.clear();
@@ -3472,7 +3605,7 @@ mod attachment_tests {
                 ext_dir,
             ],
         );
-        assert_eq!(batch.skipped_directories, 1);
+        assert_eq!(batch.skipped_folder_entries, 1);
         assert_eq!(batch.skipped_oversized_images, 1);
         assert_eq!(batch.skipped_unsupported, 1);
         assert_eq!(
@@ -3502,7 +3635,7 @@ mod attachment_tests {
 
         let partial = format_attachment_feedback(2, 1, 1, 1, true).expect("partial notice");
         assert!(partial.contains("已添加 2 个附件"));
-        assert!(partial.contains("1 个文件夹"));
+        assert!(partial.contains("1 个文件夹条目"));
         assert!(partial.contains("1 张图片超过 20 MB"));
         assert!(partial.contains("1 个不支持的二进制或空文件"));
 
@@ -3622,6 +3755,72 @@ mod attachment_tests {
                 assert!(content.contains("Metric") && content.contains("99.9"));
             }
             other => panic!("expected ExternalTextChip for xlsx, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn classify_expands_dropped_directories_with_relative_names() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let ext = tempfile::tempdir().expect("ext tempdir");
+
+        let ws_dir = ws.path().join("pkg");
+        fs::create_dir_all(ws_dir.join("nested")).expect("create ws dir");
+        fs::write(ws_dir.join("mod.rs"), "pub mod a;\n").expect("write mod");
+        fs::write(ws_dir.join("nested/helper.rs"), "pub fn help() {}\n").expect("write helper");
+        fs::write(ws_dir.join(".DS_Store"), b"junk").expect("write ds_store");
+        fs::create_dir_all(ws_dir.join("node_modules/dep")).expect("create node_modules");
+        fs::write(
+            ws_dir.join("node_modules/dep/index.js"),
+            "module.exports = 1;",
+        )
+        .expect("write node_modules file");
+
+        let ext_dir = ext.path().join("bundle");
+        fs::create_dir_all(ext_dir.join("sub")).expect("create ext dir");
+        fs::write(ext_dir.join("readme.txt"), "hello bundle\n").expect("write readme");
+        fs::write(ext_dir.join("sub/note.txt"), "nested note\n").expect("write note");
+        fs::write(ext_dir.join("Thumbs.db"), b"junk").expect("write thumbs");
+
+        let batch = classify_attachment_paths(ws.path(), &[ws_dir, ext_dir]);
+        assert_eq!(batch.skipped_folder_entries, 0);
+        assert_eq!(batch.skipped_unsupported, 0);
+        assert_eq!(
+            batch.items,
+            vec![
+                ClassifiedAttachment::WorkspaceFile("pkg/mod.rs".to_string()),
+                ClassifiedAttachment::WorkspaceFile("pkg/nested/helper.rs".to_string()),
+                ClassifiedAttachment::ExternalTextChip {
+                    display_name: "bundle/readme.txt".to_string(),
+                    content: "hello bundle\n".to_string(),
+                },
+                ClassifiedAttachment::ExternalTextChip {
+                    display_name: "bundle/sub/note.txt".to_string(),
+                    content: "nested note\n".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn classify_extracts_external_pptx_into_text_chip() {
+        let ws = tempfile::tempdir().expect("ws tempdir");
+        let ext = tempfile::tempdir().expect("ext tempdir");
+        let pptx_path = ext.path().join("deck.pptx");
+        let slide_xml = b"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Hello PPTX Drop</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>";
+        let pptx_bytes = build_test_stored_zip(&[("ppt/slides/slide1.xml", slide_xml)]);
+        fs::write(&pptx_path, pptx_bytes).expect("write pptx");
+
+        let batch = classify_attachment_paths(ws.path(), &[pptx_path]);
+        assert_eq!(batch.skipped_unsupported, 0);
+        match &batch.items[0] {
+            ClassifiedAttachment::ExternalTextChip {
+                display_name,
+                content,
+            } => {
+                assert_eq!(display_name, "deck.pptx");
+                assert!(content.contains("Hello PPTX Drop"), "got: {content:?}");
+            }
+            other => panic!("expected ExternalTextChip for pptx, got {other:?}"),
         }
     }
 }

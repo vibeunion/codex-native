@@ -544,8 +544,40 @@ pub fn validate_public_http_url(raw: &str) -> Result<reqwest::Url> {
         bail!("URL host is missing");
     };
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    if normalized.is_empty()
-        || normalized == "localhost"
+    if normalized.is_empty() {
+        bail!("URL host is missing");
+    }
+    if let Some(gate) = crate::control_plane::active_gateway_policy() {
+        if gate.policy.mode != cnx_protocol::DeploymentMode::Standalone {
+            if gate.locked {
+                bail!("Managed deployment policy is locked; web fetch denied");
+            }
+            let network = &gate.policy.network;
+            let trust = cnx_protocol::EndpointTrust::UntrustedModel;
+            if let Ok(ip) = normalized.trim_matches(['[', ']']).parse::<IpAddr>() {
+                let eval = network.evaluate_resolved(&normalized, &[ip], trust);
+                if !eval.allowed {
+                    bail!("Blocked by deployment network policy: {}", eval.reason);
+                }
+                return Ok(parsed);
+            }
+            let eval = network.evaluate_host(&normalized, trust);
+            if !eval.allowed {
+                bail!("Blocked by deployment network policy: {}", eval.reason);
+            }
+            if network.mode == cnx_protocol::NetworkMode::Standard
+                && (normalized == "localhost"
+                    || normalized == "metadata.google.internal"
+                    || normalized.ends_with(".localhost")
+                    || normalized.ends_with(".local")
+                    || normalized.ends_with(".internal"))
+            {
+                bail!("Local or internal hosts are blocked");
+            }
+            return Ok(parsed);
+        }
+    }
+    if normalized == "localhost"
         || normalized == "metadata.google.internal"
         || normalized.ends_with(".localhost")
         || normalized.ends_with(".local")
@@ -611,6 +643,55 @@ pub async fn fetch_public_url_guarded(
                     !addrs.is_empty(),
                     "DNS lookup returned no addresses for '{host_bare}'"
                 );
+                if let Some(gate) = crate::control_plane::active_gateway_policy() {
+                    if gate.policy.mode != cnx_protocol::DeploymentMode::Standalone {
+                        if gate.locked {
+                            bail!("Managed deployment policy is locked; web fetch denied");
+                        }
+                        let ips: Vec<IpAddr> = addrs.iter().map(SocketAddr::ip).collect();
+                        let eval = gate.policy.network.evaluate_resolved(
+                            host_bare,
+                            &ips,
+                            cnx_protocol::EndpointTrust::UntrustedModel,
+                        );
+                        anyhow::ensure!(
+                            eval.allowed,
+                            "Blocked by deployment network policy for '{}': {}",
+                            host_bare,
+                            eval.reason
+                        );
+                        let allowed_addrs: Vec<SocketAddr> = addrs
+                            .into_iter()
+                            .filter(|addr| eval.allowed_ips.contains(&addr.ip()))
+                            .collect();
+                        anyhow::ensure!(
+                            !allowed_addrs.is_empty(),
+                            "No policy-allowed addresses for '{}'",
+                            host_bare
+                        );
+                        builder = builder.resolve_to_addrs(host_bare, &allowed_addrs);
+                        let client = builder
+                            .build()
+                            .context("Failed to build guarded HTTP client")?;
+                        let resp = client.get(validated.clone()).send().await?;
+                        if resp.status().is_redirection() {
+                            if hop == MAX_REDIRECTS {
+                                bail!("Too many HTTP redirects (> {MAX_REDIRECTS})");
+                            }
+                            let loc = resp
+                                .headers()
+                                .get(reqwest::header::LOCATION)
+                                .and_then(|v| v.to_str().ok())
+                                .context("HTTP redirect response missing Location header")?;
+                            let next_url = validated
+                                .join(loc.trim())
+                                .context("Invalid HTTP redirect Location URL")?;
+                            current_raw = next_url.to_string();
+                            continue;
+                        }
+                        return Ok((validated, resp));
+                    }
+                }
                 for addr in &addrs {
                     anyhow::ensure!(
                         !is_forbidden_ip(addr.ip()),

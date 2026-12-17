@@ -211,6 +211,18 @@ fn detect_companion_files(source_exe: &Path) -> Vec<CompanionFile> {
         }
     }
 
+    #[cfg(feature = "codex-harness")]
+    {
+        let harness_archive = parent.join(cnx_runtime::BUNDLED_HARNESS_ARCHIVE_NAME);
+        if harness_archive.is_file() {
+            found.push(CompanionFile {
+                label: "codex-harness",
+                relative_dest: PathBuf::from(cnx_runtime::BUNDLED_HARNESS_ARCHIVE_NAME),
+                source: harness_archive,
+            });
+        }
+    }
+
     let model_candidates = [
         parent.join("models").join(WHISPER_MODEL_NAME),
         parent.join(WHISPER_MODEL_NAME),
@@ -248,6 +260,13 @@ pub(crate) fn installed_size_kb(install_dir: &Path, executable_path: &Path) -> u
         let path = install_dir.join(name);
         if path.is_file() {
             total = total.saturating_add(path.metadata().map(|m| m.len()).unwrap_or(0));
+        }
+    }
+    #[cfg(feature = "codex-harness")]
+    {
+        let harness = install_dir.join(cnx_runtime::BUNDLED_HARNESS_ARCHIVE_NAME);
+        if harness.is_file() {
+            total = total.saturating_add(harness.metadata().map(|m| m.len()).unwrap_or(0));
         }
     }
     let model = install_dir.join("models").join(WHISPER_MODEL_NAME);
@@ -706,6 +725,34 @@ mod tests {
             b"whisper-model"
         );
         assert_eq!(copied, vec!["office-cli", "calc-cli", "Whisper"]);
+    }
+
+    #[cfg(feature = "codex-harness")]
+    #[test]
+    fn install_from_exe_copies_bundled_codex_harness_archive() {
+        let temp = tempfile::tempdir().unwrap();
+        let source_dir = temp.path().join("bundle");
+        let target_dir = temp.path().join("installed");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        let exe_name = if cfg!(windows) {
+            "codex-native.exe"
+        } else {
+            "codex-native"
+        };
+        let source_exe = source_dir.join(exe_name);
+        std::fs::write(&source_exe, b"main-binary").unwrap();
+        std::fs::write(
+            source_dir.join(cnx_runtime::BUNDLED_HARNESS_ARCHIVE_NAME),
+            b"zstd-harness",
+        )
+        .unwrap();
+
+        let (_, copied) = copy_install_payload_to_dir(&source_exe, &target_dir).unwrap();
+        assert_eq!(copied, vec!["codex-harness"]);
+        assert_eq!(
+            std::fs::read(target_dir.join(cnx_runtime::BUNDLED_HARNESS_ARCHIVE_NAME)).unwrap(),
+            b"zstd-harness"
+        );
     }
 
     #[test]

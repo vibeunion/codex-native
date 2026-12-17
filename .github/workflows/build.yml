@@ -29,6 +29,11 @@ env:
   COREUTILS_EXE_SHA256: ce0b117da06f8df2c221b2ab1a8a06f0c8ef5002ffab84912b8e2dcbe3263f8a
   COREUTILS_LICENSE_URL: https://raw.githubusercontent.com/microsoft/coreutils/v2026.9.3/LICENSE
   COREUTILS_NOTICE_URL: https://raw.githubusercontent.com/microsoft/coreutils/v2026.9.3/NOTICE.md
+  # Set repository variable CODEX_NATIVE_PACKAGE_VARIANT=cnx-only (or
+  # CODEX_NATIVE_CNX_ONLY=1) for CNX-only builds: compiles out the codex
+  # engine/harness and omits codex-harness.zst from packages.
+  CODEX_NATIVE_PACKAGE_VARIANT: ${{ vars.CODEX_NATIVE_PACKAGE_VARIANT }}
+  CODEX_NATIVE_CNX_ONLY: ${{ vars.CODEX_NATIVE_CNX_ONLY }}
 
 jobs:
   test:
@@ -130,7 +135,15 @@ jobs:
           security default-keychain -s "$keychain"
 
       - name: Build Desktop Release
-        run: cargo build --locked --release --workspace --bins --target aarch64-apple-darwin
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${CODEX_NATIVE_PACKAGE_VARIANT:-}" == "cnx-only" || "${CODEX_NATIVE_CNX_ONLY:-0}" == "1" ]]; then
+            cargo build --locked --release -p cnx-desktop --bin codex-native --no-default-features --features cnx-only --target aarch64-apple-darwin
+            cargo build --locked --release -p cnx-cli --bin office-cli --bin calc-cli --no-default-features --features cnx-only --target aarch64-apple-darwin
+          else
+            cargo build --locked --release --workspace --bins --target aarch64-apple-darwin
+          fi
 
       - name: Cache Whisper base model
         id: whisper-model-cache
@@ -200,7 +213,19 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Build Desktop Release
-        run: cargo build --locked --release --workspace --bins
+        shell: pwsh
+        run: |
+          $variant = $env:CODEX_NATIVE_PACKAGE_VARIANT
+          $cnxOnly = ($variant -eq "cnx-only") -or ($env:CODEX_NATIVE_CNX_ONLY -eq "1")
+          if ($cnxOnly) {
+            cargo build --locked --release -p cnx-desktop --bin codex-native --no-default-features --features cnx-only
+            if ($LASTEXITCODE -ne 0) { throw "cnx-desktop build failed" }
+            cargo build --locked --release -p cnx-cli --bin office-cli --bin calc-cli --no-default-features --features cnx-only
+            if ($LASTEXITCODE -ne 0) { throw "cnx-cli companion build failed" }
+          } else {
+            cargo build --locked --release --workspace --bins
+            if ($LASTEXITCODE -ne 0) { throw "workspace release build failed" }
+          }
 
       - name: Cache Whisper base model
         id: whisper-model-cache
@@ -302,6 +327,18 @@ jobs:
           Copy-Item target/release/codex-native.exe dist/windows/
           Copy-Item target/release/office-cli.exe dist/windows/
           Copy-Item target/release/calc-cli.exe dist/windows/
+          $variant = $env:CODEX_NATIVE_PACKAGE_VARIANT
+          $cnxOnly = ($variant -eq "cnx-only") -or ($env:CODEX_NATIVE_CNX_ONLY -eq "1")
+          if (-not $cnxOnly) {
+            if (-not (Test-Path -LiteralPath "target/release/codex-harness.exe" -PathType Leaf)) { throw "Bundled codex-harness.exe missing from release build" }
+            if (-not (Test-Path -LiteralPath "target/release/zstd-pack.exe" -PathType Leaf)) { throw "zstd-pack.exe missing from release build" }
+            & target/release/zstd-pack.exe target/release/codex-harness.exe dist/windows/codex-harness.zst 19
+            if ($LASTEXITCODE -ne 0) { throw "Failed compressing bundled codex-harness.exe" }
+            if (-not (Test-Path -LiteralPath "dist/windows/codex-harness.zst" -PathType Leaf)) { throw "Compressed codex-harness.zst was not created" }
+          } else {
+            if (Test-Path -LiteralPath "dist/windows/codex-harness.zst") { Remove-Item -LiteralPath "dist/windows/codex-harness.zst" -Force }
+            Write-Host "CNX-only mode: skipping codex-harness packaging"
+          }
           Copy-Item scripts/install.ps1 dist/windows/
           Copy-Item README.md dist/windows/
           New-Item -ItemType Directory -Path dist/windows/models -Force | Out-Null
@@ -343,7 +380,11 @@ jobs:
           }
           if (-not $iscc) { throw "Inno Setup compiler (ISCC.exe) not found" }
 
-          & $iscc "/DAppVersion=$version" "/DSourceDir=$PWD\dist\windows" "/DOutputDir=$PWD\dist" "scripts\installer.iss"
+          $variant = $env:CODEX_NATIVE_PACKAGE_VARIANT
+          $cnxOnly = ($variant -eq "cnx-only") -or ($env:CODEX_NATIVE_CNX_ONLY -eq "1")
+          $isccArgs = @("/DAppVersion=$version", "/DSourceDir=$PWD\dist\windows", "/DOutputDir=$PWD\dist")
+          if ($cnxOnly) { $isccArgs += "/DNoCodexHarness=1" }
+          & $iscc @isccArgs "scripts\installer.iss"
           if ($LASTEXITCODE -ne 0) { throw "Inno Setup compilation failed ($LASTEXITCODE)" }
           if (-not (Test-Path -LiteralPath "dist/codex-native-windows-x64-setup.exe" -PathType Leaf)) {
             throw "Expected Inno Setup installer missing: dist/codex-native-windows-x64-setup.exe"

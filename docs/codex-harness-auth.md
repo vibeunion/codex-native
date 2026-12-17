@@ -9,7 +9,7 @@ runtime by default:
   path uses the same `CodexStrict` policy and session contract without
   requiring a child process.
 - `pi_native`: a pure-Rust native runtime surface for environments where no
-  Codex-branded dependency may ship (e.g. domestic-platform/信创 deployments).
+  Codex-branded dependency may ship (e.g. CNX-only deployments).
   `cnx-harness` keeps the stable Codex-style `thread/*` / `turn/*` JSON-RPC
   contract (plus `session/*` aliases), and Pi-native turns execute through the
   same embedded Rust `PiAgent` turn loop as the desktop client — there is no
@@ -41,6 +41,15 @@ Slim builds without `nsh-ui` remain available via `--no-default-features --featu
 With only one feature enabled, the desktop hides the runtime selector,
 normalizes restored/imported sessions to the compiled runtime, and rejects
 Harness forks targeting a runtime that was not compiled.
+
+Release packaging also bundles a zstd-compressed `codex-harness` payload
+(`codex-harness.zst`), extracted on startup to
+`~/.codex-native/bin/codex-harness[.exe]`. When no local official `codex`
+binary is found, `codex_compatible` startup auto-installs it through the managed
+installer and `gh-proxy` mirrors. For `cnx-only` packaging set
+`CODEX_NATIVE_PACKAGE_VARIANT=cnx-only` (or `CODEX_NATIVE_CNX_ONLY=1`) so scripts and installers skip the
+`codex-harness.zst` payload while the feature build already compiles out the
+Codex engine and harness code.
 
 ## Harness
 

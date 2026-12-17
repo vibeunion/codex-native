@@ -314,12 +314,14 @@ pub(crate) fn format_pasted_snippets_block(snippets: &[PastedSnippetChip]) -> St
         if idx > 0 {
             out.push_str("\n\n");
         }
+        let kind = if chip.id.starts_with("file-") {
+            "Attached file"
+        } else {
+            "Pasted text"
+        };
         out.push_str(&format!(
-            "[Pasted Snippet {} · {} lines · {} bytes]\n```\n{}\n```",
-            idx + 1,
-            chip.line_count,
-            chip.byte_len,
-            chip.content
+            "[{kind}: {} · {} lines · {} bytes]\n```\n{}\n```",
+            chip.title, chip.line_count, chip.byte_len, chip.content
         ));
     }
     out

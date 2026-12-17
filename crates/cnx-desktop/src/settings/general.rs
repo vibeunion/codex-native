@@ -1063,6 +1063,7 @@ impl PiDesktopApp {
                         "Infrequent network, sync, remote, and system tools are collapsed below. Click any card to configure.",
                     )),
             )
+            .child(self.managed_deployment_card(c, cx))
             .child(collapsible_card(
                 "advanced-proxy",
                 self.tr("网络与 GitHub 代理", "Network & GitHub Proxy"),

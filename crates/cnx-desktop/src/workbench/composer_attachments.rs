@@ -1,5 +1,15 @@
 use super::*;
 
+fn format_attachment_size(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 impl PiDesktopApp {
     pub(super) fn append_composer_suggestions_and_header(
         &self,
@@ -875,12 +885,12 @@ impl PiDesktopApp {
             .when(show_vision_guard, |surface| {
                 let msg = if self.language == Language::Chinese {
                     format!(
-                        "当前模型 ({}) 不支持图像输入，继续发送可能报错或被忽略。",
+                        "当前模型 ({}) 不支持图像输入，发送时将自动使用系统 OCR 文本回退。",
                         active_model_for_guard
                     )
                 } else {
                     format!(
-                        "Current model ({}) does not support image input.",
+                        "Current model ({}) does not support image input; images will fall back to system OCR text.",
                         active_model_for_guard
                     )
                 };
@@ -1222,11 +1232,8 @@ impl PiDesktopApp {
                                                 let is_open = self.draft_state.expanded_pasted_snippet_id.as_deref() == Some(chip.id.as_str());
                                                 let is_file_chip = chip.id.starts_with("file-");
                                                 let expand_tip = self.tr("展开到输入框", "Show in text field");
-                                                let label = if is_file_chip {
-                                                    format!("{} · {}L", chip.title, chip.line_count)
-                                                } else {
-                                                    format!("Pasted · {}L · {}", chip.line_count, chip.title)
-                                                };
+                                                let label =
+                                                    format!("{} · {}L", chip.title, chip.line_count);
                                                 div()
                                                     .id(format!("composer-pasted-chip-{idx}"))
                                                     .h(px(24.))
@@ -1258,16 +1265,14 @@ impl PiDesktopApp {
                                                                     .items_center()
                                                                     .gap(px(4.))
                                                                     .min_w_0()
-                                                                    .when(is_file_chip, |row| {
-                                                                        row.child(
-                                                                            Icon::new(Glyph::FileText)
-                                                                                .size(px(12.))
-                                                                                .flex_shrink_0()
-                                                                                .text_color(rgba(
-                                                                                    c.foreground_subtle,
-                                                                                )),
-                                                                        )
-                                                                    })
+                                                                    .child(
+                                                                        Icon::new(Glyph::FileText)
+                                                                            .size(px(12.))
+                                                                            .flex_shrink_0()
+                                                                            .text_color(rgba(
+                                                                                c.foreground_subtle,
+                                                                            )),
+                                                                    )
                                                                     .child(
                                                                         div()
                                                                             .min_w_0()
@@ -1341,6 +1346,21 @@ impl PiDesktopApp {
                                     |surface, chip| {
                                         let cid_inline = chip.id.clone();
                                         let preview_body: String = chip.content.chars().take(1800).collect();
+                                        let preview_meta = if self.language == Language::Chinese {
+                                            format!(
+                                                "{} · {} 行 · {}",
+                                                chip.title,
+                                                chip.line_count,
+                                                format_attachment_size(chip.byte_len)
+                                            )
+                                        } else {
+                                            format!(
+                                                "{} · {} lines · {}",
+                                                chip.title,
+                                                chip.line_count,
+                                                format_attachment_size(chip.byte_len)
+                                            )
+                                        };
                                         surface.child(
                                             div()
                                                 .p_2()
@@ -1359,10 +1379,7 @@ impl PiDesktopApp {
                                                             div()
                                                                 .text_size(px(11.))
                                                                 .font_semibold()
-                                                                .child(format!(
-                                                                    "{} ({} lines / {} bytes)",
-                                                                    chip.title, chip.line_count, chip.byte_len
-                                                                )),
+                                                                .child(preview_meta),
                                                         )
                                                         .child(
                                                             div()

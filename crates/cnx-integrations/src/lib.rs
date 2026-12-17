@@ -2,6 +2,8 @@
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
 pub mod agent_config;
+#[cfg(feature = "codex-harness")]
+pub mod bundled_harness;
 pub mod cli_handoff;
 pub mod codex_automations;
 #[cfg(feature = "codex-harness")]

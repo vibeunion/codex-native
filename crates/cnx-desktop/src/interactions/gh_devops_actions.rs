@@ -1,5 +1,48 @@
 use super::*;
 
+const MAX_PASTED_SNIPPETS_PER_SESSION: usize = 24;
+
+fn looks_like_markdown_paste(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("```") {
+        return true;
+    }
+    text.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("# ") || line.starts_with("## ") || line.starts_with("### ")
+    })
+}
+
+fn pasted_text_file_name(markdown: bool, ordinal: usize) -> String {
+    let (base, ext) = if markdown {
+        ("Pasted markdown", "md")
+    } else {
+        ("Pasted text", "txt")
+    };
+    if ordinal <= 1 {
+        format!("{base}.{ext}")
+    } else {
+        format!("{base} ({ordinal}).{ext}")
+    }
+}
+
+pub(crate) fn renumber_pasted_text_titles(list: &mut [PastedSnippetChip]) {
+    let mut plain = 0usize;
+    let mut markdown = 0usize;
+    for chip in list.iter_mut() {
+        if !chip.id.starts_with("paste-") {
+            continue;
+        }
+        if looks_like_markdown_paste(&chip.content) {
+            markdown += 1;
+            chip.title = pasted_text_file_name(true, markdown);
+        } else {
+            plain += 1;
+            chip.title = pasted_text_file_name(false, plain);
+        }
+    }
+}
+
 impl PiDesktopApp {
     pub fn cancel_gh_workflow_run_action(&mut self, run_id: u64, cx: &mut Context<Self>) {
         if self.gh.gh_loading {
@@ -465,30 +508,25 @@ impl PiDesktopApp {
         let byte_len = text.len();
         self.draft_state.pasted_snippet_seq += 1;
         let id = format!("paste-{}", self.draft_state.pasted_snippet_seq);
-        let first_line: String = text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("pasted text")
-            .trim()
-            .chars()
-            .take(36)
-            .collect();
         let chip = PastedSnippetChip {
             id,
-            title: first_line,
+            title: String::new(),
             line_count,
             byte_len,
             content: text,
         };
-        let list = self
-            .draft_state
-            .draft_pasted_snippets
-            .entry(self.session.id.clone())
-            .or_default();
-        if list.len() >= 8 {
-            list.remove(0);
+        {
+            let list = self
+                .draft_state
+                .draft_pasted_snippets
+                .entry(self.session.id.clone())
+                .or_default();
+            if list.len() >= MAX_PASTED_SNIPPETS_PER_SESSION {
+                list.remove(0);
+            }
+            list.push(chip);
+            renumber_pasted_text_titles(list);
         }
-        list.push(chip);
         self.notify_composer(cx);
         cx.notify();
     }
@@ -510,7 +548,7 @@ impl PiDesktopApp {
         let title: String = if trimmed_name.is_empty() {
             "dropped-file".to_string()
         } else {
-            trimmed_name.chars().take(36).collect()
+            trimmed_name.to_string()
         };
         let chip = PastedSnippetChip {
             id,
@@ -519,15 +557,17 @@ impl PiDesktopApp {
             byte_len,
             content,
         };
-        let list = self
-            .draft_state
-            .draft_pasted_snippets
-            .entry(self.session.id.clone())
-            .or_default();
-        if list.len() >= 8 {
-            list.remove(0);
+        {
+            let list = self
+                .draft_state
+                .draft_pasted_snippets
+                .entry(self.session.id.clone())
+                .or_default();
+            if list.len() >= MAX_PASTED_SNIPPETS_PER_SESSION {
+                list.remove(0);
+            }
+            list.push(chip);
         }
-        list.push(chip);
         self.notify_composer(cx);
         cx.notify();
         true
@@ -566,6 +606,7 @@ impl PiDesktopApp {
             .get_mut(&self.session.id)
         {
             list.retain(|c| c.id != chip_id);
+            renumber_pasted_text_titles(list);
             if list.is_empty() {
                 self.draft_state
                     .draft_pasted_snippets
@@ -2217,5 +2258,46 @@ impl PiDesktopApp {
             res.tool_label, res.exit_code, res.output
         );
         self.submit_prompt(prompt, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{looks_like_markdown_paste, renumber_pasted_text_titles};
+    use crate::PastedSnippetChip;
+
+    fn chip(id: &str, title: &str, content: &str) -> PastedSnippetChip {
+        PastedSnippetChip {
+            id: id.to_string(),
+            title: title.to_string(),
+            line_count: content.lines().count().max(1),
+            byte_len: content.len(),
+            content: content.to_string(),
+        }
+    }
+
+    #[test]
+    fn pasted_text_titles_follow_codex_style_numbering() {
+        assert!(!looks_like_markdown_paste("just plain text"));
+        assert!(looks_like_markdown_paste("```rust\nfn main() {}\n```"));
+        assert!(looks_like_markdown_paste("## Heading\nbody"));
+
+        let mut list = vec![
+            chip("paste-1", "", "just plain text"),
+            chip("file-2", "notes.log", "external file"),
+            chip("paste-3", "", "# Heading\nbody"),
+            chip("paste-4", "", "more\nplain"),
+        ];
+        renumber_pasted_text_titles(&mut list);
+        assert_eq!(list[0].title, "Pasted text.txt");
+        assert_eq!(list[1].title, "notes.log");
+        assert_eq!(list[2].title, "Pasted markdown.md");
+        assert_eq!(list[3].title, "Pasted text (2).txt");
+
+        list.remove(0);
+        renumber_pasted_text_titles(&mut list);
+        assert_eq!(list[0].title, "notes.log");
+        assert_eq!(list[1].title, "Pasted markdown.md");
+        assert_eq!(list[2].title, "Pasted text.txt");
     }
 }

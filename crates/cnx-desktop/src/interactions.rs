@@ -1171,7 +1171,7 @@ pub(crate) fn push_nav_history(stack: &mut Vec<String>, id: &str) {
 }
 
 pub(crate) fn should_collapse_pasted_text(text: &str) -> bool {
-    text.chars().count() > 10_000 || text.lines().count() > 120
+    text.chars().count() > 5_000 || text.lines().count() > 120
 }
 
 pub(crate) fn swap_active_session(
@@ -1307,18 +1307,28 @@ mod tests {
     #[test]
     fn pasted_snippets_collapse_threshold_and_block_formatting_work() {
         assert!(!super::should_collapse_pasted_text("short text\nline 2"));
-        assert!(!super::should_collapse_pasted_text(&"a".repeat(9_999)));
+        assert!(!super::should_collapse_pasted_text(&"a".repeat(4_999)));
         let long_lines = "x\n".repeat(125);
         assert!(super::should_collapse_pasted_text(&long_lines));
-        assert!(super::should_collapse_pasted_text(&"a".repeat(10_001)));
-        let formatted = super::format_pasted_snippets_block(&[crate::PastedSnippetChip {
-            id: "p1".into(),
-            title: "panic log".into(),
-            line_count: 3,
-            byte_len: 18,
-            content: "a\nb\nc".into(),
-        }]);
-        assert!(formatted.contains("[Pasted Snippet 1 · 3 lines · 18 bytes]"));
+        assert!(super::should_collapse_pasted_text(&"a".repeat(5_001)));
+        let formatted = super::format_pasted_snippets_block(&[
+            crate::PastedSnippetChip {
+                id: "p1".into(),
+                title: "Pasted text.txt".into(),
+                line_count: 3,
+                byte_len: 18,
+                content: "a\nb\nc".into(),
+            },
+            crate::PastedSnippetChip {
+                id: "file-2".into(),
+                title: "notes.log".into(),
+                line_count: 2,
+                byte_len: 10,
+                content: "x\ny".into(),
+            },
+        ]);
+        assert!(formatted.contains("[Pasted text: Pasted text.txt · 3 lines · 18 bytes]"));
+        assert!(formatted.contains("[Attached file: notes.log · 2 lines · 10 bytes]"));
         assert!(formatted.contains("```\na\nb\nc\n```"));
     }
 }

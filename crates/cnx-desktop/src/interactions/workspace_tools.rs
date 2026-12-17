@@ -278,6 +278,9 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn maybe_trigger_idle_app_update(&mut self, cx: &mut Context<Self>) {
+        if self.public_updates_blocked_by_policy() {
+            return;
+        }
         if !self.preferences.update_app_when_idle
             || self.is_executing
             || !self.active_runs.is_empty()
@@ -306,8 +309,25 @@ impl PiDesktopApp {
         }
     }
 
+    fn public_updates_blocked_by_policy(&self) -> bool {
+        let policy = cnx_app::global_deployment_store().policy();
+        policy.managed
+            && (!policy.gateway.allow_public_updates
+                || policy.lifecycle.update_channel != cnx_protocol::UpdateChannel::PublicGithub)
+    }
+
     pub fn check_for_updates_now(&mut self, cx: &mut Context<Self>) {
         if self.sync_remote.update_checking {
+            return;
+        }
+        if self.public_updates_blocked_by_policy() {
+            self.sync_remote.update_notice = self
+                .tr(
+                    "公共 GitHub 更新检查已被企业部署策略禁用",
+                    "Public GitHub update checks are disabled by the managed deployment policy",
+                )
+                .into();
+            cx.notify();
             return;
         }
         let typed = self
@@ -3664,22 +3684,174 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub fn launch_chrome_cdp_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match cnx_runtime::launch_chrome_with_debugging(9222) {
-            Ok(msg) => {
-                let endpoint = "http://127.0.0.1:9222".to_string();
-                self.preferences.browser_cdp_url = endpoint.clone();
-                if let Some(sr) = self.sync_remote.inputs.as_ref() {
-                    sr.browser_cdp_url_input
-                        .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+    pub fn launch_chrome_cdp_browser(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_remote.browser_bridge_busy {
+            return;
+        }
+        self.sync_remote.browser_bridge_busy = true;
+        self.sync_remote.browser_cdp_notice = self
+            .tr(
+                "正在启动专用持久化浏览器并自动挂载内置桥接插件…",
+                "Launching dedicated persistent browser with auto-mounted bridge extension…",
+            )
+            .into();
+        let worker = self
+            .runtime
+            .spawn(async move { cnx_runtime::launch_chrome_with_bridge(9222).await });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sync_remote.browser_bridge_busy = false;
+                match res {
+                    Ok(Ok(msg)) => {
+                        let endpoint = "http://127.0.0.1:9222".to_string();
+                        this.preferences.browser_cdp_url = endpoint.clone();
+                        if let Some(sr) = this.sync_remote.inputs.as_ref() {
+                            sr.browser_cdp_url_input
+                                .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+                        }
+                        this.schedule_save(cx);
+                        this.sync_remote.browser_cdp_notice = msg;
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.browser_cdp_notice = format!("Launch failed: {err}");
+                    }
+                    Err(err) => {
+                        this.sync_remote.browser_cdp_notice = format!("Launch task error: {err}");
+                    }
                 }
-                self.schedule_save(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn open_chrome_native_remote_debug(&mut self, cx: &mut Context<Self>) {
+        match cnx_runtime::open_native_remote_debug_page() {
+            Ok(msg) => {
                 self.sync_remote.browser_cdp_notice = msg;
             }
             Err(err) => {
-                self.sync_remote.browser_cdp_notice = format!("Launch failed: {err}");
+                self.sync_remote.browser_cdp_notice =
+                    format!("Failed to open chrome://inspect/#remote-debugging: {err}");
             }
         }
+        cx.notify();
+    }
+
+    pub fn run_browser_bridge_wizard(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync_remote.browser_bridge_busy {
+            return;
+        }
+        self.sync_remote.browser_bridge_busy = true;
+        self.sync_remote.browser_cdp_notice = self
+            .tr(
+                "正在释放内置桥接插件、复制路径并打开 chrome://extensions/…",
+                "Releasing built-in bridge extension, copying path, and opening chrome://extensions/…",
+            )
+            .into();
+        let worker = self
+            .runtime
+            .spawn(async move { cnx_runtime::run_bridge_install_wizard().await });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sync_remote.browser_bridge_busy = false;
+                match res {
+                    Ok(Ok(info)) => {
+                        let endpoint = cnx_runtime::BRIDGE_ENDPOINT.to_string();
+                        this.preferences.browser_cdp_url = endpoint.clone();
+                        if let Some(sr) = this.sync_remote.inputs.as_ref() {
+                            sr.browser_cdp_url_input
+                                .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+                        }
+                        this.schedule_save(cx);
+                        this.sync_remote.browser_cdp_notice = format!(
+                            "{} [copied={}, extensions_page={}, folder_revealed={}]",
+                            info.notice,
+                            info.copied_to_clipboard,
+                            info.extensions_page_opened,
+                            info.folder_revealed
+                        );
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.browser_cdp_notice =
+                            format!("Bridge wizard failed: {err}");
+                    }
+                    Err(err) => {
+                        this.sync_remote.browser_cdp_notice =
+                            format!("Bridge wizard task error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn auto_guide_browser_bridge_install(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.sync_remote.browser_bridge_busy {
+            return;
+        }
+        self.sync_remote.browser_bridge_busy = true;
+        self.sync_remote.browser_cdp_notice = self
+            .tr(
+                "正在通过辅助功能自动代点「开发者模式 / 加载已解压的扩展程序」…",
+                "Using Accessibility to auto-click Developer mode / Load unpacked…",
+            )
+            .into();
+        let worker = self
+            .runtime
+            .spawn(async move { cnx_runtime::auto_guide_bridge_extension_install().await });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.sync_remote.browser_bridge_busy = false;
+                match res {
+                    Ok(Ok(msg)) => {
+                        let endpoint = cnx_runtime::BRIDGE_ENDPOINT.to_string();
+                        this.preferences.browser_cdp_url = endpoint.clone();
+                        if let Some(sr) = this.sync_remote.inputs.as_ref() {
+                            sr.browser_cdp_url_input
+                                .update(cx, |i, cx| i.set_value(endpoint, window, cx));
+                        }
+                        this.schedule_save(cx);
+                        this.sync_remote.browser_cdp_notice = msg;
+                    }
+                    Ok(Err(err)) => {
+                        this.sync_remote.browser_cdp_notice =
+                            format!("Auto-guided install failed: {err}");
+                    }
+                    Err(err) => {
+                        this.sync_remote.browser_cdp_notice =
+                            format!("Auto-guided install task error: {err}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn use_browser_bridge_endpoint(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let endpoint = cnx_runtime::BRIDGE_ENDPOINT.to_string();
+        self.preferences.browser_cdp_url = endpoint.clone();
+        if let Some(sr) = self.sync_remote.inputs.as_ref() {
+            sr.browser_cdp_url_input
+                .update(cx, |i, cx| i.set_value(endpoint.clone(), window, cx));
+        }
+        self.schedule_save(cx);
+        self.sync_remote.browser_cdp_notice = format!(
+            "已切换到 Codex Native Browser Bridge ({endpoint})：请在目标标签页点击插件图标直到徽标显示 ON"
+        );
+        self.test_chrome_cdp_bridge(cx);
         cx.notify();
     }
 

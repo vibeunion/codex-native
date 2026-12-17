@@ -144,6 +144,7 @@ impl McpManager {
     }
 
     pub async fn connect_server(&self, config: McpServerConfig) -> Result<Vec<McpToolDescriptor>> {
+        let config = crate::policy::prepare_mcp_config(config)?;
         let my_gen = self
             .next_generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
@@ -406,8 +407,16 @@ impl McpManager {
                 None => None,
             })
         };
+        crate::policy::enforce_mcp_call(
+            &config.id,
+            &sanitize_mcp_tool_name(&config.id, remote_tool_name),
+            remote_tool_name,
+            &arguments,
+        )?;
         if let Some(client) = existing_live {
-            return client.call_tool(remote_tool_name, arguments).await;
+            let mut out = client.call_tool(remote_tool_name, arguments).await?;
+            out.text = crate::policy::redact_mcp_result_if_enabled(&out.text);
+            return Ok(out);
         }
         let lock = {
             let mut map = self.lazy_locks.lock().unwrap_or_else(|e| e.into_inner());
@@ -435,7 +444,9 @@ impl McpManager {
                 )
             })?
         };
-        client.call_tool(remote_tool_name, arguments).await
+        let mut out = client.call_tool(remote_tool_name, arguments).await?;
+        out.text = crate::policy::redact_mcp_result_if_enabled(&out.text);
+        Ok(out)
     }
 
     pub async fn refresh_server_catalog(&self, server_id: &str) -> Result<usize> {
@@ -518,10 +529,18 @@ impl McpManager {
         tool_name: &str,
         arguments: Value,
     ) -> Result<ToolExecutionOutput> {
+        crate::policy::enforce_mcp_call(
+            server_name_or_id,
+            &sanitize_mcp_tool_name(server_name_or_id, tool_name),
+            tool_name,
+            &arguments,
+        )?;
         let client = self
             .find_client(server_name_or_id)
             .ok_or_else(|| anyhow::anyhow!("MCP server '{server_name_or_id}' is not connected"))?;
-        client.call_tool(tool_name, arguments).await
+        let mut out = client.call_tool(tool_name, arguments).await?;
+        out.text = crate::policy::redact_mcp_result_if_enabled(&out.text);
+        Ok(out)
     }
 
     pub fn stderr_logs(&self, server_id: &str) -> String {

@@ -14,6 +14,7 @@ mod agentconfig;
 mod buttons;
 mod capabilities;
 mod command_motion;
+mod deployment;
 mod field_motion;
 mod general;
 mod integrations;

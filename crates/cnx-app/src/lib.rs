@@ -28,6 +28,7 @@ pub const DEFAULT_MODELS: &[(&str, &str)] = &[
 pub mod agentconfig_links;
 pub mod agentconfig_sources;
 pub mod codex_import;
+pub mod deployment;
 pub mod desktop_state;
 pub mod file_summary;
 pub mod fts_index;
@@ -40,6 +41,12 @@ pub mod workspace_trust;
 pub mod workspace_watch;
 pub use cnx_workspace::{file_browser, github, review};
 
+pub use deployment::{
+    default_audit_outbox_path, default_managed_policy_path, global_deployment_store,
+    init_host_deployment_policy, install_global_deployment_store, AuditDraft, AuditOutbox,
+    AuditOutboxContext, AuditSigner, DeploymentPolicyStore, PolicyEnforcementState,
+    PolicyTrustStore, TrustedPolicyKey,
+};
 pub use i18n::{I18nText, Language};
 pub use service::AppService;
 pub use turn_runner::{run_turn_with_failover, TurnClientSettings, TurnFailoverOptions};

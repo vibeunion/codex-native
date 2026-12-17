@@ -1966,6 +1966,21 @@ impl PiDesktopApp {
         .detach();
     }
 
+    /// Automatically installs the official Codex app-server on first launch when
+    /// the active engine is `CodexCompatible` and no local binary was found.
+    /// Compiled out entirely in `cnx-only` builds.
+    #[cfg(feature = "codex-harness")]
+    pub(crate) fn maybe_auto_install_codex_engine(&mut self, cx: &mut Context<Self>) {
+        if self.native_ui.codex_engine_installing
+            || self.native_ui.codex_engine_status.installed
+            || self.preferences.codex_engine_prompt_dismissed
+            || self.session.engine != cnx_runtime::EngineKind::CodexCompatible
+        {
+            return;
+        }
+        self.install_codex_engine_action(cx);
+    }
+
     #[cfg(feature = "codex-harness")]
     pub fn install_codex_engine_action(&mut self, cx: &mut Context<Self>) {
         if self.native_ui.codex_engine_installing {

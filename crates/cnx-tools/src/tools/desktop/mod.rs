@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -131,6 +131,16 @@ impl Default for DesktopScreenshotOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScreenshotTransform {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub logical_width: u32,
+    pub logical_height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopScreenshot {
     pub mime_type: String,
@@ -143,8 +153,41 @@ pub struct DesktopScreenshot {
     pub original_height: Option<u32>,
     #[serde(default = "default_scale_one")]
     pub scale_factor: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_x: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_y: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logical_height: Option<u32>,
     pub byte_len: usize,
     pub saved_path: Option<String>,
+}
+
+impl DesktopScreenshot {
+    pub fn transform(&self) -> Option<ScreenshotTransform> {
+        let image_width = self.width?.max(1);
+        let image_height = self.height?.max(1);
+        let logical_width = self
+            .logical_width
+            .or(self.original_width)
+            .unwrap_or(image_width)
+            .max(1);
+        let logical_height = self
+            .logical_height
+            .or(self.original_height)
+            .unwrap_or(image_height)
+            .max(1);
+        Some(ScreenshotTransform {
+            origin_x: self.origin_x.unwrap_or(0),
+            origin_y: self.origin_y.unwrap_or(0),
+            logical_width,
+            logical_height,
+            image_width,
+            image_height,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,7 +314,7 @@ pub trait DesktopBackend: Send + Sync {
     }
 }
 
-fn default_backend() -> Arc<dyn DesktopBackend> {
+pub(crate) fn default_backend() -> Arc<dyn DesktopBackend> {
     #[cfg(target_os = "macos")]
     {
         Arc::new(macos::MacOsDesktopBackend)
@@ -364,6 +407,62 @@ pub fn normalize_absolute_mouse_coord(coord: i32, origin: i32, span: i32) -> Res
     let clamped = rel.clamp(0, max_idx);
     let scaled = ((clamped * 65535) + (max_idx / 2)) / max_idx;
     Ok(scaled as i32)
+}
+
+/// Projects VLM or user coordinates onto OS logical screen coordinates.
+///
+/// Supported `coord_space` values:
+/// - `"screen"` (default): raw OS logical screen coordinates `(x, y)`.
+/// - `"screenshot"` / `"image"`: pixel coordinates on the last downscaled screenshot
+///   (e.g. Qwen2.5-VL / Claude Computer Use), auto-compensating Retina HiDPI,
+///   `max_edge` downscaling, window-only capture offsets, and negative multi-monitor origins.
+/// - `"ui_tars"` / `"normalized_1000"`: ByteDance UI-TARS (1.5 / 2) & Seed-VL `0..1000` space.
+/// - `"normalized"`: `0.0..1.0` unit coordinates relative to the last captured screenshot.
+pub fn project_point_to_screen(
+    x: f64,
+    y: f64,
+    coord_space: &str,
+    transform: Option<ScreenshotTransform>,
+) -> Result<(f64, f64)> {
+    let mode = coord_space.trim().to_ascii_lowercase();
+    match mode.as_str() {
+        "" | "screen" | "os" | "logical" => Ok((x, y)),
+        "screenshot" | "image" | "pixel" => {
+            let tf = transform.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "coord_space='{coord_space}' requires taking a desktop screenshot first"
+                )
+            })?;
+            let sx = tf.origin_x as f64
+                + (x / tf.image_width.max(1) as f64) * tf.logical_width as f64;
+            let sy = tf.origin_y as f64
+                + (y / tf.image_height.max(1) as f64) * tf.logical_height as f64;
+            Ok((sx, sy))
+        }
+        "ui_tars" | "normalized_1000" | "1000" => {
+            let tf = transform.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "coord_space='{coord_space}' requires taking a desktop screenshot first"
+                )
+            })?;
+            let sx = tf.origin_x as f64 + (x / 1000.0) * tf.logical_width as f64;
+            let sy = tf.origin_y as f64 + (y / 1000.0) * tf.logical_height as f64;
+            Ok((sx, sy))
+        }
+        "normalized" | "0_1" | "unit" => {
+            let tf = transform.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "coord_space='{coord_space}' requires taking a desktop screenshot first"
+                )
+            })?;
+            let sx = tf.origin_x as f64 + x * tf.logical_width as f64;
+            let sy = tf.origin_y as f64 + y * tf.logical_height as f64;
+            Ok((sx, sy))
+        }
+        other => bail!(
+            "Unsupported coord_space '{other}' (expected 'screen', 'screenshot', 'ui_tars', or 'normalized')"
+        ),
+    }
 }
 
 pub fn parse_hotkey_tokens(arguments: &Value) -> Result<Vec<String>> {
@@ -546,6 +645,13 @@ pub(crate) fn capture_screenshot_via_xcap(
         })
         .collect();
 
+    let logical_w = ((final_img.width() as f64) / px_scale_x.max(0.01))
+        .round()
+        .max(1.0) as u32;
+    let logical_h = ((final_img.height() as f64) / px_scale_y.max(0.01))
+        .round()
+        .max(1.0) as u32;
+
     let processed = process_rgba_image(
         final_img,
         &options.format,
@@ -570,6 +676,10 @@ pub(crate) fn capture_screenshot_via_xcap(
         original_width: Some(processed.original_width),
         original_height: Some(processed.original_height),
         scale_factor: processed.scale_factor,
+        origin_x: Some(origin_x),
+        origin_y: Some(origin_y),
+        logical_width: Some(logical_w),
+        logical_height: Some(logical_h),
         byte_len: processed.bytes.len(),
         saved_path: save_path.map(|p| p.display().to_string()),
     })
@@ -678,16 +788,31 @@ pub fn format_compact_ui_tree(nodes: &[UiNode]) -> String {
     lines.join("\n")
 }
 
+#[derive(Default)]
+struct DesktopStateCache {
+    last_nodes: HashMap<String, UiNode>,
+    last_app: Option<String>,
+    last_transform: Option<ScreenshotTransform>,
+}
+
+fn shared_desktop_state() -> Arc<Mutex<DesktopStateCache>> {
+    static STATE: OnceLock<Arc<Mutex<DesktopStateCache>>> = OnceLock::new();
+    Arc::clone(STATE.get_or_init(|| Arc::new(Mutex::new(DesktopStateCache::default()))))
+}
+
 pub struct DesktopTool {
     workspace_dir: PathBuf,
     backend: Arc<dyn DesktopBackend>,
-    last_nodes: Mutex<HashMap<String, UiNode>>,
-    last_app: Mutex<Option<String>>,
+    state: Arc<Mutex<DesktopStateCache>>,
 }
 
 impl DesktopTool {
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
-        Self::with_backend(workspace_dir, default_backend())
+        Self {
+            workspace_dir: workspace_dir.into(),
+            backend: default_backend(),
+            state: shared_desktop_state(),
+        }
     }
 
     pub fn with_backend(
@@ -697,20 +822,64 @@ impl DesktopTool {
         Self {
             workspace_dir: workspace_dir.into(),
             backend,
-            last_nodes: Mutex::new(HashMap::new()),
-            last_app: Mutex::new(None),
+            state: Arc::new(Mutex::new(DesktopStateCache::default())),
         }
     }
 
     fn cache_nodes(&self, nodes: &[UiNode], app: Option<&str>) {
-        let mut map = self.last_nodes.lock().unwrap_or_else(|e| e.into_inner());
-        map.clear();
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.last_nodes.clear();
         for node in nodes {
-            map.insert(node.id.clone(), node.clone());
+            guard.last_nodes.insert(node.id.clone(), node.clone());
         }
         if let Some(target_app) = app.map(str::trim).filter(|s| !s.is_empty()) {
-            *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) = Some(target_app.to_string());
+            guard.last_app = Some(target_app.to_string());
         }
+    }
+
+    fn set_last_app(&self, app: &str) {
+        let trimmed = app.trim();
+        if !trimmed.is_empty() {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_app = Some(trimmed.to_string());
+        }
+    }
+
+    fn set_last_transform(&self, transform: Option<ScreenshotTransform>) {
+        if transform.is_some() {
+            self.state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last_transform = transform;
+        }
+    }
+
+    fn last_transform(&self) -> Option<ScreenshotTransform> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_transform
+    }
+
+    fn cached_node(&self, node_id: &str) -> Option<UiNode> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_nodes
+            .get(node_id)
+            .cloned()
+    }
+
+    fn cached_nodes_vec(&self) -> Vec<UiNode> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_nodes
+            .values()
+            .cloned()
+            .collect()
     }
 
     fn effective_target_app(&self, explicit: Option<&str>) -> Option<String> {
@@ -719,9 +888,10 @@ impl DesktopTool {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or_else(|| {
-                self.last_app
+                self.state
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
+                    .last_app
                     .clone()
             })
     }
@@ -732,31 +902,131 @@ impl DesktopTool {
         action_name: &str,
     ) -> Result<(f64, f64, Option<UiNode>)> {
         if let Some(node_id) = arguments.get("node_id").and_then(Value::as_str) {
-            let cached = self
-                .last_nodes
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(node_id)
-                .cloned()
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "UI node '{node_id}' not found. Run ui_tree or screenshot with annotate=true first."
-                    )
-                })?;
+            let cached = self.cached_node(node_id).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "UI node '{node_id}' not found. Run ui_tree or screenshot with annotate=true first."
+                )
+            })?;
             let cx = cached.x as f64 + cached.width as f64 / 2.0;
             let cy = cached.y as f64 + cached.height as f64 / 2.0;
             Ok((cx, cy, Some(cached)))
         } else {
-            let x = arguments
-                .get("x")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| anyhow::anyhow!("{action_name} requires 'node_id' or 'x'"))?;
-            let y = arguments
-                .get("y")
-                .and_then(Value::as_f64)
-                .ok_or_else(|| anyhow::anyhow!("{action_name} requires 'node_id' or 'y'"))?;
+            let raw_x = arguments.get("x").and_then(Value::as_f64).ok_or_else(|| {
+                anyhow::anyhow!("{action_name} requires 'node_id', 'target_text', or 'x'")
+            })?;
+            let raw_y = arguments.get("y").and_then(Value::as_f64).ok_or_else(|| {
+                anyhow::anyhow!("{action_name} requires 'node_id', 'target_text', or 'y'")
+            })?;
+            let coord_space = arguments
+                .get("coord_space")
+                .and_then(Value::as_str)
+                .unwrap_or("screen");
+            let (x, y) = project_point_to_screen(raw_x, raw_y, coord_space, self.last_transform())?;
             Ok((x, y, None))
         }
+    }
+
+    async fn resolve_point_node_or_text(
+        &self,
+        arguments: &Value,
+        app: Option<&str>,
+        action_name: &str,
+    ) -> Result<(f64, f64, Option<UiNode>)> {
+        if let Some(raw_target) = arguments
+            .get("target_text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let needle = raw_target.to_lowercase();
+            let find_in_nodes = |nodes: &[UiNode]| -> Option<UiNode> {
+                nodes
+                    .iter()
+                    .find(|n| {
+                        n.name.trim().to_lowercase() == needle
+                            || n.value
+                                .as_deref()
+                                .is_some_and(|v| v.trim().to_lowercase() == needle)
+                    })
+                    .or_else(|| {
+                        nodes.iter().find(|n| {
+                            n.name.to_lowercase().contains(&needle)
+                                || n.value
+                                    .as_deref()
+                                    .is_some_and(|v| v.to_lowercase().contains(&needle))
+                        })
+                    })
+                    .cloned()
+            };
+
+            // L1: Check cached or live Accessibility UI tree first (0 tokens, exact OS bounds).
+            let cached_nodes = self.cached_nodes_vec();
+            if app.is_none() {
+                if let Some(hit) = find_in_nodes(&cached_nodes) {
+                    return Ok((
+                        hit.x as f64 + hit.width as f64 / 2.0,
+                        hit.y as f64 + hit.height as f64 / 2.0,
+                        Some(hit),
+                    ));
+                }
+            }
+            if let Ok(raw_nodes) = self.backend.ui_tree(app, 5, 160).await {
+                let pruned = prune_ui_tree(raw_nodes);
+                self.cache_nodes(&pruned, app);
+                if let Some(hit) = find_in_nodes(&pruned) {
+                    return Ok((
+                        hit.x as f64 + hit.width as f64 / 2.0,
+                        hit.y as f64 + hit.height as f64 / 2.0,
+                        Some(hit),
+                    ));
+                }
+            }
+
+            // L2: Fallback to OS-native offline OCR (Apple Vision / Windows.Media.Ocr OcrRect).
+            let shot = self
+                .backend
+                .screenshot(
+                    None,
+                    None,
+                    DesktopScreenshotOptions {
+                        format: "png".into(),
+                        max_edge: 2048,
+                        annotate_nodes: Vec::new(),
+                        app: app.map(str::to_string),
+                    },
+                )
+                .await?;
+            let tf = shot.transform().ok_or_else(|| {
+                anyhow::anyhow!("Failed to compute screenshot transform for OCR target_text")
+            })?;
+            self.set_last_transform(Some(tf));
+            let raw_bytes = BASE64.decode(&shot.data_base64)?;
+            let ocr =
+                tokio::task::spawn_blocking(move || crate::tools::ocr::ocr_image_lines(&raw_bytes))
+                    .await??;
+            let matched_line = ocr
+                .lines
+                .iter()
+                .find(|l| l.text.trim().to_lowercase() == needle)
+                .or_else(|| {
+                    ocr.lines
+                        .iter()
+                        .find(|l| l.text.to_lowercase().contains(&needle))
+                })
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "target_text '{raw_target}' not found in Accessibility tree or OS OCR"
+                    )
+                })?;
+            let cx = tf.origin_x as f64
+                + (matched_line.x as f64 + matched_line.width as f64 / 2.0)
+                    * tf.logical_width as f64;
+            let cy = tf.origin_y as f64
+                + (matched_line.y as f64 + matched_line.height as f64 / 2.0)
+                    * tf.logical_height as f64;
+            return Ok((cx, cy, None));
+        }
+        self.resolve_point_or_node(arguments, action_name)
     }
 
     async fn check_target_safety(
@@ -883,11 +1153,13 @@ impl Tool for DesktopTool {
     }
 
     fn description(&self) -> &str {
-        "Automate native desktop windows and applications on macOS and Windows (including non-intrusive macOS background computer use with background=true). \
-         Supports actions: permissions, list_windows, focus_app, launch_app, ui_tree (returns [u1] IDs), \
+        "Automate native desktop windows and applications on macOS and Windows (including non-intrusive background computer use on macOS & Windows with background=true). \
+         Supports actions: permissions, list_windows, focus_app, launch_app, ui_tree (returns persistent [u1] IDs across turns and unlocks Electron/Chromium AX trees), \
          screenshot (full screen, region, or background single-window capture via app=... with optional Set-of-Mark annotate=true), \
-         click, hover, scroll, drag, type_text, hotkey, and wait_for (polls UI tree until matching text/role appears). \
-         Pass verify_screenshot=true on click/scroll/drag/type_text to receive an immediate post-action visual receipt with crosshair."
+         zoom (1:1 un-downscaled Retina magnification of a target point/region for fine icon/table clicking), \
+         ocr (OS-native Apple Vision / Windows.Media.Ocr text + screen bounding-box extraction), \
+         click (supports node_id, target_text via AX+OCR, or x/y), hover, scroll, drag, type_text, hotkey, wait_for, and batch (1-10 sequential steps in one turn). \
+         Supports coord_space='screen' (default), 'screenshot' (HiDPI/zoom auto-backprojection), 'ui_tars' (0..1000), or 'normalized' (0..1)."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -903,23 +1175,37 @@ impl Tool for DesktopTool {
                         "launch_app",
                         "ui_tree",
                         "screenshot",
+                        "zoom",
+                        "ocr",
                         "click",
                         "hover",
                         "scroll",
                         "drag",
                         "type_text",
                         "hotkey",
-                        "wait_for"
+                        "wait_for",
+                        "batch"
                     ],
                     "description": "Desktop automation action to run"
                 },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "For action='batch': 1..=10 sequential desktop action objects (inheriting top-level app/background/coord_space defaults), short-circuiting on error or hardware abort hotkey"
+                },
+                "coord_space": {
+                    "type": "string",
+                    "enum": ["screen", "screenshot", "ui_tars", "normalized"],
+                    "description": "Coordinate space for x/y/to_x/to_y when node_id is omitted: 'screen' (OS logical pixels, default), 'screenshot' (pixels on last captured screenshot), 'ui_tars' (ByteDance UI-TARS 0..1000 space), or 'normalized' (0.0..1.0)",
+                    "default": "screen"
+                },
                 "app": {
                     "type": "string",
-                    "description": "Application/window name or executable path for focus_app, launch_app, ui_tree, wait_for, window-only background screenshot, or background click/hover/scroll/type_text/hotkey"
+                    "description": "Application/window name or executable path for focus_app, launch_app, ui_tree, wait_for, ocr, window-only background screenshot, or background click/hover/scroll/type_text/hotkey"
                 },
                 "background": {
                     "type": "boolean",
-                    "description": "When true on macOS, actuate the target app in the background via Accessibility actions / PID-targeted events without moving the physical mouse cursor or stealing foreground window focus (default false)",
+                    "description": "When true on macOS or Windows, actuate the target app in the background (AX actions / PID events on macOS; PostMessageW on Windows) without moving the physical cursor or stealing focus (default false)",
                     "default": false
                 },
                 "allow_self": {
@@ -971,7 +1257,7 @@ impl Tool for DesktopTool {
                         "height": { "type": "integer" }
                     },
                     "required": ["x", "y", "width", "height"],
-                    "description": "Optional screen region for screenshot"
+                    "description": "Optional screen region for screenshot or ocr"
                 },
                 "save_path": {
                     "type": "string",
@@ -981,13 +1267,22 @@ impl Tool for DesktopTool {
                     "type": "string",
                     "description": "Cached UI node ID from ui_tree/annotated screenshot (e.g. 'u1') for click/hover/scroll/drag or background type_text"
                 },
+                "target_text": {
+                    "type": "string",
+                    "description": "Visible label/text to locate via L1 Accessibility tree or L2 OS-native offline OCR bounding box for click/hover/scroll"
+                },
+                "radius": {
+                    "type": "integer",
+                    "description": "Logical pixel half-width/half-height around (x, y) for action='zoom' (default 256 -> 512x512 native high-DPI crop)",
+                    "default": 256
+                },
                 "x": {
                     "type": "number",
-                    "description": "Screen X coordinate for click/hover/scroll/drag start (when node_id is not used)"
+                    "description": "X coordinate for click/hover/scroll/drag/zoom (interpreted via coord_space when node_id/target_text is not used)"
                 },
                 "y": {
                     "type": "number",
-                    "description": "Screen Y coordinate for click/hover/scroll/drag start (when node_id is not used)"
+                    "description": "Y coordinate for click/hover/scroll/drag/zoom (interpreted via coord_space when node_id/target_text is not used)"
                 },
                 "to_node_id": {
                     "type": "string",
@@ -995,11 +1290,11 @@ impl Tool for DesktopTool {
                 },
                 "to_x": {
                     "type": "number",
-                    "description": "Destination screen X coordinate for drag"
+                    "description": "Destination X coordinate for drag (interpreted via coord_space)"
                 },
                 "to_y": {
                     "type": "number",
-                    "description": "Destination screen Y coordinate for drag"
+                    "description": "Destination Y coordinate for drag (interpreted via coord_space)"
                 },
                 "delta_x": {
                     "type": "number",
@@ -1053,6 +1348,92 @@ impl Tool for DesktopTool {
     }
 
     async fn execute_rich(&self, arguments: Value) -> Result<ToolExecutionOutput> {
+        if is_global_abort_hotkey_pressed() {
+            bail!(
+                "Desktop automation aborted by global kill-switch hotkey ({})",
+                abort_hotkey_label()
+            );
+        }
+        let action = arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("Missing required 'action' argument"))?;
+
+        if action == "batch" {
+            let steps = arguments
+                .get("steps")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("desktop batch requires a non-empty 'steps' array")
+                })?;
+            if steps.is_empty() || steps.len() > 10 {
+                bail!(
+                    "desktop batch supports 1..=10 steps per call (got {})",
+                    steps.len()
+                );
+            }
+            let total = steps.len();
+            let mut summaries = Vec::with_capacity(total);
+            let mut images = Vec::new();
+            let inherited_keys = ["app", "background", "coord_space", "allow_self"];
+
+            for (idx, raw_step) in steps.iter().enumerate() {
+                if is_global_abort_hotkey_pressed() {
+                    bail!(
+                        "Desktop batch aborted before step {}/{total} by kill-switch hotkey ({})",
+                        idx + 1,
+                        abort_hotkey_label()
+                    );
+                }
+                let mut step_obj = raw_step.as_object().cloned().ok_or_else(|| {
+                    anyhow::anyhow!("batch step {} must be a JSON object", idx + 1)
+                })?;
+                let step_action = step_obj
+                    .get("action")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("batch step {} missing 'action'", idx + 1))?
+                    .to_string();
+                if step_action == "batch" {
+                    bail!("Nested 'batch' inside desktop batch is not allowed");
+                }
+                for key in inherited_keys {
+                    if !step_obj.contains_key(key) {
+                        if let Some(parent_val) = arguments.get(key) {
+                            step_obj.insert(key.to_string(), parent_val.clone());
+                        }
+                    }
+                }
+                let out = self
+                    .execute_single_action(Value::Object(step_obj))
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "Desktop batch step {}/{total} ('{step_action}') failed: {err:#}",
+                            idx + 1
+                        )
+                    })?;
+                summaries.push(format!("[{}/{total} {step_action}] {}", idx + 1, out.text));
+                images.extend(out.images);
+            }
+
+            let combined = summaries.join("\n");
+            let batch_app = self.effective_target_app(arguments.get("app").and_then(Value::as_str));
+            let mut final_out = self
+                .maybe_attach_visual_receipt(combined, &arguments, batch_app.as_deref(), None, "B")
+                .await?;
+            if !images.is_empty() {
+                images.extend(final_out.images);
+                final_out.images = images;
+            }
+            return Ok(final_out);
+        }
+
+        self.execute_single_action(arguments).await
+    }
+}
+
+impl DesktopTool {
+    async fn execute_single_action(&self, arguments: Value) -> Result<ToolExecutionOutput> {
         let action = arguments
             .get("action")
             .and_then(Value::as_str)
@@ -1079,8 +1460,7 @@ impl Tool for DesktopTool {
                     .ok_or_else(|| anyhow::anyhow!("focus_app requires 'app'"))?;
                 self.check_target_safety(Some(app), None, allow_self)
                     .await?;
-                *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(app.trim().to_string());
+                self.set_last_app(app);
                 Ok(ToolExecutionOutput::text(
                     self.backend.focus_app(app).await?,
                 ))
@@ -1101,8 +1481,7 @@ impl Tool for DesktopTool {
                             .collect()
                     })
                     .unwrap_or_default();
-                *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(app.trim().to_string());
+                self.set_last_app(app);
                 Ok(ToolExecutionOutput::text(
                     self.backend.launch_app(app, &args).await?,
                 ))
@@ -1229,13 +1608,7 @@ impl Tool for DesktopTool {
                     .filter(|s| !s.is_empty());
 
                 let annotate_nodes = if annotate {
-                    let cached: Vec<UiNode> = self
-                        .last_nodes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .values()
-                        .cloned()
-                        .collect();
+                    let cached = self.cached_nodes_vec();
                     if cached.is_empty() || app.is_some() {
                         if let Ok(raw) = self.backend.ui_tree(app, 4, 80).await {
                             let pruned = prune_ui_tree(raw);
@@ -1255,8 +1628,7 @@ impl Tool for DesktopTool {
                     }
                 } else {
                     if let Some(target_app) = app {
-                        *self.last_app.lock().unwrap_or_else(|e| e.into_inner()) =
-                            Some(target_app.to_string());
+                        self.set_last_app(target_app);
                     }
                     Vec::new()
                 };
@@ -1274,12 +1646,17 @@ impl Tool for DesktopTool {
                         },
                     )
                     .await?;
+                self.set_last_transform(shot.transform());
                 let meta = serde_json::to_string_pretty(&serde_json::json!({
                     "mime_type": shot.mime_type,
                     "width": shot.width,
                     "height": shot.height,
                     "original_width": shot.original_width,
                     "original_height": shot.original_height,
+                    "logical_width": shot.logical_width,
+                    "logical_height": shot.logical_height,
+                    "origin_x": shot.origin_x,
+                    "origin_y": shot.origin_y,
                     "scale_factor": shot.scale_factor,
                     "byte_len": shot.byte_len,
                     "saved_path": shot.saved_path,
@@ -1304,6 +1681,147 @@ impl Tool for DesktopTool {
                     }],
                 ))
             }
+            "zoom" => {
+                let zoom_region =
+                    if let Some(val) = arguments.get("region").filter(|v| !v.is_null()) {
+                        let parsed: ScreenshotRegion = serde_json::from_value(val.clone())?;
+                        if parsed.width <= 0 || parsed.height <= 0 {
+                            bail!("zoom region width and height must be positive");
+                        }
+                        parsed
+                    } else {
+                        let (cx, cy, _) = self.resolve_point_or_node(&arguments, "zoom")?;
+                        let radius = arguments
+                            .get("radius")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(256)
+                            .clamp(32, 1024) as i32;
+                        ScreenshotRegion {
+                            x: (cx.round() as i32).saturating_sub(radius),
+                            y: (cy.round() as i32).saturating_sub(radius),
+                            width: radius.saturating_mul(2),
+                            height: radius.saturating_mul(2),
+                        }
+                    };
+                let shot = self
+                    .backend
+                    .screenshot(
+                        Some(zoom_region),
+                        None,
+                        DesktopScreenshotOptions {
+                            format: "png".into(),
+                            max_edge: 0,
+                            annotate_nodes: Vec::new(),
+                            app: None,
+                        },
+                    )
+                    .await?;
+                self.set_last_transform(shot.transform());
+                let meta = serde_json::to_string_pretty(&serde_json::json!({
+                    "action": "zoom",
+                    "mime_type": shot.mime_type,
+                    "width": shot.width,
+                    "height": shot.height,
+                    "logical_width": shot.logical_width,
+                    "logical_height": shot.logical_height,
+                    "origin_x": shot.origin_x,
+                    "origin_y": shot.origin_y,
+                    "hint": "Pass coord_space='screenshot' with pixel (x, y) on this zoomed image to click with 1:1 Retina precision.",
+                }))?;
+                Ok(ToolExecutionOutput::with_images(
+                    meta,
+                    vec![ImageAttachment {
+                        mime_type: shot.mime_type,
+                        data_base64: shot.data_base64,
+                        width: shot.width,
+                        height: shot.height,
+                    }],
+                ))
+            }
+            "ocr" => {
+                let region = match arguments.get("region") {
+                    Some(val) if !val.is_null() => {
+                        let parsed: ScreenshotRegion = serde_json::from_value(val.clone())?;
+                        if parsed.width <= 0 || parsed.height <= 0 {
+                            bail!("ocr region width and height must be positive");
+                        }
+                        Some(parsed)
+                    }
+                    _ => None,
+                };
+                let app = arguments
+                    .get("app")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(target_app) = app {
+                    self.set_last_app(target_app);
+                }
+                let max_edge = arguments
+                    .get("max_edge")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32)
+                    .unwrap_or(2048);
+                let shot = self
+                    .backend
+                    .screenshot(
+                        region,
+                        None,
+                        DesktopScreenshotOptions {
+                            format: "png".into(),
+                            max_edge,
+                            annotate_nodes: Vec::new(),
+                            app: app.map(str::to_string),
+                        },
+                    )
+                    .await?;
+                let tf = shot.transform();
+                self.set_last_transform(tf);
+                let raw_bytes = BASE64.decode(&shot.data_base64)?;
+                let ocr = tokio::task::spawn_blocking(move || {
+                    crate::tools::ocr::ocr_image_lines(&raw_bytes)
+                })
+                .await??;
+                let ox = tf.map(|t| t.origin_x as f64).unwrap_or(0.0);
+                let oy = tf.map(|t| t.origin_y as f64).unwrap_or(0.0);
+                let lw = tf.map(|t| t.logical_width as f64).unwrap_or(1.0);
+                let lh = tf.map(|t| t.logical_height as f64).unwrap_or(1.0);
+                let screen_lines: Vec<Value> = ocr
+                    .lines
+                    .iter()
+                    .map(|l| {
+                        let sx = ox + (l.x as f64) * lw;
+                        let sy = oy + (l.y as f64) * lh;
+                        let sw = (l.width as f64) * lw;
+                        let sh = (l.height as f64) * lh;
+                        serde_json::json!({
+                            "text": l.text,
+                            "x": sx.round() as i32,
+                            "y": sy.round() as i32,
+                            "width": sw.round() as i32,
+                            "height": sh.round() as i32,
+                            "center_x": (sx + sw / 2.0).round() as i32,
+                            "center_y": (sy + sh / 2.0).round() as i32,
+                            "confidence": l.confidence,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "backend": ocr.backend,
+                    "text": ocr.text,
+                    "lines": screen_lines,
+                    "width": shot.width,
+                    "height": shot.height,
+                    "logical_width": shot.logical_width,
+                    "logical_height": shot.logical_height,
+                    "origin_x": shot.origin_x,
+                    "origin_y": shot.origin_y,
+                    "target_app": app,
+                });
+                Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                    &payload,
+                )?))
+            }
             "click" => {
                 let background = arguments
                     .get("background")
@@ -1319,7 +1837,9 @@ impl Tool for DesktopTool {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 };
-                let (x, y, target_node) = self.resolve_point_or_node(&arguments, "click")?;
+                let (x, y, target_node) = self
+                    .resolve_point_node_or_text(&arguments, app.as_deref(), "click")
+                    .await?;
                 self.check_target_safety(app.as_deref(), Some((x, y)), allow_self)
                     .await?;
                 let button = match arguments
@@ -1371,7 +1891,9 @@ impl Tool for DesktopTool {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 };
-                let (x, y, _) = self.resolve_point_or_node(&arguments, "hover")?;
+                let (x, y, _) = self
+                    .resolve_point_node_or_text(&arguments, app.as_deref(), "hover")
+                    .await?;
                 self.check_target_safety(app.as_deref(), Some((x, y)), allow_self)
                     .await?;
                 let msg = self
@@ -1402,9 +1924,11 @@ impl Tool for DesktopTool {
                         .map(str::to_string)
                 };
                 let (x, y, _) = if arguments.get("node_id").is_some()
+                    || arguments.get("target_text").is_some()
                     || (arguments.get("x").is_some() && arguments.get("y").is_some())
                 {
-                    self.resolve_point_or_node(&arguments, "scroll")?
+                    self.resolve_point_node_or_text(&arguments, app.as_deref(), "scroll")
+                        .await?
                 } else {
                     (640.0, 400.0, None)
                 };
@@ -1443,15 +1967,9 @@ impl Tool for DesktopTool {
                 let (to_x, to_y) = if let Some(to_nid) =
                     arguments.get("to_node_id").and_then(Value::as_str)
                 {
-                    let cached = self
-                        .last_nodes
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(to_nid)
-                        .cloned()
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("Destination UI node '{to_nid}' not found")
-                        })?;
+                    let cached = self.cached_node(to_nid).ok_or_else(|| {
+                        anyhow::anyhow!("Destination UI node '{to_nid}' not found")
+                    })?;
                     (
                         cached.x as f64 + cached.width as f64 / 2.0,
                         cached.y as f64 + cached.height as f64 / 2.0,
@@ -1465,7 +1983,11 @@ impl Tool for DesktopTool {
                         .get("to_y")
                         .and_then(Value::as_f64)
                         .ok_or_else(|| anyhow::anyhow!("drag requires 'to_node_id' or 'to_y'"))?;
-                    (tx, ty)
+                    let coord_space = arguments
+                        .get("coord_space")
+                        .and_then(Value::as_str)
+                        .unwrap_or("screen");
+                    project_point_to_screen(tx, ty, coord_space, self.last_transform())?
                 };
                 self.check_target_safety(app.as_deref(), Some((from_x, from_y)), allow_self)
                     .await?;
@@ -1518,17 +2040,10 @@ impl Tool for DesktopTool {
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                 };
-                let target_node =
-                    arguments
-                        .get("node_id")
-                        .and_then(Value::as_str)
-                        .and_then(|nid| {
-                            self.last_nodes
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(nid)
-                                .cloned()
-                        });
+                let target_node = arguments
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .and_then(|nid| self.cached_node(nid));
                 let pt = target_node.as_ref().map(|n| {
                     (
                         n.x as f64 + n.width as f64 / 2.0,
@@ -1652,21 +2167,29 @@ mod tests {
 
         async fn screenshot(
             &self,
-            _region: Option<ScreenshotRegion>,
+            region: Option<ScreenshotRegion>,
             save_path: Option<PathBuf>,
             options: DesktopScreenshotOptions,
         ) -> Result<DesktopScreenshot> {
             let img = image::RgbaImage::from_pixel(120, 80, image::Rgba([230, 235, 240, 255]));
             let (mime, raw) =
                 crate::tools::image_utils::encode_rgba_image(&img, &options.format, 80).unwrap();
+            let (ox, oy, lw, lh) = match region {
+                Some(r) => (r.x, r.y, r.width.max(1) as u32, r.height.max(1) as u32),
+                None => (0, 0, 240, 160),
+            };
             Ok(DesktopScreenshot {
                 mime_type: mime,
                 data_base64: BASE64.encode(&raw),
                 width: Some(120),
                 height: Some(80),
-                original_width: Some(120),
-                original_height: Some(80),
+                original_width: Some(lw),
+                original_height: Some(lh),
                 scale_factor: 1.0,
+                origin_x: Some(ox),
+                origin_y: Some(oy),
+                logical_width: Some(lw),
+                logical_height: Some(lh),
                 byte_len: raw.len(),
                 saved_path: save_path.map(|p| p.display().to_string()),
             })
@@ -1898,6 +2421,83 @@ mod tests {
             .await
             .unwrap();
         assert!(bg_hk.text.contains("bg-hotkey Cmd+S app=Some(\"Notes\")"));
+
+        // VLM coordinate projection: screenshot (120x80) -> logical (240x160), and ByteDance UI-TARS 0..1000
+        let shot_click = tool
+            .execute_rich(json!({"action": "click", "x": 60, "y": 40, "coord_space": "screenshot"}))
+            .await
+            .unwrap();
+        assert!(shot_click.text.contains("click Left 120,80"));
+
+        let uitars_click = tool
+            .execute_rich(json!({"action": "click", "x": 500, "y": 500, "coord_space": "ui_tars"}))
+            .await
+            .unwrap();
+        assert!(uitars_click.text.contains("click Left 120,80"));
+
+        // L1/L2 target_text resolution without coordinates or node_id
+        let text_click = tool
+            .execute_rich(json!({"action": "click", "target_text": "Save", "background": true}))
+            .await
+            .unwrap();
+        assert!(text_click.text.contains("bg-click Left 90,72"));
+
+        // 2026 single-model native zoom crop + zoomed sub-region click backprojection
+        let zoomed = tool
+            .execute_rich(json!({"action": "zoom", "region": {"x": 400, "y": 300, "width": 60, "height": 40}}))
+            .await
+            .unwrap();
+        assert_eq!(zoomed.images.len(), 1);
+        let zoomed_click = tool
+            .execute_rich(json!({"action": "click", "x": 60, "y": 40, "coord_space": "screenshot"}))
+            .await
+            .unwrap();
+        assert!(zoomed_click.text.contains("click Left 430,320"));
+
+        // Multi-step desktop micro-batching inheriting top-level app & background
+        let batched = tool
+            .execute_rich(json!({
+                "action": "batch",
+                "app": "Notes",
+                "background": true,
+                "verify_screenshot": true,
+                "steps": [
+                    {"action": "click", "node_id": "u1"},
+                    {"action": "type_text", "node_id": "u1", "text": "batch-ok"},
+                    {"action": "hotkey", "hotkey": "Cmd+S"}
+                ]
+            }))
+            .await
+            .unwrap();
+        assert!(batched.text.contains("[1/3 click] bg-click"));
+        assert!(batched.text.contains("[2/3 type_text] bg-typed batch-ok"));
+        assert!(batched.text.contains("[3/3 hotkey] bg-hotkey Cmd+S"));
+        assert_eq!(batched.images.len(), 1);
+    }
+
+    #[test]
+    fn project_point_to_screen_handles_retina_negative_monitor_and_ui_tars_spaces() {
+        let tf = ScreenshotTransform {
+            origin_x: -1512,
+            origin_y: 0,
+            logical_width: 1512,
+            logical_height: 982,
+            image_width: 1280,
+            image_height: 831,
+        };
+        let (sx, sy) = project_point_to_screen(640.0, 415.5, "screenshot", Some(tf)).unwrap();
+        assert!((sx - (-756.0)).abs() < 0.01);
+        assert!((sy - 491.0).abs() < 0.01);
+
+        let (tx, ty) = project_point_to_screen(500.0, 500.0, "ui_tars", Some(tf)).unwrap();
+        assert!((tx - (-756.0)).abs() < 0.01);
+        assert!((ty - 491.0).abs() < 0.01);
+
+        let (nx, ny) = project_point_to_screen(0.5, 0.5, "normalized", Some(tf)).unwrap();
+        assert!((nx - (-756.0)).abs() < 0.01);
+        assert!((ny - 491.0).abs() < 0.01);
+
+        assert!(project_point_to_screen(100.0, 100.0, "ui_tars", None).is_err());
     }
 
     #[test]

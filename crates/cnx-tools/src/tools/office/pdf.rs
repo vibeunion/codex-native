@@ -312,6 +312,20 @@ pub fn extract_pdf_preview(path: &Path, max_chars: usize) -> Result<PdfPreview> 
     }
 
     let fallback = extract_pdf_text_pure_rust(&bytes, max_chars.saturating_add(16));
+    if fallback.trim().chars().count() < 16 {
+        if let Ok(ocr) = crate::tools::ocr::ocr_pdf_file(path, max_chars) {
+            if !ocr.text.trim().is_empty() {
+                let (text, truncated) = clamp_chars(ocr.text, max_chars);
+                return Ok(PdfPreview {
+                    page_count,
+                    file_size_bytes,
+                    text,
+                    method: format!("ocr:{}", ocr.backend),
+                    truncated,
+                });
+            }
+        }
+    }
     let (text, truncated) = clamp_chars(fallback, max_chars);
     Ok(PdfPreview {
         page_count,

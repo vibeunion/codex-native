@@ -10,6 +10,7 @@ mod mentions;
 mod rewind;
 mod turn;
 use mentions::{expand_virtual_mentions_async, prompt_needs_async_mention_expansion};
+pub(super) use turn::{resolve_effective_policy_profile, resolve_effective_sandbox_mode};
 
 pub(crate) struct PendingApproval {
     pub call: cnx_runtime::ToolCall,
@@ -313,13 +314,24 @@ impl PiDesktopApp {
             self.preferences.sandbox_mode,
             effective_profile,
         );
+        let store = cnx_app::global_deployment_store();
+        let policy = store.policy();
+        let managed = policy.managed;
+        let allow_network = self.preferences.sandbox_allow_network
+            && !(managed && policy.network.mode == cnx_protocol::NetworkMode::AirGapped)
+            && !(managed && store.fatal_error().is_some());
+        let allowed_domains = if managed && policy.network.restrict_to_allow_hosts {
+            policy.network.allow_hosts.clone()
+        } else {
+            self.preferences.sandbox_allowed_domains.clone()
+        };
         cnx_runtime::SandboxConfig {
             mode,
-            allow_network: self.preferences.sandbox_allow_network,
+            allow_network,
             backend: self.preferences.sandbox_backend,
             container_image: (!img.is_empty()).then(|| img.to_string()),
             writable_roots,
-            allowed_domains: self.preferences.sandbox_allowed_domains.clone(),
+            allowed_domains,
         }
     }
 
@@ -1352,43 +1364,6 @@ impl PiDesktopApp {
         };
         cx.notify();
     }
-}
-
-pub(super) fn resolve_effective_sandbox_mode(
-    plan_mode: bool,
-    project_override: Option<cnx_runtime::SandboxMode>,
-    preferences_mode: cnx_runtime::SandboxMode,
-    effective_profile: cnx_runtime::PolicyProfile,
-) -> cnx_runtime::SandboxMode {
-    if plan_mode {
-        return cnx_runtime::SandboxMode::ReadOnly;
-    }
-    if let Some(mode) = project_override {
-        return mode;
-    }
-    if effective_profile == cnx_runtime::PolicyProfile::PiUnrestricted
-        && preferences_mode == cnx_runtime::SandboxMode::WorkspaceWrite
-    {
-        return cnx_runtime::SandboxMode::FullAccess;
-    }
-    preferences_mode
-}
-
-pub(super) fn resolve_effective_policy_profile(
-    project_override: Option<cnx_runtime::PolicyProfile>,
-    preferences_profile: cnx_runtime::PolicyProfile,
-    preferences_engine: cnx_runtime::EngineKind,
-    session_engine: Option<cnx_runtime::EngineKind>,
-) -> cnx_runtime::PolicyProfile {
-    if let Some(profile) = project_override {
-        return profile;
-    }
-    if let Some(engine) = session_engine {
-        if engine != preferences_engine {
-            return cnx_runtime::PolicyProfile::default_for_engine(engine);
-        }
-    }
-    preferences_profile
 }
 
 #[cfg(test)]

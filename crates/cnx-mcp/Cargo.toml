@@ -7,9 +7,10 @@ license.workspace = true
 description = "MCP client, transports (stdio/HTTP/SSE), OAuth, tool registry bridge, slash commands, and catalog"
 
 [features]
-default = ["codex-harness", "cnx-native"]
+default = ["codex-harness", "cnx-native", "elygate"]
 codex-harness = ["cnx-protocol/codex-harness", "cnx-providers/codex-harness"]
 cnx-native = ["cnx-protocol/cnx-native", "cnx-providers/cnx-native"]
+elygate = ["cnx-protocol/elygate", "cnx-providers/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }

@@ -7,10 +7,11 @@ license.workspace = true
 description = "Native agent tools, skills, workspace context/search, codebase index, LSP, and Codex memory search"
 
 [features]
-default = ["codex-harness", "cnx-native", "nsh-ui"]
+default = ["codex-harness", "cnx-native", "nsh-ui", "elygate"]
 codex-harness = ["cnx-protocol/codex-harness", "cnx-providers/codex-harness", "cnx-sandbox/codex-harness"]
 cnx-native = ["cnx-protocol/cnx-native", "cnx-providers/cnx-native", "cnx-sandbox/cnx-native"]
 nsh-ui = ["dep:nsh-core", "dep:nsh-base", "dep:nsh-bundler", "dep:nsh-engine"]
+elygate = ["cnx-protocol/elygate", "cnx-providers/elygate", "cnx-sandbox/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
@@ -28,6 +29,7 @@ rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+rightkit-ocr = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }
@@ -43,6 +45,8 @@ libc = { workspace = true }
 [target.'cfg(target_os = "macos")'.dependencies]
 accessibility-sys = { workspace = true }
 core-foundation-sys = { workspace = true }
+objc2-core-foundation = { version = "0.3.2", features = ["CFCGTypes", "CFData"] }
+objc2-core-graphics = { version = "0.3.2", features = ["CGColorSpace", "CGContext", "CGBitmapContext", "CGImage", "CGDataProvider", "CGPDFDocument", "CGPDFPage"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 uiautomation = { workspace = true }

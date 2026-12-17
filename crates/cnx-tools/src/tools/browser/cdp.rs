@@ -1,3 +1,4 @@
+use super::bridge::{self, BridgeClient};
 use super::ws::CdpWebSocket;
 use super::{
     default_profile_dir, discover_browser_binaries, validate_browser_url, BrowserBackend,
@@ -13,6 +14,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
@@ -93,6 +95,41 @@ const CDP_DIAGNOSTICS_HOOK_SCRIPT: &str = r#"(() => {
             }
         };
     }
+
+    if (typeof window.XMLHttpRequest === 'function' && window.XMLHttpRequest.prototype) {
+        const origOpen = window.XMLHttpRequest.prototype.open;
+        const origSend = window.XMLHttpRequest.prototype.send;
+        window.XMLHttpRequest.prototype.open = function(method, url, ...rest) {
+            this.__codex_xhr_meta__ = {
+                method: String(method || 'GET').toUpperCase(),
+                url: String(url || '').slice(0, 300),
+                t0: 0
+            };
+            return origOpen.call(this, method, url, ...rest);
+        };
+        window.XMLHttpRequest.prototype.send = function(...args) {
+            if (this.__codex_xhr_meta__) {
+                this.__codex_xhr_meta__.t0 = performance.now();
+                this.addEventListener('loadend', () => {
+                    try {
+                        const m = this.__codex_xhr_meta__;
+                        if (!m) return;
+                        const st = typeof this.status === 'number' ? this.status : 0;
+                        if (st === 0 || st >= 400) {
+                            pushBounded(window.__codex_net_failures__, {
+                                method: m.method,
+                                url: m.url,
+                                status: st,
+                                duration_ms: Math.round(performance.now() - m.t0),
+                                error: this.statusText || (st === 0 ? 'XHR network error' : 'XHR HTTP error')
+                            }, 40);
+                        }
+                    } catch (_) {}
+                }, { once: true });
+            }
+            return origSend.apply(this, args);
+        };
+    }
     return true;
 })()"#;
 
@@ -103,7 +140,8 @@ struct SnapshotRef {
 }
 
 struct BrowserSession {
-    ws: CdpWebSocket,
+    ws: Option<CdpWebSocket>,
+    bridge: Option<BridgeClient>,
     next_id: u64,
     child: Option<Child>,
     refs: HashMap<String, SnapshotRef>,
@@ -115,6 +153,12 @@ struct BrowserSession {
 
 impl BrowserSession {
     async fn send_cdp(&mut self, method: &str, params: Value) -> Result<Value> {
+        if let Some(client) = self.bridge.clone() {
+            return client
+                .call("cdp", json!({ "method": method, "params": params }))
+                .await
+                .with_context(|| format!("Browser bridge CDP '{method}' failed"));
+        }
         let id = self.next_id;
         self.next_id += 1;
 
@@ -123,7 +167,11 @@ impl BrowserSession {
             "method": method,
             "params": params,
         });
-        self.ws.send_text(&request.to_string()).await?;
+        let ws = self
+            .ws
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("Browser session has no active transport"))?;
+        ws.send_text(&request.to_string()).await?;
 
         let deadline = Instant::now() + CDP_COMMAND_TIMEOUT;
         loop {
@@ -131,7 +179,7 @@ impl BrowserSession {
             if remaining.is_zero() {
                 bail!("CDP command '{method}' timed out");
             }
-            let raw = timeout(remaining, self.ws.recv_text())
+            let raw = timeout(remaining, ws.recv_text())
                 .await
                 .with_context(|| format!("CDP command '{method}' timed out"))??;
             let parsed: Value = serde_json::from_str(&raw)
@@ -396,7 +444,8 @@ impl CdpBrowserBackend {
         let http_base = derive_http_base_from_endpoint(&debugger_url);
         let ws = CdpWebSocket::connect(&page_ws_url).await?;
         Ok(BrowserSession {
-            ws,
+            ws: Some(ws),
+            bridge: None,
             next_id: 1,
             child: Some(child),
             refs: HashMap::new(),
@@ -423,8 +472,9 @@ impl CdpBrowserBackend {
             .or_else(|| extract_target_id_from_ws(ws_url))
             .unwrap_or_default();
         let new_ws = CdpWebSocket::connect(ws_url).await?;
-        let mut old_ws = std::mem::replace(&mut session.ws, new_ws);
-        let _ = old_ws.close().await;
+        if let Some(mut old_ws) = session.ws.replace(new_ws) {
+            let _ = old_ws.close().await;
+        }
         session.next_id = 1;
         session.refs.clear();
         session.active_target_id = (!tab_id.is_empty()).then(|| tab_id.clone());
@@ -461,7 +511,9 @@ async fn resolve_session_target(
         let escaped = serde_json::to_string(rid)?;
         let fresh = locate_element_center(
             session,
-            &format!("document.querySelector('[data-codex-ref=' + {escaped} + ']')"),
+            &format!(
+                "((window.__codex_ref_map__ && window.__codex_ref_map__.get({escaped})) || document.querySelector('[data-codex-ref=' + {escaped} + ']'))"
+            ),
         )
         .await?;
         match fresh {
@@ -485,6 +537,20 @@ async fn resolve_session_target(
     }
 }
 
+fn discover_local_active_cdp_endpoint() -> Option<String> {
+    for port in [9222u16, 9229, 9333] {
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(80)).is_ok() {
+            return Some(format!("http://127.0.0.1:{port}"));
+        }
+    }
+    let status = bridge::browser_bridge_status();
+    if status.extension_connected && status.authorized_tab_id.is_some() {
+        return Some(bridge::BRIDGE_ENDPOINT.to_string());
+    }
+    None
+}
+
 #[async_trait]
 impl BrowserBackend for CdpBrowserBackend {
     async fn open(&self, options: BrowserOpenOptions) -> Result<String> {
@@ -494,20 +560,45 @@ impl BrowserBackend for CdpBrowserBackend {
 
         self.close().await?;
 
-        let mut session = if let Some(cdp_url) = &options.cdp_url {
-            let (page_ws_url, debugger_url) = self.resolve_page_ws_url(cdp_url).await?;
-            let active_target_id = extract_target_id_from_ws(&page_ws_url);
-            let http_base = derive_http_base_from_endpoint(&debugger_url);
-            let ws = CdpWebSocket::connect(&page_ws_url).await?;
-            BrowserSession {
-                ws,
-                next_id: 1,
-                child: None,
-                refs: HashMap::new(),
-                browser_name: "Attached CDP Browser".into(),
-                debugger_url,
-                http_base,
-                active_target_id,
+        let effective_cdp_url = options.cdp_url.clone().or_else(|| {
+            if options.attach_existing {
+                discover_local_active_cdp_endpoint()
+            } else {
+                None
+            }
+        });
+
+        let mut session = if let Some(cdp_url) = &effective_cdp_url {
+            if bridge::is_bridge_endpoint(cdp_url) {
+                let client = bridge::connect_bridge_client().await?;
+                let status = bridge::browser_bridge_status();
+                BrowserSession {
+                    ws: None,
+                    bridge: Some(client),
+                    next_id: 1,
+                    child: None,
+                    refs: HashMap::new(),
+                    browser_name: "Codex Native Browser Bridge (Extension)".into(),
+                    debugger_url: bridge::BRIDGE_ENDPOINT.into(),
+                    http_base: None,
+                    active_target_id: status.authorized_tab_id,
+                }
+            } else {
+                let (page_ws_url, debugger_url) = self.resolve_page_ws_url(cdp_url).await?;
+                let active_target_id = extract_target_id_from_ws(&page_ws_url);
+                let http_base = derive_http_base_from_endpoint(&debugger_url);
+                let ws = CdpWebSocket::connect(&page_ws_url).await?;
+                BrowserSession {
+                    ws: Some(ws),
+                    bridge: None,
+                    next_id: 1,
+                    child: None,
+                    refs: HashMap::new(),
+                    browser_name: "Attached CDP Browser".into(),
+                    debugger_url,
+                    http_base,
+                    active_target_id,
+                }
             }
         } else {
             self.spawn_and_connect(&options).await?
@@ -750,7 +841,9 @@ impl BrowserBackend for CdpBrowserBackend {
             let escaped = serde_json::to_string(ref_id)?;
             focus_and_optionally_clear(
                 session,
-                &format!("document.querySelector('[data-codex-ref=' + {escaped} + ']')"),
+                &format!(
+                    "((window.__codex_ref_map__ && window.__codex_ref_map__.get({escaped})) || document.querySelector('[data-codex-ref=' + {escaped} + ']'))"
+                ),
                 options.clear,
             )
             .await?;
@@ -973,6 +1066,14 @@ impl BrowserBackend for CdpBrowserBackend {
     }
 
     async fn list_tabs(&self) -> Result<Vec<CdpTabInfo>> {
+        let bridge_client = {
+            let guard = self.session.lock().await;
+            require_session_ref(&guard)?.bridge.clone()
+        };
+        if let Some(client) = bridge_client {
+            let val = client.call("tabs.list", json!({})).await?;
+            return Ok(bridge::parse_bridge_tabs(&val));
+        }
         let (http_base, active_id) = {
             let mut guard = self.session.lock().await;
             let session = require_session(&mut guard)?;
@@ -992,6 +1093,58 @@ impl BrowserBackend for CdpBrowserBackend {
             .unwrap_or("about:blank");
         if target_url != "about:blank" {
             validate_browser_url(target_url)?;
+        }
+        let bridge_client = {
+            let guard = self.session.lock().await;
+            require_session_ref(&guard)?.bridge.clone()
+        };
+        if let Some(client) = bridge_client {
+            let val = client
+                .call("tabs.new", json!({ "url": target_url }))
+                .await?;
+            let tab_val = val.get("tab").cloned().unwrap_or(Value::Null);
+            let tab_id = tab_val
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let tab_url = tab_val
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or(target_url)
+                .to_string();
+            let authorized = tab_val
+                .get("authorized")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !authorized {
+                bail!(
+                    "Opened new tab {tab_url} (id {tab_id}), but the bridge extension only drives the single explicitly authorized tab. Click the Codex Native Browser Bridge toolbar icon (ON) on the new tab, then use tabs activate."
+                );
+            }
+            let mut tab = CdpTabInfo {
+                id: tab_id,
+                title: tab_val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                url: tab_url,
+                active: true,
+            };
+            let mut guard = self.session.lock().await;
+            let session = require_session(&mut guard)?;
+            session.active_target_id = (!tab.id.is_empty()).then(|| tab.id.clone());
+            session.refs.clear();
+            let _ = session.enable_core_and_diagnostics().await;
+            apply_site_download_behavior(session, Some(target_url)).await;
+            if target_url != "about:blank" && tab.url != target_url {
+                let (final_u, title) = navigate_session(session, target_url, 15).await?;
+                let _ = session.eval_json(CDP_DIAGNOSTICS_HOOK_SCRIPT, false).await;
+                tab.url = final_u;
+                tab.title = title;
+            }
+            return Ok(tab);
         }
         let http_base = {
             let mut guard = self.session.lock().await;
@@ -1034,6 +1187,35 @@ impl BrowserBackend for CdpBrowserBackend {
         if clean_id.is_empty() {
             bail!("tab_id must not be empty");
         }
+        let bridge_client = {
+            let guard = self.session.lock().await;
+            require_session_ref(&guard)?.bridge.clone()
+        };
+        if let Some(client) = bridge_client {
+            let val = client
+                .call("tabs.activate", json!({ "tabId": clean_id }))
+                .await?;
+            let tab_val = val.get("tab").cloned().unwrap_or(Value::Null);
+            let mut guard = self.session.lock().await;
+            let session = require_session(&mut guard)?;
+            session.active_target_id = Some(clean_id.to_string());
+            session.refs.clear();
+            let _ = session.enable_core_and_diagnostics().await;
+            return Ok(CdpTabInfo {
+                id: clean_id.to_string(),
+                title: tab_val
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                url: tab_val
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                active: true,
+            });
+        }
         let http_base = {
             let mut guard = self.session.lock().await;
             let session = require_session(&mut guard)?;
@@ -1060,6 +1242,27 @@ impl BrowserBackend for CdpBrowserBackend {
         let clean_id = tab_id.trim();
         if clean_id.is_empty() {
             bail!("tab_id must not be empty");
+        }
+        let bridge_client = {
+            let guard = self.session.lock().await;
+            require_session_ref(&guard)?.bridge.clone()
+        };
+        if let Some(client) = bridge_client {
+            let was_active = {
+                let guard = self.session.lock().await;
+                require_session_ref(&guard)?.active_target_id.as_deref() == Some(clean_id)
+            };
+            client
+                .call("tabs.close", json!({ "tabId": clean_id }))
+                .await?;
+            if was_active {
+                let mut guard = self.session.lock().await;
+                if let Ok(session) = require_session(&mut guard) {
+                    session.active_target_id = None;
+                    session.refs.clear();
+                }
+            }
+            return Ok(format!("Closed tab {clean_id}"));
         }
         let (http_base, was_active) = {
             let mut guard = self.session.lock().await;
@@ -1217,7 +1420,9 @@ impl BrowserBackend for CdpBrowserBackend {
     async fn close(&self) -> Result<()> {
         let mut guard = self.session.lock().await;
         if let Some(mut session) = guard.take() {
-            let _ = session.ws.close().await;
+            if let Some(mut ws) = session.ws.take() {
+                let _ = ws.close().await;
+            }
             if let Some(mut child) = session.child.take() {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
@@ -1263,6 +1468,11 @@ pub(crate) fn parse_cdp_page_tabs(raw: &[Value], active_id: Option<&str>) -> Vec
     tabs
 }
 
+fn require_session_ref(slot: &Option<BrowserSession>) -> Result<&BrowserSession> {
+    slot.as_ref()
+        .ok_or_else(|| anyhow::anyhow!("No active browser session. Call browser open first."))
+}
+
 fn require_session(slot: &mut Option<BrowserSession>) -> Result<&mut BrowserSession> {
     slot.as_mut()
         .ok_or_else(|| anyhow::anyhow!("No active browser session. Call action='open' first."))
@@ -1275,11 +1485,12 @@ const SOM_INJECT_SCRIPT: &str = r#"(() => {
     overlay.id = '__codex_som_overlay__';
     overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:2147483647;';
     const palette = ['#e53935','#1e88e5','#43a047','#f4821e','#8e24aa','#00897b'];
-    const els = document.querySelectorAll('[data-codex-ref]');
+    const entries = (window.__codex_ref_map__ instanceof Map && window.__codex_ref_map__.size > 0)
+        ? Array.from(window.__codex_ref_map__.entries())
+        : Array.from(document.querySelectorAll('[data-codex-ref]')).map((el) => [el.getAttribute('data-codex-ref'), el]);
     let i = 0;
-    for (const el of els) {
-        const ref = el.getAttribute('data-codex-ref');
-        if (!ref) continue;
+    for (const [ref, el] of entries) {
+        if (!ref || !el || typeof el.getBoundingClientRect !== 'function') continue;
         const rect = el.getBoundingClientRect();
         if (rect.width <= 1 || rect.height <= 1) continue;
         if (rect.bottom < 0 || rect.right < 0 || rect.top > window.innerHeight || rect.left > window.innerWidth) continue;
@@ -1321,6 +1532,8 @@ async fn capture_snapshot_on_session(
             const headingTags = new Set(['h1','h2','h3']);
             const nodes = [];
             const seen = new Set();
+            const refMap = new Map();
+            window.__codex_ref_map__ = refMap;
             let counter = 1;
 
             function isVisible(el, rect) {{
@@ -1374,7 +1587,7 @@ async fn capture_snapshot_on_session(
                         }};
                         if (isVisible(el, rect) && !isOccluded(rootDoc, el, rect, offX, offY)) {{
                             const refId = 'e' + counter++;
-                            el.setAttribute('data-codex-ref', refId);
+                            refMap.set(refId, el);
                             const tag = el.tagName.toLowerCase();
                             const role = el.getAttribute('role') || (tag === 'a' ? 'link' : tag === 'button' ? 'button' : tag);
                             const rawName = el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.value || el.getAttribute('alt') || el.getAttribute('title') || '';
@@ -1595,11 +1808,17 @@ async fn apply_site_download_behavior(session: &mut BrowserSession, target_url: 
         .await;
 }
 
-static LIVE_PREVIEW_BACKEND: std::sync::OnceLock<(CdpBrowserBackend, Mutex<Option<String>>)> =
+static LIVE_PREVIEW_BACKEND: std::sync::OnceLock<(Arc<CdpBrowserBackend>, Mutex<Option<String>>)> =
     std::sync::OnceLock::new();
 
-fn shared_live_preview_backend() -> &'static (CdpBrowserBackend, Mutex<Option<String>>) {
-    LIVE_PREVIEW_BACKEND.get_or_init(|| (CdpBrowserBackend::new(), Mutex::new(None)))
+fn shared_live_preview_backend() -> &'static (Arc<CdpBrowserBackend>, Mutex<Option<String>>) {
+    LIVE_PREVIEW_BACKEND.get_or_init(|| (Arc::new(CdpBrowserBackend::new()), Mutex::new(None)))
+}
+
+/// Returns the process-wide shared CDP browser session hub used across multi-turn Agent
+/// `BrowserTool` invocations and the desktop Pure-GPUI Preview Canvas.
+pub fn shared_cdp_backend() -> Arc<CdpBrowserBackend> {
+    Arc::clone(&shared_live_preview_backend().0)
 }
 
 /// Closes any persistent live CDP preview session cleanly.
@@ -1876,7 +2095,7 @@ async fn ensure_live_preview_session(
     let mut need_reopen = {
         let ep_guard = ep_slot.lock().await;
         let sess_guard = backend.session.lock().await;
-        sess_guard.is_none() || *ep_guard != desired_ep
+        sess_guard.is_none() || (desired_ep.is_some() && *ep_guard != desired_ep)
     };
 
     if !need_reopen {

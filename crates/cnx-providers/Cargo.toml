@@ -7,9 +7,10 @@ license.workspace = true
 description = "Auth, OS keychain, proxy, Codex config, provider registry, and streaming wire providers"
 
 [features]
-default = ["codex-harness", "cnx-native"]
+default = ["codex-harness", "cnx-native", "elygate"]
 codex-harness = ["cnx-protocol/codex-harness"]
 cnx-native = ["cnx-protocol/cnx-native"]
+elygate = ["cnx-protocol/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }

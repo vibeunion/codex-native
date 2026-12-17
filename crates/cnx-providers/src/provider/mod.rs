@@ -309,6 +309,10 @@ impl LlmClient {
         api_base: &str,
         api_key: Option<&str>,
     ) -> Result<Vec<FetchedModelInfo>> {
+        let (api_base, api_key) =
+            crate::control_plane::apply_active_gateway_endpoint(api_base, api_key)?;
+        let api_base = api_base.as_str();
+        let api_key = api_key.as_deref();
         let mut url = reqwest::Url::parse(api_base.trim()).context("Invalid provider Base URL")?;
         if !matches!(url.scheme(), "http" | "https")
             || url.host_str().is_none()
@@ -405,6 +409,11 @@ impl LlmClient {
         tx: mpsc::Sender<AgentEvent>,
     ) -> Result<Message> {
         let deadline = tokio::time::Instant::now() + self.timeouts.total;
+        let (effective_config, policy_headers) =
+            crate::control_plane::apply_active_gateway_policy(config)?;
+        let config = &effective_config;
+        let mut extra_headers = self.extra_headers.clone();
+        extra_headers.extend(policy_headers);
         let wire_provider = self
             .wire_provider_override
             .as_deref()
@@ -420,7 +429,7 @@ impl LlmClient {
             prompt_cache_key: self.prompt_cache_key.as_deref(),
             service_tier: self.service_tier.as_deref(),
             output_schema: self.output_schema.as_ref(),
-            extra_headers: &self.extra_headers,
+            extra_headers: &extra_headers,
         };
         let url = wire_provider.request_url(config)?;
         let body = wire_provider.build_body(&ctx)?;
