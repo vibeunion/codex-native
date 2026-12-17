@@ -206,7 +206,13 @@ Write-Host ""
 
 # 1. Determine Target Installation Path
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\$AppName"
-$AppExeName = if ([string]::IsNullOrWhiteSpace($env:APP_EXE_NAME)) { "codex-native" } else { $env:APP_EXE_NAME.Trim() }
+function ConvertTo-OemSlug([string]$Value) {
+    $slug = ($Value.ToLowerInvariant() -creplace '[^a-z0-9]+', '-').Trim('-')
+    if (-not $slug) { return "codex-native" }
+    return $slug
+}
+$AppSlug = ConvertTo-OemSlug $env:APP_SLUG
+$AppExeName = if ([string]::IsNullOrWhiteSpace($env:APP_EXE_NAME)) { $AppSlug } else { ConvertTo-OemSlug $env:APP_EXE_NAME }
 $AppExeFileName = "$AppExeName.exe"
 $TargetExe = Join-Path $InstallDir $AppExeFileName
 $CodexHarnessArchiveName = "codex-harness.zst"
@@ -261,7 +267,6 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     } elseif (-not $Tag.StartsWith('v')) { $Tag = "v$Tag" }
     if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') { throw "Invalid release tag: $Tag" }
     $ReleaseBaseUrl = "https://github.com/vibeunion/codex-native/releases/download/$Tag"
-    $AppSlug = if ([string]::IsNullOrWhiteSpace($env:APP_SLUG)) { "codex-native" } else { $env:APP_SLUG.Trim() }
     $BundleFileName = "$AppSlug-windows-x64.zip"
     $DownloadUrl = "$ReleaseBaseUrl/$BundleFileName"
     $ChecksumsUrl = "$ReleaseBaseUrl/SHA256SUMS"

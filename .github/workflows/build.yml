@@ -46,6 +46,7 @@ env:
   APP_AGENT_NAME: ${{ vars.APP_AGENT_NAME }}
   APP_DESCRIPTION: ${{ vars.APP_DESCRIPTION }}
   APP_SLUG: ${{ vars.APP_SLUG }}
+  APP_EXE_NAME: ${{ vars.APP_EXE_NAME }}
   APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
   APP_PUBLISHER: ${{ vars.APP_PUBLISHER }}
   APP_URL_SCHEME: ${{ vars.APP_URL_SCHEME }}

@@ -709,9 +709,10 @@ mod tests {
         .unwrap();
 
         let copied = install_from_exe_to_dir(&source_exe, &target_dir).unwrap();
+        let installed_name = super::platform_executable_name();
 
         assert_eq!(
-            std::fs::read(target_dir.join(exe_name)).unwrap(),
+            std::fs::read(target_dir.join(installed_name)).unwrap(),
             b"main-binary"
         );
         assert_eq!(
