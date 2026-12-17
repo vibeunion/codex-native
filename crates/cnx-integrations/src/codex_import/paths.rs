@@ -107,6 +107,10 @@ pub fn discover_candidate_codex_homes() -> Vec<PathBuf> {
     let home_dir = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "windows")),
+        allow(unused_mut)
+    )]
     let mut app_support = Vec::new();
     if let Some(ref home) = home_dir {
         #[cfg(target_os = "macos")]
@@ -124,6 +128,10 @@ pub fn discover_candidate_codex_homes() -> Vec<PathBuf> {
             if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
                 app_support.push(local.join("Codex"));
             }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = home;
         }
     }
     discover_candidate_codex_homes_from(codex_home_env, home_dir, &app_support)
