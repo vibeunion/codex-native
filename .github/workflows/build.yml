@@ -1038,14 +1038,6 @@ jobs:
             throw "Coreutils NOTICE.md missing: $noticePath"
           }
 
-      - name: Validate Windows package entrypoint
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $cargoTargetDir = if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) { Join-Path $PWD "target" } else { $env:CARGO_TARGET_DIR }
-          $releaseDir = Join-Path $cargoTargetDir "release"
-          & ./scripts/test-install.ps1 -ExePath (Join-Path $releaseDir "codex-native.exe")
-
       - name: Prepare Windows Package
         shell: pwsh
         run: |
@@ -1072,7 +1064,6 @@ jobs:
             if (Test-Path -LiteralPath "dist/windows/codex-harness.zst") { Remove-Item -LiteralPath "dist/windows/codex-harness.zst" -Force }
             Write-Host "CNX-only mode: skipping codex-harness packaging"
           }
-          Copy-Item scripts/install.ps1 dist/windows/ -Force
           Copy-Item README.md dist/windows/ -Force
           New-Item -ItemType Directory -Path dist/windows/models -Force | Out-Null
           Copy-Item "$env:RUNNER_TEMP/whisper-model/$env:WHISPER_MODEL_NAME" dist/windows/models/ -Force
@@ -1081,6 +1072,99 @@ jobs:
           Copy-Item "$env:RUNNER_TEMP/coreutils/LICENSE" dist/windows/coreutils/ -Force
           Copy-Item "$env:RUNNER_TEMP/coreutils/NOTICE.md" dist/windows/coreutils/ -Force
           Compress-Archive -Path dist/windows/* -DestinationPath "dist/$slug-windows-x64.zip" -Force
+
+      - name: Validate Windows Native Self-Installer, Brush & Sandbox Runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $slug = if ([string]::IsNullOrWhiteSpace($env:APP_SLUG)) { "codex-native" } else { $env:APP_SLUG.Trim() }
+          $exeName = if ([string]::IsNullOrWhiteSpace($env:APP_EXE_NAME)) { $slug } else { $env:APP_EXE_NAME.Trim() }
+          $brandName = if ([string]::IsNullOrWhiteSpace($env:APP_BRAND_NAME)) { "Codex Native" } else { $env:APP_BRAND_NAME.Trim() }
+          $pkgExe = Resolve-Path -LiteralPath "dist/windows/$exeName.exe"
+
+          $sandboxRoot = Join-Path $env:RUNNER_TEMP "cnx-pkg-smoke-$([guid]::NewGuid().ToString('N'))"
+          $fakeProfile = Join-Path $sandboxRoot "UserProfile"
+          $fakeLocalAppData = Join-Path $fakeProfile "AppData\Local"
+          $fakeAppData = Join-Path $fakeProfile "AppData\Roaming"
+          $fakeDesktop = Join-Path $fakeProfile "Desktop"
+          $fakeStartMenu = Join-Path $fakeAppData "Microsoft\Windows\Start Menu\Programs"
+          foreach ($d in @($fakeLocalAppData, $fakeDesktop, $fakeStartMenu)) {
+            New-Item -ItemType Directory -Path $d -Force | Out-Null
+          }
+
+          $origProfile = $env:USERPROFILE
+          $origLocalAppData = $env:LOCALAPPDATA
+          $origAppData = $env:APPDATA
+          $origBrand = $env:APP_BRAND_NAME
+          $origUserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+          try {
+            $env:USERPROFILE = $fakeProfile
+            $env:LOCALAPPDATA = $fakeLocalAppData
+            $env:APPDATA = $fakeAppData
+            $env:APP_BRAND_NAME = "CodexNativeCiSmoke"
+
+            & $pkgExe --install
+            if ($LASTEXITCODE -ne 0) { throw "Native self-install (--install) failed ($LASTEXITCODE)" }
+
+            $installedDir = Join-Path $fakeLocalAppData "Programs\CodexNativeCiSmoke"
+            $installedExe = Join-Path $installedDir "$exeName.exe"
+            $desktopLnk = Join-Path $fakeDesktop "CodexNativeCiSmoke.lnk"
+            $startLnk = Join-Path $fakeStartMenu "CodexNativeCiSmoke.lnk"
+            $coreutilsLs = Join-Path $installedDir "coreutils\bin\ls.exe"
+            foreach ($expected in @($installedExe, $desktopLnk, $startLnk, $coreutilsLs)) {
+              if (-not (Test-Path -LiteralPath $expected -PathType Leaf)) {
+                throw "Expected installed file missing after --install: $expected"
+              }
+            }
+
+            $statusOut = (& $installedExe --install-status 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $statusOut -notmatch "brush-core") {
+              throw "Unexpected --install-status output: $statusOut"
+            }
+
+            $workDir = Join-Path $sandboxRoot "ws"
+            New-Item -ItemType Directory -Path $workDir -Force | Out-Null
+            $env:CNX_BRUSH_SHELL_CWD = $workDir
+            $env:CNX_BRUSH_SHELL_CMD = 'set -euo pipefail; printf "alpha\nbeta\n" | grep -n "beta" && ls --version >/dev/null && echo PKG_BRUSH_OK'
+            $brushOut = (& $installedExe --cnx-internal-brush-shell 2>&1 | Out-String)
+            if ($LASTEXITCODE -ne 0 -or $brushOut -notmatch "2:beta" -or $brushOut -notmatch "PKG_BRUSH_OK") {
+              throw "Packaged --cnx-internal-brush-shell smoke failed ($LASTEXITCODE): $brushOut"
+            }
+            Remove-Item Env:CNX_BRUSH_SHELL_CMD -ErrorAction SilentlyContinue
+            Remove-Item Env:CNX_BRUSH_SHELL_CWD -ErrorAction SilentlyContinue
+
+            $env:CNX_WIN_SANDBOX_CWD = $workDir
+            $env:CNX_WIN_SANDBOX_MODE = "read_only"
+            $env:CNX_WIN_SANDBOX_ALLOW_NET = "0"
+            $env:CNX_WIN_SANDBOX_CMD = "echo blocked > ro_denied.txt"
+            [void](& $installedExe --cnx-internal-win-sandbox 2>&1)
+            if (Test-Path -LiteralPath (Join-Path $workDir "ro_denied.txt")) {
+              throw "Low-Integrity read_only sandbox failed to deny workspace write"
+            }
+
+            & $installedExe --uninstall
+            if ($LASTEXITCODE -ne 0) { throw "Native --uninstall failed ($LASTEXITCODE)" }
+            if ((Test-Path -LiteralPath $desktopLnk) -or (Test-Path -LiteralPath $startLnk)) {
+              throw "Shortcuts were not removed by --uninstall"
+            }
+            $deadline = (Get-Date).AddSeconds(15)
+            while ((Test-Path -LiteralPath $installedExe) -and (Get-Date) -lt $deadline) {
+              Start-Sleep -Milliseconds 300
+            }
+            if (Test-Path -LiteralPath $installedExe) {
+              throw "cmd.exe self-delete did not remove installed binary within 15s: $installedExe"
+            }
+          } finally {
+            foreach ($v in @("CNX_BRUSH_SHELL_CMD","CNX_BRUSH_SHELL_CWD","CNX_WIN_SANDBOX_CWD","CNX_WIN_SANDBOX_MODE","CNX_WIN_SANDBOX_ALLOW_NET","CNX_WIN_SANDBOX_CMD")) {
+              Remove-Item "Env:$v" -ErrorAction SilentlyContinue
+            }
+            $env:USERPROFILE = $origProfile
+            $env:LOCALAPPDATA = $origLocalAppData
+            $env:APPDATA = $origAppData
+            $env:APP_BRAND_NAME = $origBrand
+            [Environment]::SetEnvironmentVariable("Path", $origUserPath, "User")
+            Remove-Item -LiteralPath $sandboxRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Cache Inno Setup 7
         id: innosetup-cache

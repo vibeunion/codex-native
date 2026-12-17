@@ -344,6 +344,11 @@ fn handle_cli_args_with(args: &[String]) -> Result<bool> {
             crate::linux_tray::run_linux_tray_daemon()?;
             Ok(true)
         }
+        #[cfg(target_os = "windows")]
+        "--windows-tray-helper" => {
+            crate::windows_tray::run_windows_tray_daemon()?;
+            Ok(true)
+        }
         "--install-status" => {
             attach_console_if_windows();
             print_status()?;
@@ -418,14 +423,10 @@ fn print_status() -> Result<()> {
         windows_tools::detect_coreutils_status(&info.install_dir)
             .status_summary(crate::i18n::Language::English)
     );
-    let ps_info = windows_tools::detect_powershell_info();
     println!(
-        "  PowerShell:        {}",
-        ps_info.status_summary(crate::i18n::Language::English)
+        "  Agent Shell:       {}",
+        windows_tools::agent_shell_runtime_summary(crate::i18n::Language::English)
     );
-    if let Some(hint) = ps_info.cli_upgrade_hint() {
-        println!("  PowerShell Hint:   {hint}");
-    }
     Ok(())
 }
 
@@ -519,9 +520,10 @@ pub fn install(create_desktop: bool) -> Result<()> {
         "· Coreutils: {}",
         coreutils_status.status_summary(crate::i18n::Language::Chinese)
     );
-    if let Some(hint) = windows_tools::detect_powershell_info().cli_upgrade_hint() {
-        println!("⚠ PowerShell 升级提示: {hint}");
-    }
+    println!(
+        "· Agent Shell: {}",
+        windows_tools::agent_shell_runtime_summary(crate::i18n::Language::Chinese)
+    );
     println!("========================================================");
     Ok(())
 }

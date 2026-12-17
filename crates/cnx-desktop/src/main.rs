@@ -56,6 +56,7 @@ mod ui_primitives;
 mod ui_state;
 mod ui_test_driver;
 mod voice_input;
+mod windows_tray;
 mod workbench;
 mod workflow_pane;
 mod workflow_timeline;

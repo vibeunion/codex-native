@@ -429,6 +429,9 @@ pub(crate) struct OverlayUiState {
     pub(crate) composer_prediction: Option<String>,
     pub(crate) summary_section_filter: u8,
     pub(crate) summary_draft_input: Entity<InputState>,
+    pub(crate) trajectory_search_input: Entity<InputState>,
+    pub(crate) trajectory_role_filter: u8,
+    pub(crate) expanded_trajectory_keys: HashSet<String>,
     pub(crate) terminal_more_open: bool,
     pub(crate) review_toolbar_more_open: bool,
 }
@@ -450,12 +453,7 @@ pub(crate) struct NativePlatformState {
     pub(crate) native_tray: Arc<native_tray::NativeTrayController>,
     pub(crate) native_helper_poller: Option<Task<()>>,
     pub(crate) show_onboard_banner: bool,
-    pub(crate) show_powershell_upgrade_banner: bool,
     pub(crate) show_quick_actions: bool,
-    pub(crate) powershell_info: installer::windows_tools::PowerShellInfo,
-    pub(crate) pwsh_downloading: bool,
-    pub(crate) pwsh_downloaded_path: Option<PathBuf>,
-    pub(crate) pwsh_download_error: Option<String>,
     pub(crate) coreutils_status: installer::windows_tools::CoreutilsStatus,
     #[cfg(feature = "codex-harness")]
     pub(crate) codex_engine_status: cnx_runtime::CodexEngineStatus,

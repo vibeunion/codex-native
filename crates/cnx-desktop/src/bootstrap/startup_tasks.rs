@@ -702,20 +702,6 @@ impl PiDesktopApp {
             }
         })
         .detach();
-        #[cfg(target_os = "windows")]
-        {
-            let probe = cx
-                .background_executor()
-                .spawn(async move { installer::windows_tools::detect_powershell_info() });
-            cx.spawn(async move |this, cx| {
-                let info = probe.await;
-                let _ = this.update(cx, |this, cx| {
-                    this.native_ui.powershell_info = info;
-                    cx.notify();
-                });
-            })
-            .detach();
-        }
         let backfill_store = self.persistence._store.clone();
         let backfill_targets: Vec<(String, i64)> = self
             .session_summaries

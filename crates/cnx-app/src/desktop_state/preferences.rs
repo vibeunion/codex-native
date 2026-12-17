@@ -199,8 +199,6 @@ pub struct Preferences {
     pub preferred_open_target: Option<String>,
     #[serde(default = "default_max_managed_worktrees")]
     pub max_managed_worktrees: usize,
-    #[serde(default)]
-    pub dismissed_powershell_banner: bool,
     #[serde(default = "default_sidebar_width_px")]
     pub sidebar_width_px: u16,
     #[serde(default = "default_right_panel_width_px")]
@@ -697,7 +695,6 @@ impl Default for Preferences {
             remote_control: cnx_runtime::RemoteControlConfig::default(),
             preferred_open_target: None,
             max_managed_worktrees: default_max_managed_worktrees(),
-            dismissed_powershell_banner: false,
             sidebar_width_px: default_sidebar_width_px(),
             right_panel_width_px: default_right_panel_width_px(),
             terminal_height_px: default_terminal_height_px(),
