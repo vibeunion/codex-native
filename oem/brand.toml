@@ -1,0 +1,34 @@
+# Default brand configuration for Codex Native.
+# OEM / White-label forks can either edit this file OR leave it untouched and
+# set GitHub Actions Repository Variables (`vars.APP_*`) / Secrets (`secrets.APP_*`).
+# Precedence (highest -> lowest):
+#   1. Runtime / CI environment variables (`APP_*`)
+#   2. Values in `oem/brand.toml`
+#   3. Built-in upstream defaults
+
+[brand]
+name = "Codex Native"
+agent_name = "Codex Native Agent"
+description = "Native AI coding desktop"
+slug = "codex-native"
+bundle_id = "com.native.desktop"
+publisher = "Codex Native Team"
+url_scheme = "agentconfig"
+
+[distribution]
+github_repo = "vibeunion/codex-native"
+marketplace_repo = "vibeunion/codex-native-marketplace"
+homepage_url = "https://github.com/vibeunion/codex-native"
+# Legacy upstream Inno Setup AppId is preserved when bundle_id == "com.native.desktop";
+# any custom bundle_id automatically derives a deterministic UUIDv5 AppId unless overridden.
+windows_app_id = "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
+
+[assets]
+# Optional path (relative to repo root) to a single >= 512x512 (recommended 1024x1024) PNG logo.
+# CI can also supply `APP_LOGO_URL` or `APP_LOGO_BASE64` without committing binary files.
+logo_png = ""
+
+[enterprise]
+# Optional pre-bound Managed Gateway URL & Ed25519 policy public keys (`k1:<hex-or-base64>,...`).
+default_gateway_url = ""
+policy_public_keys = ""

@@ -1856,19 +1856,6 @@ pub(super) fn message_time_label(timestamp_ms: i64, chinese: bool) -> Option<Str
     ))
 }
 
-pub(super) const LIGHT_EMPTY_LOGO_PATH: &str =
-    "M336 62C284 24 220 12 163 26C83 46 34 98 34 160C34 222 83 274 163 294C220 308 284 296 336 258";
-
-pub(super) fn light_empty_logo_svg(color: u32) -> String {
-    let channel_r = (color >> 24) & 0xff;
-    let channel_g = (color >> 16) & 0xff;
-    let channel_b = (color >> 8) & 0xff;
-    let opacity = ((color & 0xff) as f32 / 255.) * 0.7;
-    format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 400 320\" fill=\"none\"><defs><linearGradient id=\"fade\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"white\"/><stop offset=\"70%\" stop-color=\"white\" stop-opacity=\"0\"/><stop offset=\"100%\" stop-color=\"white\" stop-opacity=\"0\"/></linearGradient><mask id=\"mark\"><rect width=\"400\" height=\"320\" fill=\"url(#fade)\"/></mask></defs><path d=\"{LIGHT_EMPTY_LOGO_PATH}\" stroke=\"rgb({channel_r},{channel_g},{channel_b})\" stroke-width=\"22\" stroke-linecap=\"round\" stroke-opacity=\"{opacity:.4}\" mask=\"url(#mark)\"/></svg>"
-    )
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ContextHeavyItem {
     pub message_id: String,

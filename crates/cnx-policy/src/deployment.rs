@@ -103,12 +103,17 @@ impl PolicyTrustStore {
         self.keys.push(key);
     }
 
-    /// Loads trusted policy keys from `CODEX_NATIVE_POLICY_PUBLIC_KEYS`, e.g.
+    /// Loads trusted policy keys from `CODEX_NATIVE_POLICY_PUBLIC_KEYS`, falling
+    /// back to OEM compile-time / runtime `APP_POLICY_PUBLIC_KEYS`, e.g.
     /// `k1:<base64-key>,k2:<base64-key>`. A managed policy file without a
     /// matching trusted key fails closed as `InvalidSignature`.
     pub fn from_env() -> Self {
         let mut store = Self::default();
-        let Ok(raw) = std::env::var("CODEX_NATIVE_POLICY_PUBLIC_KEYS") else {
+        let Some(raw) = std::env::var("CODEX_NATIVE_POLICY_PUBLIC_KEYS")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(cnx_protocol::AppIdentity::default_policy_public_keys)
+        else {
             return store;
         };
         for entry in raw.split(',') {
@@ -1102,8 +1107,46 @@ impl DeploymentPolicyStore {
         store
     }
 
+    pub fn managed_from_gateway(
+        gateway_url: impl Into<String>,
+        trust: PolicyTrustStore,
+        now_ms: i64,
+    ) -> Arc<Self> {
+        let gateway_url = gateway_url.into();
+        let adapter: Arc<dyn ControlPlaneAdapter> =
+            Arc::new(cnx_providers::ElygateAdapter::new(gateway_url.clone()));
+        let store = Self {
+            state: RwLock::new(DeploymentStoreState {
+                policy: Arc::new(DeploymentPolicy::managed_preset(
+                    cnx_protocol::NetworkMode::Intranet,
+                    gateway_url.clone(),
+                    "prebound",
+                )),
+                fatal_error: Some(PolicyFailureKind::MissingPolicy),
+                gateway_unreachable: false,
+                last_sync_ms: now_ms,
+                source: format!("gateway:{gateway_url}"),
+            }),
+            trust,
+            adapter: RwLock::new(adapter),
+            audit_path: default_audit_outbox_path(),
+            audit_capacity: DEFAULT_AUDIT_OUTBOX_CAPACITY,
+            gateway_token: RwLock::new(None),
+        };
+        if let Ok(cached) = store.load_policy_cache(now_ms) {
+            let mut guard = store.state.write().unwrap();
+            guard.policy = Arc::new(cached.envelope.policy);
+            guard.fatal_error = None;
+            guard.source = format!("cache:{gateway_url}");
+        }
+        let store = Arc::new(store);
+        store.sync_provider_gate();
+        store
+    }
+
     /// Uses `CODEX_NATIVE_MANAGED_POLICY` if set, otherwise the platform default
-    /// managed policy path when that file exists. No file means standalone mode.
+    /// managed policy path when that file exists, or an OEM pre-bound enterprise
+    /// control-plane URL (`APP_CONTROL_PLANE_URL`). No file/gateway means standalone.
     pub fn from_host_environment(app_name: &str) -> Arc<Self> {
         let explicit = std::env::var_os("CODEX_NATIVE_MANAGED_POLICY").map(PathBuf::from);
         match explicit {
@@ -1116,6 +1159,14 @@ impl DeploymentPolicyStore {
                 let path = default_managed_policy_path(app_name);
                 if path.exists() {
                     Self::managed_from_file(path, PolicyTrustStore::from_env(), now_unix_ms())
+                } else if let Some(gateway_url) =
+                    cnx_protocol::AppIdentity::default_control_plane_url()
+                {
+                    Self::managed_from_gateway(
+                        gateway_url,
+                        PolicyTrustStore::from_env(),
+                        now_unix_ms(),
+                    )
                 } else {
                     Self::standalone()
                 }
@@ -1468,24 +1519,26 @@ impl PolicyCacheStore {
 }
 
 pub fn default_policy_cache_path() -> PathBuf {
+    let slug = cnx_protocol::AppIdentity::compiled_slug();
+    let dot_dir = format!(".{slug}");
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     match home {
-        Some(dir) => dir
-            .join(".codex-native")
-            .join("deployment-policy-cache.json"),
-        None => std::env::temp_dir().join("codex-native-deployment-policy-cache.json"),
+        Some(dir) => dir.join(dot_dir).join("deployment-policy-cache.json"),
+        None => std::env::temp_dir().join(format!("{slug}-deployment-policy-cache.json")),
     }
 }
 
 pub fn default_audit_outbox_path() -> PathBuf {
+    let slug = cnx_protocol::AppIdentity::compiled_slug();
+    let dot_dir = format!(".{slug}");
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from);
     match home {
-        Some(dir) => dir.join(".codex-native").join("audit_outbox.jsonl"),
-        None => std::env::temp_dir().join("codex-native-audit-outbox.jsonl"),
+        Some(dir) => dir.join(dot_dir).join("audit_outbox.jsonl"),
+        None => std::env::temp_dir().join(format!("{slug}-audit-outbox.jsonl")),
     }
 }
 

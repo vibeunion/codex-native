@@ -9,7 +9,7 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Self {
         let identity = AppIdentity::from_environment();
-        let deployment_store = cnx_app::init_host_deployment_policy("codex-native");
+        let deployment_store = cnx_app::init_host_deployment_policy(&identity.slug());
         let store = desktop_state::Store::for_workspace(&workspace_dir);
         let store_sessions_dir = store.sessions_dir();
         let (

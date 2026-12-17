@@ -281,12 +281,17 @@ impl PiDesktopApp {
         if self.public_updates_blocked_by_policy() {
             return;
         }
+        let effective_repo = if self.preferences.update_repo.trim().is_empty() {
+            cnx_runtime::AppIdentity::github_repo()
+        } else {
+            self.preferences.update_repo.trim().to_string()
+        };
         if !self.preferences.update_app_when_idle
             || self.is_executing
             || !self.active_runs.is_empty()
             || self.sync_remote.update_checking
             || self.sync_remote.update_downloading
-            || self.preferences.update_repo.trim().is_empty()
+            || effective_repo.trim().is_empty()
         {
             return;
         }
@@ -340,8 +345,10 @@ impl PiDesktopApp {
             self.preferences.update_repo = typed.clone();
             self.schedule_save(cx);
             typed
-        } else {
+        } else if !self.preferences.update_repo.trim().is_empty() {
             self.preferences.update_repo.trim().to_string()
+        } else {
+            cnx_runtime::AppIdentity::github_repo()
         };
         if repo.is_empty() {
             self.sync_remote.update_notice = self

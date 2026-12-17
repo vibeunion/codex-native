@@ -87,6 +87,21 @@ fn linux_kernel_supports_landlock() -> bool {
         .unwrap_or(false)
 }
 
+#[cfg(target_os = "linux")]
+fn linux_bwrap_usable() -> bool {
+    static USABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *USABLE.get_or_init(|| {
+        has_command_in_path("bwrap")
+            && std::process::Command::new("bwrap")
+                .args(["--ro-bind", "/", "/", "true"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+    })
+}
+
 pub const DEFAULT_SANDBOX_IMAGE: &str = "ubuntu:24.04";
 
 fn default_ephemeral_container_image(config: &SandboxConfig) -> String {
@@ -162,7 +177,7 @@ pub fn detect_sandbox_enforcement(config: SandboxConfig) -> SandboxEnforcement {
     }
     #[cfg(target_os = "linux")]
     {
-        if has_command_in_path("bwrap") {
+        if linux_bwrap_usable() {
             return SandboxEnforcement::LinuxBubblewrap;
         }
         if linux_kernel_supports_landlock()
@@ -588,7 +603,7 @@ pub fn build_sandboxed_shell_command_with_proxy(
     }
 
     #[cfg(target_os = "linux")]
-    if has_command_in_path("bwrap") {
+    if linux_bwrap_usable() {
         let ws = canonical_or_raw(workspace_dir);
         let ws_str = ws.to_string_lossy().to_string();
         let mut cmd = Command::new("bwrap");
@@ -837,6 +852,8 @@ unsafe fn apply_linux_landlock(
         libc::close(ruleset_fd);
         return Err(err);
     }
+    let dev_null_rw = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_WRITE_FILE;
+    let _ = add_path_rule(Some(c"/dev/null"), dev_null_rw);
     if writable {
         for p in [workspace, tmp] {
             if let Err(err) = add_path_rule(p, READ_ACCESS | WRITE_ACCESS) {

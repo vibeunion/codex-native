@@ -259,12 +259,13 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     } elseif (-not $Tag.StartsWith('v')) { $Tag = "v$Tag" }
     if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') { throw "Invalid release tag: $Tag" }
     $ReleaseBaseUrl = "https://github.com/vibeunion/codex-native/releases/download/$Tag"
-    $BundleFileName = "codex-native-windows-x64.zip"
+    $AppSlug = if ([string]::IsNullOrWhiteSpace($env:APP_SLUG)) { "codex-native" } else { $env:APP_SLUG.Trim() }
+    $BundleFileName = "$AppSlug-windows-x64.zip"
     $DownloadUrl = "$ReleaseBaseUrl/$BundleFileName"
     $ChecksumsUrl = "$ReleaseBaseUrl/SHA256SUMS"
-    $TempZip = Join-Path $env:TEMP "codex-native-bundle-$([guid]::NewGuid().ToString('N')).zip"
-    $TempChecksums = Join-Path $env:TEMP "codex-native-checksums-$([guid]::NewGuid().ToString('N')).txt"
-    $TempExtractDir = Join-Path $env:TEMP "codex-native-extract-$([guid]::NewGuid().ToString('N'))"
+    $TempZip = Join-Path $env:TEMP "$AppSlug-bundle-$([guid]::NewGuid().ToString('N')).zip"
+    $TempChecksums = Join-Path $env:TEMP "$AppSlug-checksums-$([guid]::NewGuid().ToString('N')).txt"
+    $TempExtractDir = Join-Path $env:TEMP "$AppSlug-extract-$([guid]::NewGuid().ToString('N'))"
     
     try {
         Invoke-DownloadWithFallback -RawUrl $ChecksumsUrl -OutFile $TempChecksums -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -RejectHtml | Out-Null
@@ -514,7 +515,7 @@ if (-not (Test-Path $UninstallKey)) {
 }
 
 Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "$AppName ($AppTagline)"
-Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.4.19"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.4.20"
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "$AppName Team"
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$TargetExe,0"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir

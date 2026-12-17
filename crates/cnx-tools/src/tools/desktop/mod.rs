@@ -249,10 +249,14 @@ pub fn is_self_host_app(pid: u32, app_name: &str) -> bool {
         .trim_end_matches(".exe")
         .trim_end_matches(".app")
         .to_ascii_lowercase();
-    matches!(
+    if matches!(
         norm.as_str(),
         "codex-native" | "codex native" | "cnx-desktop"
-    )
+    ) {
+        return true;
+    }
+    let identity = cnx_protocol::AppIdentity::from_environment();
+    norm == identity.brand_name.trim().to_ascii_lowercase() || norm == identity.slug()
 }
 
 pub fn validate_target_process_safety(pid: u32, app_name: &str, allow_self: bool) -> Result<()> {
@@ -492,6 +496,7 @@ pub fn parse_hotkey_tokens(arguments: &Value) -> Result<Vec<String>> {
     bail!("hotkey requires 'keys' array or 'hotkey' string (e.g. [\"Cmd\", \"C\"] or \"Ctrl+C\")")
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) fn capture_screenshot_via_xcap(
     region: Option<ScreenshotRegion>,
     save_path: Option<PathBuf>,
@@ -685,7 +690,7 @@ pub(crate) fn capture_screenshot_via_xcap(
     })
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub fn list_windows_via_xcap() -> Result<Vec<WindowInfo>> {
     use anyhow::Context as _;
 
@@ -712,6 +717,11 @@ pub fn list_windows_via_xcap() -> Result<Vec<WindowInfo>> {
         });
     }
     Ok(out)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub fn list_windows_via_xcap() -> Result<Vec<WindowInfo>> {
+    Ok(Vec::new())
 }
 
 pub fn parse_png_dimensions(bytes: &[u8]) -> (Option<u32>, Option<u32>) {

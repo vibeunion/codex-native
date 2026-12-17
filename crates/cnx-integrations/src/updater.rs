@@ -338,19 +338,24 @@ fn parse_release_json(text: &str, current_version: &str) -> Result<UpdateCheckRe
 }
 
 fn synthesize_default_assets(repo_clean: &str, tag: &str) -> Vec<ReleaseAsset> {
-    if !repo_clean.eq_ignore_ascii_case("vibeunion/codex-native") {
+    let configured_repo = cnx_protocol::AppIdentity::github_repo();
+    let slug = if repo_clean.eq_ignore_ascii_case(&configured_repo) {
+        cnx_protocol::AppIdentity::compiled_slug()
+    } else if repo_clean.eq_ignore_ascii_case("vibeunion/codex-native") {
+        "codex-native".to_string()
+    } else {
         return Vec::new();
-    }
+    };
     [
-        "codex-native-macos-arm64.dmg",
-        "codex-native-windows-x64-setup.exe",
-        "codex-native-windows-x64.zip",
-        "SHA256SUMS",
+        format!("{slug}-macos-arm64.dmg"),
+        format!("{slug}-windows-x64-setup.exe"),
+        format!("{slug}-windows-x64.zip"),
+        "SHA256SUMS".to_string(),
     ]
     .into_iter()
     .map(|name| ReleaseAsset {
-        name: name.to_string(),
         download_url: format!("https://github.com/{repo_clean}/releases/download/{tag}/{name}"),
+        name,
         size: 0,
     })
     .collect()

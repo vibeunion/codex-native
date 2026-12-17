@@ -1891,7 +1891,7 @@ impl PiDesktopApp {
         self.preferences.marketplace_repo = repo.clone();
         self.persist_active_session();
         let effective_repo = if repo.is_empty() {
-            cnx_runtime::DEFAULT_MARKETPLACE_REPO.to_string()
+            cnx_runtime::AppIdentity::marketplace_repo()
         } else {
             repo
         };
@@ -1995,7 +1995,7 @@ impl PiDesktopApp {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.preferences.marketplace_repo.trim().to_string());
         let repo = if repo_raw.is_empty() {
-            cnx_runtime::DEFAULT_MARKETPLACE_REPO.to_string()
+            cnx_runtime::AppIdentity::marketplace_repo()
         } else {
             repo_raw
         };
@@ -2147,7 +2147,7 @@ impl PiDesktopApp {
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| self.preferences.marketplace_repo.trim().to_string());
         let repo = if repo_raw.is_empty() {
-            cnx_runtime::DEFAULT_MARKETPLACE_REPO.to_string()
+            cnx_runtime::AppIdentity::marketplace_repo()
         } else {
             repo_raw
         };
