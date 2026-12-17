@@ -199,16 +199,25 @@ fn count_struct_fields(root: &Path, rel_path: &str, struct_name: &str) -> usize 
     count
 }
 
-fn check_crate_isolation(
+fn check_crate_isolation_with_allowed_sccs(
     root: &Path,
     crate_rel: &str,
     crate_label: &str,
     forbidden_deps: &[&str],
+    allowed_sccs: &[&[&str]],
     failures: &mut Vec<String>,
 ) -> usize {
     let sccs = crate_sccs(root, crate_rel);
-    if !sccs.is_empty() {
-        failures.push(format!("{crate_label} has SCC cycles: {sccs:?}"));
+    for scc in &sccs {
+        let is_allowed = allowed_sccs.iter().any(|allowed| {
+            let mut expected: Vec<&str> = allowed.to_vec();
+            expected.sort_unstable();
+            let actual: Vec<&str> = scc.iter().map(String::as_str).collect();
+            actual == expected
+        });
+        if !is_allowed {
+            failures.push(format!("{crate_label} has unexpected SCC cycle: {scc:?}"));
+        }
     }
     let toml = fs::read_to_string(root.join(crate_rel).join("Cargo.toml"))
         .unwrap_or_else(|e| panic!("read {crate_rel}/Cargo.toml: {e}"));
@@ -227,6 +236,23 @@ fn check_crate_isolation(
         }
     }
     sccs.len()
+}
+
+fn check_crate_isolation(
+    root: &Path,
+    crate_rel: &str,
+    crate_label: &str,
+    forbidden_deps: &[&str],
+    failures: &mut Vec<String>,
+) -> usize {
+    check_crate_isolation_with_allowed_sccs(
+        root,
+        crate_rel,
+        crate_label,
+        forbidden_deps,
+        &[],
+        failures,
+    )
 }
 
 #[test]
@@ -450,24 +476,30 @@ fn architecture_guardrails() {
         }
     }
 
-    // 3. cnx-desktop: no direct rusqlite/core persistence dependency; pure-GPUI workbench
-    // UI modules cross-reference each other for detachable popouts, so module-level SCCs are
-    // reported for visibility while crate/layer boundaries are enforced by architecture_policy_gate.
-    let desktop_failures_before = failures.len();
-    let desktop_sccs = check_crate_isolation(
+    // 3. cnx-desktop: no direct rusqlite/core persistence dependency. Pure-GPUI workbench
+    // modules cross-reference each other for detachable popouts, so the current module-level
+    // SCC is explicitly allowlisted while crate/layer boundaries stay enforced by
+    // architecture_policy_gate. Any new module joining or forming a cycle must fail here.
+    const DESKTOP_ALLOWED_SCCS: &[&[&str]] = &[&[
+        "automation_ui",
+        "execution",
+        "interactions",
+        "panels",
+        "popout_window",
+        "projects",
+        "settings",
+        "single_instance",
+        "voice_input",
+        "workbench",
+    ]];
+    let desktop_sccs = check_crate_isolation_with_allowed_sccs(
         &root,
         "crates/cnx-desktop",
         "cnx-desktop",
         &["rusqlite", "cnx-harness"],
+        DESKTOP_ALLOWED_SCCS,
         &mut failures,
     );
-    if desktop_failures_before == failures.len().saturating_sub(1)
-        && failures
-            .last()
-            .is_some_and(|f| f.starts_with("cnx-desktop has SCC cycles:"))
-    {
-        failures.pop();
-    }
 
     // 4. cnx-mcp facade line cap
     let mcp_src = fs::read_to_string(root.join("crates/cnx-mcp/src/lib.rs"))
@@ -972,9 +1004,9 @@ fn architecture_guardrails() {
             .expect("panels/review_view.rs")
             .lines()
             .count();
-    if review_view_lines > 900 {
+    if review_view_lines > 400 {
         failures.push(format!(
-            "crates/cnx-desktop/src/panels/review_view.rs is {review_view_lines} lines (expected <= 900)"
+            "crates/cnx-desktop/src/panels/review_view.rs is {review_view_lines} lines (expected <= 400)"
         ));
     }
     let github_panel_lines =
