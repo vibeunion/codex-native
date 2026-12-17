@@ -121,6 +121,13 @@ pub fn resolve_brand_config(
         slugify(&brand_name)
     };
     let slug = slugify(&env_or("APP_SLUG", &default_slug));
+    let toml_exe_name = toml_str(table, "brand", "exe_name", "");
+    let default_exe_name = if brand_name == toml_brand_name && !toml_exe_name.trim().is_empty() {
+        &toml_exe_name
+    } else {
+        &slug
+    };
+    let exe_name = slugify(&env_or("APP_EXE_NAME", default_exe_name));
     let agent_name_env = env_or("APP_AGENT_NAME", "");
     let agent_name = if !agent_name_env.is_empty() {
         agent_name_env
@@ -214,6 +221,7 @@ pub fn resolve_brand_config(
     resolved.insert("APP_AGENT_NAME".into(), agent_name);
     resolved.insert("APP_DESCRIPTION".into(), description);
     resolved.insert("APP_SLUG".into(), slug);
+    resolved.insert("APP_EXE_NAME".into(), exe_name);
     resolved.insert("APP_BUNDLE_ID".into(), bundle_id);
     resolved.insert("APP_PUBLISHER".into(), publisher);
     resolved.insert("APP_URL_SCHEME".into(), url_scheme);

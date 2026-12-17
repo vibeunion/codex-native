@@ -206,7 +206,15 @@ Write-Host ""
 
 # 1. Determine Target Installation Path
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\$AppName"
-$TargetExe = Join-Path $InstallDir "codex-native.exe"
+function ConvertTo-OemSlug([string]$Value) {
+    $slug = ($Value.ToLowerInvariant() -creplace '[^a-z0-9]+', '-').Trim('-')
+    if (-not $slug) { return "codex-native" }
+    return $slug
+}
+$AppSlug = ConvertTo-OemSlug $env:APP_SLUG
+$AppExeName = if ([string]::IsNullOrWhiteSpace($env:APP_EXE_NAME)) { $AppSlug } else { ConvertTo-OemSlug $env:APP_EXE_NAME }
+$AppExeFileName = "$AppExeName.exe"
+$TargetExe = Join-Path $InstallDir $AppExeFileName
 $CodexHarnessArchiveName = "codex-harness.zst"
 $SkipCodexHarness = $NoCodexHarness -or ($env:CODEX_NATIVE_PACKAGE_VARIANT -eq "cnx-only") -or ($env:CODEX_NATIVE_CNX_ONLY -eq "1")
 $WhisperModelName = "ggml-base-q5_1.bin"
@@ -247,8 +255,8 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
 } elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot "..\target\release\codex-native.exe"))) {
     $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "..\target\release\codex-native.exe")).Path
     Write-Host ">> 使用工作区构建文件: $SourceExe" -ForegroundColor Green
-} elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot "codex-native.exe"))) {
-    $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot "codex-native.exe")).Path
+} elseif (![string]::IsNullOrEmpty($PSScriptRoot) -and (Test-Path (Join-Path $PSScriptRoot $AppExeFileName))) {
+    $SourceExe = (Resolve-Path (Join-Path $PSScriptRoot $AppExeFileName)).Path
     Write-Host ">> 使用同级目录二进制文件: $SourceExe" -ForegroundColor Green
 } else {
     # Download from GitHub Releases (with static manifest + gh-proxy fallback)
@@ -259,7 +267,6 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
     } elseif (-not $Tag.StartsWith('v')) { $Tag = "v$Tag" }
     if ($Tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$') { throw "Invalid release tag: $Tag" }
     $ReleaseBaseUrl = "https://github.com/vibeunion/codex-native/releases/download/$Tag"
-    $AppSlug = if ([string]::IsNullOrWhiteSpace($env:APP_SLUG)) { "codex-native" } else { $env:APP_SLUG.Trim() }
     $BundleFileName = "$AppSlug-windows-x64.zip"
     $DownloadUrl = "$ReleaseBaseUrl/$BundleFileName"
     $ChecksumsUrl = "$ReleaseBaseUrl/SHA256SUMS"
@@ -284,9 +291,9 @@ if (-not [string]::IsNullOrWhiteSpace($LocalExePath)) {
         }
         Invoke-DownloadWithFallback -RawUrl $DownloadUrl -OutFile $TempZip -CustomGhProxy $GhProxy -UseBuiltinFallback $EnableMirrorFallback -ExpectedSha256 $ExpectedHash -RejectHtml | Out-Null
         Expand-Archive -LiteralPath $TempZip -DestinationPath $TempExtractDir -Force
-        $ExtractedExe = Join-Path $TempExtractDir "codex-native.exe"
+        $ExtractedExe = Join-Path $TempExtractDir $AppExeFileName
         if (-not (Test-Path -LiteralPath $ExtractedExe -PathType Leaf)) {
-            throw "压缩包中未找到 codex-native.exe"
+            throw "压缩包中未找到 $AppExeFileName"
         }
         $SourceExe = $ExtractedExe
     } catch {

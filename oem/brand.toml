@@ -14,6 +14,9 @@ slug = "codex-native"
 bundle_id = "com.native.desktop"
 publisher = "Codex Native Team"
 url_scheme = "agentconfig"
+# Packaged executable base name (without .exe). Empty derives from slug.
+# Override per build with APP_EXE_NAME.
+exe_name = ""
 
 [distribution]
 github_repo = "vibeunion/codex-native"

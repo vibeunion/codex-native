@@ -67,6 +67,12 @@ impl AppIdentity {
         Self::from_environment().slug()
     }
 
+    pub fn executable_name() -> String {
+        configured_or_baked("APP_EXE_NAME", option_env!("CNX_BAKED_APP_EXE_NAME"))
+            .map(|name| slugify(&name))
+            .unwrap_or_else(|| Self::from_environment().slug())
+    }
+
     pub fn bundle_id() -> String {
         configured_or_baked("APP_BUNDLE_ID", option_env!("CNX_BAKED_APP_BUNDLE_ID"))
             .unwrap_or_else(|| DEFAULT_BUNDLE_ID.into())
@@ -192,6 +198,7 @@ mod tests {
         assert!(!AppIdentity::github_repo().is_empty());
         assert!(!AppIdentity::marketplace_repo().is_empty());
         assert!(!AppIdentity::url_scheme().is_empty());
+        assert!(!AppIdentity::executable_name().is_empty());
         if let Some(baked_brand) = option_env!("CNX_BAKED_APP_BRAND_NAME") {
             if std::env::var("APP_BRAND_NAME").is_err() && !baked_brand.trim().is_empty() {
                 assert_eq!(identity.brand_name, baked_brand.trim());
