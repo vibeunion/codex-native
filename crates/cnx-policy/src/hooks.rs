@@ -1094,6 +1094,7 @@ async fn run_single_hook(
         }
     };
 
+    #[cfg(unix)]
     let child_pid = child.id();
     let stdin_pipe = child.stdin.take();
     let stdout_pipe = child.stdout.take();
