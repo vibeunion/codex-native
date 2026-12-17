@@ -789,6 +789,7 @@ pub(super) fn init_review_ui_state(
         review_rebase_in_progress: false,
         review_rename_branch_input: new_input("重命名当前分支 / Rename branch...", window, cx),
         review_advanced_git_open: false,
+        side_pane_detached: false,
     }
 }
 
@@ -799,6 +800,11 @@ pub(super) fn init_terminal_ui_state(
 ) -> app_state::TerminalUiState {
     app_state::TerminalUiState {
         terminal_visible: false,
+        terminal_detached: false,
+        terminal_tools_drawer_open: false,
+        terminal_workspaces: Vec::new(),
+        active_workspace_group_id: None,
+        next_terminal_seq: 1,
         terminal_input: new_input(t.ph_terminal_cmd, window, cx),
         terminal_output_scroll: ScrollHandle::new(),
         pty_poll_task: None,

@@ -590,11 +590,17 @@ impl PiDesktopApp {
                     .h_flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_3()
+                    .gap(px(6.))
                     .text_size(px(12.))
+                    .font_features(crate::theme::tabular_nums())
                     .text_color(rgb(c.text_primary))
+                    .child(crate::brand_icons::vector_micro_icon(
+                        crate::brand_icons::VectorMicroGlyph::Bolt,
+                        12.,
+                        c.link,
+                    ))
                     .child(format!(
-                        "⚡ {}: {}  ·  {}: {}  ·  {}: {} tok (${today_usd:.4})",
+                        "{}: {}  ·  {}: {}  ·  {}: {} tok (${today_usd:.4})",
                         if is_zh { "活跃并发" } else { "Active Runs" },
                         self.active_runs.len(),
                         if is_zh { "未读项" } else { "Unread" },
@@ -1108,15 +1114,24 @@ impl PiDesktopApp {
                     .gap_2()
                     .child(
                         div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(5.))
                             .text_size(px(11.5))
+                            .font_features(crate::theme::tabular_nums())
                             .text_color(rgba(c.foreground_subtle))
+                            .child(crate::brand_icons::vector_micro_icon(
+                                crate::brand_icons::VectorMicroGlyph::Bolt,
+                                11.5,
+                                c.link,
+                            ))
                             .child(if is_zh {
                                 format!(
-                                    "⚡ MCP 零进程延迟启动缓存：已缓存 {cached_srv_cnt}/{enabled_mcp_cnt} 个服务（共 {cached_tool_cnt} 个工具 Schema）"
+                                    "MCP 零进程延迟启动缓存：已缓存 {cached_srv_cnt}/{enabled_mcp_cnt} 个服务（共 {cached_tool_cnt} 个工具 Schema）"
                                 )
                             } else {
                                 format!(
-                                    "⚡ MCP 0-Process Lazy Cache: {cached_srv_cnt}/{enabled_mcp_cnt} server(s) cached ({cached_tool_cnt} tool schemas)"
+                                    "MCP 0-Process Lazy Cache: {cached_srv_cnt}/{enabled_mcp_cnt} server(s) cached ({cached_tool_cnt} tool schemas)"
                                 )
                             }),
                     )

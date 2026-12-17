@@ -117,6 +117,7 @@ impl PiDesktopApp {
                         }
                     }))
             });
+            let is_dark_files = Theme::global(cx).is_dark();
             let file_pills = attached_files.iter().enumerate().map(|(idx, rel_path)| {
                 let short_name = rel_path.rsplit('/').next().unwrap_or(rel_path).to_string();
                 let path_for_click = rel_path.clone();
@@ -136,21 +137,21 @@ impl PiDesktopApp {
                         div()
                             .h_flex()
                             .items_center()
-                            .gap(px(4.))
+                            .gap(px(5.))
                             .min_w_0()
                             .max_w(px(220.))
-                            .child(
-                                Icon::new(Glyph::FileText)
-                                    .size(px(12.))
-                                    .flex_shrink_0()
-                                    .text_color(rgba(c.foreground_subtle)),
-                            )
+                            .child(crate::brand_icons::file_type_icon(
+                                rel_path,
+                                13.,
+                                is_dark_files,
+                            ))
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(self.ui_text(12.))
-                                    .text_color(rgba(c.foreground_subtle))
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
                                     .child(short_name),
                             ),
                     )
@@ -483,6 +484,51 @@ impl PiDesktopApp {
             copy.detail.clear();
         }
         let (mut summary, label) = self.present_summary(copy, Some(expanded), KindEmphasis::Quiet);
+        summary.id_key = id.clone().into();
+        summary.is_dark = Theme::global(cx).is_dark();
+        summary.file_path = tool_file_path_for_display(&tool.name, arguments);
+        let inline_diff_preview = (!tool.is_error)
+            .then(|| {
+                inline_diff_cards::extract_inline_edit_diff_preview(
+                    &tool.name,
+                    arguments,
+                    Some(tool.output.as_str()),
+                )
+            })
+            .flatten();
+        let ask_question_rows =
+            if matches!(tool.name.as_str(), "ask_user_question" | "ask_question") {
+                specialized_tool_cards::extract_ask_question_rows(
+                    arguments,
+                    &tool.output,
+                    tool.is_error,
+                    self.language == Language::Chinese,
+                )
+            } else {
+                Vec::new()
+            };
+        let todo_preview_items = if tool.name == "todo" && !tool.is_error {
+            specialized_tool_cards::extract_todo_items_from_call(
+                arguments,
+                Some(tool.output.as_str()),
+            )
+        } else {
+            Vec::new()
+        };
+        let delegate_preview = if tool.name == "delegate_agents" {
+            specialized_tool_cards::extract_delegate_agents_preview(
+                arguments,
+                &tool.output,
+                tool.is_error,
+                false,
+            )
+        } else {
+            None
+        };
+        summary.diff_counts = inline_diff_preview
+            .as_ref()
+            .filter(|p| p.additions > 0 || p.deletions > 0)
+            .map(|p| (p.additions, p.deletions));
         let group_name: SharedString = format!("tool-hover-{id}").into();
         let (_opacity, radians) = disclosure_motion(
             DisclosureMotionOptions {
@@ -662,7 +708,30 @@ impl PiDesktopApp {
                     }
                 },
             )
+            .when(!ask_question_rows.is_empty(), |view| {
+                view.child(self.render_ask_question_tool_card(&id, &ask_question_rows, c))
+            })
             .when(expanded, |view| {
+                if !ask_question_rows.is_empty() {
+                    return view;
+                }
+                if let Some(ref diff_preview) = inline_diff_preview {
+                    return view.child(self.render_inline_edit_diff_card(&id, diff_preview, c, cx));
+                }
+                if !todo_preview_items.is_empty() {
+                    return view.child(self.render_todo_tool_card(&id, &todo_preview_items, c));
+                }
+                if let Some((ref d_title, ref d_mode, ref d_agents)) = delegate_preview {
+                    return view.child(self.render_delegate_agents_tool_card(
+                        &id,
+                        d_title,
+                        d_mode,
+                        d_agents,
+                        &tool.output,
+                        c,
+                        cx,
+                    ));
+                }
                 let (_, output_max_height) = raw_tool_output_presentation(&tool.name);
                 let output_font_size = raw_tool_output_font_size(
                     &tool.name,

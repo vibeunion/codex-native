@@ -32,141 +32,7 @@ impl PiDesktopApp {
         let active_mention = (!self.is_executing && active_slash_q.is_none())
             .then(|| mentions::extract_active_mention(&draft_text))
             .flatten();
-        let is_zh = self.language == Language::Chinese;
-        let popup_data: Option<Arc<ComposerPopupData>> = if active_slash_q.is_none()
-            && active_mention.is_none()
-        {
-            None
-        } else {
-            let subagents_opt =
-                if matches!(active_mention, Some(mentions::ActiveMention::File { .. })) {
-                    Some(self.cached_subagent_profiles(cx))
-                } else {
-                    None
-                };
-            let subagents_ver = subagents_opt.as_ref().map_or(0, |(v, _)| *v);
-            let custom_prompts_len = self.skill_prompt.custom_prompts.len();
-            let skills_len = self.skill_registry.all().len();
-            let cached_docs_len = self.sync_remote.cached_docs.len();
-            let workspace_files_len = self.ws_index.workspace_files.len();
-            let workspace_symbols_len = self.ws_index.workspace_symbols.len();
-            let now = std::time::Instant::now();
-            let cached = {
-                let guard = self.caches.composer_popup_cache.borrow();
-                guard
-                    .as_ref()
-                    .filter(|c| {
-                        c.draft_text == draft_text
-                            && c.custom_prompts_len == custom_prompts_len
-                            && c.skills_len == skills_len
-                            && c.cached_docs_len == cached_docs_len
-                            && c.workspace_files_len == workspace_files_len
-                            && c.workspace_symbols_len == workspace_symbols_len
-                            && c.subagents_ver == subagents_ver
-                            && c.is_zh == is_zh
-                            && now.duration_since(c.built_at) < std::time::Duration::from_secs(2)
-                    })
-                    .map(|c| Arc::clone(&c.data))
-            };
-            if let Some(hit) = cached {
-                Some(hit)
-            } else {
-                let mut data = ComposerPopupData::default();
-                if let Some(query) = active_slash_q {
-                    data.slash_suggestions =
-                        filter_slash_commands(query).into_iter().take(6).collect();
-                    let q = query.trim().to_lowercase();
-                    data.custom_slash_suggestions = self
-                        .skill_prompt
-                        .custom_prompts
-                        .iter()
-                        .filter(|p| {
-                            q.is_empty()
-                                || contains_ignore_case(&p.name, &q)
-                                || contains_ignore_case(&p.description, &q)
-                        })
-                        .take(5)
-                        .cloned()
-                        .collect();
-                    let check_mcp_prefix = q.starts_with("mcp") || q.contains(':');
-                    data.mcp_slash_suggestions = self
-                        .mcp_manager
-                        .all_prompts()
-                        .into_iter()
-                        .filter(|(server_id, server_name, p)| {
-                            if q.is_empty() {
-                                return true;
-                            }
-                            contains_ignore_case(server_name, &q)
-                                || contains_ignore_case(&p.name, &q)
-                                || contains_ignore_case(&p.description, &q)
-                                || (check_mcp_prefix
-                                    && contains_ignore_case(
-                                        &format!("mcp:{}:{}", server_id, p.name),
-                                        &q,
-                                    ))
-                        })
-                        .take(6)
-                        .collect();
-                }
-                if data.slash_suggestions.is_empty()
-                    && data.custom_slash_suggestions.is_empty()
-                    && data.mcp_slash_suggestions.is_empty()
-                {
-                    match active_mention {
-                        Some(mentions::ActiveMention::Skill { token_start, query }) => {
-                            data.skill_mention_token = Some(token_start);
-                            data.skill_suggestions =
-                                mentions::filter_skills(self.skill_registry.all(), query)
-                                    .into_iter()
-                                    .cloned()
-                                    .collect();
-                        }
-                        Some(mentions::ActiveMention::File { token_start, query }) => {
-                            let dyn_hits = mentions::build_dynamic_at_suggestions(
-                                mentions::DynamicAtSuggestionInputs {
-                                    query,
-                                    is_zh,
-                                    subagents: subagents_opt
-                                        .as_ref()
-                                        .map(|(_, arc)| arc.0.as_slice()),
-                                    cached_docs: &self.sync_remote.cached_docs,
-                                    mcp_resources: self.mcp_manager.all_resources(),
-                                    workspace_symbols: &self.ws_index.workspace_symbols,
-                                    codex_plugins: self.codex_eco.codex_plugins.as_ref(),
-                                },
-                            );
-                            data.file_mention_token = Some(token_start);
-                            data.virtual_mention_suggestions =
-                                mentions::filter_virtual_mentions(query);
-                            data.dynamic_at_suggestions = dyn_hits;
-                            data.file_suggestions = mentions::filter_workspace_files(
-                                &self.ws_index.workspace_files,
-                                query,
-                            )
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect();
-                        }
-                        None => {}
-                    }
-                }
-                let arc = Arc::new(data);
-                *self.caches.composer_popup_cache.borrow_mut() = Some(CachedComposerPopup {
-                    draft_text: draft_text.clone(),
-                    custom_prompts_len,
-                    skills_len,
-                    cached_docs_len,
-                    workspace_files_len,
-                    workspace_symbols_len,
-                    subagents_ver,
-                    is_zh,
-                    built_at: now,
-                    data: Arc::clone(&arc),
-                });
-                Some(arc)
-            }
-        };
+        let popup_data = self.composer_popup_data(&draft_text, active_slash_q, active_mention, cx);
         let model_label = if self.provider_ui.provider_registry.active_model().is_none()
             && self.api_key.trim().is_empty()
         {
@@ -360,65 +226,96 @@ impl PiDesktopApp {
                 .aux_ui
                 .persistent_goal_sessions
                 .contains(&self.session.id);
-            let mut segs: Vec<String> = Vec::new();
-            segs.push(format!(
-                "MCP {mcp_connected}/{} ({mcp_tools} tools)",
-                mcp_list.len()
-            ));
-            if sl_mode != "mcp" {
-                segs.push(format!("Month ${month_usd:.3}"));
+            let explicit_bar = matches!(sl_mode, "mcp" | "cost" | "full");
+            let show_quiet_bar = explicit_bar || armed || persistent || warn_opt.is_some();
+            if show_quiet_bar {
+                let mut segs: Vec<String> = Vec::new();
+                if explicit_bar {
+                    segs.push(format!(
+                        "MCP {mcp_connected}/{} ({mcp_tools} tools)",
+                        mcp_list.len()
+                    ));
+                    if sl_mode != "mcp" {
+                        segs.push(format!("Month ${month_usd:.3}"));
+                    }
+                    if sl_mode == "full" {
+                        segs.push(format!("Git {branch}"));
+                        segs.push(format!("Docs {}", self.sync_remote.cached_docs.len()));
+                    }
+                }
+                if let Some(ref w) = warn_opt {
+                    segs.push(w.clone());
+                }
+                let bar_color = if warn_opt.is_some() {
+                    gpui::Hsla::from(rgb(c.workflow_active))
+                } else {
+                    gpui::Hsla::from(rgba(c.foreground_subtlest))
+                };
+                col_with_shell = col_with_shell.child(
+                    div()
+                        .id("composer-custom-statusline")
+                        .w_full()
+                        .px(px(10.))
+                        .pt(px(5.))
+                        .h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .text_size(self.ui_text(11.))
+                        .font_features(crate::theme::tabular_nums())
+                        .text_color(bar_color)
+                        .cursor_pointer()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.overlay_ui.ephemeral_slash_card =
+                                if this.overlay_ui.ephemeral_slash_card
+                                    == Some(crate::ui_state::EphemeralSlashCard::Status)
+                                {
+                                    None
+                                } else {
+                                    Some(crate::ui_state::EphemeralSlashCard::Status)
+                                };
+                            cx.notify();
+                        }))
+                        .when(armed, |bar| {
+                            bar.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_color(rgb(c.link))
+                                    .child(crate::brand_icons::vector_micro_icon(
+                                        crate::brand_icons::VectorMicroGlyph::Target,
+                                        11.,
+                                        c.link,
+                                    ))
+                                    .child(self.tr("目标预备", "Goal Armed")),
+                            )
+                        })
+                        .when(persistent, |bar| {
+                            bar.child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_color(rgb(c.accent_green))
+                                    .child(
+                                        Icon::new(Glyph::RotateCcw)
+                                            .size(px(11.))
+                                            .text_color(rgb(c.accent_green)),
+                                    )
+                                    .child("Persistent"),
+                            )
+                        })
+                        .when(!segs.is_empty(), |bar| {
+                            bar.child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .child(segs.join("  ·  ")),
+                            )
+                        }),
+                );
             }
-            if sl_mode == "full" || sl_mode == "default" {
-                segs.push(format!("Git {branch}"));
-            }
-            if sl_mode == "full" {
-                segs.push(format!("Docs {}", self.sync_remote.cached_docs.len()));
-            }
-            if armed {
-                segs.push(self.tr("🎯 目标预备", "🎯 Goal Armed").to_string());
-            }
-            if persistent {
-                segs.push("🔄 Persistent".to_string());
-            }
-            if let Some(ref w) = warn_opt {
-                segs.push(w.clone());
-            }
-            let bar_color = if warn_opt.is_some() {
-                gpui::Hsla::from(rgb(c.workflow_active))
-            } else {
-                gpui::Hsla::from(rgba(c.foreground_subtlest))
-            };
-            col_with_shell = col_with_shell.child(
-                div()
-                    .id("composer-custom-statusline")
-                    .w_full()
-                    .px(px(10.))
-                    .pt(px(4.))
-                    .h_flex()
-                    .items_center()
-                    .justify_between()
-                    .text_size(self.ui_text(11.))
-                    .text_color(bar_color)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.overlay_ui.ephemeral_slash_card =
-                            if this.overlay_ui.ephemeral_slash_card
-                                == Some(crate::ui_state::EphemeralSlashCard::Status)
-                            {
-                                None
-                            } else {
-                                Some(crate::ui_state::EphemeralSlashCard::Status)
-                            };
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .truncate()
-                            .child(segs.join("  ·  ")),
-                    ),
-            );
         }
         dock.child(col_with_shell).into_any_element()
     }

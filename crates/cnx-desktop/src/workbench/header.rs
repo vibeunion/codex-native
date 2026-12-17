@@ -164,6 +164,9 @@ impl PiDesktopApp {
         if sidebar_is_visible(sidebar_open, viewport_width) {
             header_width -=
                 crate::ui_primitives::effective_sidebar_width_px(self.preferences.sidebar_width_px);
+            if !self.settings_ui.show_settings {
+                header_width -= px(crate::theme::WORKBENCH_STAGE_INSET_PX + 2.);
+            }
         }
         if side_pane_shares_row {
             header_width -= crate::ui_primitives::effective_right_panel_width(
@@ -937,18 +940,22 @@ impl PiDesktopApp {
                                                     .h_flex()
                                                     .items_center()
                                                     .gap(px(3.))
-                                                    .text_size(px(11.5))
-                                                    .font_medium()
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(c.accent_green))
-                                                            .child(format!("+{add_n}")),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_color(rgb(c.workflow_error))
-                                                            .child(format!("-{del_n}")),
-                                                    ),
+                                                    .child(crate::brand_icons::flip_metric_delta(
+                                                        "hdr-review",
+                                                        "+",
+                                                        add_n,
+                                                        c.accent_green,
+                                                        px(11.5),
+                                                        self.preferences.reduced_motion,
+                                                    ))
+                                                    .child(crate::brand_icons::flip_metric_delta(
+                                                        "hdr-review",
+                                                        "-",
+                                                        del_n,
+                                                        c.workflow_error,
+                                                        px(11.5),
+                                                        self.preferences.reduced_motion,
+                                                    )),
                                             )
                                         })
                                         .when(add_n == 0 && del_n == 0 && files_n > 0, |row| {
@@ -956,6 +963,7 @@ impl PiDesktopApp {
                                                 div()
                                                     .text_size(px(11.5))
                                                     .font_medium()
+                                                    .font_features(crate::theme::tabular_nums())
                                                     .text_color(rgba(c.foreground_subtle))
                                                     .child(format!("{files_n}")),
                                             )

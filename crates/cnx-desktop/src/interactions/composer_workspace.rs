@@ -2484,8 +2484,8 @@ impl PiDesktopApp {
         );
         self.status_message = if pinned_now {
             self.tr(
-                "📌 已固定此消息：/compact 时将原样保留",
-                "📌 Message pinned: preserved verbatim across /compact",
+                "已固定此消息：/compact 时将原样保留",
+                "Message pinned: preserved verbatim across /compact",
             )
             .into()
         } else {

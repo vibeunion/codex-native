@@ -180,6 +180,7 @@ pub(super) fn mode_content(
         })
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn model_content(
     label: String,
     compact: bool,

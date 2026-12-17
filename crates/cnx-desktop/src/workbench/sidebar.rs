@@ -473,13 +473,12 @@ impl PiDesktopApp {
             // Spacing to divider: 21pt (42 Retina px), landing divider at Retina y=352
             .child(div().h(SIDEBAR_NAV_TO_TASKS_GAP))
             // 1px horizontal divider matching Pi Desktop 3.16.2 reference at Retina y=352
-            .child(div().w_full().px_3().child(div().w_full().h(px(1.)).bg(
-                if Theme::global(cx).is_dark() {
-                    rgb(0x3d3d3d)
-                } else {
-                    rgba(c.card_border)
-                },
-            )))
+            .child(
+                div()
+                    .w_full()
+                    .px_3()
+                    .child(div().w_full().h(px(1.)).bg(rgba(c.card_border))),
+            )
             // Projects and tasks list
             .child(self.sidebar_projects_and_tasks_list(
                 &visible_conversations,

@@ -105,6 +105,7 @@ fn badge_pill(label: impl Into<SharedString>, font_size: Pixels, bg: Rgba, fg: R
         .rounded(px(5.))
         .bg(bg)
         .text_size(font_size)
+        .font_features(crate::theme::tabular_nums())
         .text_color(fg)
         .whitespace_nowrap()
         .child(label.into())
@@ -185,8 +186,10 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let font_size = self.ui_text(14.);
-        let small_text = self.ui_text(12.);
+        let scale = self.type_scale();
+        let _ = (scale.caption, scale.title, scale.heading);
+        let font_size = scale.body;
+        let small_text = scale.meta;
         let selected_node = self.resolved_provider_nav_selection();
 
         let active_model = self.provider_ui.provider_registry.active_model().cloned();
@@ -248,6 +251,36 @@ impl PiDesktopApp {
                     .to_string(),
             };
 
+            let is_dark_top = Theme::global(cx).is_dark();
+            let active_brand = match &active_model {
+                Some(m) => match &m.source {
+                    ModelSource::Channel { channel_id } => self
+                        .provider_ui
+                        .provider_registry
+                        .channels
+                        .iter()
+                        .find(|ch| &ch.id == channel_id)
+                        .map(|ch| crate::brand_icons::infer_provider_brand(&ch.name, &ch.base_url))
+                        .unwrap_or_else(|| {
+                            crate::brand_icons::infer_provider_brand(&m.model_id, &self.api_base)
+                        }),
+                    ModelSource::Account { account_id } => self
+                        .provider_ui
+                        .provider_registry
+                        .accounts
+                        .iter()
+                        .find(|a| &a.id == account_id)
+                        .map(|a| crate::brand_icons::infer_oauth_brand(a.provider))
+                        .unwrap_or(crate::brand_icons::ProviderBrand::OpenAi),
+                    ModelSource::ProviderPool { provider } => {
+                        crate::brand_icons::infer_oauth_brand(*provider)
+                    }
+                },
+                None => {
+                    crate::brand_icons::infer_provider_brand(&self.model_identifier, &self.api_base)
+                }
+            };
+
             card(c).child(
                 div()
                     .px(px(16.))
@@ -264,6 +297,11 @@ impl PiDesktopApp {
                             .min_w(px(220.))
                             .items_center()
                             .gap(px(10.))
+                            .child(crate::brand_icons::provider_brand_badge(
+                                active_brand,
+                                26.,
+                                is_dark_top,
+                            ))
                             .child(div().size(px(8.)).rounded_full().flex_shrink_0().bg(
                                 if active_model.is_some() && has_cred {
                                     rgb(c.accent_green)
@@ -306,12 +344,14 @@ impl PiDesktopApp {
                                                 ))
                                             })
                                             .when(active_vision, |row| {
-                                                row.child(badge_pill(
-                                                    self.tr("👁 视觉", "👁 Vision"),
-                                                    px(11.),
-                                                    rgba(c.selected),
-                                                    rgb(c.accent_green),
-                                                ))
+                                                row.child(
+                                                    crate::brand_icons::vector_capability_pill(
+                                                        Glyph::Eye,
+                                                        self.tr("视觉", "Vision"),
+                                                        Some(c.accent_green),
+                                                        c,
+                                                    ),
+                                                )
                                             }),
                                     )
                                     .child(settings_caption(sub_text, font_size, c)),
@@ -445,7 +485,7 @@ impl PiDesktopApp {
     ) -> Div {
         let small_text = self.ui_text(12.);
         let font_size = self.ui_text(13.);
-        let primary = cx.theme().primary;
+        let is_dark_rail = Theme::global(cx).is_dark();
         let creds = CredentialStore::new(CredentialStore::default_path());
         let channel_keys = creds.load_channel_keys().unwrap_or_default();
         let account_tokens = creds.load_account_tokens().unwrap_or_default();
@@ -454,6 +494,7 @@ impl PiDesktopApp {
 
         let nav_row = |id: ElementId,
                        is_selected: bool,
+                       brand: Option<crate::brand_icons::ProviderBrand>,
                        dot_color: Option<Rgba>,
                        title: SharedString,
                        badge: Option<SharedString>| {
@@ -461,19 +502,19 @@ impl PiDesktopApp {
                 .ghost()
                 .small()
                 .w_full()
-                .h(px(34.))
-                .px(px(10.))
+                .h(px(36.))
+                .px(px(8.))
                 .rounded(px(8.))
                 .border_1()
                 .border_color(if is_selected {
-                    primary
-                } else {
-                    rgba(0x00000000).into()
-                })
-                .bg(if is_selected {
-                    rgba(c.selected)
+                    rgba(c.dock_border_active)
                 } else {
                     rgba(0x00000000)
+                })
+                .bg(if is_selected {
+                    Hsla::from(rgb(c.card_bg))
+                } else {
+                    Hsla::from(rgba(0x00000000))
                 })
                 .justify_between()
                 .child(
@@ -488,11 +529,23 @@ impl PiDesktopApp {
                                 .flex_1()
                                 .min_w_0()
                                 .items_center()
-                                .gap(px(7.))
-                                .when_some(dot_color, |row, col| {
+                                .gap(px(6.))
+                                .when(is_selected, |row| {
                                     row.child(
-                                        div().size(px(7.)).rounded_full().flex_shrink_0().bg(col),
+                                        div()
+                                            .w(px(2.5))
+                                            .h(px(15.))
+                                            .rounded_full()
+                                            .flex_shrink_0()
+                                            .bg(rgb(c.link)),
                                     )
+                                })
+                                .when_some(brand, |row, b| {
+                                    row.child(crate::brand_icons::provider_brand_badge(
+                                        b,
+                                        18.,
+                                        is_dark_rail,
+                                    ))
                                 })
                                 .child(
                                     div()
@@ -500,10 +553,16 @@ impl PiDesktopApp {
                                         .min_w_0()
                                         .truncate()
                                         .text_size(font_size)
-                                        .font_medium()
+                                        .when(is_selected, |d| d.font_semibold())
+                                        .when(!is_selected, |d| d.font_medium())
                                         .text_color(rgb(c.text_primary))
                                         .child(title),
-                                ),
+                                )
+                                .when_some(dot_color, |row, col| {
+                                    row.child(
+                                        div().size(px(6.)).rounded_full().flex_shrink_0().bg(col),
+                                    )
+                                }),
                         )
                         .when_some(badge, |row, b| {
                             row.child(
@@ -512,8 +571,9 @@ impl PiDesktopApp {
                                     .px(px(5.))
                                     .py(px(1.))
                                     .rounded(px(5.))
-                                    .bg(rgba(c.card_bg))
+                                    .bg(rgba(c.selected))
                                     .text_size(px(11.))
+                                    .font_features(crate::theme::tabular_nums())
                                     .text_color(rgba(c.foreground_subtle))
                                     .child(b),
                             )
@@ -583,10 +643,12 @@ impl PiDesktopApp {
                     })
                     .count();
 
+                let ch_brand = crate::brand_icons::infer_provider_brand(&ch.name, &ch.base_url);
                 api_group = api_group.child(
                     nav_row(
                         ("nav-channel", idx).into(),
                         is_sel,
+                        Some(ch_brand),
                         Some(dot),
                         ch.name.clone().into(),
                         Some(format!("{en_cnt}/{tot_cnt}").into()),
@@ -651,10 +713,12 @@ impl PiDesktopApp {
                 } else {
                     rgba(c.foreground_subtle)
                 };
+                let oauth_brand = crate::brand_icons::infer_oauth_brand(prov);
                 oauth_group = oauth_group.child(
                     nav_row(
                         ("nav-oauth-pool", idx).into(),
                         is_sel,
+                        Some(oauth_brand),
                         Some(dot),
                         format!("{} OAuth", provider_display_name(prov)).into(),
                         Some(format!("{acct_cnt}").into()),
@@ -693,6 +757,7 @@ impl PiDesktopApp {
                     "nav-add-template".into(),
                     matches!(selected_node, ProviderNavSelection::AddTemplatePicker),
                     None,
+                    None,
                     self.tr("+ 添加供应商模板", "+ Provider Templates").into(),
                     None,
                 )
@@ -708,6 +773,7 @@ impl PiDesktopApp {
                 nav_row(
                     "nav-local-llm".into(),
                     matches!(selected_node, ProviderNavSelection::LocalDiscovery),
+                    Some(crate::brand_icons::ProviderBrand::Ollama),
                     None,
                     self.tr("本地服务 (Ollama)", "Local (Ollama / vLLM)").into(),
                     (local_cnt > 0).then(|| format!("{local_cnt}").into()),
@@ -720,6 +786,7 @@ impl PiDesktopApp {
                 nav_row(
                     "nav-codex-sync".into(),
                     matches!(selected_node, ProviderNavSelection::CodexSync),
+                    Some(crate::brand_icons::ProviderBrand::Codex),
                     None,
                     self.tr("Codex 迁移与同步", "Codex Sync").into(),
                     (codex_unimported > 0).then(|| format!("{codex_unimported}").into()),
@@ -756,6 +823,7 @@ impl PiDesktopApp {
                 c,
             ));
 
+        let is_dark_tpl = Theme::global(cx).is_dark();
         let preset_grid = div().h_flex().flex_wrap().gap(px(8.)).children(
             CHANNEL_PRESETS.iter().enumerate().map(|(idx, preset)| {
                 let already_added = self
@@ -763,6 +831,8 @@ impl PiDesktopApp {
                     .provider_registry
                     .find_matching_channel_id(preset.name, preset.base_url, preset.wire_api)
                     .is_some();
+                let tpl_brand =
+                    crate::brand_icons::infer_provider_brand(preset.name, preset.base_url);
                 Button::new(("tpl-preset-card", idx))
                     .ghost()
                     .w(px(184.))
@@ -782,22 +852,34 @@ impl PiDesktopApp {
                             .min_w_0()
                             .v_flex()
                             .items_start()
-                            .gap(px(4.))
+                            .gap(px(5.))
                             .child(
                                 h_flex()
                                     .w_full()
                                     .items_center()
                                     .justify_between()
-                                    .gap(px(4.))
+                                    .gap(px(6.))
                                     .child(
-                                        div()
+                                        h_flex()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
-                                            .text_size(font_size)
-                                            .font_medium()
-                                            .text_color(rgb(c.text_primary))
-                                            .child(preset.name),
+                                            .items_center()
+                                            .gap(px(7.))
+                                            .child(crate::brand_icons::provider_brand_badge(
+                                                tpl_brand,
+                                                20.,
+                                                is_dark_tpl,
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(font_size)
+                                                    .font_medium()
+                                                    .text_color(rgb(c.text_primary))
+                                                    .child(preset.name),
+                                            ),
                                     )
                                     .child(badge_pill(
                                         if already_added {
@@ -1072,6 +1154,9 @@ impl PiDesktopApp {
             )
         };
 
+        let ch_detail_brand =
+            crate::brand_icons::infer_provider_brand(&channel.name, &channel.base_url);
+        let is_dark_detail = Theme::global(cx).is_dark();
         let header_row = h_flex()
             .flex_wrap()
             .items_center()
@@ -1082,7 +1167,12 @@ impl PiDesktopApp {
                     .flex_1()
                     .min_w(px(180.))
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(9.))
+                    .child(crate::brand_icons::provider_brand_badge(
+                        ch_detail_brand,
+                        24.,
+                        is_dark_detail,
+                    ))
                     .child(
                         div()
                             .text_size(font_size + px(3.))
@@ -2078,13 +2168,13 @@ impl PiDesktopApp {
 
                                 let vision_badge_lbl = match (model.vision_override, model.vision) {
                                     (Some(true), _) => {
-                                        if is_zh { "👁 视觉*" } else { "👁 Vision*" }
+                                        if is_zh { "视觉*" } else { "Vision*" }
                                     }
                                     (Some(false), _) => {
                                         if is_zh { "仅文本*" } else { "Text*" }
                                     }
                                     (None, cnx_runtime::VisionSupport::Supported) => {
-                                        if is_zh { "👁 视觉" } else { "👁 Vision" }
+                                        if is_zh { "视觉" } else { "Vision" }
                                     }
                                     (None, cnx_runtime::VisionSupport::Unsupported) => {
                                         if is_zh { "仅文本" } else { "Text" }
@@ -2493,13 +2583,13 @@ impl PiDesktopApp {
         let colors_copy = *c;
         let app_entity = cx.entity();
         let added_lbl: SharedString = self.tr("已添加", "Added").into();
-        let vision_lbl: SharedString = self.tr("👁 视觉", "👁 Vision").into();
+        let vision_lbl: SharedString = self.tr("视觉", "Vision").into();
 
         div()
             .p(px(12.))
             .rounded(px(10.))
             .border_1()
-            .border_color(primary)
+            .border_color(rgba(c.dock_border_active))
             .bg(rgba(c.card_user_bg))
             .v_flex()
             .gap(px(10.))
@@ -2878,7 +2968,7 @@ impl PiDesktopApp {
             .p(px(12.))
             .rounded(px(10.))
             .border_1()
-            .border_color(primary)
+            .border_color(rgba(c.dock_border_active))
             .bg(rgba(c.card_user_bg))
             .v_flex()
             .gap(px(10.))
@@ -3062,7 +3152,7 @@ impl PiDesktopApp {
                                 chip_button(
                                     "meta-vis-on",
                                     cur_vision == Some(true),
-                                    self.tr("👁 支持图像/视觉", "👁 Vision"),
+                                    self.tr("支持图像/视觉", "Vision"),
                                     px(11.),
                                     primary,
                                     c,

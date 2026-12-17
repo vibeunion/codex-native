@@ -25,6 +25,7 @@ mod composer_toolbar;
 mod draft_prompts;
 mod empty_suggestions;
 mod header;
+pub(crate) mod inline_diff_cards;
 mod math_render;
 pub(crate) mod mentions;
 mod message;
@@ -40,6 +41,7 @@ mod sidebar_projects;
 mod sidebar_search;
 mod skills_view;
 pub(crate) mod slash_commands;
+pub(crate) mod specialized_tool_cards;
 mod splitters;
 mod views;
 mod vim_slash;
@@ -631,11 +633,63 @@ fn tool_summary_detail(
                 .or_else(|| argument_text(arguments, "action"))
                 .unwrap_or_default()
                 .to_string(),
-            "render_nsh_ui" => argument_text(arguments, "title")
+            "render_nsh_ui" | "delegate_agents" => argument_text(arguments, "title")
                 .unwrap_or_default()
                 .to_string(),
+            "todo" => arguments
+                .and_then(|v| v.get("items"))
+                .and_then(|v| v.as_array())
+                .map(|arr| format!("{} steps", arr.len()))
+                .or_else(|| argument_text(arguments, "action").map(str::to_string))
+                .unwrap_or_default(),
+            "ask_user_question" | "ask_question" => arguments
+                .and_then(|v| v.get("questions"))
+                .and_then(|v| v.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|q| q.get("question"))
+                .and_then(|v| v.as_str())
+                .map(collapse_whitespace)
+                .unwrap_or_default(),
             _ => String::new(),
         },
+    }
+}
+
+pub(super) fn tool_file_path_for_display(
+    name: &str,
+    arguments: Option<&serde_json::Value>,
+) -> Option<String> {
+    match name {
+        "read" | "read_file" | "write" | "write_file" | "edit" | "edit_file" => {
+            argument_text(arguments, "path")
+                .or_else(|| argument_text(arguments, "file_path"))
+                .or_else(|| argument_text(arguments, "file"))
+                .map(str::to_owned)
+        }
+        "apply_patch" => {
+            let patch =
+                argument_text(arguments, "patch").or_else(|| argument_text(arguments, "input"))?;
+            for line in patch.lines() {
+                let trimmed = line.trim();
+                for prefix in [
+                    "*** Update File: ",
+                    "*** Add File: ",
+                    "*** Delete File: ",
+                    "+++ b/",
+                    "--- a/",
+                ] {
+                    if let Some(rest) = trimmed.strip_prefix(prefix) {
+                        let clean = rest.trim();
+                        if !clean.is_empty() && clean != "/dev/null" {
+                            return Some(clean.to_string());
+                        }
+                    }
+                }
+            }
+            None
+        }
+        "office" => argument_text(arguments, "file_path").map(str::to_owned),
+        _ => None,
     }
 }
 
@@ -742,14 +796,28 @@ fn tool_summary_copy(
                 },
             ),
         ),
-        ToolFamily::Other => (
-            match name {
-                "calc" => Glyph::Calculator,
-                "office" => Glyph::File,
-                _ => Glyph::Wrench,
-            },
-            ToolKindLabel::Raw(name.to_string()),
-        ),
+        ToolFamily::Other => match name {
+            "todo" => (
+                Glyph::CircleCheck,
+                ToolKindLabel::Localized("任务清单", "Task Plan"),
+            ),
+            "ask_user_question" | "ask_question" => (
+                Glyph::MessageCircle,
+                ToolKindLabel::Localized("澄清提问", "Question"),
+            ),
+            "delegate_agents" => (
+                Glyph::Workflow,
+                ToolKindLabel::Localized("并行子代理", "Subagents"),
+            ),
+            _ => (
+                match name {
+                    "calc" => Glyph::Calculator,
+                    "office" => Glyph::File,
+                    _ => Glyph::Wrench,
+                },
+                ToolKindLabel::Raw(name.to_string()),
+            ),
+        },
     };
     ToolSummaryCopy {
         icon,
@@ -945,10 +1013,15 @@ fn reasoning_summary_is_streaming(
 }
 
 struct ToolSummary {
+    id_key: SharedString,
     icon: Glyph,
     kind: SharedString,
     detail: SharedString,
     status: SharedString,
+    file_path: Option<String>,
+    diff_counts: Option<(usize, usize)>,
+    is_dark: bool,
+    reduced_motion: bool,
     text_size: Pixels,
     chevron_open: Option<bool>,
     chevron_opacity: f32,
@@ -965,6 +1038,7 @@ enum KindEmphasis {
 
 fn tool_summary_content(summary: &ToolSummary, c: &ThemeColors) -> Div {
     let muted = rgba(c.foreground_subtlest);
+    let show_collapsed_diff = summary.chevron_open != Some(true) && summary.diff_counts.is_some();
     div()
         .h_flex()
         .items_center()
@@ -979,13 +1053,64 @@ fn tool_summary_content(summary: &ToolSummary, c: &ThemeColors) -> Div {
                 .text_color(muted),
         )
         .child(tool_kind_label(summary, c))
-        .when(!summary.detail.is_empty(), |row| {
+        .when_some(summary.file_path.as_deref(), |row, file_path| {
             row.child(
                 div()
                     .min_w_0()
-                    .truncate()
-                    .text_color(muted)
-                    .child(summary.detail.clone()),
+                    .child(crate::brand_icons::file_display_inline(
+                        file_path,
+                        summary.text_size,
+                        true,
+                        summary.is_dark,
+                        c,
+                    )),
+            )
+        })
+        .when(
+            summary.file_path.is_none() && !summary.detail.is_empty(),
+            |row| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(muted)
+                        .child(summary.detail.clone()),
+                )
+            },
+        )
+        .when(show_collapsed_diff, |row| {
+            let (add_n, del_n) = summary.diff_counts.unwrap_or((0, 0));
+            let id_base = if summary.id_key.is_empty() {
+                "tool-diff"
+            } else {
+                summary.id_key.as_ref()
+            };
+            row.child(
+                div()
+                    .flex_shrink_0()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .when(add_n > 0, |d| {
+                        d.child(crate::brand_icons::flip_metric_delta(
+                            id_base,
+                            "+",
+                            add_n,
+                            c.accent_green,
+                            px(12.),
+                            summary.reduced_motion,
+                        ))
+                    })
+                    .when(del_n > 0, |d| {
+                        d.child(crate::brand_icons::flip_metric_delta(
+                            id_base,
+                            "-",
+                            del_n,
+                            c.workflow_error,
+                            px(12.),
+                            summary.reduced_motion,
+                        ))
+                    }),
             )
         })
         .when(!summary.status.is_empty(), |row| {
@@ -1039,76 +1164,6 @@ fn tool_kind_label(summary: &ToolSummary, colors: &ThemeColors) -> AnyElement {
     }
 }
 
-fn medium_label(text: SharedString, color: Rgba) -> AnyElement {
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .text_color(color)
-        .child(text)
-        .into_any_element()
-}
-
-/// Zai animated-gradient-text: a 300% ink gradient whose soft notch crosses the label.
-fn sweeping_medium_label(id: SharedString, text: SharedString, strong: Rgba) -> AnyElement {
-    div()
-        .flex_shrink_0()
-        .whitespace_nowrap()
-        .font_weight(gpui::FontWeight::MEDIUM)
-        .with_animation(
-            id,
-            gpui::Animation::new(std::time::Duration::from_secs(4)).repeat(),
-            move |row, progress| row.child(gradient_styled_text(&text, progress, strong)),
-        )
-        .into_any_element()
-}
-
-fn gradient_styled_text(text: &str, progress: f32, strong: Rgba) -> gpui::StyledText {
-    let count = text.chars().count().max(1) as f32;
-    let highlights = text.char_indices().enumerate().map(|(glyph, (start, ch))| {
-        let alpha = gradient_text_alpha(progress, (glyph as f32 + 0.5) / count);
-        (
-            start..start + ch.len_utf8(),
-            gpui::HighlightStyle {
-                color: Some(strong.opacity(alpha).into()),
-                font_weight: Some(gpui::FontWeight::MEDIUM),
-                ..gpui::HighlightStyle::default()
-            },
-        )
-    });
-    gpui::StyledText::new(text.to_owned()).with_highlights(highlights)
-}
-
-/// Light ink is #0d0d0d and dark ink is white. The soft stop is the same ink at 22%.
-fn gradient_text_strong(colors: &ThemeColors) -> Rgba {
-    if colors.root_bg == ThemeColors::dark().root_bg {
-        rgba(0xffffffff)
-    } else {
-        rgba(0x0d0d0dff)
-    }
-}
-
-const GRADIENT_TEXT_SOFT: f32 = 0.22;
-
-fn gradient_text_alpha(progress: f32, glyph_center: f32) -> f32 {
-    let progress = progress.clamp(0.0, 1.0);
-    let position = if progress < 0.5 {
-        1.0 - progress * 2.0
-    } else {
-        0.0
-    };
-    let sample = (2.0 / 3.0) * position + glyph_center.clamp(0.0, 1.0) / 3.0;
-    if sample <= 0.34 || sample >= 0.66 {
-        1.0
-    } else if sample <= 0.5 {
-        let traveled = (sample - 0.34) / 0.16;
-        1.0 + (GRADIENT_TEXT_SOFT - 1.0) * traveled
-    } else {
-        let traveled = (sample - 0.5) / 0.16;
-        GRADIENT_TEXT_SOFT + (1.0 - GRADIENT_TEXT_SOFT) * traveled
-    }
-}
-
 #[cfg(test)]
 fn gradient_glyph_alphas(text: &str, progress: f32) -> Vec<f32> {
     let count = text.chars().count().max(1) as f32;
@@ -1117,31 +1172,6 @@ fn gradient_glyph_alphas(text: &str, progress: f32) -> Vec<f32> {
         .collect()
 }
 
-fn clip_tooltip(value: &str) -> String {
-    let mut chars = value.chars();
-    let clipped: String = chars.by_ref().take(280).collect();
-    if chars.next().is_some() {
-        format!("{clipped}...")
-    } else {
-        clipped
-    }
-}
-
-fn summary_label(kind: &str, detail: &str, status: &str) -> String {
-    let mut label = kind.to_string();
-    if !detail.is_empty() {
-        label.push(' ');
-        label.push_str(detail);
-    }
-    if !status.is_empty() {
-        label.push(' ');
-        label.push_str(status);
-    }
-    label
-}
-
-/// Keep large usage counts from widening the narrow composer toolbar.
-#[allow(unused_imports)]
 pub(super) use ui_compact_token_count as compact_token_count;
 
 pub(super) fn estimate_draft_tokens(text: &str) -> usize {
@@ -1270,124 +1300,6 @@ pub(super) fn extract_first_markdown_table_delimited(md: &str, delimiter: char) 
         return Some(out);
     }
     None
-}
-
-fn skills_list_surface(c: &ThemeColors) -> Div {
-    // Keep clipped rows at their natural height so the parent can scroll them.
-    div()
-        .w_full()
-        .min_w_0()
-        .v_flex()
-        .flex_shrink_0()
-        .rounded(px(12.))
-        .overflow_hidden()
-        .bg(rgba(c.card_user_bg))
-}
-
-fn composer_dock(empty: bool) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .when(empty, |dock| dock.px(px(16.)))
-        .when(!empty, |dock| dock.pb(px(16.)))
-        .v_flex()
-        .items_center()
-}
-
-fn composer_column(width: Pixels, empty: bool) -> Div {
-    div()
-        .w_full()
-        .max_w(width)
-        .min_w_0()
-        .flex_shrink_0()
-        .when(!empty, |column| column.px(px(16.)))
-        .v_flex()
-}
-
-fn draft_bottom_dock() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex_shrink_0()
-        .mt(px(12.))
-        .v_flex()
-        .items_center()
-}
-
-fn composer_context_header() -> Div {
-    div()
-        .min_w_0()
-        .p(px(6.))
-        .h_flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(0.))
-}
-
-fn composer_workspace_content(
-    label: impl Into<SharedString>,
-    font_size: Pixels,
-    colors: &ThemeColors,
-) -> Div {
-    div()
-        .h_flex()
-        .min_w_0()
-        .items_center()
-        .gap(px(4.))
-        .text_size(font_size)
-        .line_height(relative(1.625))
-        .font_normal()
-        .whitespace_nowrap()
-        .text_color(rgb(colors.text_primary))
-        .child(
-            Icon::new(Glyph::Folder)
-                .size(px(16.))
-                .flex_shrink_0()
-                .text_color(rgba(colors.foreground_subtle)),
-        )
-        .child(div().min_w_0().truncate().child(label.into()))
-        .child(
-            Icon::new(Glyph::ChevronDown)
-                .size(px(14.))
-                .flex_shrink_0()
-                .text_color(rgba(colors.foreground_subtle)),
-        )
-}
-
-fn composer_workspace_button(
-    label: impl Into<SharedString>,
-    font_size: Pixels,
-    colors: &ThemeColors,
-) -> Button {
-    let label = label.into();
-    Button::new("composer-workspace")
-        .ghost()
-        .small()
-        .h(px(28.))
-        .min_w_0()
-        .max_w(px(240.))
-        .pl(px(12.))
-        .pr(px(8.))
-        .border_1()
-        .border_color(rgba(0x00000000))
-        .rounded(px(14.))
-        .child(composer_workspace_content(label.clone(), font_size, colors))
-        .accessibility_label(label)
-}
-
-fn composer_input_surface(colors: &ThemeColors) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .v_flex()
-        .gap(px(12.))
-        .p(px(12.))
-        .rounded(px(16.))
-        .overflow_hidden()
-        .bg(rgb(colors.dock_bg))
-        .border_1()
-        .border_color(rgba(colors.dock_border))
 }
 
 impl Render for PiDesktopApp {
@@ -1750,9 +1662,14 @@ impl Render for PiDesktopApp {
                     this.handle_dropped_external_paths(&paths.0, window, cx);
                 },
             ))
-            .bg(rgb(colors.root_bg))
+            .bg(rgb(if sidebar && !self.settings_ui.show_settings {
+                colors.sidebar_bg
+            } else {
+                colors.root_bg
+            }))
+            .font_family(crate::theme::UI_FONT_FAMILY)
             .text_color(rgb(colors.text_primary))
-            .text_size(px(14.))
+            .text_size(self.type_scale().body)
             .when(sidebar, |root| {
                 root.child(
                     self.sub_views
@@ -1763,12 +1680,23 @@ impl Render for PiDesktopApp {
                 )
                 .child(self.sidebar_resize_splitter(cx))
             })
-            .child(
-                div()
+            .child({
+                let concentric_stage = sidebar && !self.settings_ui.show_settings;
+                let is_dark = Theme::global(cx).is_dark();
+                let stage_inner = div()
                     .v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
+                    .bg(rgb(colors.root_bg))
+                    .when(concentric_stage, |stage| {
+                        stage
+                            .rounded(px(12.))
+                            .border_1()
+                            .border_color(rgba(colors.card_border))
+                            .overflow_hidden()
+                            .shadow(crate::theme::stage_frame_shadows(is_dark))
+                    })
                     .when(!self.settings_ui.show_settings, |view| {
                         view.child(self.header(window, compact, viewport_width, &colors, cx))
                     })
@@ -1845,8 +1773,21 @@ impl Render for PiDesktopApp {
                                     }),
                             )
                         },
-                    ),
-            )
+                    );
+                if concentric_stage {
+                    let inset = px(crate::theme::WORKBENCH_STAGE_INSET_PX);
+                    div()
+                        .v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .py(inset)
+                        .pr(inset)
+                        .child(stage_inner)
+                } else {
+                    stage_inner
+                }
+            })
             .when(self.sidebar.search_open, |root| {
                 root.child(self.search_modal(&colors, cx))
             })

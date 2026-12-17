@@ -1994,6 +1994,221 @@ pub(crate) fn compute_context_heavy_items(
         .collect()
 }
 
+pub(super) fn medium_label(text: SharedString, color: Rgba) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_color(color)
+        .child(text)
+        .into_any_element()
+}
+
+/// Zai animated-gradient-text: a 300% ink gradient whose soft notch crosses the label.
+pub(super) fn sweeping_medium_label(
+    id: SharedString,
+    text: SharedString,
+    strong: Rgba,
+) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .whitespace_nowrap()
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .with_animation(
+            id,
+            gpui::Animation::new(std::time::Duration::from_secs(4)).repeat(),
+            move |row, progress| row.child(gradient_styled_text(&text, progress, strong)),
+        )
+        .into_any_element()
+}
+
+pub(super) fn gradient_styled_text(text: &str, progress: f32, strong: Rgba) -> gpui::StyledText {
+    let count = text.chars().count().max(1) as f32;
+    let highlights = text.char_indices().enumerate().map(|(glyph, (start, ch))| {
+        let alpha = gradient_text_alpha(progress, (glyph as f32 + 0.5) / count);
+        (
+            start..start + ch.len_utf8(),
+            gpui::HighlightStyle {
+                color: Some(strong.opacity(alpha).into()),
+                font_weight: Some(gpui::FontWeight::MEDIUM),
+                ..gpui::HighlightStyle::default()
+            },
+        )
+    });
+    gpui::StyledText::new(text.to_owned()).with_highlights(highlights)
+}
+
+/// Light ink is #0d0d0d and dark ink is white. The soft stop is the same ink at 22%.
+pub(super) fn gradient_text_strong(colors: &ThemeColors) -> Rgba {
+    if colors.root_bg == ThemeColors::dark().root_bg {
+        rgba(0xffffffff)
+    } else {
+        rgba(0x0d0d0dff)
+    }
+}
+
+pub(super) const GRADIENT_TEXT_SOFT: f32 = 0.22;
+
+pub(super) fn gradient_text_alpha(progress: f32, glyph_center: f32) -> f32 {
+    let progress = progress.clamp(0.0, 1.0);
+    let position = if progress < 0.5 {
+        1.0 - progress * 2.0
+    } else {
+        0.0
+    };
+    let sample = (2.0 / 3.0) * position + glyph_center.clamp(0.0, 1.0) / 3.0;
+    if sample <= 0.34 || sample >= 0.66 {
+        1.0
+    } else if sample <= 0.5 {
+        let traveled = (sample - 0.34) / 0.16;
+        1.0 + (GRADIENT_TEXT_SOFT - 1.0) * traveled
+    } else {
+        let traveled = (sample - 0.5) / 0.16;
+        GRADIENT_TEXT_SOFT + (1.0 - GRADIENT_TEXT_SOFT) * traveled
+    }
+}
+
+pub(super) fn clip_tooltip(value: &str) -> String {
+    let mut chars = value.chars();
+    let clipped: String = chars.by_ref().take(280).collect();
+    if chars.next().is_some() {
+        format!("{clipped}...")
+    } else {
+        clipped
+    }
+}
+
+pub(super) fn summary_label(kind: &str, detail: &str, status: &str) -> String {
+    let mut label = kind.to_string();
+    if !detail.is_empty() {
+        label.push(' ');
+        label.push_str(detail);
+    }
+    if !status.is_empty() {
+        label.push(' ');
+        label.push_str(status);
+    }
+    label
+}
+
+pub(super) fn skills_list_surface(c: &ThemeColors) -> Div {
+    // Keep clipped rows at their natural height so the parent can scroll them.
+    div()
+        .w_full()
+        .min_w_0()
+        .v_flex()
+        .flex_shrink_0()
+        .rounded(px(12.))
+        .overflow_hidden()
+        .bg(rgba(c.card_user_bg))
+}
+
+pub(super) fn composer_dock(empty: bool) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .when(empty, |dock| dock.px(px(16.)))
+        .when(!empty, |dock| dock.pb(px(16.)))
+        .v_flex()
+        .items_center()
+}
+
+pub(super) fn composer_column(width: Pixels, empty: bool) -> Div {
+    div()
+        .w_full()
+        .max_w(width)
+        .min_w_0()
+        .flex_shrink_0()
+        .when(!empty, |column| column.px(px(16.)))
+        .v_flex()
+}
+
+pub(super) fn draft_bottom_dock() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex_shrink_0()
+        .mt(px(12.))
+        .v_flex()
+        .items_center()
+}
+
+pub(super) fn composer_context_header() -> Div {
+    div()
+        .min_w_0()
+        .p(px(6.))
+        .h_flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(0.))
+}
+
+pub(super) fn composer_workspace_content(
+    label: impl Into<SharedString>,
+    font_size: Pixels,
+    colors: &ThemeColors,
+) -> Div {
+    div()
+        .h_flex()
+        .min_w_0()
+        .items_center()
+        .gap(px(4.))
+        .text_size(font_size)
+        .line_height(relative(1.625))
+        .font_normal()
+        .whitespace_nowrap()
+        .text_color(rgb(colors.text_primary))
+        .child(
+            Icon::new(Glyph::Folder)
+                .size(px(16.))
+                .flex_shrink_0()
+                .text_color(rgba(colors.foreground_subtle)),
+        )
+        .child(div().min_w_0().truncate().child(label.into()))
+        .child(
+            Icon::new(Glyph::ChevronDown)
+                .size(px(14.))
+                .flex_shrink_0()
+                .text_color(rgba(colors.foreground_subtle)),
+        )
+}
+
+pub(super) fn composer_workspace_button(
+    label: impl Into<SharedString>,
+    font_size: Pixels,
+    colors: &ThemeColors,
+) -> Button {
+    let label = label.into();
+    Button::new("composer-workspace")
+        .ghost()
+        .small()
+        .h(px(28.))
+        .min_w_0()
+        .max_w(px(240.))
+        .pl(px(12.))
+        .pr(px(8.))
+        .border_1()
+        .border_color(rgba(0x00000000))
+        .rounded(px(14.))
+        .child(composer_workspace_content(label.clone(), font_size, colors))
+        .accessibility_label(label)
+}
+
+pub(super) fn composer_input_surface(colors: &ThemeColors) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .v_flex()
+        .gap(px(12.))
+        .p(px(12.))
+        .rounded(px(16.))
+        .overflow_hidden()
+        .bg(rgb(colors.dock_bg))
+        .border_1()
+        .border_color(rgba(colors.dock_border))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{px, SharedString, TextWidthCache, MAX_TEXT_WIDTH_CACHE_ENTRIES};

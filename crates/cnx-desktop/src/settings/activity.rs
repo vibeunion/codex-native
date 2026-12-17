@@ -902,8 +902,9 @@ impl PiDesktopApp {
                             .flex_wrap()
                             .gap(px(12.))
                             .text_size(px(12.))
+                            .font_features(crate::theme::tabular_nums())
                             .child(format!(
-                                "{}: {} (⚡ {})",
+                                "{}: {} (Fast {})",
                                 self.tr("请求回合", "Turns"),
                                 summary.requests,
                                 summary.fast_tier_requests

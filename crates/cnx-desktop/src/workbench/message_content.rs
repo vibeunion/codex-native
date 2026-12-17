@@ -253,6 +253,28 @@ impl PiDesktopApp {
                                 let copy_code = code.clone();
                                 let open_rel = file_exists.then(|| file_path.clone()).flatten();
                                 let apply_rel = file_path.clone();
+                                let is_dark_cb = Theme::global(cx).is_dark();
+                                let icon_hint: String = if let Some(ref fp) = file_path {
+                                    fp.to_string()
+                                } else {
+                                    let lang = header_label.trim().to_ascii_lowercase();
+                                    match lang.as_str() {
+                                        "rust" | "rs" => "snippet.rs".into(),
+                                        "typescript" | "ts" | "tsx" => "snippet.ts".into(),
+                                        "javascript" | "js" | "jsx" => "snippet.js".into(),
+                                        "python" | "py" => "snippet.py".into(),
+                                        "go" | "golang" => "snippet.go".into(),
+                                        "json" | "jsonc" => "snippet.json".into(),
+                                        "toml" | "yaml" | "yml" => "snippet.toml".into(),
+                                        "markdown" | "md" => "snippet.md".into(),
+                                        "html" | "css" | "svg" => "snippet.html".into(),
+                                        "bash" | "sh" | "zsh" | "shell" | "powershell" | "ps1" => {
+                                            "snippet.sh".into()
+                                        }
+                                        "sql" => "snippet.sql".into(),
+                                        _ => header_label.to_string(),
+                                    }
+                                };
                                 elements.push(
                                     div()
                                         .my_1()
@@ -265,7 +287,7 @@ impl PiDesktopApp {
                                                 .justify_between()
                                                 .gap_2()
                                                 .px_3()
-                                                .py(px(4.))
+                                                .py(px(5.))
                                                 .rounded_t(px(8.))
                                                 .border_1()
                                                 .border_b_0()
@@ -275,10 +297,23 @@ impl PiDesktopApp {
                                                     div()
                                                         .min_w_0()
                                                         .flex_1()
-                                                        .truncate()
-                                                        .text_size(px(11.))
-                                                        .text_color(rgba(c.foreground_subtle))
-                                                        .child(header_label.clone()),
+                                                        .h_flex()
+                                                        .items_center()
+                                                        .gap(px(6.))
+                                                        .child(crate::brand_icons::file_type_icon(
+                                                            &icon_hint,
+                                                            13.,
+                                                            is_dark_cb,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(11.5))
+                                                                .font_medium()
+                                                                .text_color(rgba(c.foreground_subtle))
+                                                                .child(header_label.clone()),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()

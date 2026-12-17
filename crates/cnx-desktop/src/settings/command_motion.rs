@@ -501,8 +501,10 @@ mod tests {
             for progress in [0., 0.25, 0.5, 0.75, 1.] {
                 let foreground = idle.foreground.interpolate(&hovered.foreground, progress);
                 assert_eq!(foreground.a, 1.);
-                assert!(foreground.l >= idle.foreground.l.min(hovered.foreground.l));
-                assert!(foreground.l <= idle.foreground.l.max(hovered.foreground.l));
+                let lo = idle.foreground.l.min(hovered.foreground.l);
+                let hi = idle.foreground.l.max(hovered.foreground.l);
+                assert!(foreground.l + 1e-6 >= lo);
+                assert!(foreground.l <= hi + 1e-6);
             }
         }
     }

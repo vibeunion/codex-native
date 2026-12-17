@@ -489,9 +489,10 @@ impl PiDesktopApp {
                                 .child(
                                     div()
                                         .text_size(px(11.))
+                                        .font_features(crate::theme::tabular_nums())
                                         .text_color(rgba(colors.foreground_subtle))
                                         .child(format!(
-                                            "{} · ✓{} ✗{} ⏳{}",
+                                            "{} · ✓{} ✗{} …{}",
                                             pr.state,
                                             pr.checks_passed,
                                             pr.checks_failed,

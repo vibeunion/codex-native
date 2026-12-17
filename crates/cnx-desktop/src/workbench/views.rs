@@ -120,17 +120,23 @@ impl PiDesktopApp {
                                 |trigger, (additions, deletions)| {
                                     trigger.child(
                                         crate::file_summary::layout::counts(self.ui_text(14.))
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(c.accent_green))
-                                                    .child(format!("+{additions}")),
-                                            )
-                                            .child(" ")
-                                            .child(
-                                                div()
-                                                    .text_color(rgb(c.workflow_error))
-                                                    .child(format!("-{deletions}")),
-                                            ),
+                                            .gap(px(4.))
+                                            .child(crate::brand_icons::flip_metric_delta(
+                                                &key,
+                                                "+",
+                                                additions,
+                                                c.accent_green,
+                                                self.ui_text(14.),
+                                                self.preferences.reduced_motion,
+                                            ))
+                                            .child(crate::brand_icons::flip_metric_delta(
+                                                &key,
+                                                "-",
+                                                deletions,
+                                                c.workflow_error,
+                                                self.ui_text(14.),
+                                                self.preferences.reduced_motion,
+                                            )),
                                     )
                                 },
                             ),
@@ -250,14 +256,11 @@ impl PiDesktopApp {
                                             }))
                                             .child(
                                                 crate::file_summary::layout::file_label()
-                                                    .child(
-                                                        Icon::new(Glyph::FileText)
-                                                            .size(px(14.))
-                                                            .flex_shrink_0()
-                                                            .text_color(rgba(
-                                                                c.foreground_subtlest,
-                                                            )),
-                                                    )
+                                                    .child(crate::brand_icons::file_type_icon(
+                                                        &open_path,
+                                                        15.,
+                                                        Theme::global(cx).is_dark(),
+                                                    ))
                                                     .child(
                                                         div()
                                                             .font_medium()
@@ -284,6 +287,7 @@ impl PiDesktopApp {
                                                 crate::file_summary::layout::counts(
                                                     self.ui_text(14.),
                                                 )
+                                                .font_features(crate::theme::tabular_nums())
                                                 .gap(px(8.))
                                                 .when_some(
                                                     item.additions.filter(|count| *count > 0),

@@ -1183,14 +1183,22 @@ impl PiDesktopApp {
                                 row.child(
                                     div()
                                         .flex_shrink_0()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(4.))
                                         .px(px(6.))
                                         .py(px(1.))
                                         .rounded(px(5.))
                                         .bg(rgba(c.card_user_bg))
                                         .text_size(px(10.5))
                                         .text_color(rgb(c.workflow_active))
+                                        .child(crate::brand_icons::vector_micro_icon(
+                                            crate::brand_icons::VectorMicroGlyph::Clock,
+                                            10.,
+                                            c.workflow_active,
+                                        ))
                                         .child(format!(
-                                            "⏳ {}: {joined}",
+                                            "{}: {joined}",
                                             self.tr("等待上游", "Waiting on")
                                         )),
                                 )

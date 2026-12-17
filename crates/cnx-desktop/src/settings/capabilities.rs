@@ -2566,194 +2566,192 @@ impl PiDesktopApp {
                 filtered.truncate(24);
             }
             filtered.sort_by(cmp_mem);
-            body = body
-                .child(div().h(px(1.)).bg(rgba(c.settings_border)))
-                .child(
-                    div()
-                        .px(px(16.))
-                        .py(px(10.))
-                        .v_flex()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .when_some(sr_inputs_opt, |row, sr_inputs| {
-                                    row.child(div().w(px(240.)).child(
-                                        Input::new(&sr_inputs.memory_search_input).h(px(28.)),
-                                    ))
-                                })
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(rgba(c.foreground_subtle))
-                                        .child(format!(
-                                            "{} / {}",
-                                            total_matched,
-                                            self.sync_remote.local_memories.len()
-                                        )),
-                                ),
-                        )
-                        .children(filtered.into_iter().map(|item| {
-                            let is_editing = self.sync_remote.memory_editing_id.as_deref()
-                                == Some(item.id.as_str());
-                            let pin_id = item.id.clone();
-                            let scope_id = item.id.clone();
-                            let edit_id = item.id.clone();
-                            let del_id = item.id.clone();
-                            let scope_tag = match item.scope {
-                                cnx_runtime::MemoryScope::Workspace => {
-                                    if is_zh {
-                                        "工作区"
-                                    } else {
-                                        "workspace"
-                                    }
-                                }
-                                cnx_runtime::MemoryScope::Global => {
-                                    if is_zh {
-                                        "全局"
-                                    } else {
-                                        "global"
-                                    }
-                                }
-                            };
-                            if is_editing {
-                                return div()
-                                    .p(px(8.))
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(rgba(c.settings_border))
-                                    .bg(rgba(c.card_user_bg))
+            body =
+                body.child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(
+                        div()
+                            .px(px(16.))
+                            .py(px(10.))
+                            .v_flex()
+                            .gap(px(8.))
+                            .child(
+                                div()
                                     .h_flex()
                                     .items_center()
-                                    .gap(px(6.))
+                                    .justify_between()
+                                    .gap(px(8.))
                                     .when_some(sr_inputs_opt, |row, sr_inputs| {
-                                        row.child(
-                                            div().w(px(150.)).child(Input::new(
-                                                &sr_inputs.memory_edit_title_input,
-                                            )),
-                                        )
-                                        .child(
-                                            div().flex_1().child(Input::new(
-                                                &sr_inputs.memory_edit_content_input,
-                                            )),
-                                        )
+                                        row.child(div().w(px(240.)).child(
+                                            Input::new(&sr_inputs.memory_search_input).h(px(28.)),
+                                        ))
                                     })
                                     .child(
-                                        Button::new("mem-edit-save-btn")
-                                            .primary()
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(format!(
+                                                "{} / {}",
+                                                total_matched,
+                                                self.sync_remote.local_memories.len()
+                                            )),
+                                    ),
+                            )
+                            .children(filtered.into_iter().map(|item| {
+                                let is_editing = self.sync_remote.memory_editing_id.as_deref()
+                                    == Some(item.id.as_str());
+                                let pin_id = item.id.clone();
+                                let scope_id = item.id.clone();
+                                let edit_id = item.id.clone();
+                                let del_id = item.id.clone();
+                                let scope_tag = match item.scope {
+                                    cnx_runtime::MemoryScope::Workspace => {
+                                        if is_zh {
+                                            "工作区"
+                                        } else {
+                                            "workspace"
+                                        }
+                                    }
+                                    cnx_runtime::MemoryScope::Global => {
+                                        if is_zh {
+                                            "全局"
+                                        } else {
+                                            "global"
+                                        }
+                                    }
+                                };
+                                if is_editing {
+                                    return div()
+                                        .p(px(8.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgba(c.settings_border))
+                                        .bg(rgba(c.card_user_bg))
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .when_some(sr_inputs_opt, |row, sr_inputs| {
+                                            row.child(div().w(px(150.)).child(Input::new(
+                                                &sr_inputs.memory_edit_title_input,
+                                            )))
+                                            .child(
+                                                div().flex_1().child(Input::new(
+                                                    &sr_inputs.memory_edit_content_input,
+                                                )),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("mem-edit-save-btn")
+                                                .primary()
+                                                .xsmall()
+                                                .child(self.tr("保存", "Save"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.save_edit_local_memory(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("mem-edit-cancel-btn")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(self.tr("取消", "Cancel"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.cancel_edit_local_memory(cx);
+                                                })),
+                                        )
+                                        .into_any_element();
+                                }
+                                div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .v_flex()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .when(item.pinned, |row| {
+                                                row.child(crate::brand_icons::vector_micro_icon(
+                                                    crate::brand_icons::VectorMicroGlyph::Bookmark,
+                                                    11.,
+                                                    c.link,
+                                                ))
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.))
+                                                    .font_medium()
+                                                    .text_color(rgb(c.text_primary))
+                                                    .child(format!("[{scope_tag}] {}", item.title)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .truncate()
+                                            .child(item.content.clone()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .child(
+                                        Button::new(format!("mem-pin-{}", item.id))
+                                            .ghost()
                                             .xsmall()
-                                            .child(self.tr("保存", "Save"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_edit_local_memory(cx);
+                                            .selected(item.pinned)
+                                            .child(crate::brand_icons::vector_micro_icon(
+                                                crate::brand_icons::VectorMicroGlyph::Bookmark,
+                                                11.,
+                                                if item.pinned {
+                                                    c.link
+                                                } else {
+                                                    c.muted_foreground
+                                                },
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_local_memory_pin(&pin_id, cx);
                                             })),
                                     )
                                     .child(
-                                        Button::new("mem-edit-cancel-btn")
+                                        Button::new(format!("mem-scope-{}", item.id))
                                             .ghost()
                                             .xsmall()
-                                            .child(self.tr("取消", "Cancel"))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cancel_edit_local_memory(cx);
+                                            .child(scope_tag)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_local_memory_scope(&scope_id, cx);
                                             })),
                                     )
-                                    .into_any_element();
-                            }
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .v_flex()
-                                        .gap(px(2.))
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .when(item.pinned, |row| {
-                                                    row.child(
-                                                        div()
-                                                            .text_size(px(11.))
-                                                            .text_color(rgb(c.link))
-                                                            .child("📌"),
-                                                    )
-                                                })
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .font_medium()
-                                                        .text_color(rgb(c.text_primary))
-                                                        .child(format!(
-                                                            "[{scope_tag}] {}",
-                                                            item.title
-                                                        )),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .truncate()
-                                                .child(item.content.clone()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            Button::new(format!("mem-pin-{}", item.id))
-                                                .ghost()
-                                                .xsmall()
-                                                .selected(item.pinned)
-                                                .child("📌")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_local_memory_pin(&pin_id, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(format!("mem-scope-{}", item.id))
-                                                .ghost()
-                                                .xsmall()
-                                                .child(scope_tag)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.toggle_local_memory_scope(&scope_id, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new(format!("mem-edit-{}", item.id))
-                                                .ghost()
-                                                .xsmall()
-                                                .child(self.tr("编辑", "Edit"))
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.start_edit_local_memory(
-                                                            &edit_id, window, cx,
-                                                        );
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new(format!("mem-del-{}", item.id))
-                                                .ghost()
-                                                .xsmall()
-                                                .child(self.tr("删除", "Delete"))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_local_memory(&del_id, cx);
-                                                })),
-                                        ),
-                                )
-                                .into_any_element()
-                        })),
-                );
+                                    .child(
+                                        Button::new(format!("mem-edit-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("编辑", "Edit"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.start_edit_local_memory(&edit_id, window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("mem-del-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("删除", "Delete"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_local_memory(&del_id, cx);
+                                            })),
+                                    ),
+                            )
+                            .into_any_element()
+                            })),
+                    );
         }
         body.into_any_element()
     }

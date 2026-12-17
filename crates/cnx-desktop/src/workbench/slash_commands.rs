@@ -291,6 +291,13 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "即时切换输入框底部自定义状态栏（展示 MCP 连接、月度花费、推理档位与 Git/目标状态，无需重启）",
         summary_en: "Customize the live footer statusline (MCP, monthly spend, tier, Git & goal status) without restarting",
     },
+    SlashCommandSpec {
+        name: "trajectory",
+        aliases: &["trace"],
+        usage: "/trajectory",
+        summary_zh: "打开 6 色模型轨迹时间轴检视器（按系统/用户/思考/工具调用/结果/助手逐跳检索与定位）",
+        summary_en: "Open the 6-color Model Trajectory Timeline inspector (System/User/Reasoning/ToolCall/ToolResult/Assistant)",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -343,6 +350,7 @@ pub enum SlashCommand {
     ManageMemory { action: Option<String> },
     TogglePersistent { enabled: Option<bool> },
     ConfigureStatusline { mode: Option<String> },
+    OpenTrajectory,
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -484,6 +492,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
             Some(SlashCommand::TogglePersistent { enabled })
         }
         "statusline" => Some(SlashCommand::ConfigureStatusline { mode: opt_rest }),
+        "trajectory" | "trace" => Some(SlashCommand::OpenTrajectory),
         _ => None,
     }
 }
@@ -797,6 +806,14 @@ mod tests {
             Some(SlashCommand::SwitchModel {
                 model: Some("try gpt-6.3-astra".into())
             })
+        );
+        assert_eq!(
+            parse_slash_command("/trajectory"),
+            Some(SlashCommand::OpenTrajectory)
+        );
+        assert_eq!(
+            parse_slash_command("/trace"),
+            Some(SlashCommand::OpenTrajectory)
         );
     }
 

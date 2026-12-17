@@ -170,7 +170,7 @@ impl PiDesktopApp {
                             .rounded(px(8.))
                             .border_1()
                             .border_color(if selected {
-                                rgb(c.link)
+                                rgba(c.dock_border_active)
                             } else {
                                 gpui::transparent_black().into()
                             })
@@ -179,7 +179,7 @@ impl PiDesktopApp {
                             } else {
                                 gpui::transparent_black().into()
                             })
-                            .hover(|s| s.bg(rgb(c.card_bg)))
+                            .hover(|s| s.bg(rgba(c.selected)))
                             .h_flex()
                             .items_center()
                             .justify_between()
@@ -196,6 +196,16 @@ impl PiDesktopApp {
                                     .gap(px(7.))
                                     .min_w_0()
                                     .flex_1()
+                                    .when(selected, |r| {
+                                        r.child(
+                                            div()
+                                                .w(px(2.5))
+                                                .h(px(14.))
+                                                .rounded_full()
+                                                .flex_shrink_0()
+                                                .bg(rgb(c.link)),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .size(px(7.))
@@ -209,7 +219,8 @@ impl PiDesktopApp {
                                             .flex_1()
                                             .truncate()
                                             .text_size(self.ui_text(12.5))
-                                            .font_medium()
+                                            .when(selected, |d| d.font_semibold())
+                                            .when(!selected, |d| d.font_medium())
                                             .text_color(rgb(c.text_primary))
                                             .child(srv.name.clone()),
                                     ),
@@ -778,12 +789,20 @@ impl PiDesktopApp {
                                 .gap(px(8.))
                                 .child(
                                     div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
                                         .text_size(self.ui_text(12.5))
                                         .font_semibold()
                                         .text_color(rgb(c.workflow_error))
+                                        .child(crate::brand_icons::vector_micro_icon(
+                                            crate::brand_icons::VectorMicroGlyph::Shield,
+                                            13.,
+                                            c.workflow_error,
+                                        ))
                                         .child(self.tr(
-                                            "🛡 .strict() 单服务容错隔离：检测到非法配置字段（其余 MCP 服务不受影响）",
-                                            "🛡 .strict() Per-Server Fault Isolation: Invalid schema fields detected",
+                                            ".strict() 单服务容错隔离：检测到非法配置字段（其余 MCP 服务不受影响）",
+                                            ".strict() Per-Server Fault Isolation: Invalid schema fields detected",
                                         )),
                                 )
                                 .child(

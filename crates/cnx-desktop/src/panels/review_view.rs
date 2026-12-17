@@ -238,20 +238,32 @@ impl PiDesktopApp {
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .truncate()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(5.))
+                                .min_w_0()
                                 .text_size(px(11.5))
                                 .text_color(rgb(colors.workflow_error))
-                                .child(if self.language == Language::Chinese {
-                                    format!(
-                                        "🛡 安全提示 ({cnt})：`{}`:L{} — {}",
-                                        first.file, first.line, first.title_zh
-                                    )
-                                } else {
-                                    format!(
-                                        "🛡 Security ({cnt}): `{}`:L{} — {}",
-                                        first.file, first.line, first.title_en
-                                    )
-                                }),
+                                .child(crate::brand_icons::vector_micro_icon(
+                                    crate::brand_icons::VectorMicroGlyph::Shield,
+                                    12.,
+                                    colors.workflow_error,
+                                ))
+                                .child(
+                                    div().min_w_0().truncate().child(
+                                        if self.language == Language::Chinese {
+                                            format!(
+                                                "安全提示 ({cnt})：`{}`:L{} — {}",
+                                                first.file, first.line, first.title_zh
+                                            )
+                                        } else {
+                                            format!(
+                                                "Security ({cnt}): `{}`:L{} — {}",
+                                                first.file, first.line, first.title_en
+                                            )
+                                        },
+                                    ),
+                                ),
                         )
                         .child(
                             Button::new("local-diff-sec-fix-ai")

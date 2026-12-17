@@ -346,9 +346,17 @@ impl PiDesktopApp {
                         .py(px(1.))
                         .rounded(px(5.))
                         .bg(rgba(c.card_user_bg))
+                        .h_flex()
+                        .items_center()
+                        .gap(px(3.))
                         .text_size(px(10.))
                         .text_color(rgb(c.link))
-                        .child(self.tr("📌 已固定", "📌 Pinned")),
+                        .child(crate::brand_icons::vector_micro_icon(
+                            crate::brand_icons::VectorMicroGlyph::Bookmark,
+                            10.,
+                            c.link,
+                        ))
+                        .child(self.tr("已固定", "Pinned")),
                 )
             })
             .child({
@@ -365,16 +373,15 @@ impl PiDesktopApp {
                     } else {
                         self.tr("固定消息 (/compact 时原样保留)", "Pin across /compact")
                     })
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(if is_pinned {
-                                rgb(c.link)
-                            } else {
-                                rgba(c.foreground_subtle)
-                            })
-                            .child("📌"),
-                    )
+                    .child(crate::brand_icons::vector_micro_icon(
+                        crate::brand_icons::VectorMicroGlyph::Bookmark,
+                        12.,
+                        if is_pinned {
+                            c.link
+                        } else {
+                            c.muted_foreground
+                        },
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.toggle_message_pin(&pin_id, cx);
                     }))
