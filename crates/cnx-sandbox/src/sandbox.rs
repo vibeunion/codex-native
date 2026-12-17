@@ -1466,7 +1466,7 @@ mod tests {
         let echo_shim = shim_dir.join("echo-arg.cmd");
         std::fs::write(
             &echo_shim,
-            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"arg1=%~1\"\r\necho arg1=[!arg1!]\r\n",
+            "@echo off\r\nset \"arg1=%~1\"\r\nsetlocal EnableDelayedExpansion\r\necho arg1=[!arg1!]\r\n",
         )
         .unwrap();
 

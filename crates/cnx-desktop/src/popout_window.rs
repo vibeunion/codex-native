@@ -1,10 +1,8 @@
 use crate::i18n::Language;
-use crate::panels::trajectory_pane::{
-    build_session_trajectory_entries, TrajectoryEntry, TrajectoryRole,
-};
 use crate::review::{self, ReviewMode};
 use crate::syntax::highlight_code_line_ranges;
 use crate::theme::ThemeColors;
+use crate::trajectory_model::{build_session_trajectory_entries, TrajectoryEntry, TrajectoryRole};
 use cnx_runtime::{Message, Role};
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonVariants};

@@ -52,6 +52,7 @@ mod sub_views;
 mod syntax;
 pub(crate) mod terminal_split;
 mod theme;
+pub(crate) mod trajectory_model;
 mod transcript_scroll;
 mod ui_action;
 mod ui_primitives;
