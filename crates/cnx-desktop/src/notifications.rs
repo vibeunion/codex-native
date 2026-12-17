@@ -136,6 +136,10 @@ pub fn speak_text_aloud(text: &str) {
     speak_text_aloud_bounded(&stripped, 1400, std::time::Duration::from_secs(75));
 }
 
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux")),
+    allow(clippy::needless_return)
+)]
 pub fn stop_speaking_aloud() {
     if cfg!(test) {
         return;

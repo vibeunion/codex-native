@@ -1328,9 +1328,11 @@ impl Render for DesktopShell {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::resolve_project;
     use super::{
-        can_leave, menu_row_height, project_name, project_session, resolve_project,
-        selection_is_current, validate_directory, ProjectIntent, ProjectList,
+        can_leave, menu_row_height, project_name, project_session, selection_is_current,
+        validate_directory, ProjectIntent, ProjectList,
     };
     use cnx_runtime::Session;
     use gpui_kit::component::IndexPath;

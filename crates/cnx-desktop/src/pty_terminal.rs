@@ -6,7 +6,9 @@ use std::sync::{
     Arc, Mutex,
 };
 
+#[cfg(unix)]
 const MAX_PTY_BYTES: usize = 256 * 1024;
+#[cfg(any(unix, test))]
 const MAX_RENDER_LINES: usize = 400;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -522,6 +524,7 @@ struct IncrementalPtyCache {
 }
 
 impl IncrementalPtyCache {
+    #[cfg(any(unix, test))]
     fn new(dark: bool) -> Self {
         Self {
             ver: None,
@@ -538,6 +541,7 @@ pub fn parse_ansi_lines(raw: &str, dark: bool, max_lines: usize) -> Vec<AnsiLine
 }
 
 /// Returns UTF-8 locale fallback pairs when GUI-launched macOS/Linux shells lack a UTF-8 `LANG`/`LC_CTYPE`.
+#[cfg(any(unix, test))]
 pub fn resolved_pty_locale_env(
     current_lang: Option<&str>,
     current_lc_ctype: Option<&str>,
@@ -557,6 +561,7 @@ pub fn resolved_pty_locale_env(
     pairs
 }
 
+#[cfg(any(unix, test))]
 fn trim_pty_buffer_high_watermark(buf: &mut String, max_bytes: usize) -> bool {
     let high_watermark = max_bytes.saturating_add(max_bytes / 4);
     if buf.len() <= high_watermark {
@@ -595,12 +600,14 @@ pub struct PtyTab {
     child: Arc<Mutex<Option<std::process::Child>>>,
 }
 
+#[cfg(any(unix, test))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OscSignal {
     Cwd(PathBuf),
     CommandExit(i32),
 }
 
+#[cfg(any(unix, test))]
 fn percent_decode_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -621,6 +628,7 @@ fn percent_decode_path(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[cfg(any(unix, test))]
 pub fn parse_osc_payload(payload: &str) -> Option<OscSignal> {
     if let Some(rest) = payload.strip_prefix("7;file://") {
         let path_part = rest
@@ -642,6 +650,7 @@ pub fn parse_osc_payload(payload: &str) -> Option<OscSignal> {
     None
 }
 
+#[cfg(any(unix, test))]
 fn scan_osc_signals(text: &str) -> Vec<OscSignal> {
     let bytes = text.as_bytes();
     let mut signals = Vec::new();
@@ -677,11 +686,13 @@ fn scan_osc_signals(text: &str) -> Vec<OscSignal> {
     signals
 }
 
+#[cfg(any(unix, test))]
 struct Utf8StreamDecoder {
     pending: [u8; 4],
     pending_len: usize,
 }
 
+#[cfg(any(unix, test))]
 impl Utf8StreamDecoder {
     fn new() -> Self {
         Self {
@@ -761,7 +772,7 @@ impl Drop for PtyTab {
 }
 
 impl PtyTab {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn spawn(id: String, title: String, cwd: PathBuf) -> Result<Self> {
         Self::spawn_with_shell(id, title, cwd, None)
     }
@@ -1055,7 +1066,7 @@ impl PtyTab {
         self.output_version.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn snapshot_lines(&self, dark: bool) -> Vec<AnsiLine> {
         let raw = self.buffer.lock().map(|b| b.clone()).unwrap_or_default();
         parse_ansi_lines(&raw, dark, MAX_RENDER_LINES)
@@ -1260,6 +1271,7 @@ pub fn cached_available_shells() -> Vec<String> {
     vec![default_fallback_shell()]
 }
 
+#[cfg(any(unix, test))]
 pub fn resolve_preferred_shell(preferred: Option<&str>) -> String {
     if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
         if Path::new(pref).exists() {
@@ -1655,6 +1667,8 @@ mod tests {
         let cmd = format_cd_command(p);
         #[cfg(not(windows))]
         assert_eq!(cmd, "cd '/tmp/dev/bob'\\''s repo/app'");
+        #[cfg(windows)]
+        let _ = cmd;
 
         let injected = Path::new("/tmp/a\nrm -rf /\r");
         let safe = format_cd_command(injected);
