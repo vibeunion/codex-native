@@ -506,6 +506,7 @@ impl PiDesktopApp {
                 review_toolbar_more_open: false,
                 pinned_inspector_tabs: Vec::new(),
                 active_pinned_tab_id: None,
+                focused_island_index: 0,
             },
             transcript_ui: ui_state::TranscriptUiState {
                 expanded_tools: saved.expanded_tools,
@@ -604,8 +605,9 @@ impl PiDesktopApp {
             cx,
         );
         app.scroll_ui.transcript_list = app.new_transcript_list(cx);
-        cx.defer_in(window, |this, _, cx| {
+        cx.defer_in(window, move |this, _, cx| {
             this.init_sub_views(cx);
+            this.restore_active_workspace_workbench_layout(!headless_test, cx);
             cx.notify();
         });
         app.restore_task_state();
