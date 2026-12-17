@@ -1593,7 +1593,7 @@ mod tests {
         let bat = spaced.join("probe.bat");
         std::fs::write(
             &bat,
-            "@echo off\r\nsetlocal EnableDelayedExpansion\r\nset \"arg1=%~1\"\r\necho fallback_arg=!arg1!\r\nexit /b 0\r\n",
+            "@echo off\r\nset \"arg1=%~1\"\r\nsetlocal EnableDelayedExpansion\r\necho fallback_arg=!arg1!\r\nexit /b 0\r\n",
         )
         .unwrap();
 

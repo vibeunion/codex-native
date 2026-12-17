@@ -1118,85 +1118,11 @@ fn session_header_sig(s: &Session) -> u64 {
     s.codex_project_id.hash(&mut h);
     h.finish()
 }
-
-pub(crate) fn thread_find_matching_ids(
-    messages: &[cnx_runtime::Message],
-    query: &str,
-) -> Vec<String> {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    messages
-        .iter()
-        .filter(|m| m.role != cnx_runtime::Role::System)
-        .filter(|m| {
-            cnx_protocol::util::contains_ignore_case(&m.content, &q)
-                || m.reasoning
-                    .as_deref()
-                    .is_some_and(|r| cnx_protocol::util::contains_ignore_case(r, &q))
-                || m.tool_calls.as_deref().is_some_and(|calls| {
-                    calls
-                        .iter()
-                        .any(|t| cnx_protocol::util::contains_ignore_case(&t.name, &q))
-                })
-                || m.tool_result
-                    .as_ref()
-                    .is_some_and(|res| cnx_protocol::util::contains_ignore_case(&res.output, &q))
-        })
-        .map(|m| m.id.clone())
-        .collect()
-}
-
-pub(crate) fn archive_read_inbox_items_vec(
-    items: &mut [desktop_state::AutomationInboxItem],
-) -> usize {
-    let mut changed = 0usize;
-    for item in items.iter_mut() {
-        if !item.archived && !item.unread {
-            item.archived = true;
-            changed += 1;
-        }
-    }
-    changed
-}
-
-pub(crate) fn push_nav_history(stack: &mut Vec<String>, id: &str) {
-    if stack.last().is_some_and(|last| last == id) {
-        return;
-    }
-    stack.push(id.to_string());
-    if stack.len() > 50 {
-        let excess = stack.len() - 50;
-        stack.drain(..excess);
-    }
-}
-
-pub(crate) fn should_collapse_pasted_text(text: &str) -> bool {
-    text.chars().count() > 5_000 || text.lines().count() > 120
-}
-
-pub(crate) fn swap_active_session(
-    active: &mut Session,
-    history: &mut HashMap<String, Session>,
-    summaries: &mut HashMap<String, desktop_state::SessionSummary>,
-    target_id: &str,
-) -> bool {
-    if active.id == target_id {
-        return true;
-    }
-    let Some(next) = history.remove(target_id) else {
-        return false;
-    };
-    let prev = std::mem::replace(active, next);
-    let prev_id = prev.id.clone();
-    summaries.insert(
-        prev_id.clone(),
-        desktop_state::SessionSummary::from_session(&prev),
-    );
-    history.insert(prev_id, prev);
-    true
-}
+#[cfg(test)]
+pub(crate) use composer_workspace::archive_read_inbox_items_vec;
+pub(crate) use composer_workspace::{
+    push_nav_history, should_collapse_pasted_text, swap_active_session, thread_find_matching_ids,
+};
 
 #[cfg(test)]
 mod tests {
