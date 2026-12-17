@@ -191,32 +191,25 @@ jobs:
           echo "Running offline scheduled prompt against $API_BASE ($CODEX_MODEL)..."
           # Customize this command to invoke your CLI agent or verification script:
           # codex exec --model "$CODEX_MODEL" "$PROMPT"
-          python3 - << 'PY'
-          import json, os, urllib.request
-          base = os.environ["API_BASE"].rstrip("/")
-          url = base if base.endswith("/chat/completions") else base + "/chat/completions"
-          payload = json.dumps({{
-              "model": os.environ["CODEX_MODEL"],
-              "messages": [
-                  {{"role": "system", "content": "You are running in GitHub Actions automation mode for this repository."}},
-                  {{"role": "user", "content": os.environ["PROMPT"]}},
-              ],
-          }}).encode("utf-8")
-          req = urllib.request.Request(
-              url,
-              data=payload,
-              headers={{
-                  "Content-Type": "application/json",
-                  "Authorization": "Bearer " + os.environ["CODEX_API_KEY"],
-              }},
-          )
-          with urllib.request.urlopen(req, timeout=120) as resp:
-              data = json.loads(resp.read().decode("utf-8"))
-          content = data["choices"][0]["message"]["content"]
-          with open(".codex-auto-report.md", "w", encoding="utf-8") as f:
-              f.write(content + "\n")
-          print(content[:2000])
-          PY
+          URL="$API_BASE"
+          case "$URL" in
+            */chat/completions) ;;
+            *) URL="${{URL%/}}/chat/completions" ;;
+          esac
+          PAYLOAD="$(jq -n \
+            --arg model "$CODEX_MODEL" \
+            --arg prompt "$PROMPT" \
+            '{{model: $model, messages: [{{role: "system", content: "You are running in GitHub Actions automation mode for this repository."}}, {{role: "user", content: $prompt}}]}}')"
+          curl --fail --silent --show-error --max-time 120 \
+            -X POST "$URL" \
+            -H "Content-Type: application/json" \
+            -H "Authorization: Bearer $CODEX_API_KEY" \
+            -d "$PAYLOAD" \
+            -o .codex-auto-response.json
+          jq -r '.choices[0].message.content // error("Missing choices[0].message.content")' .codex-auto-response.json > .codex-auto-report.md
+          printf '\n' >> .codex-auto-report.md
+          rm -f .codex-auto-response.json
+          head -c 2000 .codex-auto-report.md
 
       - name: Check repository diff
         id: diff
@@ -312,6 +305,9 @@ mod tests {
         assert!(content.contains("export PROMPT="));
         assert!(content.contains("export API_BASE="));
         assert!(content.contains("gh pr create --base \"$BASE_BRANCH\""));
+        assert!(content.contains("curl --fail"));
+        assert!(content.contains("jq -r"));
+        assert!(!content.contains("python"));
     }
 
     #[test]

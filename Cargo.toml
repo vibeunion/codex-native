@@ -15,11 +15,12 @@ members = [
     "crates/cnx-desktop",
     "crates/cnx-sandboxd",
     "crates/cnx-relayd",
+    "crates/cnx-oem",
 ]
 resolver = "2"
 
 [workspace.package]
-version = "0.4.21"
+version = "0.4.22"
 edition = "2021"
 authors = ["zhd"]
 license = "AGPL-3.0-only"
@@ -64,6 +65,8 @@ accessibility-sys = "0.2.0"
 core-foundation-sys = "0.8.7"
 uiautomation = "0.26.0"
 encoding_rs = "0.8.44"
+uuid = { version = "1.29.3", features = ["v5"] }
+zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
 
 # Compatibility patch for gpui-fast 0.1.23 (ScrollDelta::Pages and FontFeatures API).
 # Remove once nsh-platform-gpui publishes an upstream fix.

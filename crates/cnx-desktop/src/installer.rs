@@ -334,6 +334,16 @@ fn handle_cli_args_with(args: &[String]) -> Result<bool> {
             Ok(true)
         }
         "--portable" | "-p" => Ok(false),
+        "--write-ide-context" => {
+            attach_console_if_windows();
+            cnx_runtime::write_ide_context_from_args(&args[2..])?;
+            Ok(true)
+        }
+        #[cfg(target_os = "linux")]
+        "--linux-tray-helper" => {
+            crate::linux_tray::run_linux_tray_daemon()?;
+            Ok(true)
+        }
         "--install-status" => {
             attach_console_if_windows();
             print_status()?;

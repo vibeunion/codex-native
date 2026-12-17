@@ -629,12 +629,56 @@ pub fn uninstall_ide_bridge_extension(target: IdeExtensionTarget) -> Result<bool
     uninstall_ide_bridge_extension_in(&default_user_home(), target)
 }
 
-pub fn jetbrains_bridge_script() -> String {
+fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\"'\"'"))
+}
+
+pub fn build_ide_context_snapshot_from_args(args: &[String]) -> IdeContextSnapshot {
+    let non_empty = |idx: usize| args.get(idx).filter(|value| !value.is_empty()).cloned();
+    let cursor_line = args
+        .get(2)
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|line| *line > 0)
+        .or(Some(1));
+    let updated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    IdeContextSnapshot {
+        editor: "JetBrains IDE".into(),
+        workspace: non_empty(0),
+        active_file: non_empty(1),
+        cursor_line,
+        selection_start_line: None,
+        selection_end_line: None,
+        selection_text: non_empty(3),
+        open_files: Vec::new(),
+        diagnostics: Vec::new(),
+        updated_at,
+    }
+}
+
+/// Writes the IDE context snapshot from `codex-native --write-ide-context` args.
+pub fn write_ide_context_from_args(args: &[String]) -> Result<()> {
+    let path = std::env::var_os("CODEX_IDE_CTX_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_ide_context_path);
+    let snapshot = build_ide_context_snapshot_from_args(args);
+    write_ide_context_snapshot(&path, &snapshot)
+}
+
+pub fn jetbrains_bridge_script_with_exe(executable: &Path) -> String {
     let ctx_path = default_ide_context_path();
-    let escaped = ctx_path.display().to_string().replace('\'', "'\"'\"'");
+    let escaped_ctx = shell_single_quote(&ctx_path.display().to_string());
+    let exe = shell_single_quote(&executable.display().to_string());
     format!(
-        "#!/usr/bin/env bash\n# JetBrains External Tool arguments: $ProjectFileDir$ $FilePath$ $LineNumber$ \"$SelectedText$\"\nCODEX_IDE_CTX_PATH='{escaped}' python3 - <<'PY' \"$1\" \"$2\" \"$3\" \"$4\"\nimport json, os, sys, time\npayload = {{\n  'editor': 'JetBrains IDE',\n  'workspace': sys.argv[1] or None,\n  'active_file': sys.argv[2] or None,\n  'cursor_line': int(sys.argv[3] or 1),\n  'selection_text': sys.argv[4] or None,\n  'diagnostics': [],\n  'updated_at': int(time.time())\n}}\nctx_path = os.environ['CODEX_IDE_CTX_PATH']\nwith open(ctx_path, 'w') as f:\n  json.dump(payload, f, indent=2)\nPY\n"
+        "#!/usr/bin/env bash\n# JetBrains External Tool arguments: $ProjectFileDir$ $FilePath$ $LineNumber$ \"$SelectedText$\"\nset -euo pipefail\nCODEX_IDE_CTX_PATH={escaped_ctx}\nexport CODEX_IDE_CTX_PATH\nDEFAULT_CODEX_NATIVE_EXE={exe}\nCODEX_NATIVE_EXE=\"${{CODEX_NATIVE_EXE:-$DEFAULT_CODEX_NATIVE_EXE}}\"\nexec \"$CODEX_NATIVE_EXE\" --write-ide-context \"${{1:-}}\" \"${{2:-}}\" \"${{3:-}}\" \"${{4:-}}\"\n"
     )
+}
+
+pub fn jetbrains_bridge_script() -> String {
+    let executable = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("codex-native"));
+    jetbrains_bridge_script_with_exe(&executable)
 }
 
 #[cfg(test)]
@@ -705,5 +749,34 @@ mod tests {
         assert!(prompt.contains("src/lib.rs:18"));
         assert!(prompt.contains("let x = 1;"));
         assert!(prompt.contains("unused variable"));
+    }
+    #[test]
+    fn jetbrains_bridge_script_uses_rust_cli_not_python() {
+        let script = jetbrains_bridge_script_with_exe(Path::new(
+            "/Applications/Codex Native.app/Contents/MacOS/codex-native",
+        ));
+        assert!(script.contains("--write-ide-context"));
+        assert!(!script.contains("python"));
+        assert!(script.contains("CODEX_NATIVE_EXE"));
+        assert!(script.contains(
+            "DEFAULT_CODEX_NATIVE_EXE='/Applications/Codex Native.app/Contents/MacOS/codex-native'"
+        ));
+    }
+
+    #[test]
+    fn ide_context_args_build_expected_snapshot() {
+        let args = vec![
+            "/tmp/ws".to_string(),
+            "/tmp/ws/main.py".to_string(),
+            "42".to_string(),
+            "print(1)".to_string(),
+        ];
+        let snapshot = build_ide_context_snapshot_from_args(&args);
+        assert_eq!(snapshot.editor, "JetBrains IDE");
+        assert_eq!(snapshot.workspace.as_deref(), Some("/tmp/ws"));
+        assert_eq!(snapshot.active_file.as_deref(), Some("/tmp/ws/main.py"));
+        assert_eq!(snapshot.cursor_line, Some(42));
+        assert_eq!(snapshot.selection_text.as_deref(), Some("print(1)"));
+        assert!(snapshot.updated_at > 0);
     }
 }

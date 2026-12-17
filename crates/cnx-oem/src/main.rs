@@ -1,0 +1,160 @@
+mod brand;
+mod icons;
+
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn usage() -> &'static str {
+    "oem-prepare [--repo-root PATH] [--config PATH] [--github-env PATH] [--skip-icons]\n\
+     oem-prepare --release-manifest DIR\n\n\
+     Python-free OEM brand/icon preparation tool for Codex Native."
+}
+
+struct Args {
+    repo_root: Option<PathBuf>,
+    config: Option<PathBuf>,
+    github_env: Option<PathBuf>,
+    skip_icons: bool,
+    release_manifest: Option<PathBuf>,
+}
+
+fn parse_args() -> Result<Args> {
+    let mut args = Args {
+        repo_root: None,
+        config: None,
+        github_env: None,
+        skip_icons: false,
+        release_manifest: None,
+    };
+    let mut iter = std::env::args().skip(1);
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--repo-root" => {
+                args.repo_root = Some(PathBuf::from(
+                    iter.next().context("--repo-root requires a path")?,
+                ));
+            }
+            "--config" => {
+                args.config = Some(PathBuf::from(
+                    iter.next().context("--config requires a path")?,
+                ));
+            }
+            "--github-env" => {
+                args.github_env = Some(PathBuf::from(
+                    iter.next().context("--github-env requires a path")?,
+                ));
+            }
+            "--skip-icons" => args.skip_icons = true,
+            "--release-manifest" => {
+                args.release_manifest = Some(PathBuf::from(
+                    iter.next()
+                        .context("--release-manifest requires a directory")?,
+                ));
+            }
+            "--help" | "-h" => {
+                println!("{}", usage());
+                std::process::exit(0);
+            }
+            other => bail!("Unknown argument: {other}\n{}", usage()),
+        }
+    }
+    Ok(args)
+}
+
+fn main() -> Result<()> {
+    let args = parse_args()?;
+    if let Some(dir) = args.release_manifest {
+        let path = brand::write_release_manifest(&dir)?;
+        println!("Wrote release manifest {}", path.display());
+        return Ok(());
+    }
+    let repo_root = args.repo_root.unwrap_or_else(workspace_root);
+    let config_path = args
+        .config
+        .unwrap_or_else(|| repo_root.join("oem").join("brand.toml"));
+    let mut resolved: BTreeMap<String, String> =
+        brand::resolve_brand_config(&repo_root, &config_path)?;
+    if !args.skip_icons {
+        match brand::load_logo_bytes(&repo_root, &resolved["APP_LOGO_PATH"])? {
+            Some(logo_bytes) => {
+                icons::generate_oem_icons(&repo_root, &logo_bytes)?;
+                resolved.insert("APP_HAS_CUSTOM_LOGO".into(), "1".into());
+            }
+            None => {
+                let has_logo = repo_root
+                    .join("crates")
+                    .join("cnx-desktop")
+                    .join("assets")
+                    .join("oem-logo.png")
+                    .is_file();
+                resolved.insert(
+                    "APP_HAS_CUSTOM_LOGO".into(),
+                    if has_logo { "1" } else { "0" }.into(),
+                );
+            }
+        }
+    }
+    if let Some(env_path) = args.github_env {
+        brand::write_env_lines(&env_path, &resolved)?;
+    }
+    for (key, value) in resolved {
+        println!("{key}={value}");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brand_resolution_matches_python_defaults_and_uuidv5() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("oem/brand.toml");
+        std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+        std::fs::write(
+            &config,
+            r#"
+[brand]
+name = "Codex Native"
+slug = "codex-native"
+bundle_id = "com.native.desktop"
+[distribution]
+github_repo = "vibeunion/codex-native"
+homepage_url = "https://github.com/vibeunion/codex-native"
+windows_app_id = "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
+"#,
+        )
+        .unwrap();
+        let resolved = brand::resolve_brand_config(root.path(), &config).unwrap();
+        assert_eq!(resolved["APP_BRAND_NAME"], "Codex Native");
+        assert_eq!(resolved["APP_SLUG"], "codex-native");
+        assert_eq!(
+            resolved["APP_WINDOWS_APP_ID"],
+            "{9F7C3B2A-6E1D-4A84-B3D9-7C5E8A2F1D04}"
+        );
+        assert_eq!(
+            resolved["APP_HOMEPAGE_URL"],
+            "https://github.com/vibeunion/codex-native"
+        );
+    }
+
+    #[test]
+    fn helpers_match_expected_slug_scheme_and_timestamp() {
+        assert_eq!(brand::slugify("  ACME Studio!! "), "acme-studio");
+        assert_eq!(brand::sanitize_scheme("Acme_Studio"), "acmestudio");
+        assert_eq!(
+            brand::derive_windows_app_id("com.acme.desktop", ""),
+            "{A1D40D09-59C1-5DE2-A7A4-1CD4457867A6}"
+        );
+    }
+}

@@ -378,6 +378,19 @@ fn architecture_guardrails() {
         &["gpui", "gpui-kit", "cnx-desktop"],
         &mut failures,
     );
+    let oem_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-oem",
+        "cnx-oem",
+        &[
+            "cnx-desktop",
+            "cnx-runtime",
+            "cnx-harness",
+            "gpui",
+            "gpui-kit",
+        ],
+        &mut failures,
+    );
     let daemon_sccs = check_crate_isolation(
         &root,
         "crates/cnx-sandboxd",
@@ -1206,6 +1219,7 @@ fn architecture_guardrails() {
     println!("cnx-harness SCCs: {harness_sccs}");
     println!("cnx-app SCCs: {app_sccs}");
     println!("cnx-cli SCCs: {cli_sccs}");
+    println!("cnx-oem SCCs: {oem_sccs}");
     println!("cnx-desktop SCCs: {desktop_sccs}");
     println!("cnx-sandboxd SCCs: {daemon_sccs}");
     println!("cnx-relayd SCCs: {relayd_sccs}");
