@@ -27,7 +27,7 @@ pub fn app_display_subtitle(app_name: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct InstallInfo {
     pub app_name: String,
-    pub executable_name: &'static str,
+    pub executable_name: String,
     pub install_dir: PathBuf,
     pub executable_path: PathBuf,
     pub desktop_shortcut: Option<PathBuf>,
@@ -59,11 +59,12 @@ fn safe_install_app_name(brand_name: &str) -> String {
     }
 }
 
-fn platform_executable_name() -> &'static str {
+fn platform_executable_name() -> String {
+    let base = cnx_runtime::AppIdentity::executable_name();
     if cfg!(windows) {
-        "codex-native.exe"
+        format!("{base}.exe")
     } else {
-        "codex-native"
+        base
     }
 }
 
@@ -90,7 +91,7 @@ impl InstallInfo {
 
     fn with_install_dir_and_name(app_name: String, install_dir: PathBuf) -> Result<Self> {
         let executable_name = platform_executable_name();
-        let executable_path = install_dir.join(executable_name);
+        let executable_path = install_dir.join(&executable_name);
 
         let desktop_shortcut = if cfg!(windows) {
             std::env::var("USERPROFILE").ok().map(|p| {
@@ -638,15 +639,16 @@ mod tests {
     };
 
     #[test]
-    fn install_info_uses_codex_native_executable_name() {
+    fn install_info_uses_configured_executable_name() {
         let info = InstallInfo::new().unwrap();
+        let base = cnx_runtime::AppIdentity::executable_name();
         let expected = if cfg!(windows) {
-            "codex-native.exe"
+            format!("{base}.exe")
         } else {
-            "codex-native"
+            base
         };
         assert_eq!(info.executable_name, expected);
-        assert!(info.executable_path.ends_with(expected));
+        assert!(info.executable_path.ends_with(&expected));
     }
 
     #[test]
@@ -717,9 +719,10 @@ mod tests {
         .unwrap();
 
         let copied = install_from_exe_to_dir(&source_exe, &target_dir).unwrap();
+        let installed_name = super::platform_executable_name();
 
         assert_eq!(
-            std::fs::read(target_dir.join(exe_name)).unwrap(),
+            std::fs::read(target_dir.join(installed_name)).unwrap(),
             b"main-binary"
         );
         assert_eq!(

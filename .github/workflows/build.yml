@@ -46,6 +46,7 @@ env:
   APP_AGENT_NAME: ${{ vars.APP_AGENT_NAME }}
   APP_DESCRIPTION: ${{ vars.APP_DESCRIPTION }}
   APP_SLUG: ${{ vars.APP_SLUG }}
+  APP_EXE_NAME: ${{ vars.APP_EXE_NAME }}
   APP_BUNDLE_ID: ${{ vars.APP_BUNDLE_ID }}
   APP_PUBLISHER: ${{ vars.APP_PUBLISHER }}
   APP_URL_SCHEME: ${{ vars.APP_URL_SCHEME }}
@@ -578,8 +579,9 @@ jobs:
         shell: pwsh
         run: |
           $slug = if ([string]::IsNullOrWhiteSpace($env:APP_SLUG)) { "codex-native" } else { $env:APP_SLUG.Trim() }
+          $exeName = if ([string]::IsNullOrWhiteSpace($env:APP_EXE_NAME)) { $slug } else { $env:APP_EXE_NAME.Trim() }
           New-Item -ItemType Directory -Path dist/windows -Force | Out-Null
-          Copy-Item target/release/codex-native.exe dist/windows/
+          Copy-Item target/release/codex-native.exe "dist/windows/$exeName.exe"
           Copy-Item target/release/office-cli.exe dist/windows/
           Copy-Item target/release/calc-cli.exe dist/windows/
           $variant = $env:CODEX_NATIVE_PACKAGE_VARIANT
@@ -636,6 +638,7 @@ jobs:
           if (-not $iscc) { throw "Inno Setup compiler (ISCC.exe) not found" }
 
           $slug = if ([string]::IsNullOrWhiteSpace($env:APP_SLUG)) { "codex-native" } else { $env:APP_SLUG.Trim() }
+          $exeName = if ([string]::IsNullOrWhiteSpace($env:APP_EXE_NAME)) { $slug } else { $env:APP_EXE_NAME.Trim() }
           $variant = $env:CODEX_NATIVE_PACKAGE_VARIANT
           $cnxOnly = ($variant -eq "cnx-only") -or ($env:CODEX_NATIVE_CNX_ONLY -eq "1")
           $isccArgs = @(
@@ -648,7 +651,8 @@ jobs:
             "/DAppPublisher=$($env:APP_PUBLISHER)",
             "/DAppURL=$($env:APP_HOMEPAGE_URL)",
             "/DAppId=$($env:APP_WINDOWS_APP_ID)",
-            "/DAppUrlScheme=$($env:APP_URL_SCHEME)"
+            "/DAppUrlScheme=$($env:APP_URL_SCHEME)",
+            "/DAppExeName=$exeName.exe"
           )
           if ($cnxOnly) { $isccArgs += "/DNoCodexHarness=1" }
           & $iscc @isccArgs "scripts\installer.iss"
