@@ -102,6 +102,28 @@ struct TOKEN_ELEVATION {
 
 type EnumWindowsProc = unsafe extern "system" fn(hwnd: isize, lparam: isize) -> i32;
 
+#[repr(C)]
+#[derive(Copy, Clone, Default)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+const WM_MOUSEMOVE: u32 = 0x0200;
+const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
+const WM_LBUTTONDBLCLK: u32 = 0x0203;
+const WM_RBUTTONDOWN: u32 = 0x0204;
+const WM_RBUTTONUP: u32 = 0x0205;
+const WM_MBUTTONDOWN: u32 = 0x0207;
+const WM_MBUTTONUP: u32 = 0x0208;
+const WM_MOUSEWHEEL: u32 = 0x020A;
+const WM_MOUSEHWHEEL: u32 = 0x020E;
+const WM_CHAR: u32 = 0x0102;
+const MK_LBUTTON: usize = 0x0001;
+const MK_RBUTTON: usize = 0x0002;
+const MK_MBUTTON: usize = 0x0010;
+
 #[link(name = "user32")]
 extern "system" {
     fn EnumWindows(lp_enum_func: EnumWindowsProc, l_param: isize) -> i32;
@@ -116,6 +138,72 @@ extern "system" {
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn SendInput(c_inputs: u32, p_inputs: *const INPUT, cb_size: i32) -> u32;
     fn GetAsyncKeyState(v_key: i32) -> i16;
+    fn WindowFromPoint(point: POINT) -> isize;
+    fn ScreenToClient(hwnd: isize, lp_point: *mut POINT) -> i32;
+    fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+}
+
+fn pack_lparam_point(x: i32, y: i32) -> isize {
+    let lx = (x as i16 as u16) as usize;
+    let ly = (y as i16 as u16) as usize;
+    (lx | (ly << 16)) as isize
+}
+
+fn resolve_background_hwnd(
+    app: Option<&str>,
+    point: Option<(f64, f64)>,
+) -> Result<(isize, String)> {
+    ensure_per_monitor_dpi();
+    let windows = enumerate_windows_with_handles();
+    if let Some(needle_raw) = app.map(str::trim).filter(|s| !s.is_empty()) {
+        let needle = needle_raw.to_ascii_lowercase();
+        if let Some((top_hwnd, info)) = windows.into_iter().find(|(_, w)| {
+            w.app.to_ascii_lowercase().contains(&needle)
+                || w.title.to_ascii_lowercase().contains(&needle)
+        }) {
+            if !is_process_elevated() && is_pid_elevated_or_protected(info.pid) {
+                bail!(
+                    "Blocked by Windows UIPI: target window '{}' (pid {}) is elevated",
+                    info.app,
+                    info.pid
+                );
+            }
+            if let Some((px, py)) = point {
+                let pt = POINT {
+                    x: px.round() as i32,
+                    y: py.round() as i32,
+                };
+                let hit = unsafe { WindowFromPoint(pt) };
+                if hit != 0 {
+                    let mut hit_pid = 0u32;
+                    unsafe { GetWindowThreadProcessId(hit, &mut hit_pid) };
+                    if hit_pid == info.pid {
+                        return Ok((hit, info.app));
+                    }
+                }
+            }
+            return Ok((top_hwnd, info.app));
+        }
+        bail!("No visible Windows window matching '{needle_raw}' for background action");
+    }
+    if let Some((px, py)) = point {
+        let pt = POINT {
+            x: px.round() as i32,
+            y: py.round() as i32,
+        };
+        let hit = unsafe { WindowFromPoint(pt) };
+        if hit != 0 {
+            let mut pid = 0u32;
+            unsafe { GetWindowThreadProcessId(hit, &mut pid) };
+            if !is_process_elevated() && is_pid_elevated_or_protected(pid) {
+                bail!("Blocked by Windows UIPI: target window (pid {pid}) is elevated");
+            }
+            let app_name =
+                unsafe { process_name_for_pid(pid) }.unwrap_or_else(|| format!("pid:{pid}"));
+            return Ok((hit, app_name));
+        }
+    }
+    bail!("Windows background mode requires 'app' or a coordinate inside a visible window")
 }
 
 #[link(name = "kernel32")]
@@ -685,6 +773,35 @@ impl DesktopBackend for WindowsDesktopBackend {
     async fn click(&self, req: ClickRequest) -> Result<String> {
         tokio::task::spawn_blocking(move || -> Result<String> {
             ensure_per_monitor_dpi();
+            if req.background {
+                let (hwnd, app_name) =
+                    resolve_background_hwnd(req.app.as_deref(), Some((req.x, req.y)))?;
+                let mut client_pt = POINT {
+                    x: req.x.round() as i32,
+                    y: req.y.round() as i32,
+                };
+                unsafe { ScreenToClient(hwnd, &mut client_pt) };
+                let lparam = pack_lparam_point(client_pt.x, client_pt.y);
+                let (down_msg, up_msg, mk) = match req.button {
+                    MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
+                    MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
+                    MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
+                };
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_MOUSEMOVE, 0, lparam);
+                    let _ = PostMessageW(hwnd, down_msg, mk, lparam);
+                    let _ = PostMessageW(hwnd, up_msg, 0, lparam);
+                    if req.double_click && req.button == MouseButton::Left {
+                        let _ = PostMessageW(hwnd, WM_LBUTTONDBLCLK, mk, lparam);
+                        let _ = PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam);
+                    }
+                }
+                return Ok(format!(
+                    "Background-clicked {:?} button at ({:.1}, {:.1}) in '{}' via PostMessageW without stealing focus",
+                    req.button, req.x, req.y, app_name
+                ));
+            }
+
             ensure_uipi_allows_foreground_input()?;
             let (vx, vy, vw, vh) = unsafe {
                 (
@@ -734,9 +851,38 @@ impl DesktopBackend for WindowsDesktopBackend {
     }
 
     async fn type_text(&self, text: &str) -> Result<String> {
+        self.type_text_with_options(text, None, None, false).await
+    }
+
+    async fn type_text_with_options(
+        &self,
+        text: &str,
+        app: Option<&str>,
+        target_node: Option<&UiNode>,
+        background: bool,
+    ) -> Result<String> {
         let utf16: Vec<u16> = text.encode_utf16().collect();
         let char_count = text.chars().count();
+        let app_opt = app.map(str::to_string);
+        let pt = target_node.map(|n| {
+            (
+                n.x as f64 + n.width as f64 / 2.0,
+                n.y as f64 + n.height as f64 / 2.0,
+            )
+        });
         tokio::task::spawn_blocking(move || -> Result<String> {
+            if background {
+                let (hwnd, app_name) = resolve_background_hwnd(app_opt.as_deref(), pt)?;
+                unsafe {
+                    for unit in utf16 {
+                        let _ = PostMessageW(hwnd, WM_CHAR, unit as usize, 1);
+                    }
+                }
+                return Ok(format!(
+                    "Background-typed {char_count} character(s) into '{}' via WM_CHAR without stealing focus",
+                    app_name
+                ));
+            }
             ensure_uipi_allows_foreground_input()?;
             let mut inputs = Vec::with_capacity(utf16.len() * 2);
             for unit in utf16 {
@@ -782,6 +928,27 @@ impl DesktopBackend for WindowsDesktopBackend {
     async fn hover(&self, req: HoverRequest) -> Result<String> {
         tokio::task::spawn_blocking(move || -> Result<String> {
             ensure_per_monitor_dpi();
+            if req.background {
+                let (hwnd, app_name) =
+                    resolve_background_hwnd(req.app.as_deref(), Some((req.x, req.y)))?;
+                let mut client_pt = POINT {
+                    x: req.x.round() as i32,
+                    y: req.y.round() as i32,
+                };
+                unsafe {
+                    ScreenToClient(hwnd, &mut client_pt);
+                    let _ = PostMessageW(
+                        hwnd,
+                        WM_MOUSEMOVE,
+                        0,
+                        pack_lparam_point(client_pt.x, client_pt.y),
+                    );
+                }
+                return Ok(format!(
+                    "Background-hovered at ({:.1}, {:.1}) in '{}' without stealing focus",
+                    req.x, req.y, app_name
+                ));
+            }
             ensure_uipi_allows_foreground_input()?;
             let (vx, vy, vw, vh) = unsafe {
                 (
@@ -806,6 +973,29 @@ impl DesktopBackend for WindowsDesktopBackend {
     async fn scroll(&self, req: ScrollRequest) -> Result<String> {
         tokio::task::spawn_blocking(move || -> Result<String> {
             ensure_per_monitor_dpi();
+            if req.background {
+                let (hwnd, app_name) =
+                    resolve_background_hwnd(req.app.as_deref(), Some((req.x, req.y)))?;
+                let lparam = pack_lparam_point(req.x.round() as i32, req.y.round() as i32);
+                let wheel_y = (-req.delta_y.round()) as i16;
+                if wheel_y != 0 {
+                    let wparam = ((wheel_y as u16 as usize) << 16) as usize;
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_MOUSEWHEEL, wparam, lparam);
+                    };
+                }
+                let wheel_x = req.delta_x.round() as i16;
+                if wheel_x != 0 {
+                    let wparam = ((wheel_x as u16 as usize) << 16) as usize;
+                    unsafe {
+                        let _ = PostMessageW(hwnd, WM_MOUSEHWHEEL, wparam, lparam);
+                    };
+                }
+                return Ok(format!(
+                    "Background-scrolled (dx={:.0}, dy={:.0}) at ({:.1}, {:.1}) in '{}' without stealing focus",
+                    req.delta_x, req.delta_y, req.x, req.y, app_name
+                ));
+            }
             ensure_uipi_allows_foreground_input()?;
             let (vx, vy, vw, vh) = unsafe {
                 (

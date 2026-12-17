@@ -7,9 +7,10 @@ license.workspace = true
 description = "Shared domain types, protocol DTOs, tool trait, and path primitives for Codex Native"
 
 [features]
-default = ["codex-harness", "cnx-native"]
+default = ["codex-harness", "cnx-native", "elygate"]
 codex-harness = []
 cnx-native = []
+elygate = []
 
 [dependencies]
 anyhow = { workspace = true }

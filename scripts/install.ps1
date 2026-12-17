@@ -23,6 +23,7 @@ param(
     [switch]$NoPath = $false,
     [switch]$NoLaunch = $false,
     [switch]$NoCoreutils = $false,
+    [switch]$NoCodexHarness = $false,
     [switch]$RegisterAgentConfig = $false,
     [string]$LocalExePath = ""
 )
@@ -206,6 +207,8 @@ Write-Host ""
 # 1. Determine Target Installation Path
 $InstallDir = Join-Path $env:LOCALAPPDATA "Programs\$AppName"
 $TargetExe = Join-Path $InstallDir "codex-native.exe"
+$CodexHarnessArchiveName = "codex-harness.zst"
+$SkipCodexHarness = $NoCodexHarness -or ($env:CODEX_NATIVE_PACKAGE_VARIANT -eq "cnx-only") -or ($env:CODEX_NATIVE_CNX_ONLY -eq "1")
 $WhisperModelName = "ggml-base-q5_1.bin"
 $WhisperModelSha256 = "422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898"
 $TargetModelDir = Join-Path $InstallDir "models"
@@ -391,6 +394,16 @@ foreach ($companionExe in @("office-cli.exe", "calc-cli.exe")) {
         Copy-Item -LiteralPath $srcCompanion -Destination $dstCompanion -Force
     }
 }
+if (-not $SkipCodexHarness) {
+    $srcHarness = Join-Path $SourceDir $CodexHarnessArchiveName
+    $dstHarness = Join-Path $InstallDir $CodexHarnessArchiveName
+    if ((Test-Path -LiteralPath $srcHarness -PathType Leaf) -and ([IO.Path]::GetFullPath($srcHarness) -ine [IO.Path]::GetFullPath($dstHarness))) {
+        Copy-Item -LiteralPath $srcHarness -Destination $dstHarness -Force
+        Write-Host ">> 已部署内置 codex-harness 压缩包 (首次启动自动解压)" -ForegroundColor Green
+    }
+} else {
+    Write-Host ">> CNX-only 模式：跳过安装 codex-harness" -ForegroundColor Gray
+}
 if ($SourceModel) {
     New-Item -ItemType Directory -Path $TargetModelDir -Force | Out-Null
     Copy-Item -LiteralPath $SourceModel -Destination $TargetModel -Force
@@ -501,7 +514,7 @@ if (-not (Test-Path $UninstallKey)) {
 }
 
 Set-ItemProperty -Path $UninstallKey -Name "DisplayName" -Value "$AppName ($AppTagline)"
-Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.4.18"
+Set-ItemProperty -Path $UninstallKey -Name "DisplayVersion" -Value "0.4.19"
 Set-ItemProperty -Path $UninstallKey -Name "Publisher" -Value "$AppName Team"
 Set-ItemProperty -Path $UninstallKey -Name "DisplayIcon" -Value "$TargetExe,0"
 Set-ItemProperty -Path $UninstallKey -Name "InstallLocation" -Value $InstallDir

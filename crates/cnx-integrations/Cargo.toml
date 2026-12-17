@@ -7,9 +7,10 @@ license.workspace = true
 description = "Ecosystem integrations: config sync, automations, import, marketplace, git hooks, updater, and worktree"
 
 [features]
-default = ["codex-harness", "cnx-native"]
-codex-harness = ["cnx-protocol/codex-harness", "cnx-providers/codex-harness", "cnx-sandbox/codex-harness", "cnx-mcp/codex-harness", "cnx-tools/codex-harness", "cnx-policy/codex-harness"]
+default = ["codex-harness", "cnx-native", "elygate"]
+codex-harness = ["cnx-protocol/codex-harness", "cnx-providers/codex-harness", "cnx-sandbox/codex-harness", "cnx-mcp/codex-harness", "cnx-tools/codex-harness", "cnx-policy/codex-harness", "dep:zstd"]
 cnx-native = ["cnx-protocol/cnx-native", "cnx-providers/cnx-native", "cnx-sandbox/cnx-native", "cnx-mcp/cnx-native", "cnx-tools/cnx-native", "cnx-policy/cnx-native"]
+elygate = ["cnx-protocol/elygate", "cnx-providers/elygate", "cnx-sandbox/elygate", "cnx-mcp/elygate", "cnx-tools/elygate", "cnx-policy/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
@@ -23,6 +24,7 @@ anyhow = { workspace = true }
 base64 = { workspace = true }
 flate2 = { workspace = true }
 pbkdf2 = { workspace = true }
+zstd = { workspace = true, optional = true }
 rand = { workspace = true }
 regex = { workspace = true }
 reqwest = { workspace = true }

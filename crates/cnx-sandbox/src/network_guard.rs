@@ -61,6 +61,7 @@ pub struct DomainFilterProxy {
     port: u16,
     abort_handle: AbortHandle,
     shutdown_tx: tokio::sync::watch::Sender<bool>,
+    has_policy: bool,
 }
 
 impl Drop for DomainFilterProxy {
@@ -72,6 +73,38 @@ impl Drop for DomainFilterProxy {
 
 impl DomainFilterProxy {
     pub async fn start(allowed_domains: Vec<String>) -> Result<Self> {
+        if let Some(gate) = cnx_providers::active_gateway_policy() {
+            if gate.policy.mode != cnx_protocol::DeploymentMode::Standalone {
+                let mut network = gate.policy.network.clone();
+                if gate.locked {
+                    network.mode = cnx_protocol::NetworkMode::AirGapped;
+                    network.allow_public_endpoints = false;
+                    network.allow_loopback = false;
+                    network.restrict_to_allow_hosts = true;
+                    network.allow_hosts.clear();
+                    network.allow_cidrs.clear();
+                } else if !network.restrict_to_allow_hosts
+                    && network.mode == cnx_protocol::NetworkMode::Standard
+                {
+                    network.restrict_to_allow_hosts = !allowed_domains.is_empty();
+                    network.allow_hosts = allowed_domains;
+                }
+                return Self::start_inner(Vec::new(), Some(Arc::new(network))).await;
+            }
+        }
+        Self::start_inner(allowed_domains, None).await
+    }
+
+    /// Starts the proxy using the shared deployment network policy. Resolved
+    /// addresses are evaluated by the policy and only allowed IPs are connected.
+    pub async fn start_with_policy(policy: cnx_protocol::NetworkPolicy) -> Result<Self> {
+        Self::start_inner(Vec::new(), Some(Arc::new(policy))).await
+    }
+
+    async fn start_inner(
+        allowed_domains: Vec<String>,
+        policy: Option<Arc<cnx_protocol::NetworkPolicy>>,
+    ) -> Result<Self> {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .context("Failed to bind sandbox domain filter proxy on 127.0.0.1")?;
@@ -79,6 +112,8 @@ impl DomainFilterProxy {
         let rules = Arc::new(allowed_domains);
         let conn_sem = Arc::new(tokio::sync::Semaphore::new(64));
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let has_policy = policy.is_some();
+        let policy_for_task = policy;
 
         let handle = tokio::spawn(async move {
             let mut rx_outer = shutdown_rx;
@@ -95,12 +130,13 @@ impl DomainFilterProxy {
                             continue;
                         };
                         let rules_ref = Arc::clone(&rules);
+                        let policy_ref = policy_for_task.clone();
                         let mut rx_task = rx_outer.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             tokio::select! {
                                 _ = rx_task.changed() => {}
-                                _ = handle_proxy_client(stream, &rules_ref) => {}
+                                _ = handle_proxy_client(stream, &rules_ref, policy_ref.as_deref()) => {}
                             }
                         });
                     }
@@ -112,7 +148,13 @@ impl DomainFilterProxy {
             port,
             abort_handle: handle.abort_handle(),
             shutdown_tx,
+            has_policy,
         })
+    }
+
+    /// The active network policy, when started via [`Self::start_with_policy`].
+    pub fn has_network_policy(&self) -> bool {
+        self.has_policy
     }
 
     pub fn port(&self) -> u16 {
@@ -186,7 +228,48 @@ async fn connect_public_upstream(host_port: &str) -> Result<TcpStream> {
     .map_err(Into::into)
 }
 
-async fn handle_proxy_client(stream: TcpStream, allowed_domains: &[String]) -> Result<()> {
+async fn connect_with_policy(
+    policy: &cnx_protocol::NetworkPolicy,
+    host_port: &str,
+    host: &str,
+) -> Result<TcpStream> {
+    let resolved: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        tokio::net::lookup_host(host_port),
+    )
+    .await
+    .context("Upstream DNS resolution timed out")??
+    .collect();
+    let ips: Vec<std::net::IpAddr> = resolved.iter().map(|addr| addr.ip()).collect();
+    let evaluation =
+        policy.evaluate_resolved(host, &ips, cnx_protocol::EndpointTrust::UntrustedModel);
+    anyhow::ensure!(
+        evaluation.allowed,
+        "Blocked upstream {host_port}: {}",
+        evaluation.reason
+    );
+    let allowed_addrs: Vec<std::net::SocketAddr> = resolved
+        .into_iter()
+        .filter(|addr| evaluation.allowed_ips.contains(&addr.ip()))
+        .collect();
+    anyhow::ensure!(
+        !allowed_addrs.is_empty(),
+        "No allowed addresses resolved for {host_port}"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        TcpStream::connect(&allowed_addrs[..]),
+    )
+    .await
+    .context("Upstream TCP connect timed out")?
+    .map_err(Into::into)
+}
+
+async fn handle_proxy_client(
+    stream: TcpStream,
+    allowed_domains: &[String],
+    policy: Option<&cnx_protocol::NetworkPolicy>,
+) -> Result<()> {
     let mut reader = BufReader::new(stream);
     let mut line_buf = Vec::with_capacity(512);
     let io_timeout = std::time::Duration::from_secs(15);
@@ -227,7 +310,14 @@ async fn handle_proxy_client(stream: TcpStream, allowed_domains: &[String]) -> R
             }
         }
         let host = normalize_host(target);
-        if !domain_matches_allowlist(&host, allowed_domains) {
+        let host_allowed = policy
+            .map(|policy| {
+                policy
+                    .evaluate_host(&host, cnx_protocol::EndpointTrust::UntrustedModel)
+                    .allowed
+            })
+            .unwrap_or_else(|| domain_matches_allowlist(&host, allowed_domains));
+        if !host_allowed {
             let mut client = reader.into_inner();
             let _ = client
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by sandbox domain allowlist\n")
@@ -239,7 +329,11 @@ async fn handle_proxy_client(stream: TcpStream, allowed_domains: &[String]) -> R
         } else {
             format!("{target}:443")
         };
-        let mut upstream = match connect_public_upstream(&upstream_addr).await {
+        let upstream_result = match policy {
+            Some(policy) => connect_with_policy(policy, &upstream_addr, &host).await,
+            None => connect_public_upstream(&upstream_addr).await,
+        };
+        let mut upstream = match upstream_result {
             Ok(s) => s,
             Err(_) => {
                 let mut client = reader.into_inner();
@@ -303,7 +397,18 @@ async fn handle_proxy_client(stream: TcpStream, allowed_domains: &[String]) -> R
         return Ok(());
     };
 
-    if !domain_matches_allowlist(&upstream_host_port, allowed_domains) {
+    let normalized_host = normalize_host(&upstream_host_port);
+    let host_allowed = policy
+        .map(|policy| {
+            policy
+                .evaluate_host(
+                    &normalized_host,
+                    cnx_protocol::EndpointTrust::UntrustedModel,
+                )
+                .allowed
+        })
+        .unwrap_or_else(|| domain_matches_allowlist(&upstream_host_port, allowed_domains));
+    if !host_allowed {
         let mut client = reader.into_inner();
         let _ = client
             .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nBlocked by sandbox domain allowlist\n")
@@ -316,7 +421,11 @@ async fn handle_proxy_client(stream: TcpStream, allowed_domains: &[String]) -> R
     } else {
         format!("{upstream_host_port}:80")
     };
-    let mut upstream = match connect_public_upstream(&addr).await {
+    let upstream_result = match policy {
+        Some(policy) => connect_with_policy(policy, &addr, &normalized_host).await,
+        None => connect_public_upstream(&addr).await,
+    };
+    let mut upstream = match upstream_result {
         Ok(s) => s,
         Err(_) => {
             let mut client = reader.into_inner();

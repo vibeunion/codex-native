@@ -970,6 +970,17 @@ impl PiDesktopApp {
                         self.preferences.reduced_motion,
                         "Outbound secret DLP guard".into(),
                         cx.listener(|this, _, _, cx| {
+                            let policy = cnx_app::global_deployment_store().policy();
+                            if policy.managed && policy.security.force_dlp {
+                                this.settings_ui.settings_error = this
+                                    .tr(
+                                        "出站 DLP 已被企业部署策略强制开启",
+                                        "Outbound DLP is enforced by the managed deployment policy",
+                                    )
+                                    .into();
+                                cx.notify();
+                                return;
+                            }
                             this.preferences.dlp_guard_enabled =
                                 !this.preferences.dlp_guard_enabled;
                             this.persist_active_session();

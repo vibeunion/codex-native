@@ -1,6 +1,7 @@
 #[cfg(not(any(feature = "codex-harness", feature = "cnx-native")))]
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
+pub mod deployment;
 pub mod identity;
 pub mod paths;
 pub mod process;
@@ -13,6 +14,14 @@ pub mod types;
 pub mod util;
 pub mod workflow;
 
+pub use deployment::{
+    classify_ip, fail_closed_action, host_matches_any, host_matches_rule, ip_matches_any_cidr,
+    normalize_host, parse_cidr, AuditEnvelope, DeploymentMode, DeploymentPolicy, EgressEvaluation,
+    EndpointTrust, FailClosedAction, GatewayModelEntry, IpZone, LifecyclePolicy,
+    ManagedGatewayConfig, McpPolicy, ModelPolicy, NetworkMode, NetworkPolicy, PolicyFailureKind,
+    SecurityPolicy, SignedPolicyEnvelope, UpdateChannel, CONTROL_PLANE_PROTOCOL_VERSION,
+    DEPLOYMENT_POLICY_SCHEMA_VERSION,
+};
 pub use identity::AppIdentity;
 pub use paths::{default_managed_data_dir, resolve_managed_data_dir, user_home_dir};
 pub use relay_api::{

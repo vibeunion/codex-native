@@ -321,6 +321,12 @@ impl PiDesktopApp {
             let (_, wt_template) = cnx_runtime::worktree::read_worktree_setup_script(&probe_ws);
             let ssh_hosts = cnx_runtime::discover_default_ssh_config_hosts();
             #[cfg(feature = "codex-harness")]
+            let bundled_harness_result = cnx_runtime::ensure_bundled_codex_harness_installed();
+            #[cfg(feature = "codex-harness")]
+            if let Err(err) = bundled_harness_result {
+                tracing::warn!("Failed to install bundled codex-harness: {err:#}");
+            }
+            #[cfg(feature = "codex-harness")]
             let codex_engine_status = cnx_runtime::detect_codex_engine();
             StartupProbeResult {
                 codex_import_candidate,
@@ -563,6 +569,7 @@ impl PiDesktopApp {
                 if !this.native_ui.codex_engine_installing {
                     this.native_ui.codex_engine_status = codex_engine_status;
                     this.native_ui.codex_engine_probed = true;
+                    this.maybe_auto_install_codex_engine(cx);
                 }
                 cx.notify();
                 (first_preset_cmd, wt_template)
@@ -600,6 +607,39 @@ impl PiDesktopApp {
     }
 
     pub(super) fn spawn_post_init_background_jobs(&self, cx: &mut Context<Self>) {
+        drop(crate::shared_desktop_runtime().spawn(async {
+            let _ = cnx_runtime::ensure_bridge_runtime().await;
+        }));
+        let native_probe = cx
+            .background_executor()
+            .spawn(async move { cnx_runtime::detect_browser_native_debug_support() });
+        cx.spawn(async move |this, cx| {
+            let info = native_probe.await;
+            let _ = this.update(cx, |this, cx| {
+                this.sync_remote.browser_native_debug = Some(info);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1500))
+                .await;
+            let alive = this
+                .update(cx, |this, cx| {
+                    let status = cnx_runtime::browser_bridge_status();
+                    let changed = this.sync_remote.browser_bridge_status.as_ref() != Some(&status);
+                    this.sync_remote.browser_bridge_status = Some(status);
+                    if changed {
+                        cx.notify();
+                    }
+                })
+                .is_ok();
+            if !alive {
+                break;
+            }
+        })
+        .detach();
         if self.preferences.auto_check_updates && !self.preferences.update_repo.trim().is_empty() {
             cx.spawn(async move |this, cx| {
                 cx.background_executor()
@@ -625,6 +665,27 @@ impl PiDesktopApp {
             }
         })
         .detach();
+        let audit_outbox_store = cnx_app::global_deployment_store();
+        drop(crate::shared_desktop_runtime().spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                if !audit_outbox_store.is_managed() {
+                    continue;
+                }
+                if audit_outbox_store.current_audit_outbox().pending_count() == 0 {
+                    continue;
+                }
+                match audit_outbox_store.flush_audit().await {
+                    Ok(uploaded) if uploaded > 0 => {
+                        tracing::info!("Uploaded {uploaded} signed audit outbox events");
+                    }
+                    Ok(_) => {}
+                    Err(kind) => {
+                        tracing::warn!("Audit outbox upload deferred: {kind:?}");
+                    }
+                }
+            }
+        }));
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
                 .timer(std::time::Duration::from_secs(3))

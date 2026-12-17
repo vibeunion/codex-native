@@ -1,3 +1,4 @@
+pub mod bridge;
 pub mod cdp;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 mod fallback;
@@ -18,11 +19,18 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+pub use bridge::{
+    auto_guide_bridge_extension_install, bridge_dir, browser_bridge_status,
+    detect_browser_native_debug_support, ensure_bridge_runtime, ensure_bridge_runtime_sync,
+    is_bridge_endpoint, list_bridge_tabs, open_browser_url, open_native_remote_debug_page,
+    release_bridge_extension, run_bridge_install_wizard, BridgeConfig, BridgeInstallInfo,
+    BrowserBridgeStatus, BrowserNativeDebugInfo, BRIDGE_ENDPOINT,
+};
 pub use cdp::{
     activate_live_cdp_tab, apply_live_cdp_style_adjust, audit_live_cdp_dom_health,
     audit_live_cdp_network_and_perf, capture_cdp_preview, check_live_cdp_preview_unsaved_changes,
     close_live_cdp_preview, close_live_cdp_tab, inspect_cdp_element_at, interact_cdp_preview,
-    list_live_cdp_tabs, new_live_cdp_tab,
+    list_live_cdp_tabs, new_live_cdp_tab, shared_cdp_backend,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +360,8 @@ pub struct BrowserOpenOptions {
     pub cdp_url: Option<String>,
     pub executable_path: Option<String>,
     pub user_data_dir: Option<String>,
+    #[serde(default)]
+    pub attach_existing: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -675,7 +685,7 @@ pub struct BrowserTool {
 
 impl BrowserTool {
     pub fn new(workspace_dir: impl Into<PathBuf>) -> Self {
-        Self::with_backend(workspace_dir, Arc::new(cdp::CdpBrowserBackend::new()))
+        Self::with_backend(workspace_dir, cdp::shared_cdp_backend())
     }
 
     pub fn with_default_cdp_url(
@@ -837,6 +847,33 @@ pub(super) fn shared_cdp_http_client() -> reqwest::Client {
 }
 
 pub async fn probe_chrome_cdp(cdp_endpoint: &str) -> Result<ChromeCdpProbe> {
+    if bridge::is_bridge_endpoint(cdp_endpoint) {
+        let tabs = bridge::list_bridge_tabs().await?;
+        let status = bridge::browser_bridge_status();
+        let browser_version = if status.extension_version.trim().is_empty() {
+            "Codex Native Browser Bridge".to_string()
+        } else {
+            format!(
+                "Codex Native Browser Bridge v{}",
+                status.extension_version.trim()
+            )
+        };
+        return Ok(ChromeCdpProbe {
+            browser_version,
+            debugger_url: BRIDGE_ENDPOINT.to_string(),
+            tabs: tabs
+                .into_iter()
+                .map(|t| ChromeCdpTab {
+                    title: if t.title.trim().is_empty() {
+                        "(untitled)".to_string()
+                    } else {
+                        t.title
+                    },
+                    url: t.url,
+                })
+                .collect(),
+        });
+    }
     let base = normalize_cdp_http_endpoint(cdp_endpoint)?;
     let client = shared_cdp_http_client();
     let ver_resp = client
@@ -915,13 +952,17 @@ pub fn chrome_debug_launch_command(port: u16) -> String {
             }
         });
     let profile = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(".codex-native")
         .join("chrome-bridge-profile");
+    let ext_dir = bridge::bridge_dir();
     format!(
-        "\"{bin}\" --remote-debugging-port={port} --user-data-dir=\"{}\"",
-        profile.display()
+        "\"{bin}\" --remote-debugging-port={port} --user-data-dir=\"{}\" --load-extension=\"{}\" --disable-extensions-except=\"{}\"",
+        profile.display(),
+        ext_dir.display(),
+        ext_dir.display()
     )
 }
 
@@ -931,6 +972,7 @@ pub fn launch_chrome_with_debugging(port: u16) -> Result<String> {
         .next()
         .ok_or_else(|| anyhow::anyhow!("No Chrome/Chromium/Edge binary found on this machine"))?;
     let profile_dir = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir)
         .join(".codex-native")
@@ -941,12 +983,17 @@ pub fn launch_chrome_with_debugging(port: u16) -> Result<String> {
             profile_dir.display()
         )
     })?;
+    let ext_dir = bridge::ensure_bridge_runtime_sync()
+        .map(|info| info.extension_dir)
+        .unwrap_or_else(|_| bridge::bridge_dir().display().to_string());
 
     let mut browser_cmd = std::process::Command::new(&binary.executable_path);
     cnx_protocol::process::hide_std_console_window(&mut browser_cmd);
     browser_cmd
         .arg(format!("--remote-debugging-port={port}"))
         .arg(format!("--user-data-dir={}", profile_dir.display()))
+        .arg(format!("--load-extension={ext_dir}"))
+        .arg(format!("--disable-extensions-except={ext_dir}"))
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .stdin(std::process::Stdio::null())
@@ -956,10 +1003,18 @@ pub fn launch_chrome_with_debugging(port: u16) -> Result<String> {
         .with_context(|| format!("Failed to launch {}", binary.name))?;
 
     Ok(format!(
-        "Launched {} on http://127.0.0.1:{port} (profile: {})",
+        "Launched {} on http://127.0.0.1:{port} (profile: {}, auto-loaded bridge extension: {}, CDP bridge endpoint also available at bridge://local)",
         binary.name,
-        profile_dir.display()
+        profile_dir.display(),
+        ext_dir
     ))
+}
+
+/// Ensures the localhost bridge server + embedded extension files are ready, then launches the
+/// dedicated persistent browser with the extension auto-mounted.
+pub async fn launch_chrome_with_bridge(port: u16) -> Result<String> {
+    bridge::ensure_bridge_runtime().await?;
+    launch_chrome_with_debugging(port)
 }
 
 #[async_trait]
@@ -969,11 +1024,11 @@ impl Tool for BrowserTool {
     }
 
     fn description(&self) -> &str {
-        "Automate a local Chromium/Chrome/Edge browser via Chrome DevTools Protocol (CDP) on macOS and Windows. \
-         Supports actions: open, navigate, snapshot (returns [e1], [e2] element refs), click, hover, scroll, drag, type, \
-         wait_for (selector/text), tabs (list/new/activate/close on the single persistent browser), \
-         console_log, network_log, perf_metrics (full CDP diagnostics enabled out-of-the-box), screenshot, eval, close. \
-         Pass verify_screenshot=true on click/type/scroll/drag to receive an immediate post-action visual receipt with crosshair."
+        "Automate a local Chromium/Chrome/Edge browser via Chrome DevTools Protocol (CDP) on macOS and Windows (shared persistent session synced with the live Pure-GPUI Preview Canvas). \
+         Supports actions: open (pass attach_existing=true to reuse an active local Chrome debug port with logged-in cookies), navigate, snapshot (returns [e1], [e2] element refs), click, hover, scroll, drag, type, \
+         wait_for (selector/text), batch (run up to 10 sequential browser steps in one turn), tabs (list/new/activate/close), \
+         console_log, network_log, perf_metrics, screenshot, eval, close. \
+         Pass verify_screenshot=true on click/type/scroll/drag/batch to receive an immediate post-action visual receipt."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -992,6 +1047,7 @@ impl Tool for BrowserTool {
                         "drag",
                         "type",
                         "wait_for",
+                        "batch",
                         "tabs",
                         "console_log",
                         "network_log",
@@ -1001,6 +1057,16 @@ impl Tool for BrowserTool {
                         "close"
                     ],
                     "description": "Browser automation action to run"
+                },
+                "attach_existing": {
+                    "type": "boolean",
+                    "description": "When true on action='open', auto-attach to an already-running local debug browser (127.0.0.1:9222/9229/9333) to reuse logged-in sessions (default false)",
+                    "default": false
+                },
+                "steps": {
+                    "type": "array",
+                    "items": { "type": "object" },
+                    "description": "Ordered browser action objects (max 10) to run sequentially when action='batch', short-circuiting on the first failure"
                 },
                 "sub_action": {
                     "type": "string",
@@ -1264,8 +1330,58 @@ impl Tool for BrowserTool {
                         .or_else(|| self.default_cdp_url.clone()),
                     executable_path: None,
                     user_data_dir: safe_user_data_dir,
+                    attach_existing: arguments
+                        .get("attach_existing")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
                 };
                 Ok(ToolExecutionOutput::text(self.backend.open(options).await?))
+            }
+            "batch" => {
+                let steps = arguments
+                    .get("steps")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| anyhow::anyhow!("batch requires a non-empty 'steps' array"))?;
+                if steps.is_empty() || steps.len() > 10 {
+                    bail!("batch 'steps' must contain between 1 and 10 actions");
+                }
+                let mut report_lines = Vec::with_capacity(steps.len());
+                let mut last_images = Vec::new();
+                for (idx, step) in steps.iter().enumerate() {
+                    let step_action = step.get("action").and_then(Value::as_str).unwrap_or("");
+                    if step_action.is_empty() || step_action == "batch" {
+                        bail!(
+                            "Invalid step #{} action '{step_action}' inside browser batch",
+                            idx + 1
+                        );
+                    }
+                    let out = Box::pin(self.execute_rich(step.clone()))
+                        .await
+                        .with_context(|| {
+                            format!(
+                                "Browser batch aborted at step {}/{} ({step_action})",
+                                idx + 1,
+                                steps.len()
+                            )
+                        })?;
+                    report_lines.push(format!(
+                        "Step {}/{} [{}]: {}",
+                        idx + 1,
+                        steps.len(),
+                        step_action,
+                        out.text
+                    ));
+                    if !out.images.is_empty() {
+                        last_images = out.images;
+                    }
+                }
+                let summary = report_lines.join("\n");
+                if last_images.is_empty() {
+                    self.maybe_attach_visual_receipt(summary, &arguments, None, "B")
+                        .await
+                } else {
+                    Ok(ToolExecutionOutput::with_images(summary, last_images))
+                }
             }
             "navigate" => {
                 let url = arguments
@@ -1776,6 +1892,23 @@ mod tests {
             patch.to_annotation_summary(),
             "[style-adjust: text=\"Get Started\" css=\"font-size: 16px; color: #ffffff; padding: 8px 16px\"]"
         );
+
+        let batched = tool
+            .execute_rich(json!({
+                "action": "batch",
+                "steps": [
+                    {"action": "click", "ref_id": "e1"},
+                    {"action": "type", "ref_id": "e1", "text": "codex", "submit": true},
+                    {"action": "wait_for", "selector": "#done"}
+                ],
+                "verify_screenshot": true
+            }))
+            .await
+            .unwrap();
+        assert!(batched.text.contains("Step 1/3 [click]"));
+        assert!(batched.text.contains("Step 2/3 [type]"));
+        assert!(batched.text.contains("Step 3/3 [wait_for]"));
+        assert_eq!(batched.images.len(), 1);
 
         assert!(tool
             .execute_rich(json!({"action": "screenshot", "save_path": "../escape.png"}))

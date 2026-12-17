@@ -792,12 +792,49 @@ pub fn evaluate_tool_policy_full(
     evaluate_tool_policy_with_options(profile, tool_name, arguments, desktop_control_enabled)
 }
 
+fn is_read_only_offline_tool(tool_name: &str, arguments: &serde_json::Value) -> bool {
+    if matches!(
+        tool_name,
+        "read_file" | "list_files" | "list_dir" | "grep" | "glob" | "search" | "find_files"
+    ) {
+        return true;
+    }
+    tool_name == "office"
+        && matches!(
+            arguments.get("action").and_then(|v| v.as_str()),
+            Some(
+                "read" | "extract" | "info" | "docx_read" | "xlsx_read" | "pptx_read" | "pdf_read"
+            )
+        )
+}
+
 pub fn evaluate_tool_policy_with_options(
     profile: PolicyProfile,
     tool_name: &str,
     arguments: &serde_json::Value,
     desktop_control_enabled: bool,
 ) -> ToolPolicyVerdict {
+    let store = crate::deployment::global_deployment_store();
+    let now_ms = crate::deployment::policy_now_ms();
+    match store.effective_state(now_ms) {
+        crate::deployment::PolicyEnforcementState::Locked(kind) => {
+            return ToolPolicyVerdict::Deny {
+                reason: format!(
+                    "企业策略已锁定，工具调用被拒绝 ({kind:?}) / Deployment policy is locked; tool call denied"
+                ),
+            };
+        }
+        crate::deployment::PolicyEnforcementState::OfflineGrace => {
+            if !store.policy().high_risk_offline_allowed_at(now_ms)
+                && !is_read_only_offline_tool(tool_name, arguments)
+            {
+                return ToolPolicyVerdict::Deny {
+                    reason: "企业策略离线宽限期仅允许只读操作 / Deployment policy offline grace only permits read-only actions".into(),
+                };
+            }
+        }
+        crate::deployment::PolicyEnforcementState::Active => {}
+    }
     if tool_name == "desktop" {
         if is_desktop_write_action(arguments) {
             if !desktop_control_enabled {

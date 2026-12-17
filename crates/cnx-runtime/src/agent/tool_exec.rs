@@ -363,6 +363,16 @@ impl PiAgent {
         images: Vec<crate::types::ImageAttachment>,
         is_error: bool,
     ) -> Result<MiddlewareFlow> {
+        let output = {
+            let store = crate::deployment::global_deployment_store();
+            let policy = store.policy();
+            if policy.managed && policy.security.force_dlp {
+                let (clean, _) = crate::dlp::redact_outbound_text(&output, turn_cfg.dlp_config);
+                clean
+            } else {
+                output
+            }
+        };
         let persisted_output = bound_mcp_history_output(&tc.name, &output, is_error);
         bound_mcp_assistant_call_args_in_history(messages, &tc.id, &tc.name);
         let _ = event_tx

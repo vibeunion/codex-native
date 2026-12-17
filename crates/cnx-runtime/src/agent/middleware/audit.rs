@@ -7,6 +7,35 @@ use crate::types::ToolCall;
 
 use super::{TurnContext, TurnMiddleware};
 
+fn append_managed_audit(
+    ctx: &TurnContext<'_>,
+    tc: &ToolCall,
+    decision: &str,
+    result_summary: &str,
+    elapsed_ms: u64,
+) {
+    let store = crate::deployment::global_deployment_store();
+    if !store.is_managed() {
+        return;
+    }
+    let draft = crate::deployment::AuditDraft {
+        event_type: "tool.call".into(),
+        session_id: ctx.config.audit_session_id.to_string(),
+        trace_id: tc.id.clone(),
+        tool_name: tc.name.clone(),
+        decision: decision.to_string(),
+        args_summary: summarize_tool_args(&tc.arguments),
+        result_summary: format!("{result_summary} ({}ms)", elapsed_ms),
+    };
+    let signer = crate::deployment::AuditSigner::from_env();
+    let _ = store.record_audit(
+        draft,
+        ctx.config.dlp_config,
+        signer.as_ref(),
+        crate::deployment::policy_now_ms(),
+    );
+}
+
 pub struct AuditAndSpoolMiddleware;
 
 #[async_trait]
@@ -41,6 +70,11 @@ impl TurnMiddleware for AuditAndSpoolMiddleware {
             })
             .await;
         }
+        let decision = format!("blocked: {reason}");
+        let tc_clone = tc.clone();
+        let summary = String::new();
+        let ctx_ref = ctx;
+        append_managed_audit(ctx_ref, &tc_clone, &decision, &summary, elapsed_ms);
         Ok(())
     }
 
@@ -74,9 +108,39 @@ impl TurnMiddleware for AuditAndSpoolMiddleware {
         let tc_id = tc.id.clone();
         let tc_name = tc.name.clone();
         let raw_output = std::mem::take(output);
+        let managed_store = crate::deployment::global_deployment_store();
+        let managed_audit = managed_store.is_managed().then(|| {
+            let draft = crate::deployment::AuditDraft {
+                event_type: "tool.call".into(),
+                session_id: session_id.clone(),
+                trace_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                decision: decision.to_string(),
+                args_summary: summarize_tool_args(&tc.arguments),
+                result_summary: format!(
+                    "{} ({}ms)",
+                    raw_output.chars().take(300).collect::<String>(),
+                    elapsed_ms
+                ),
+            };
+            (
+                managed_store,
+                draft,
+                ctx.config.dlp_config.clone(),
+                crate::deployment::AuditSigner::from_env(),
+            )
+        });
         if let Ok(spooled) = tokio::task::spawn_blocking(move || {
             if let Some((path, entry)) = audit_job {
                 let _ = append_audit_entry(&path, &entry);
+            }
+            if let Some((store, draft, dlp, signer)) = managed_audit {
+                let _ = store.record_audit(
+                    draft,
+                    &dlp,
+                    signer.as_ref(),
+                    crate::deployment::policy_now_ms(),
+                );
             }
             spool_large_tool_output(&session_id, &tc_id, &tc_name, &raw_output).text
         })

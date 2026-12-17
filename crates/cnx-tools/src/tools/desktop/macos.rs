@@ -148,6 +148,17 @@ unsafe fn ax_copy_attr(element: AXUIElementRef, attr: &str) -> Option<CfOwned> {
     }
 }
 
+/// Unlocks lazy Accessibility trees in Electron and Chromium desktop apps (VS Code, Feishu/Lark,
+/// Slack, Figma, Discord, Notion) without triggering `AXEnhancedUserInterface` window-manager quirks.
+unsafe fn enable_manual_accessibility(app_el: AXUIElementRef) {
+    if !app_el.is_null() {
+        if let Ok(manual_key) = cf_str("AXManualAccessibility") {
+            let _ =
+                AXUIElementSetAttributeValue(app_el, manual_key.0.cast(), kCFBooleanTrue.cast());
+        }
+    }
+}
+
 unsafe fn cf_string_to_rust(cf_ref: CFTypeRef) -> Option<String> {
     if cf_ref.is_null() || CFGetTypeID(cf_ref) != CFStringGetTypeID() {
         return None;
@@ -696,6 +707,7 @@ impl DesktopBackend for MacOsDesktopBackend {
 
                 let app_el: AXUIElementRef = app_owned.0 as AXUIElementRef;
                 let _ = AXUIElementSetMessagingTimeout(app_el, 1.0);
+                enable_manual_accessibility(app_el);
                 let windows = ax_read_elements_array(app_el, kAXWindowsAttribute);
                 let mut queue: VecDeque<(CfOwned, usize)> = VecDeque::new();
                 if windows.is_empty() {
@@ -797,6 +809,7 @@ impl DesktopBackend for MacOsDesktopBackend {
                         if !app_el.is_null() {
                             let _app_owned = CfOwned(app_el.cast());
                             let _ = AXUIElementSetMessagingTimeout(app_el, 1.0);
+                            enable_manual_accessibility(app_el);
                             if let Some(el_owned) = find_matching_ax_element(
                                 app_el,
                                 req.target_node.as_ref(),
@@ -926,6 +939,7 @@ impl DesktopBackend for MacOsDesktopBackend {
                         if !app_el.is_null() {
                             let _app_owned = CfOwned(app_el.cast());
                             let _ = AXUIElementSetMessagingTimeout(app_el, 1.0);
+                            enable_manual_accessibility(app_el);
                             let candidate = if let Some((cx, cy)) = pt {
                                 find_matching_ax_element(app_el, node_opt.as_ref(), cx, cy)
                             } else {

@@ -1568,7 +1568,7 @@ mod tests {
     fn non_destructive_compaction_preserves_early_user_directives_without_mutating_ui_history() {
         let mut original = vec![Message::system("AGENTS.md workspace instructions")];
         original.push(Message::user(
-            "全局硬约束：必须保持 0 SCCs 架构图无环，且禁止破坏 Pi-Only 信创编译模式",
+            "全局硬约束：必须保持 0 SCCs 架构图无环，且禁止破坏 Pi-Only (CNX-only) 编译模式",
         ));
         original.push(Message::assistant("收到，已记录硬约束。".repeat(40)));
         for i in 2..=5 {

@@ -1,5 +1,42 @@
 use super::*;
 
+pub(crate) fn resolve_effective_sandbox_mode(
+    plan_mode: bool,
+    project_override: Option<cnx_runtime::SandboxMode>,
+    preferences_mode: cnx_runtime::SandboxMode,
+    effective_profile: cnx_runtime::PolicyProfile,
+) -> cnx_runtime::SandboxMode {
+    if plan_mode {
+        return cnx_runtime::SandboxMode::ReadOnly;
+    }
+    if let Some(mode) = project_override {
+        return mode;
+    }
+    if effective_profile == cnx_runtime::PolicyProfile::PiUnrestricted
+        && preferences_mode == cnx_runtime::SandboxMode::WorkspaceWrite
+    {
+        return cnx_runtime::SandboxMode::FullAccess;
+    }
+    preferences_mode
+}
+
+pub(crate) fn resolve_effective_policy_profile(
+    project_override: Option<cnx_runtime::PolicyProfile>,
+    preferences_profile: cnx_runtime::PolicyProfile,
+    preferences_engine: cnx_runtime::EngineKind,
+    session_engine: Option<cnx_runtime::EngineKind>,
+) -> cnx_runtime::PolicyProfile {
+    if let Some(profile) = project_override {
+        return profile;
+    }
+    if let Some(engine) = session_engine {
+        if engine != preferences_engine {
+            return cnx_runtime::PolicyProfile::default_for_engine(engine);
+        }
+    }
+    preferences_profile
+}
+
 enum TurnLoopAction {
     Batch(Vec<AgentEvent>),
     Checkpoint(Vec<AgentEvent>, cnx_runtime::agent::ToolCheckpoint),
@@ -482,6 +519,15 @@ impl PiDesktopApp {
             .then_some(cnx_runtime::DEFAULT_DEFERRED_MCP_TOOL_THRESHOLD);
 
         let mut spec = cnx_runtime::AgentAssemblySpec::new(run_workspace, model.clone());
+        let managed_for_vision = self
+            .provider_ui
+            .provider_registry
+            .active_model()
+            .filter(|m| m.model_id.eq_ignore_ascii_case(model.model.trim()));
+        spec.vision_capability = Some(
+            self.model_capabilities_for(&model.model, managed_for_vision)
+                .vision,
+        );
         spec.extra_headers = extra_headers;
         spec.reasoning_effort = Some(reasoning_effort);
         spec.reasoning_summary = Some(reasoning_summary);
@@ -522,7 +568,9 @@ impl PiDesktopApp {
             self.preferences.enforce_dangerous_command_guard;
         spec.policy_options.workspace_trusted = run_workspace_trusted;
         spec.policy_options.sandbox_config = sandbox_cfg;
-        spec.policy_options.dlp_config.enabled = self.preferences.dlp_guard_enabled;
+        let deployment_policy = cnx_app::global_deployment_store().policy();
+        spec.policy_options.dlp_config.enabled = self.preferences.dlp_guard_enabled
+            || (deployment_policy.managed && deployment_policy.security.force_dlp);
         spec.policy_options.dlp_config.custom_patterns =
             self.preferences.dlp_custom_patterns.clone();
         spec.policy_options.approval_rules = combined_rules;

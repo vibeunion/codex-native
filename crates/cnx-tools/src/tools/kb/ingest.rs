@@ -409,7 +409,7 @@ fn extract_local_file_markdown(path: &Path) -> Result<String> {
             let preview = extract_pdf_preview(path, MAX_SINGLE_PAGE_CHARS)?;
             if preview.text.trim().chars().count() < 16 {
                 bail!(
-                    "PDF '{}' appears to be a scanned image without an extractable text layer",
+                    "PDF '{}' has no extractable text layer and system OCR fallback produced no text",
                     path.display()
                 );
             }

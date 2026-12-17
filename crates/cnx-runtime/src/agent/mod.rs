@@ -3,6 +3,7 @@ pub mod delegation;
 pub mod middleware;
 mod prompt;
 mod tool_exec;
+mod vision;
 
 pub use builder::{AgentBuilder, AgentModelTiers, AgentPolicyOptions, AgentPromptOptions};
 pub use middleware::budget::{RolloutBudgetVerdict, RolloutTokenBudget};
@@ -30,6 +31,7 @@ use crate::sandbox::SandboxConfig;
 use crate::skills::SkillRegistry;
 use crate::tools::ToolRegistry;
 use crate::types::{AgentEvent, Message, ModelConfig, Role, ToolCall};
+use crate::VisionSupport;
 
 type EffectiveHooksCache = Arc<Mutex<Option<(std::time::Instant, bool, Vec<HookConfig>)>>>;
 
@@ -49,6 +51,8 @@ pub struct ToolApprovalRequest {
 pub struct PiAgent {
     pub workspace_dir: PathBuf,
     pub model_config: ModelConfig,
+    /// Effective vision capability of the active model; explicit `Unsupported` enables OCR fallback.
+    pub vision_capability: VisionSupport,
     pub tools: ToolRegistry,
     pub skills: SkillRegistry,
     pub client: LlmClient,
@@ -145,9 +149,11 @@ impl PiAgent {
         tools.register(Arc::new(crate::tools::skill_read::ReadSkillTool::new(
             skills.all().to_vec(),
         )));
+        let vision_capability = vision::model_vision_capability(&model_config);
         Self {
             workspace_dir: ws,
             model_config,
+            vision_capability,
             tools,
             skills,
             client: LlmClient::new(),
@@ -474,14 +480,7 @@ impl PiAgent {
                 } else {
                     self.client.clone()
                 };
-                let can_borrow_zero_copy = self.extra_middlewares.is_empty()
-                    && !self.plan_mode
-                    && !Self::has_expandable_attachments(messages)
-                    && !crate::compact::needs_historical_image_pruning(
-                        messages,
-                        crate::compact::DEFAULT_KEEP_RECENT_IMAGE_MESSAGES,
-                    )
-                    && !crate::dlp::messages_need_redaction(messages, &self.dlp_config);
+                let can_borrow_zero_copy = self.can_borrow_zero_copy_for_request(messages);
                 let chat_result = if can_borrow_zero_copy {
                     state.last_llm_input_tokens = state
                         .cached_history_tokens
@@ -507,6 +506,7 @@ impl PiAgent {
                         };
                         pipeline.run_before_llm(&mut ctx, &mut llm_messages).await?;
                     }
+                    self.apply_ocr_fallback(&mut llm_messages).await;
                     call_client
                         .stream_chat(
                             &self.model_config,

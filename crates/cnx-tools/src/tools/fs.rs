@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::file_guard::{format_post_edit_diagnostics, FileReadTracker};
-use super::{Tool, WorkspacePath};
+use super::{Tool, ToolExecutionOutput, WorkspacePath};
 
 pub struct ReadFileTool {
     workspace: WorkspacePath,
@@ -33,7 +33,7 @@ impl Tool for ReadFileTool {
     }
 
     fn description(&self) -> &str {
-        "Read contents of a file with optional line range (start_line, end_line, 1-indexed)."
+        "Read contents of a file with optional line range (start_line, end_line, 1-indexed). Image files are returned as multimodal image input for vision-capable models."
     }
 
     fn parameters_schema(&self) -> Value {
@@ -58,11 +58,65 @@ impl Tool for ReadFileTool {
     }
 
     async fn execute(&self, arguments: Value) -> Result<String> {
+        Ok(self.execute_rich(arguments).await?.text)
+    }
+
+    async fn execute_rich(&self, arguments: Value) -> Result<ToolExecutionOutput> {
         const MAX_FS_READ_BYTES: usize = 16 * 1024 * 1024;
+        const MAX_FS_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
         let path_str = arguments["path"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("Missing 'path'"))?;
         let full_path = self.workspace.existing(path_str)?;
+
+        if is_image_file(&full_path) {
+            let meta = tokio::fs::metadata(&full_path).await?;
+            if meta.len() > MAX_FS_IMAGE_BYTES {
+                bail!(
+                    "Image file '{}' exceeds 20 MiB tool read limit",
+                    full_path.display()
+                );
+            }
+            let raw = tokio::fs::read(&full_path).await?;
+            let format = image_format_for_path(&full_path);
+            let processed = crate::tools::image_utils::process_encoded_image(
+                &raw,
+                format,
+                crate::tools::image_utils::DEFAULT_MAX_IMAGE_EDGE,
+                82,
+            )
+            .with_context(|| format!("Failed to decode image: {:?}", full_path))?;
+            use base64::Engine as _;
+            let attachment = cnx_protocol::types::ImageAttachment {
+                mime_type: processed.mime_type.clone(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(&processed.bytes),
+                width: Some(processed.width),
+                height: Some(processed.height),
+            };
+            let text = format!(
+                "Image file '{}' ({}x{}, {}): attached as image input.",
+                path_str, processed.original_width, processed.original_height, processed.mime_type
+            );
+            return Ok(ToolExecutionOutput::with_images(text, vec![attachment]));
+        }
+
+        if crate::tools::office::is_supported_office_document_path(&full_path) {
+            const MAX_OFFICE_DOCUMENT_CHARS: usize = 48_000;
+            let extracted_path = full_path.clone();
+            let text = tokio::task::spawn_blocking(move || {
+                crate::tools::office::extract_office_document_text(
+                    &extracted_path,
+                    MAX_OFFICE_DOCUMENT_CHARS,
+                )
+            })
+            .await
+            .context("Office document extraction worker panicked")?
+            .with_context(|| format!("Failed to extract document text: {:?}", full_path))?;
+            return Ok(ToolExecutionOutput::text(format!(
+                "Document text extracted from '{}':\n\n{}",
+                path_str, text
+            )));
+        }
 
         let content = read_utf8_file_bounded(&full_path, MAX_FS_READ_BYTES)
             .await
@@ -93,12 +147,37 @@ impl Tool for ReadFileTool {
             }
         }
         if start > total_lines {
-            return Ok(format!(
+            return Ok(ToolExecutionOutput::text(format!(
                 "File has only {} lines (requested start at line {})",
                 total_lines, start
-            ));
+            )));
         }
-        Ok(out)
+        Ok(ToolExecutionOutput::text(out))
+    }
+}
+
+fn is_image_file(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
+    )
+}
+
+fn image_format_for_path(path: &std::path::Path) -> &str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "jpeg",
+        Some("png") => "png",
+        _ => "jpeg",
     }
 }
 
@@ -388,5 +467,49 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("found 2 times"));
+    }
+
+    #[tokio::test]
+    async fn read_file_extracts_office_document_text() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("deck.pptx");
+        let slides = vec![crate::tools::office::PptxSlideInput {
+            title: "Quarterly Deck".into(),
+            bullets: vec!["Revenue up 42 percent".into()],
+            ..Default::default()
+        }];
+        crate::tools::office::PptxWriter::write_slides_to_file(
+            &path,
+            &slides,
+            &crate::tools::office::PptxWriteOptions::default(),
+        )
+        .unwrap();
+        let reader = ReadFileTool::new(root.path().to_owned());
+
+        let text = reader
+            .execute(json!({ "path": "deck.pptx" }))
+            .await
+            .unwrap();
+        assert!(text.contains("Quarterly Deck"), "got: {text}");
+        assert!(text.contains("Revenue up 42 percent"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn read_file_returns_image_attachment_for_image_files() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("diagram.png");
+        let img = image::RgbImage::from_pixel(8, 6, image::Rgb([200, 40, 20]));
+        img.save(&path).unwrap();
+        let reader = ReadFileTool::new(root.path().to_owned());
+
+        let output = reader
+            .execute_rich(json!({ "path": "diagram.png" }))
+            .await
+            .unwrap();
+        assert_eq!(output.images.len(), 1);
+        assert_eq!(output.images[0].mime_type, "image/png");
+        assert_eq!(output.images[0].width, Some(8));
+        assert_eq!(output.images[0].height, Some(6));
+        assert!(output.text.contains("attached as image input"));
     }
 }

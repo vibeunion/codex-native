@@ -7,12 +7,15 @@ license.workspace = true
 description = "Application service layer: SQLite stores, FTS search, state, review, GitHub, and failover turn runner (zero UI deps)"
 
 [features]
-default = ["codex-harness", "cnx-native"]
-codex-harness = ["cnx-protocol/codex-harness", "cnx-runtime/codex-harness", "cnx-workspace/codex-harness"]
-cnx-native = ["cnx-protocol/cnx-native", "cnx-runtime/cnx-native", "cnx-workspace/cnx-native"]
+default = ["codex-harness", "cnx-native", "elygate"]
+codex-harness = ["cnx-protocol/codex-harness", "cnx-providers/codex-harness", "cnx-policy/codex-harness", "cnx-runtime/codex-harness", "cnx-workspace/codex-harness"]
+cnx-native = ["cnx-protocol/cnx-native", "cnx-providers/cnx-native", "cnx-policy/cnx-native", "cnx-runtime/cnx-native", "cnx-workspace/cnx-native"]
+elygate = ["cnx-protocol/elygate", "cnx-providers/elygate", "cnx-policy/elygate", "cnx-runtime/elygate", "cnx-workspace/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
+cnx-providers = { path = "../cnx-providers", default-features = false }
+cnx-policy = { path = "../cnx-policy", default-features = false }
 cnx-workspace = { path = "../cnx-workspace", default-features = false }
 cnx-runtime = { path = "../cnx-runtime", default-features = false }
 anyhow = { workspace = true }

@@ -49,6 +49,24 @@ pub fn is_plan_mode_readonly_tool(name: &str) -> bool {
     )
 }
 
+pub(crate) fn record_approval_receipt(tc: &ToolCall, decision: &str) {
+    let store = crate::deployment::global_deployment_store();
+    if !store.is_managed() {
+        return;
+    }
+    let draft = crate::receipts::ApprovalReceiptDraft {
+        session_id: String::new(),
+        tool_name: tc.name.clone(),
+        args_summary: serde_json::to_string(&tc.arguments).unwrap_or_default(),
+        tool_schema_digest: None,
+        decision: decision.to_string(),
+        approved_by: "user".into(),
+    };
+    let signer = crate::deployment::AuditSigner::from_env();
+    let _ =
+        store.issue_approval_receipt(draft, signer.as_ref(), crate::deployment::policy_now_ms());
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_tool_call_with(
     tc: &ToolCall,
@@ -216,12 +234,17 @@ pub(crate) async fn authorize_tool_call_with(
                 .await
                 .map_err(|_| anyhow::anyhow!("Tool approval channel closed"))?;
             match decision_rx.await {
-                Ok(ToolApprovalDecision::AllowOnce) => Ok(()),
+                Ok(ToolApprovalDecision::AllowOnce) => {
+                    record_approval_receipt(tc, "allow_once");
+                    Ok(())
+                }
                 Ok(ToolApprovalDecision::AllowForSession) => {
+                    record_approval_receipt(tc, "allow_for_session");
                     session_approved_keys.insert(approval_key);
                     Ok(())
                 }
                 Ok(ToolApprovalDecision::AllowAllForSession) => {
+                    record_approval_receipt(tc, "allow_all_for_session");
                     session_approved_keys.insert("*".to_string());
                     session_approved_keys.insert(approval_key);
                     Ok(())
@@ -245,6 +268,7 @@ pub(crate) async fn authorize_tool_call_with(
                     if let Ok(mut guard) = approval_rules.lock() {
                         guard.push(new_rule);
                     }
+                    record_approval_receipt(tc, "allow_with_rule");
                     session_approved_keys.insert(approval_key);
                     Ok(())
                 }

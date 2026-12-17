@@ -7,7 +7,7 @@ license.workspace = true
 description = "JSON-RPC app-server harnesses, MCP stdio server, and headless CLI runner for Codex Native"
 
 [features]
-default = ["codex-harness", "cnx-native", "nsh-ui"]
+default = ["codex-harness", "cnx-native", "nsh-ui", "elygate"]
 codex-harness = [
     "cnx-protocol/codex-harness",
     "cnx-runtime/codex-harness",
@@ -18,9 +18,10 @@ cnx-native = [
     "cnx-runtime/cnx-native",
     "cnx-workspace/cnx-native",
 ]
-codex-only = ["codex-harness", "nsh-ui"]
-cnx-only = ["cnx-native", "nsh-ui"]
+codex-only = ["codex-harness", "nsh-ui", "elygate"]
+cnx-only = ["cnx-native", "nsh-ui", "elygate"]
 nsh-ui = ["cnx-runtime/nsh-ui"]
+elygate = ["cnx-protocol/elygate", "cnx-runtime/elygate", "cnx-workspace/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }

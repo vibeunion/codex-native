@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Codex Native Browser Bridge",
+  "version": "0.2.0",
+  "description": "Offline local bridge that lets Codex Native drive only the tab you explicitly authorize.",
+  "permissions": ["tabs", "activeTab", "debugger", "storage", "alarms"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "service_worker.js"
+  },
+  "action": {
+    "default_title": "Codex Native Browser Bridge — click to authorize ON/OFF"
+  },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:* http://127.0.0.1:*"
+  }
+}

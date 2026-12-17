@@ -23,6 +23,7 @@ pub fn sanitize_mcp_tool_name(server_id: &str, tool_name: &str) -> String {
 }
 
 pub struct McpToolProxy {
+    server_id: String,
     exposed_name: String,
     remote_name: String,
     description: String,
@@ -58,6 +59,7 @@ impl McpToolProxy {
             format!("[MCP: {server_name}] {}", descriptor.description)
         };
         Self {
+            server_id: server_id.to_string(),
             exposed_name,
             remote_name: descriptor.name,
             description: desc,
@@ -86,7 +88,19 @@ impl Tool for McpToolProxy {
     }
 
     async fn execute_rich(&self, arguments: Value) -> Result<ToolExecutionOutput> {
-        self.client.call_tool(&self.remote_name, arguments).await
+        let require_pin = cnx_providers::active_gateway_policy()
+            .map(|gate| gate.policy.mcp.require_schema_pin)
+            .unwrap_or(false);
+        crate::policy::enforce_schema_pin(&self.exposed_name, &self.input_schema, require_pin)?;
+        crate::policy::enforce_mcp_call(
+            &self.server_id,
+            &self.exposed_name,
+            &self.remote_name,
+            &arguments,
+        )?;
+        let mut out = self.client.call_tool(&self.remote_name, arguments).await?;
+        out.text = crate::policy::redact_mcp_result_if_enabled(&out.text);
+        Ok(out)
     }
 }
 
@@ -141,6 +155,16 @@ impl Tool for McpLazyToolProxy {
     }
 
     async fn execute_rich(&self, arguments: Value) -> Result<ToolExecutionOutput> {
+        let require_pin = cnx_providers::active_gateway_policy()
+            .map(|gate| gate.policy.mcp.require_schema_pin)
+            .unwrap_or(false);
+        crate::policy::enforce_schema_pin(&self.exposed_name, &self.input_schema, require_pin)?;
+        crate::policy::enforce_mcp_call(
+            &self.config.id,
+            &self.exposed_name,
+            &self.remote_name,
+            &arguments,
+        )?;
         let mgr = self
             .manager
             .upgrade()

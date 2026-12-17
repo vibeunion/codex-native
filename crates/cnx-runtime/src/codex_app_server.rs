@@ -1,7 +1,7 @@
 //! Official `codex app-server` JSON-RPC v2 stdio client bridge.
 //!
 //! Compiled ONLY when `feature = "codex-harness"` is enabled; physically
-//! excluded from `cnx-only` (Pi-Only 信创) builds.
+//! excluded from `cnx-only` (Pi-Only) builds.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;

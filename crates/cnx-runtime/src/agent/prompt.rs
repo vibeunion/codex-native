@@ -136,6 +136,16 @@ impl PiAgent {
         messages: &[Message],
         expanded_attachment_cache: &mut HashMap<AttachmentCacheKey, String>,
     ) -> Vec<Message> {
+        let messages = if messages.iter().any(message_has_image_file_reference) {
+            let owned: Vec<Message> = messages.to_vec();
+            let ws = self.workspace_dir.clone();
+            tokio::task::spawn_blocking(move || promote_workspace_image_files(&owned, &ws))
+                .await
+                .unwrap_or_else(|_| messages.to_vec())
+        } else {
+            messages.to_vec()
+        };
+        let messages = messages.as_slice();
         let mut missing_expansions: Vec<(AttachmentCacheKey, Message)> = Vec::new();
         for msg in messages.iter() {
             if msg.role == Role::User
@@ -252,6 +262,117 @@ impl PiAgent {
     }
 }
 
+const MAX_ATTACHED_IMAGE_FILE_BYTES: u64 = 20 * 1024 * 1024;
+
+fn is_image_attachment_path(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif"
+    )
+}
+
+fn message_has_image_file_reference(msg: &Message) -> bool {
+    msg.role == Role::User
+        && msg
+            .files
+            .as_ref()
+            .is_some_and(|files| files.iter().any(|path| is_image_attachment_path(path)))
+}
+
+fn promote_workspace_image_files(
+    messages: &[Message],
+    workspace_dir: &std::path::Path,
+) -> Vec<Message> {
+    let canonical_ws = std::fs::canonicalize(workspace_dir).ok();
+    messages
+        .iter()
+        .map(|msg| {
+            let mut cloned = msg.clone();
+            if !message_has_image_file_reference(&cloned) {
+                return cloned;
+            }
+            let files = cloned.files.take().unwrap_or_default();
+            let mut kept_files = Vec::with_capacity(files.len());
+            let mut added_images = Vec::new();
+            for rel_path in files {
+                if is_image_attachment_path(&rel_path) {
+                    if let Some(image) = load_workspace_image_attachment(
+                        workspace_dir,
+                        canonical_ws.as_deref(),
+                        &rel_path,
+                    ) {
+                        added_images.push(image);
+                        continue;
+                    }
+                }
+                kept_files.push(rel_path);
+            }
+            cloned.files = (!kept_files.is_empty()).then_some(kept_files);
+            if !added_images.is_empty() {
+                cloned
+                    .images
+                    .get_or_insert_with(Vec::new)
+                    .extend(added_images);
+            }
+            cloned
+        })
+        .collect()
+}
+
+fn load_workspace_image_attachment(
+    workspace_dir: &std::path::Path,
+    canonical_ws: Option<&std::path::Path>,
+    rel_path: &str,
+) -> Option<crate::types::ImageAttachment> {
+    use base64::Engine as _;
+
+    let rel = std::path::Path::new(rel_path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    let ws_root = canonical_ws?;
+    let canonical_target = std::fs::canonicalize(workspace_dir.join(rel)).ok()?;
+    if !canonical_target.starts_with(ws_root) {
+        return None;
+    }
+    let meta = std::fs::metadata(&canonical_target).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_ATTACHED_IMAGE_FILE_BYTES {
+        return None;
+    }
+    let raw = std::fs::read(&canonical_target).ok()?;
+    let format = if rel
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("gif"))
+    {
+        "png"
+    } else {
+        "jpeg"
+    };
+    let processed = crate::tools::image_utils::process_encoded_image(
+        &raw,
+        format,
+        crate::tools::image_utils::DEFAULT_MAX_IMAGE_EDGE,
+        82,
+    )
+    .ok()?;
+    Some(crate::types::ImageAttachment {
+        mime_type: processed.mime_type,
+        data_base64: base64::engine::general_purpose::STANDARD.encode(&processed.bytes),
+        width: Some(processed.width),
+        height: Some(processed.height),
+    })
+}
+
 fn expand_user_message_content(
     skills: &SkillRegistry,
     workspace_dir: &std::path::Path,
@@ -345,6 +466,24 @@ pub(super) fn read_workspace_file_snippet(
     if !canonical_target.starts_with(ws_root) {
         return "[path outside workspace rejected]".into();
     }
+    if crate::tools::office::is_supported_office_document_path(&canonical_target) {
+        let max_chars = max_bytes.min(48_000);
+        return match crate::tools::office::extract_office_document_text(
+            &canonical_target,
+            max_chars,
+        ) {
+            Ok(text) if !text.trim().is_empty() => {
+                let char_count = text.chars().count();
+                let mut content: String = text.chars().take(max_chars).collect();
+                if char_count > max_chars {
+                    content.push_str("\n[... truncated — use read_file for remaining content]");
+                }
+                content
+            }
+            Ok(_) => "[office document contains no extractable text]".into(),
+            Err(err) => format!("[office document extraction failed: {err}]"),
+        };
+    }
     let Ok(file) = std::fs::File::open(&canonical_target) else {
         return "[binary or unreadable file — use read_file if needed]".into();
     };
@@ -375,5 +514,89 @@ pub(super) fn read_workspace_file_snippet(
             format!("{valid}\n[... truncated to 24 KiB — use read_file for remaining content]")
         }
         Err(_) => "[binary or unreadable file — use read_file if needed]".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TINY_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAGCAIAAABxZ0isAAAAEUlEQVR4nGM4oSGCFTEMpAQAa2gwwVlulnwAAAAASUVORK5CYII=";
+
+    fn write_tiny_png(path: &std::path::Path) {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(TINY_PNG_BASE64)
+            .unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn workspace_image_files_are_promoted_to_image_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let png_path = dir.path().join("diagram.png");
+        write_tiny_png(&png_path);
+        std::fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+
+        let msg = Message::user_with_attachments(
+            "inspect",
+            Vec::new(),
+            vec!["diagram.png".into(), "notes.txt".into()],
+            Vec::new(),
+        );
+        let promoted = promote_workspace_image_files(&[msg], dir.path());
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(
+            promoted[0].files.as_deref(),
+            Some(&["notes.txt".to_string()][..])
+        );
+        let images = promoted[0].images.as_ref().unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime_type, "image/png");
+        assert_eq!(images[0].width, Some(8));
+        assert_eq!(images[0].height, Some(6));
+    }
+
+    #[test]
+    fn workspace_office_document_reference_is_extracted() {
+        let dir = tempfile::tempdir().unwrap();
+        let pptx_path = dir.path().join("roadmap.pptx");
+        let slides = vec![crate::tools::office::PptxSlideInput {
+            title: "Roadmap".into(),
+            bullets: vec!["Ship multimodal inputs".into()],
+            ..Default::default()
+        }];
+        crate::tools::office::PptxWriter::write_slides_to_file(
+            &pptx_path,
+            &slides,
+            &crate::tools::office::PptxWriteOptions::default(),
+        )
+        .unwrap();
+        let canonical_ws = std::fs::canonicalize(dir.path()).unwrap();
+        let snippet =
+            read_workspace_file_snippet(Some(&canonical_ws), dir.path(), "roadmap.pptx", 24 * 1024);
+        assert!(snippet.contains("Roadmap"), "got: {snippet}");
+        assert!(snippet.contains("Ship multimodal inputs"), "got: {snippet}");
+    }
+
+    #[test]
+    fn workspace_image_promotion_rejects_parent_escape() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_png = outside.path().join("secret.png");
+        write_tiny_png(&outside_png);
+
+        let msg = Message::user_with_attachments(
+            "inspect",
+            Vec::new(),
+            vec!["../secret.png".into()],
+            Vec::new(),
+        );
+        let promoted = promote_workspace_image_files(&[msg], dir.path());
+        assert!(promoted[0].images.is_none());
+        assert_eq!(
+            promoted[0].files.as_deref(),
+            Some(&["../secret.png".to_string()][..])
+        );
     }
 }

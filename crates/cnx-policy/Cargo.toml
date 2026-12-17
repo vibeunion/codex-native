@@ -7,9 +7,10 @@ license.workspace = true
 description = "Tool execution policies, Codex approval rules, DLP redaction, lifecycle hooks, audit logging, and output spooling"
 
 [features]
-default = ["codex-harness", "cnx-native"]
+default = ["codex-harness", "cnx-native", "elygate"]
 codex-harness = ["cnx-protocol/codex-harness", "cnx-providers/codex-harness", "cnx-sandbox/codex-harness", "cnx-mcp/codex-harness", "cnx-tools/codex-harness"]
 cnx-native = ["cnx-protocol/cnx-native", "cnx-providers/cnx-native", "cnx-sandbox/cnx-native", "cnx-mcp/cnx-native", "cnx-tools/cnx-native"]
+elygate = ["cnx-protocol/elygate", "cnx-providers/elygate", "cnx-sandbox/elygate", "cnx-mcp/elygate", "cnx-tools/elygate"]
 
 [dependencies]
 cnx-protocol = { path = "../cnx-protocol", default-features = false }
@@ -18,9 +19,13 @@ cnx-sandbox = { path = "../cnx-sandbox", default-features = false }
 cnx-mcp = { path = "../cnx-mcp", default-features = false }
 cnx-tools = { path = "../cnx-tools", default-features = false }
 anyhow = { workspace = true }
+base64 = { workspace = true }
+ed25519-dalek = { workspace = true }
+futures = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true }
 

@@ -7,6 +7,7 @@ pub mod catalog;
 pub mod discovery;
 pub mod manager;
 pub mod oauth;
+pub mod policy;
 pub mod protocol;
 pub mod slash;
 pub mod tools;
@@ -25,6 +26,10 @@ pub use discovery::{
 };
 pub use manager::McpManager;
 pub use oauth::McpOAuthConfig;
+pub use policy::{
+    canonical_json_digest, enforce_mcp_call, enforce_schema_pin, prepare_mcp_config,
+    redact_mcp_result_if_enabled, reset_schema_pins_for_tests,
+};
 pub use protocol::{
     builtin_presets, parse_jsonrpc_http_or_sse_body, McpChangeNotification, McpClientCallbacks,
     McpElicitationRequest, McpElicitationResponse, McpListChangedKind, McpPromptArgument,

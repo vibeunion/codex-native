@@ -15,6 +15,14 @@ pub struct CdpWebSocket {
     writer: tokio::net::tcp::OwnedWriteHalf,
 }
 
+pub struct CdpWsReader {
+    reader: BufReader<tokio::net::tcp::OwnedReadHalf>,
+}
+
+pub struct CdpWsWriter {
+    writer: tokio::net::tcp::OwnedWriteHalf,
+}
+
 impl CdpWebSocket {
     pub async fn connect(ws_url: &str) -> Result<Self> {
         let parsed = Url::parse(ws_url).context("Invalid CDP WebSocket URL")?;
@@ -106,148 +114,266 @@ impl CdpWebSocket {
         }
     }
 
+    /// Accepts an incoming RFC 6455 WebSocket upgrade on a local listener.
+    /// Returns the socket plus the request target path/query (for example `/bridge?token=...`).
+    pub async fn accept(stream: TcpStream) -> Result<(Self, String)> {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut head = String::new();
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .context("Failed to read WebSocket upgrade request")?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            head.push_str(&line);
+            if head.len() > 32 * 1024 {
+                bail!("WebSocket upgrade request headers are too large");
+            }
+        }
+        let first = head.lines().next().unwrap_or("");
+        let mut parts = first.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("/");
+        if method != "GET" {
+            let _ = write_half
+                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
+                .await;
+            bail!("WebSocket upgrade must use GET (got {method})");
+        }
+        let key = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| value.trim().to_string())
+            })
+            .ok_or_else(|| anyhow::anyhow!("WebSocket upgrade is missing Sec-WebSocket-Key"))?;
+        let accept = compute_accept_key(&key);
+        let response = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        write_half
+            .write_all(response.as_bytes())
+            .await
+            .context("Failed to send WebSocket upgrade response")?;
+        write_half.flush().await?;
+        Ok((
+            Self {
+                reader,
+                writer: write_half,
+            },
+            target.to_string(),
+        ))
+    }
+
+    pub fn into_parts(self) -> (CdpWsReader, CdpWsWriter) {
+        (
+            CdpWsReader {
+                reader: self.reader,
+            },
+            CdpWsWriter {
+                writer: self.writer,
+            },
+        )
+    }
+
     pub async fn send_text(&mut self, payload: &str) -> Result<()> {
-        self.write_frame(0x1, payload.as_bytes()).await
+        write_ws_frame(&mut self.writer, 0x1, payload.as_bytes(), true).await
     }
 
     pub async fn recv_text(&mut self) -> Result<String> {
-        let mut message_buf = Vec::new();
-        let mut collecting_text = false;
-
-        loop {
-            let (fin, opcode, payload) = self.read_frame().await?;
-            match opcode {
-                0x1 => {
-                    if collecting_text {
-                        bail!("Received new text frame before previous fragmented frame ended");
-                    }
-                    message_buf.clear();
-                    message_buf.extend_from_slice(&payload);
-                    if fin {
-                        return String::from_utf8(std::mem::take(&mut message_buf))
-                            .context("CDP text frame is not valid UTF-8");
-                    }
-                    collecting_text = true;
-                }
-                0x0 => {
-                    if !collecting_text {
-                        continue;
-                    }
-                    if message_buf.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
-                        bail!("Fragmented CDP message exceeds {MAX_FRAME_BYTES} bytes");
-                    }
-                    message_buf.extend_from_slice(&payload);
-                    if fin {
-                        return String::from_utf8(std::mem::take(&mut message_buf))
-                            .context("Fragmented CDP text frame is not valid UTF-8");
-                    }
-                }
-                0x8 => {
-                    let _ = self.write_frame(0x8, &[]).await;
-                    bail!("CDP WebSocket closed by browser");
-                }
-                0x9 => {
-                    self.write_frame(0xA, &payload).await?;
-                }
-                0xA => {}
-                0x2 => {
-                    if !fin {
-                        collecting_text = false;
-                    }
-                }
-                other => bail!("Unsupported WebSocket opcode {other:#x}"),
-            }
-        }
+        read_text_from_reader(&mut self.reader, Some(&mut self.writer), false).await
     }
 
     pub async fn close(&mut self) -> Result<()> {
-        let _ = self.write_frame(0x8, &[]).await;
+        let _ = write_ws_frame(&mut self.writer, 0x8, &[], true).await;
         let _ = self.writer.shutdown().await;
         Ok(())
     }
+}
 
-    async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
-        let mut header = Vec::with_capacity(14);
-        header.push(0x80 | (opcode & 0x0F));
-        let len = payload.len();
-        if len < 126 {
-            header.push(0x80 | (len as u8));
-        } else if len <= u16::MAX as usize {
-            header.push(0x80 | 126);
-            header.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            header.push(0x80 | 127);
-            header.extend_from_slice(&(len as u64).to_be_bytes());
+impl CdpWsReader {
+    pub async fn recv_text(&mut self) -> Result<String> {
+        read_text_from_reader(&mut self.reader, None, true).await
+    }
+}
+
+impl CdpWsWriter {
+    pub async fn send_text(&mut self, payload: &str) -> Result<()> {
+        write_ws_frame(&mut self.writer, 0x1, payload.as_bytes(), false).await
+    }
+
+    pub async fn close(&mut self) -> Result<()> {
+        let _ = write_ws_frame(&mut self.writer, 0x8, &[], false).await;
+        let _ = self.writer.shutdown().await;
+        Ok(())
+    }
+}
+
+async fn read_text_from_reader(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+    mut writer: Option<&mut tokio::net::tcp::OwnedWriteHalf>,
+    require_masked: bool,
+) -> Result<String> {
+    let mut message_buf = Vec::new();
+    let mut collecting_text = false;
+
+    loop {
+        let (fin, opcode, payload, masked) = read_ws_frame(reader).await?;
+        if require_masked && !masked {
+            bail!("Rejected unmasked client WebSocket frame");
         }
+        match opcode {
+            0x1 => {
+                if collecting_text {
+                    bail!("Received new text frame before previous fragmented frame ended");
+                }
+                message_buf.clear();
+                message_buf.extend_from_slice(&payload);
+                if fin {
+                    return String::from_utf8(std::mem::take(&mut message_buf))
+                        .context("CDP text frame is not valid UTF-8");
+                }
+                collecting_text = true;
+            }
+            0x0 => {
+                if !collecting_text {
+                    continue;
+                }
+                if message_buf.len().saturating_add(payload.len()) > MAX_FRAME_BYTES {
+                    bail!("Fragmented CDP message exceeds {MAX_FRAME_BYTES} bytes");
+                }
+                message_buf.extend_from_slice(&payload);
+                if fin {
+                    return String::from_utf8(std::mem::take(&mut message_buf))
+                        .context("Fragmented CDP text frame is not valid UTF-8");
+                }
+            }
+            0x8 => {
+                if let Some(writer) = writer.as_deref_mut() {
+                    let _ = write_ws_frame(writer, 0x8, &[], true).await;
+                }
+                bail!("CDP WebSocket closed by peer");
+            }
+            0x9 => {
+                if let Some(writer) = writer.as_deref_mut() {
+                    let _ = write_ws_frame(writer, 0xA, &payload, true).await;
+                }
+            }
+            0xA => {}
+            0x2 => {
+                if !fin {
+                    collecting_text = false;
+                }
+            }
+            other => bail!("Unsupported WebSocket opcode {other:#x}"),
+        }
+    }
+}
 
+async fn write_ws_frame(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    opcode: u8,
+    payload: &[u8],
+    mask_frames: bool,
+) -> Result<()> {
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0F));
+    let len = payload.len();
+    let mask_bit = if mask_frames { 0x80 } else { 0 };
+    if len < 126 {
+        header.push(mask_bit | (len as u8));
+    } else if len <= u16::MAX as usize {
+        header.push(mask_bit | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(mask_bit | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+
+    if mask_frames {
         let mask: [u8; 4] = rand::rng().random();
         header.extend_from_slice(&mask);
-        self.writer.write_all(&header).await?;
-
+        writer.write_all(&header).await?;
         if !payload.is_empty() {
             let mut masked = Vec::with_capacity(len);
             for (i, &byte) in payload.iter().enumerate() {
                 masked.push(byte ^ mask[i & 3]);
             }
-            self.writer.write_all(&masked).await?;
+            writer.write_all(&masked).await?;
         }
-        self.writer.flush().await?;
-        Ok(())
+    } else {
+        writer.write_all(&header).await?;
+        if !payload.is_empty() {
+            writer.write_all(payload).await?;
+        }
+    }
+    writer.flush().await?;
+    Ok(())
+}
+
+async fn read_ws_frame(
+    reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+) -> Result<(bool, u8, Vec<u8>, bool)> {
+    let mut head = [0u8; 2];
+    reader
+        .read_exact(&mut head)
+        .await
+        .context("Failed to read CDP WebSocket frame header")?;
+    let fin = (head[0] & 0x80) != 0;
+    let opcode = head[0] & 0x0F;
+    let masked = (head[1] & 0x80) != 0;
+    let len_code = head[1] & 0x7F;
+
+    let len: usize = match len_code {
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).await?;
+            u16::from_be_bytes(ext) as usize
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).await?;
+            usize::try_from(u64::from_be_bytes(ext))
+                .context("WebSocket frame length exceeds addressable size")?
+        }
+        n => n as usize,
+    };
+
+    if len > MAX_FRAME_BYTES {
+        bail!("CDP WebSocket frame ({len} bytes) exceeds limit of {MAX_FRAME_BYTES} bytes");
     }
 
-    async fn read_frame(&mut self) -> Result<(bool, u8, Vec<u8>)> {
-        let mut head = [0u8; 2];
-        self.reader
-            .read_exact(&mut head)
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        reader.read_exact(&mut m).await?;
+        Some(m)
+    } else {
+        None
+    };
+
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        reader
+            .read_exact(&mut payload)
             .await
-            .context("Failed to read CDP WebSocket frame header")?;
-        let fin = (head[0] & 0x80) != 0;
-        let opcode = head[0] & 0x0F;
-        let masked = (head[1] & 0x80) != 0;
-        let len_code = head[1] & 0x7F;
-
-        let len: usize = match len_code {
-            126 => {
-                let mut ext = [0u8; 2];
-                self.reader.read_exact(&mut ext).await?;
-                u16::from_be_bytes(ext) as usize
-            }
-            127 => {
-                let mut ext = [0u8; 8];
-                self.reader.read_exact(&mut ext).await?;
-                usize::try_from(u64::from_be_bytes(ext))
-                    .context("WebSocket frame length exceeds addressable size")?
-            }
-            n => n as usize,
-        };
-
-        if len > MAX_FRAME_BYTES {
-            bail!("CDP WebSocket frame ({len} bytes) exceeds limit of {MAX_FRAME_BYTES} bytes");
-        }
-
-        let mask = if masked {
-            let mut m = [0u8; 4];
-            self.reader.read_exact(&mut m).await?;
-            Some(m)
-        } else {
-            None
-        };
-
-        let mut payload = vec![0u8; len];
-        if len > 0 {
-            self.reader
-                .read_exact(&mut payload)
-                .await
-                .context("Failed to read CDP WebSocket frame payload")?;
-        }
-        if let Some(m) = mask {
-            for (i, byte) in payload.iter_mut().enumerate() {
-                *byte ^= m[i & 3];
-            }
-        }
-
-        Ok((fin, opcode, payload))
+            .context("Failed to read CDP WebSocket frame payload")?;
     }
+    if let Some(m) = mask {
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte ^= m[i & 3];
+        }
+    }
+
+    Ok((fin, opcode, payload, masked))
 }
 
 pub(crate) fn compute_accept_key(client_key: &str) -> String {
@@ -328,6 +454,33 @@ mod tests {
             compute_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
             "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
+    }
+
+    #[tokio::test]
+    async fn websocket_server_accept_handshakes_and_uses_unmasked_frames() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (ws, target) = CdpWebSocket::accept(stream).await.unwrap();
+            assert_eq!(target, "/bridge");
+            let (mut reader, mut writer) = ws.into_parts();
+            let msg = reader.recv_text().await.unwrap();
+            assert_eq!(msg, "ping");
+            writer.send_text("pong").await.unwrap();
+            let large = reader.recv_text().await.unwrap();
+            assert_eq!(large.len(), 300);
+            writer.send_text(&large).await.unwrap();
+        });
+        let mut client = CdpWebSocket::connect(&format!("ws://{addr}/bridge"))
+            .await
+            .unwrap();
+        client.send_text("ping").await.unwrap();
+        assert_eq!(client.recv_text().await.unwrap(), "pong");
+        let large = "x".repeat(300);
+        client.send_text(&large).await.unwrap();
+        assert_eq!(client.recv_text().await.unwrap(), large);
+        server.await.unwrap();
     }
 
     #[tokio::test]

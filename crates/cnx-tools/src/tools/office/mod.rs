@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use super::{Tool, WorkspacePath};
 
+mod document;
 mod docx;
 mod docx_writer;
 mod pdf;
@@ -16,6 +17,7 @@ mod table;
 mod xlsx;
 mod xlsx_writer;
 
+pub use document::{extract_office_document_text, is_supported_office_document_path};
 pub use docx::DocxReader;
 pub use docx_writer::{DocxWriteOptions, DocxWriter};
 pub use pdf::{extract_pdf_preview, PdfPreview};
