@@ -216,7 +216,6 @@ impl Render for DetachedDockWindowView {
                     .h(px(38.))
                     .px_3()
                     .flex_shrink_0()
-                    .window_control_area(gpui::WindowControlArea::Drag)
                     .border_b_1()
                     .border_color(rgba(c.card_border))
                     .bg(rgb(c.sidebar_bg))
@@ -229,7 +228,10 @@ impl Render for DetachedDockWindowView {
                             .h_flex()
                             .items_center()
                             .gap(px(6.))
+                            .flex_1()
+                            .h_full()
                             .min_w_0()
+                            .window_control_area(gpui::WindowControlArea::Drag)
                             .child(Icon::new(glyph).size(px(13.5)))
                             .child(
                                 div()
@@ -814,7 +816,6 @@ impl Render for PopoutWindowView {
                         div()
                             .h(px(44.))
                             .px_4()
-                            .window_control_area(gpui::WindowControlArea::Drag)
                             .border_b_1()
                             .border_color(rgba(c.card_border))
                             .h_flex()
@@ -826,7 +827,10 @@ impl Render for PopoutWindowView {
                                     .h_flex()
                                     .items_center()
                                     .gap_2()
+                                    .flex_1()
+                                    .h_full()
                                     .min_w_0()
+                                    .window_control_area(gpui::WindowControlArea::Drag)
                                     .child(Icon::new(Glyph::MessageSquare).size(px(15.)))
                                     .child(div().font_semibold().truncate().child(title_str))
                                     .when(running_now, |row| {
@@ -948,7 +952,6 @@ impl Render for PopoutWindowView {
                         div()
                             .h(px(44.))
                             .px_4()
-                            .window_control_area(gpui::WindowControlArea::Drag)
                             .border_b_1()
                             .border_color(rgba(c.card_border))
                             .h_flex()
@@ -960,7 +963,10 @@ impl Render for PopoutWindowView {
                                     .h_flex()
                                     .items_center()
                                     .gap_2()
+                                    .flex_1()
+                                    .h_full()
                                     .min_w_0()
+                                    .window_control_area(gpui::WindowControlArea::Drag)
                                     .child(Icon::new(Glyph::Workflow).size(px(14.)))
                                     .child(div().font_semibold().truncate().child(format!(
                                         "{} · {}",
@@ -1197,7 +1203,6 @@ impl Render for PopoutWindowView {
                         div()
                             .h(px(44.))
                             .px_4()
-                            .window_control_area(gpui::WindowControlArea::Drag)
                             .border_b_1()
                             .border_color(rgba(c.card_border))
                             .h_flex()
@@ -1209,7 +1214,10 @@ impl Render for PopoutWindowView {
                                     .h_flex()
                                     .items_center()
                                     .gap_2()
+                                    .flex_1()
+                                    .h_full()
                                     .min_w_0()
+                                    .window_control_area(gpui::WindowControlArea::Drag)
                                     .child(crate::brand_icons::file_type_icon(
                                         &rel_clone, 14., dark,
                                     ))
@@ -1326,7 +1334,6 @@ impl Render for PopoutWindowView {
                         div()
                             .h(px(46.))
                             .px_4()
-                            .window_control_area(gpui::WindowControlArea::Drag)
                             .border_b_1()
                             .border_color(rgba(c.card_border))
                             .h_flex()
@@ -1336,9 +1343,15 @@ impl Render for PopoutWindowView {
                                 div()
                                     .font_semibold()
                                     .truncate()
+                                    .window_control_area(gpui::WindowControlArea::Drag)
                                     .child(format!("Diff — {}", workspace.display())),
                             )
-                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .h_full()
+                                    .flex_1()
+                                    .window_control_area(gpui::WindowControlArea::Drag),
+                            )
                             .children(
                                 [
                                     (

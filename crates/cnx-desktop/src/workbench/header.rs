@@ -246,8 +246,7 @@ impl PiDesktopApp {
             })
             .child(
                 div()
-                    .id("workbench-header-drag")
-                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .id("workbench-header-row")
                     .h_full()
                     .flex_1()
                     .min_w_0()
@@ -351,6 +350,11 @@ impl PiDesktopApp {
                                         .text_size(self.ui_text(14.))
                                         .font_semibold()
                                         .text_color(rgb(c.text_primary))
+                                        // Windows hit-tests the whole drag region before
+                                        // dispatching clicks, so the drag area must not wrap
+                                        // any interactive buttons. Keep it on the title text
+                                        // and empty header space only.
+                                        .window_control_area(gpui::WindowControlArea::Drag)
                                         .child(title),
                                 )
                                 .when(self.native_ui.live_skill_recorder.is_recording(), |row| {

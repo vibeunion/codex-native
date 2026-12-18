@@ -1269,15 +1269,16 @@ fn title_row(surface: &Rc<Surface>, theme: &Theme) -> AnyElement {
     match PLATFORM {
         Platform::Windows => row
             .h(px(WINDOWS_CAPTION_HEIGHT))
-            .window_control_area(WindowControlArea::Drag)
             .child(
                 div()
                     .flex_1()
+                    .h_full()
                     .pl(px(12.0))
                     .text_size(px(12.0))
                     .text_color(color)
                     .overflow_hidden()
                     .whitespace_nowrap()
+                    .window_control_area(WindowControlArea::Drag)
                     .child(title),
             )
             .child(controls(

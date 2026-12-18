@@ -43,9 +43,6 @@ impl PiDesktopApp {
             .h(px(48.))
             .pl_3()
             .when(!show_docked_caption_controls, |hdr| hdr.pr_3())
-            .when(!is_detached, |hdr| {
-                hdr.window_control_area(gpui::WindowControlArea::Drag)
-            })
             .border_b_1()
             .border_color(rgba(colors.card_border))
             .gap_1p5()
@@ -55,6 +52,9 @@ impl PiDesktopApp {
                     .font_semibold()
                     .text_color(rgb(colors.text_primary))
                     .truncate()
+                    .when(!is_detached, |el| {
+                        el.window_control_area(gpui::WindowControlArea::Drag)
+                    })
                     .child(self.active_right_panel_title()),
             )
             .when(is_diff_tab && !self.review.branches.is_empty(), |row| {
@@ -126,7 +126,9 @@ impl PiDesktopApp {
                     )
                 },
             )
-            .child(div().flex_1())
+            .child(div().h_full().flex_1().when(!is_detached, |el| {
+                el.window_control_area(gpui::WindowControlArea::Drag)
+            }))
             .when(is_diff_tab, |row| {
                 row.child(self.review_diff_options_menu(cx)).child(
                     icon_button(

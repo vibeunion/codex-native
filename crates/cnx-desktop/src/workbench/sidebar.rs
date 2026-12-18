@@ -225,8 +225,6 @@ impl PiDesktopApp {
             // On macOS: traffic lights take ~96px, followed by sidebar toggle, back, and forward.
             .child(
                 div()
-                    .id("sidebar-titlebar-drag")
-                    .window_control_area(gpui::WindowControlArea::Drag)
                     .pt(px(10.))
                     .h(px(56.))
                     .pl(px(if cfg!(target_os = "macos") { 96. } else { 16. }))
@@ -234,7 +232,6 @@ impl PiDesktopApp {
                     .flex_shrink_0()
                     .h_flex()
                     .items_center()
-                    .justify_between()
                     .child(
                         div()
                             .h_flex()
@@ -282,6 +279,8 @@ impl PiDesktopApp {
                                     })),
                             ),
                     )
+                    // Keep the Windows drag hitbox on empty space, not around buttons.
+                    .child(crate::ui_primitives::window_drag_spacer())
                     .child(
                         div()
                             .h_flex()
