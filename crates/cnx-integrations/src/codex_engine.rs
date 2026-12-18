@@ -987,7 +987,9 @@ mod tests {
         fs::write(&binary, b"harness").unwrap();
         assert!(bundled_harness_engine_status(&exe, Some(&binary)).is_none());
 
-        let archive = dir.path().join(crate::bundled_harness::BUNDLED_HARNESS_ARCHIVE_NAME);
+        let archive = dir
+            .path()
+            .join(crate::bundled_harness::BUNDLED_HARNESS_ARCHIVE_NAME);
         fs::write(&archive, b"archive").unwrap();
         let pending = bundled_harness_engine_status(&exe, None).unwrap();
         assert_eq!(pending.binary_path.as_deref(), Some(archive.as_path()));
