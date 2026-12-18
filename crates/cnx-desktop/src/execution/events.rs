@@ -148,13 +148,23 @@ impl PiDesktopApp {
                         | AgentEvent::WorkflowUpdated(_)
                 )
             });
+        let turn_had_tools = self.session_ref(session_id).is_some_and(|s| {
+            s.messages
+                .iter()
+                .rev()
+                .take_while(|m| m.role != cnx_runtime::Role::User)
+                .any(|m| m.role == cnx_runtime::Role::Tool || !m.tool_calls.is_empty())
+        });
         let mut touches_review_or_terminal = false;
         for event in events {
-            if matches!(
-                &event,
-                AgentEvent::ToolCallFinished { .. } | AgentEvent::Completed { .. }
-            ) {
-                touches_review_or_terminal = true;
+            match &event {
+                AgentEvent::ToolCallFinished { .. } => {
+                    touches_review_or_terminal = true;
+                }
+                AgentEvent::Completed { .. } if turn_had_tools => {
+                    touches_review_or_terminal = true;
+                }
+                _ => {}
             }
             self.apply_agent_event_for_session_inner(session_id, event, cx);
         }

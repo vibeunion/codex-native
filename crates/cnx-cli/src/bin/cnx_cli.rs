@@ -78,8 +78,28 @@ async fn main() -> Result<()> {
     if let Some(exit_code) = cnx_runtime::maybe_run_windows_sandbox_helper_from_args() {
         std::process::exit(exit_code);
     }
+    if let Some(exit_code) = cnx_runtime::multicall::maybe_run_multicall_from_env() {
+        std::process::exit(exit_code);
+    }
+    let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_cli_args
+        .first()
+        .is_some_and(|a| a == "swarm-bench" || a == "--swarm-bench")
+    {
+        let mut cfg = cnx_runtime::SwarmBenchConfig::default();
+        if raw_cli_args.iter().any(|a| a == "--worktree") {
+            cfg.use_worktree_write = true;
+        }
+        let report = cnx_runtime::run_deterministic_swarm_stress_benchmark(cfg).await?;
+        if raw_cli_args.iter().any(|a| a == "--json") {
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        } else {
+            print!("{}", report.to_markdown());
+        }
+        return Ok(());
+    }
     cnx_runtime::prepend_bundled_windows_coreutils_to_process_path(&[]);
-    let parsed = parse_cli_args(std::env::args().skip(1))?;
+    let parsed = parse_cli_args(raw_cli_args)?;
     let shared_dir = default_shared_sessions_dir();
 
     match &parsed.command {

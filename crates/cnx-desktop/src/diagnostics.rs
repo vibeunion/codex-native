@@ -157,6 +157,7 @@ pub(crate) struct RuntimeDebugSnapshot {
     pub refresh_hz: Option<f32>,
     pub appearance: String,
     pub display: Option<String>,
+    pub frame_telemetry: Option<crate::frame_telemetry::FrameTelemetrySnapshot>,
 }
 
 impl RuntimeDebugSnapshot {
@@ -183,6 +184,7 @@ impl RuntimeDebugSnapshot {
             refresh_hz,
             appearance: format!("{:?}", window.appearance()),
             display,
+            frame_telemetry: None,
         }
     }
 }
@@ -274,6 +276,10 @@ pub(crate) fn collect_debug_info(
         ));
         if let Some(display) = runtime.display.as_deref() {
             out.push_str(&format!("- **Display**: `{display}`\n"));
+        }
+        if let Some(ft) = runtime.frame_telemetry.as_ref() {
+            out.push('\n');
+            out.push_str(&ft.format_markdown_summary());
         }
     }
     if let Some(workspace) = workspace {

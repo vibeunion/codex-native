@@ -308,26 +308,44 @@ fn handle_mock_openai_http<R: Read, W: Write>(
             format!("🚀 流式响应验证通过（#{seq}）：已处理「{snippet}」，端到端链路正常。")
         };
 
-        let chars: Vec<char> = answer.chars().collect();
-        let split = (chars.len() / 2).max(1).min(chars.len());
-        let part1: String = chars[..split].iter().collect();
-        let part2: String = chars[split..].iter().collect();
+        if user_text.contains("e2e-perf-stream") {
+            let chunks = [
+                "First settled streaming architecture paragraph exceeding ninety-six bytes so the incremental Markdown prefix cache freezes closed blocks cleanly.\n\n",
+                "```rust\n",
+                "pub fn verify_frame_isolation(renders: u64) -> bool {\n",
+                "    renders == 0\n",
+                "}\n",
+                "```\n\n",
+                "Second settled paragraph confirming domain-epoch isolation across GPUI sub-views while the right-hand panel remains mounted.\n\n",
+                "🚀 流式响应验证通过（",
+                &format!("#{seq}）：增量前缀缓存与子视图零无关重绘校验完成。"),
+            ];
+            for (idx, piece) in chunks.iter().enumerate() {
+                send_sse(
+                    &mut writer,
+                    json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": if idx == 0 {
+                                json!({ "role": "assistant", "content": piece })
+                            } else {
+                                json!({ "content": piece })
+                            },
+                            "finish_reason": Value::Null,
+                        }],
+                    }),
+                )?;
+                std::thread::sleep(Duration::from_millis(18));
+            }
+        } else {
+            let chars: Vec<char> = answer.chars().collect();
+            let split = (chars.len() / 2).max(1).min(chars.len());
+            let part1: String = chars[..split].iter().collect();
+            let part2: String = chars[split..].iter().collect();
 
-        send_sse(
-            &mut writer,
-            json!({
-                "id": cmpl_id,
-                "object": "chat.completion.chunk",
-                "model": model,
-                "choices": [{
-                    "index": 0,
-                    "delta": { "role": "assistant", "content": part1 },
-                    "finish_reason": Value::Null,
-                }],
-            }),
-        )?;
-        std::thread::sleep(Duration::from_millis(25));
-        if !part2.is_empty() {
             send_sse(
                 &mut writer,
                 json!({
@@ -336,11 +354,27 @@ fn handle_mock_openai_http<R: Read, W: Write>(
                     "model": model,
                     "choices": [{
                         "index": 0,
-                        "delta": { "content": part2 },
+                        "delta": { "role": "assistant", "content": part1 },
                         "finish_reason": Value::Null,
                     }],
                 }),
             )?;
+            std::thread::sleep(Duration::from_millis(25));
+            if !part2.is_empty() {
+                send_sse(
+                    &mut writer,
+                    json!({
+                        "id": cmpl_id,
+                        "object": "chat.completion.chunk",
+                        "model": model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": part2 },
+                            "finish_reason": Value::Null,
+                        }],
+                    }),
+                )?;
+            }
         }
         send_sse(
             &mut writer,
@@ -1367,6 +1401,13 @@ fn dispatch_foreground_rpc(
             "brand": app.identity.brand_name,
         })),
         "ui/snapshot" => Ok(build_ui_snapshot(app)),
+        "ui/perf_snapshot" | "perf.snapshot" => {
+            Ok(app.caches.frame_telemetry.borrow().snapshot().to_json_value())
+        }
+        "ui/perf_reset" | "perf.reset" => {
+            app.caches.frame_telemetry.borrow_mut().reset();
+            Ok(json!({ "ok": true }))
+        }
         "ui/configure_provider" => {
             if let Some(lang) = params.get("language").and_then(Value::as_str) {
                 let target_lang = if lang.trim().eq_ignore_ascii_case("en") {

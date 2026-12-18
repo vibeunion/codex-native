@@ -453,7 +453,7 @@ mod tests {
             source: ApprovalRuleSource::Local,
         }]));
 
-        let (tx, mut rx) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel::<crate::agent::ToolApprovalRequest>(4);
         let responder = tokio::spawn(async move {
             let first = rx.recv().await.expect("first unsandboxed approval request");
             assert!(first.reason.contains("Unsandboxed"));

@@ -123,10 +123,14 @@ Filename: "{app}\coreutils\coreutils.exe"; Parameters: "coreutils-manager refres
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
+Type: files; Name: "{app}\office-cli.exe"
+Type: files; Name: "{app}\calc-cli.exe"
 Type: filesandordirs; Name: "{app}\coreutils\bin"
 Type: filesandordirs; Name: "{app}\coreutils"
 
 [Code]
+function CreateHardLinkW(lpFileName, lpExistingFileName: string; lpSecurityAttributes: Integer): BOOL;
+  external 'CreateHardLinkW@kernel32.dll stdcall';
 function TrimTrailingBackslash(const S: string): string;
 begin
   Result := Trim(S);
@@ -215,21 +219,46 @@ begin
   end;
 end;
 
+procedure EnsureMulticallCompanionLinks(const AppDir: string);
+var
+  MainExe, OfficeExe, CalcExe: string;
+begin
+  MainExe := AddBackslash(AppDir) + '{#AppExeName}';
+  if not FileExists(MainExe) then
+    Exit;
+  OfficeExe := AddBackslash(AppDir) + 'office-cli.exe';
+  if not FileExists(OfficeExe) then
+  begin
+    if not CreateHardLinkW(OfficeExe, MainExe, 0) then
+      FileCopy(MainExe, OfficeExe, False);
+  end;
+  CalcExe := AddBackslash(AppDir) + 'calc-cli.exe';
+  if not FileExists(CalcExe) then
+  begin
+    if not CreateHardLinkW(CalcExe, MainExe, 0) then
+      FileCopy(MainExe, CalcExe, False);
+  end;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   OldPath, NewPath, AppDir, CoreutilsBin: string;
 begin
-  if (CurStep = ssPostInstall) and WizardIsTaskSelected('addtopath') then
+  if CurStep = ssPostInstall then
   begin
-    if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OldPath) then
-      OldPath := '';
     AppDir := ExpandConstant('{app}');
-    NewPath := AppendToPathString(OldPath, AppDir);
-    CoreutilsBin := AddBackslash(AppDir) + 'coreutils\bin';
-    if DirExists(CoreutilsBin) then
-      NewPath := AppendToPathString(NewPath, CoreutilsBin);
-    if NewPath <> OldPath then
-      RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
+    EnsureMulticallCompanionLinks(AppDir);
+    if WizardIsTaskSelected('addtopath') then
+    begin
+      if not RegQueryStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', OldPath) then
+        OldPath := '';
+      NewPath := AppendToPathString(OldPath, AppDir);
+      CoreutilsBin := AddBackslash(AppDir) + 'coreutils\bin';
+      if DirExists(CoreutilsBin) then
+        NewPath := AppendToPathString(NewPath, CoreutilsBin);
+      if NewPath <> OldPath then
+        RegWriteExpandStringValue(HKEY_CURRENT_USER, 'Environment', 'Path', NewPath);
+    end;
   end;
 end;
 

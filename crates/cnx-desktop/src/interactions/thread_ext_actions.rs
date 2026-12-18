@@ -41,7 +41,8 @@ impl PiDesktopApp {
         let ws = self.active_workspace_dir();
         let branch = self.review.active_branch.clone();
         let last_err = self.run_error.clone();
-        let runtime = crate::diagnostics::RuntimeDebugSnapshot::capture(window, cx);
+        let mut runtime = crate::diagnostics::RuntimeDebugSnapshot::capture(window, cx);
+        runtime.frame_telemetry = Some(self.caches.frame_telemetry.borrow().snapshot());
         let hud =
             crate::diagnostics::performance_hud_visible(self.preferences.performance_hud_enabled);
         let worker = self.runtime.spawn_blocking(move || {
@@ -78,7 +79,8 @@ impl PiDesktopApp {
         let ws = self.active_workspace_dir();
         let branch = self.review.active_branch.clone();
         let last_err = self.run_error.clone();
-        let runtime = crate::diagnostics::RuntimeDebugSnapshot::capture(window, cx);
+        let mut runtime = crate::diagnostics::RuntimeDebugSnapshot::capture(window, cx);
+        runtime.frame_telemetry = Some(self.caches.frame_telemetry.borrow().snapshot());
         let hud =
             crate::diagnostics::performance_hud_visible(self.preferences.performance_hud_enabled);
         let win = window.window_handle();

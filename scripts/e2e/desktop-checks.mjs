@@ -325,6 +325,113 @@ export async function runDesktopFeatureChecks({
   );
 
   await recordCheck(
+    "03b-desktop-stream-perf-isolation",
+    "流式输出期间 GPUI 子视图零无关重绘、增量前缀缓存命中与 P95 帧耗时回归门禁",
+    async () => {
+      // Mount the right-hand files panel before resetting telemetry so any spurious
+      // cross-domain broadcast during streaming would wake ReviewPaneView.
+      await driver.call("ui/navigate", {
+        nav: "chat",
+        right_panel_tab: "files",
+        right_panel_visible: true,
+      });
+      await sleep(80);
+
+      const resetBefore = await driver.call("ui/perf_reset", {});
+      assert.equal(resetBefore.ok, true);
+
+      const clearedSnap = await driver.call("ui/perf_snapshot", {});
+      assert.equal(clearedSnap.total_frames_recorded, 0);
+      assert.equal(clearedSnap.sub_views.review_pane.renders, 0);
+      assert.equal(clearedSnap.sub_views.terminal_drawer.renders, 0);
+
+      const perfPrompt = liveCfg.enabled
+        ? "请输出两段简短的架构说明并在中间附带一段 4 行 Rust 示例代码块，结尾写上“性能校验完成”（不要调用任何工具）。"
+        : "e2e-perf-stream 请执行多段代码围栏流式渲染与子视图重绘隔离门禁校验";
+      await driver.call("ui/chat_submit", { prompt: perfPrompt });
+
+      await pollUntil(
+        "desktop perf-isolation stream turn finish",
+        async () => {
+          const s = await driver.call("ui/snapshot");
+          if (s.any_executing) return null;
+          if (s.run_error) {
+            throw new Error(`Perf stream turn error: ${s.run_error}`);
+          }
+          const msgs = s.active_session?.messages || [];
+          const lastAssistant = [...msgs]
+            .reverse()
+            .find((m) => m.role === "assistant");
+          if (!lastAssistant) return null;
+          const txt = String(lastAssistant.content || "");
+          return liveCfg.enabled
+            ? txt.includes("性能校验完成") || txt.length >= 40
+            : txt.includes("增量前缀缓存与子视图零无关重绘校验完成");
+        },
+        { timeoutMs: llmTimeoutMs },
+      );
+
+      // Give GPUI foreground executor one frame tick to flush final TranscriptView paint.
+      await sleep(50);
+      const perf = await driver.call("ui/perf_snapshot", {});
+      const maxP95RenderUs = Number(
+        process.env.CNX_E2E_MAX_P95_RENDER_US || "25000",
+      );
+
+      assert.ok(
+        perf.sub_views.transcript.wakes >= 2,
+        `Expected TranscriptView wakes >= 2 during streaming, got ${perf.sub_views.transcript.wakes}`,
+      );
+      assert.equal(
+        perf.sub_views.review_pane.renders,
+        0,
+        `ReviewPaneView must have 0 unrelated re-renders during pure streaming turn (got ${perf.sub_views.review_pane.renders})`,
+      );
+      assert.equal(
+        perf.sub_views.terminal_drawer.renders,
+        0,
+        `TerminalDrawerView must have 0 unrelated re-renders during pure streaming turn (got ${perf.sub_views.terminal_drawer.renders})`,
+      );
+      assert.ok(
+        perf.sub_views.review_pane.skipped_by_epoch_gate >= 2,
+        `Expected ReviewPaneView domain-epoch gate skips >= 2, got ${perf.sub_views.review_pane.skipped_by_epoch_gate}`,
+      );
+      assert.ok(
+        perf.p95_render_us <= maxP95RenderUs,
+        `P95 view build latency ${perf.p95_render_us} us exceeded budget ${maxP95RenderUs} us`,
+      );
+      if (!liveCfg.enabled && perf.sub_views.transcript.renders >= 2) {
+        assert.ok(
+          perf.prefix_cache.incremental_prefix_hits >= 1 ||
+            perf.prefix_cache.last_frozen_prefix_bytes >= 96,
+          `Expected incremental Markdown prefix cache activity, got ${JSON.stringify(perf.prefix_cache)}`,
+        );
+      }
+
+      await driver.call("ui/navigate", {
+        nav: "chat",
+        right_panel_visible: false,
+      });
+
+      return {
+        totalFrames: perf.total_frames_recorded,
+        p50RenderUs: perf.p50_render_us,
+        p95RenderUs: perf.p95_render_us,
+        p99RenderUs: perf.p99_render_us,
+        maxP95BudgetUs: maxP95RenderUs,
+        transcriptRenders: perf.sub_views.transcript.renders,
+        reviewPaneRenders: perf.sub_views.review_pane.renders,
+        reviewPaneSkipped: perf.sub_views.review_pane.skipped_by_epoch_gate,
+        terminalRenders: perf.sub_views.terminal_drawer.renders,
+        prefixCacheHitRatePct: Number(
+          (perf.prefix_cache.hit_rate_pct || 0).toFixed(1),
+        ),
+        frozenPrefixBytes: perf.prefix_cache.last_frozen_prefix_bytes,
+      };
+    },
+  );
+
+  await recordCheck(
     "04-desktop-tool-approval",
     "桌面端 CodexStrict 写入工具拦截弹窗与批准执行闭环",
     async () => {

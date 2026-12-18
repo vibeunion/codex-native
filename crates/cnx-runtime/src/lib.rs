@@ -7,6 +7,7 @@ pub mod codex_app_server;
 pub mod compact;
 pub mod identity;
 pub mod session_runtime;
+pub mod swarm_bench;
 pub mod turn_runner;
 pub mod types;
 pub mod usage_analytics;
@@ -56,8 +57,11 @@ pub use cnx_sandbox::{
     ssh_bridge, windows_sandbox, DirectCommandSpec, ShellOrDirectCommand, WINDOWS_BRUSH_SHELL_ARG,
 };
 pub use cnx_tools::{
-    codebase_index, codex_memories, lsp, skill_recorder, skills, tools, workspace_context,
-    workspace_search,
+    codebase_index, codex_memories, lsp, multicall, skill_recorder, skills, tools,
+    workspace_context, workspace_search,
+};
+pub use swarm_bench::{
+    run_deterministic_swarm_stress_benchmark, SwarmBenchConfig, SwarmStressReport,
 };
 
 pub use agent::delegation::{

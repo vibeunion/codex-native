@@ -1,4 +1,5 @@
 use super::*;
+use crate::frame_telemetry::SubViewKind;
 
 fn should_wake_sub_view(
     gate_active: bool,
@@ -18,6 +19,33 @@ fn should_wake_sub_view(
     false
 }
 
+fn observe_sub_view_decision(
+    app: &Entity<PiDesktopApp>,
+    kind: SubViewKind,
+    domain_epoch_fn: fn(&crate::ui_state::DomainRenderEpochs) -> u64,
+    last_seen: &mut (u64, u64),
+    cx: &App,
+) -> bool {
+    let app_ref = app.read(cx);
+    let sv = &app_ref.sub_views;
+    let gate_active = sv.domain_gate_active.get();
+    let cur = sv.epochs.get();
+    let decision = should_wake_sub_view(
+        gate_active,
+        cur.root_broadcast,
+        domain_epoch_fn(&cur),
+        last_seen,
+    );
+    if gate_active {
+        app_ref
+            .caches
+            .frame_telemetry
+            .borrow_mut()
+            .record_wake_decision(kind, decision);
+    }
+    decision
+}
+
 /// Independent GPUI entity sub-view for the bottom composer bar.
 /// Typing in `input_state` notifies only this entity instead of the full window.
 pub(crate) struct ComposerView {
@@ -29,13 +57,12 @@ impl ComposerView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
         let ep = app.read(cx).sub_views.epochs.get();
         cx.observe(&app, |this, app, cx| {
-            let sv = &app.read(cx).sub_views;
-            let cur = sv.epochs.get();
-            if should_wake_sub_view(
-                sv.domain_gate_active.get(),
-                cur.root_broadcast,
-                cur.composer,
+            if observe_sub_view_decision(
+                &app,
+                SubViewKind::Composer,
+                |e| e.composer,
                 &mut this.last_seen_epochs,
+                cx,
             ) {
                 cx.notify();
             }
@@ -50,13 +77,14 @@ impl ComposerView {
 
 impl Render for ComposerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t0 = std::time::Instant::now();
         let colors = if Theme::global(cx).is_dark() {
             ThemeColors::dark()
         } else {
             ThemeColors::light()
         };
         let content_width = self.app.read(cx).composer_content_width(window);
-        self.app.update(cx, |app, cx| {
+        let el = self.app.update(cx, |app, cx| {
             if app.skill_prompt.prompt_library_open || app.skill_prompt.prompt_history_search_open {
                 app.ensure_skill_prompt_inputs(window, cx);
             }
@@ -64,7 +92,15 @@ impl Render for ComposerView {
                 app.ensure_mcp_ui_inputs(window, cx);
             }
             app.composer(content_width, &colors, window, cx)
-        })
+        });
+        let now = std::time::Instant::now();
+        self.app
+            .read(cx)
+            .caches
+            .frame_telemetry
+            .borrow_mut()
+            .record_sub_view_render(SubViewKind::Composer, now.saturating_duration_since(t0), now);
+        el
     }
 }
 
@@ -79,13 +115,12 @@ impl TerminalDrawerView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
         let ep = app.read(cx).sub_views.epochs.get();
         cx.observe(&app, |this, app, cx| {
-            let sv = &app.read(cx).sub_views;
-            let cur = sv.epochs.get();
-            if should_wake_sub_view(
-                sv.domain_gate_active.get(),
-                cur.root_broadcast,
-                cur.terminal,
+            if observe_sub_view_decision(
+                &app,
+                SubViewKind::TerminalDrawer,
+                |e| e.terminal,
                 &mut this.last_seen_epochs,
+                cx,
             ) {
                 cx.notify();
             }
@@ -100,6 +135,7 @@ impl TerminalDrawerView {
 
 impl Render for TerminalDrawerView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t0 = std::time::Instant::now();
         let colors = if Theme::global(cx).is_dark() {
             ThemeColors::dark()
         } else {
@@ -120,13 +156,25 @@ impl Render for TerminalDrawerView {
                 pref_h,
             ))
         };
-        self.app.update(cx, |app, cx| {
+        let el = self.app.update(cx, |app, cx| {
             app.sync_terminal_workspaces(cx);
             if app.dev_preview.agent_proc_expanded_id.is_some() {
                 app.ensure_dev_preview_inputs(window, cx);
             }
             app.terminal_drawer_surface(&colors, fixed_height, cx)
-        })
+        });
+        let now = std::time::Instant::now();
+        self.app
+            .read(cx)
+            .caches
+            .frame_telemetry
+            .borrow_mut()
+            .record_sub_view_render(
+                SubViewKind::TerminalDrawer,
+                now.saturating_duration_since(t0),
+                now,
+            );
+        el
     }
 }
 
@@ -140,13 +188,12 @@ impl ReviewPaneView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
         let ep = app.read(cx).sub_views.epochs.get();
         cx.observe(&app, |this, app, cx| {
-            let sv = &app.read(cx).sub_views;
-            let cur = sv.epochs.get();
-            if should_wake_sub_view(
-                sv.domain_gate_active.get(),
-                cur.root_broadcast,
-                cur.review,
+            if observe_sub_view_decision(
+                &app,
+                SubViewKind::ReviewPane,
+                |e| e.review,
                 &mut this.last_seen_epochs,
+                cx,
             ) {
                 cx.notify();
             }
@@ -161,19 +208,32 @@ impl ReviewPaneView {
 
 impl Render for ReviewPaneView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t0 = std::time::Instant::now();
         let colors = if Theme::global(cx).is_dark() {
             ThemeColors::dark()
         } else {
             ThemeColors::light()
         };
-        self.app.update(cx, |app, cx| {
+        let el = self.app.update(cx, |app, cx| {
             match app.overlay_ui.right_panel_tab {
                 RightPanelTab::GitHub => app.ensure_github_inputs(window, cx),
                 RightPanelTab::Preview => app.ensure_dev_preview_inputs(window, cx),
                 _ => {}
             }
             app.review_view_with_window(Some(window), &colors, cx)
-        })
+        });
+        let now = std::time::Instant::now();
+        self.app
+            .read(cx)
+            .caches
+            .frame_telemetry
+            .borrow_mut()
+            .record_sub_view_render(
+                SubViewKind::ReviewPane,
+                now.saturating_duration_since(t0),
+                now,
+            );
+        el
     }
 }
 
@@ -187,13 +247,12 @@ impl SidebarView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
         let ep = app.read(cx).sub_views.epochs.get();
         cx.observe(&app, |this, app, cx| {
-            let sv = &app.read(cx).sub_views;
-            let cur = sv.epochs.get();
-            if should_wake_sub_view(
-                sv.domain_gate_active.get(),
-                cur.root_broadcast,
-                cur.sidebar,
+            if observe_sub_view_decision(
+                &app,
+                SubViewKind::Sidebar,
+                |e| e.sidebar,
                 &mut this.last_seen_epochs,
+                cx,
             ) {
                 cx.notify();
             }
@@ -208,12 +267,21 @@ impl SidebarView {
 
 impl Render for SidebarView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t0 = std::time::Instant::now();
         let colors = if Theme::global(cx).is_dark() {
             ThemeColors::dark()
         } else {
             ThemeColors::light()
         };
-        self.app.update(cx, |app, cx| app.sidebar(&colors, cx))
+        let el = self.app.update(cx, |app, cx| app.sidebar(&colors, cx));
+        let now = std::time::Instant::now();
+        self.app
+            .read(cx)
+            .caches
+            .frame_telemetry
+            .borrow_mut()
+            .record_sub_view_render(SubViewKind::Sidebar, now.saturating_duration_since(t0), now);
+        el
     }
 }
 
@@ -229,13 +297,12 @@ impl TranscriptView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
         let ep = app.read(cx).sub_views.epochs.get();
         cx.observe(&app, |this, app, cx| {
-            let sv = &app.read(cx).sub_views;
-            let cur = sv.epochs.get();
-            if should_wake_sub_view(
-                sv.domain_gate_active.get(),
-                cur.root_broadcast,
-                cur.transcript,
+            if observe_sub_view_decision(
+                &app,
+                SubViewKind::Transcript,
+                |e| e.transcript,
                 &mut this.last_seen_epochs,
+                cx,
             ) {
                 cx.notify();
             }
@@ -250,12 +317,25 @@ impl TranscriptView {
 
 impl Render for TranscriptView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t0 = std::time::Instant::now();
         let colors = if Theme::global(cx).is_dark() {
             ThemeColors::dark()
         } else {
             ThemeColors::light()
         };
-        self.app.update(cx, |app, cx| app.chat(window, &colors, cx))
+        let el = self.app.update(cx, |app, cx| app.chat(window, &colors, cx));
+        let now = std::time::Instant::now();
+        self.app
+            .read(cx)
+            .caches
+            .frame_telemetry
+            .borrow_mut()
+            .record_sub_view_render(
+                SubViewKind::Transcript,
+                now.saturating_duration_since(t0),
+                now,
+            );
+        el
     }
 }
 

@@ -185,14 +185,34 @@ impl PiDesktopApp {
                         .then(|| std::sync::Arc::clone(cached))
                 });
             if let Some(cached) = hit {
+                self.caches
+                    .frame_telemetry
+                    .borrow_mut()
+                    .record_full_segment_cache_hit();
                 cached
             } else {
+                let stable_end = find_stable_markdown_prefix_boundary(text);
+                let had_prefix = stable_end > 0
+                    && self
+                        .caches
+                        .assistant_prefix_cache
+                        .borrow()
+                        .get(message_id)
+                        .is_some_and(|e| e.workspace == ws && e.prefix_len <= stable_end);
                 let parsed = std::sync::Arc::new(build_cached_assistant_content_incremental(
                     message_id,
                     text,
                     &ws,
                     &mut self.caches.assistant_prefix_cache.borrow_mut(),
                 ));
+                {
+                    let mut ft = self.caches.frame_telemetry.borrow_mut();
+                    if had_prefix {
+                        ft.record_incremental_prefix_hit(stable_end);
+                    } else {
+                        ft.record_cold_markdown_parse(stable_end);
+                    }
+                }
                 let mut cache = self.caches.assistant_segment_cache.borrow_mut();
                 upsert_assistant_segment_cache(
                     &mut cache,

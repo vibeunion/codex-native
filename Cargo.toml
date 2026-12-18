@@ -81,3 +81,14 @@ gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
 lto = "thin"
 strip = "symbols"
 codegen-units = 1
+
+# Distribution installer profile: full cross-crate Fat LTO + panic=abort omits
+# unwinding tables (.eh_frame / .pdata) while keeping `[profile.release]` compatible
+# with `#[should_panic]` tests under `cargo test --release`.
+[profile.dist]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+panic = "abort"
+strip = "symbols"
+codegen-units = 1

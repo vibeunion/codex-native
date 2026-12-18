@@ -8,15 +8,16 @@ description = "CLI binaries and harnesses for Codex Native (office-cli, calc-cli
 
 [features]
 default = ["codex-harness", "cnx-native", "nsh-ui", "pack-tools", "elygate"]
-codex-harness = ["cnx-runtime/codex-harness", "cnx-harness/codex-harness"]
-cnx-native = ["cnx-runtime/cnx-native", "cnx-harness/cnx-native"]
+codex-harness = ["cnx-runtime/codex-harness", "cnx-harness/codex-harness", "cnx-tools/codex-harness"]
+cnx-native = ["cnx-runtime/cnx-native", "cnx-harness/cnx-native", "cnx-tools/cnx-native"]
 codex-only = ["codex-harness", "nsh-ui", "elygate"]
 cnx-only = ["cnx-native", "nsh-ui", "elygate"]
-nsh-ui = ["cnx-runtime/nsh-ui", "cnx-harness/nsh-ui"]
+nsh-ui = ["cnx-runtime/nsh-ui", "cnx-harness/nsh-ui", "cnx-tools/nsh-ui"]
 pack-tools = ["dep:zstd"]
-elygate = ["cnx-runtime/elygate", "cnx-harness/elygate"]
+elygate = ["cnx-runtime/elygate", "cnx-harness/elygate", "cnx-tools/elygate"]
 
 [dependencies]
+cnx-tools = { path = "../cnx-tools", default-features = false }
 cnx-runtime = { path = "../cnx-runtime", default-features = false }
 cnx-harness = { path = "../cnx-harness", default-features = false }
 anyhow = { workspace = true }

@@ -766,7 +766,6 @@ async fn run_worker_wave(
         let worker_label_clone = spec.label.clone();
         let worker_profile_clone = profile.map(|p| p.name.clone());
         let parent_sess_id_clone = parent.audit_session_id.clone();
-        let child_model_tag = child_model_name.clone();
         let sem_for_worker = Arc::clone(&concurrency_sem);
         let wf_controls_for_worker = parent.workflow_controls.clone();
         let wf_id_for_worker = workflow_id.to_string();
@@ -2575,7 +2574,7 @@ async fn check_patch_bytes_clean_in_workspace(
 ) -> Result<()> {
     let payload = patch_bytes.to_vec();
     let mut child = Command::new("git")
-        .args(["apply", "--check", "--3way", "--whitespace=nowarn", "-"])
+        .args(["apply", "--check", "--whitespace=nowarn", "-"])
         .current_dir(main_workspace)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -2622,6 +2621,7 @@ pub async fn apply_all_swarm_worktree_patches_atomic(
 ) -> Result<String> {
     let mut combined_patch: Vec<u8> = Vec::new();
     let mut slice_count = 0usize;
+    let mut seen_files = std::collections::BTreeSet::new();
     for wt in worker_worktrees {
         if !wt.exists() {
             continue;
@@ -2635,6 +2635,37 @@ pub async fn apply_all_swarm_worktree_patches_atomic(
             64 * 1024,
         )
         .await;
+
+        let mut names_cmd = Command::new("git");
+        names_cmd
+            .args(["diff", "--name-only", "HEAD"])
+            .current_dir(wt);
+        let (names_st, names_out, names_err, _) = run_tokio_command_bounded(
+            &mut names_cmd,
+            "git diff --name-only",
+            std::time::Duration::from_secs(10),
+            256 * 1024,
+        )
+        .await
+        .context("Failed to inspect worker modified files for atomic apply")?;
+        if !names_st.success() {
+            bail!(
+                "git diff --name-only failed in {}: {}",
+                wt.display(),
+                String::from_utf8_lossy(&names_err).trim()
+            );
+        }
+        for file in String::from_utf8_lossy(&names_out)
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !seen_files.insert(file.to_string()) {
+                bail!(
+                    "Cannot atomically merge overlapping worker file '{file}'; resolve conflicts first"
+                );
+            }
+        }
 
         let mut diff_cmd = Command::new("git");
         diff_cmd.args(["diff", "--binary", "HEAD"]).current_dir(wt);
@@ -2669,7 +2700,7 @@ pub async fn apply_all_swarm_worktree_patches_atomic(
 
     let total_bytes = combined_patch.len();
     let mut child = Command::new("git")
-        .args(["apply", "--3way", "--whitespace=nowarn", "-"])
+        .args(["apply", "--whitespace=nowarn", "-"])
         .current_dir(main_workspace)
         .kill_on_drop(true)
         .stdin(Stdio::piped())
@@ -3093,11 +3124,9 @@ mod tests {
     #[test]
     fn build_initial_workflow_stages_creates_ordered_pipeline_with_waiting_dependencies() {
         let dir = tempfile::tempdir().unwrap();
-        let agent = crate::agent::AgentBuilder::new(
-            crate::provider::ModelConfig::new("http://127.0.0.1:9", "k", "test-model"),
-            dir.path().to_path_buf(),
-        )
-        .build();
+        let agent =
+            crate::agent::AgentBuilder::new(dir.path().to_path_buf(), ModelConfig::default())
+                .build();
         let tasks = vec![
             TaskSpec {
                 label: "Audit schema".into(),

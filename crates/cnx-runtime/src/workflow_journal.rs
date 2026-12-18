@@ -109,12 +109,62 @@ pub struct WorkflowJournalEvent {
     pub payload: WorkflowJournalPayload,
 }
 
-/// Append-only per-run journal handle writing newline-delimited JSON events.
-#[derive(Clone, Debug)]
+struct WorkflowJournalWriterState {
+    writer: std::io::BufWriter<std::fs::File>,
+    next_seq: u64,
+    unflushed_events: usize,
+}
+
+impl Drop for WorkflowJournalWriterState {
+    fn drop(&mut self) {
+        let _ = self.writer.flush();
+    }
+}
+
+fn count_non_empty_lines_streaming(path: &Path) -> u64 {
+    use std::io::BufRead as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut reader = std::io::BufReader::with_capacity(8 * 1024, file);
+    let mut line = String::new();
+    let mut count = 0u64;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if !line.trim().is_empty() {
+            count += 1;
+        }
+        line.clear();
+    }
+    count
+}
+
+fn payload_requires_immediate_flush(payload: &WorkflowJournalPayload) -> bool {
+    matches!(
+        payload,
+        WorkflowJournalPayload::RunCreated { .. }
+            | WorkflowJournalPayload::StageStatusChanged { .. }
+            | WorkflowJournalPayload::ArtifactPublished { .. }
+            | WorkflowJournalPayload::ChangesRecorded { .. }
+            | WorkflowJournalPayload::RunSettled { .. }
+    )
+}
+
+/// Append-only per-run journal handle holding a persistent buffered file descriptor
+/// to eliminate per-event `open()` + `flush()` syscall amplification under high-concurrency swarms.
+#[derive(Clone)]
 pub struct WorkflowRunJournal {
     run_id: String,
     journal_path: PathBuf,
-    next_seq: u64,
+    state: std::sync::Arc<std::sync::Mutex<WorkflowJournalWriterState>>,
+}
+
+impl std::fmt::Debug for WorkflowRunJournal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkflowRunJournal")
+            .field("run_id", &self.run_id)
+            .field("journal_path", &self.journal_path)
+            .finish()
+    }
 }
 
 impl WorkflowRunJournal {
@@ -126,14 +176,21 @@ impl WorkflowRunJournal {
         let clean = sanitize_run_id(run_id)?;
         let _ = std::fs::create_dir_all(dir);
         let journal_path = dir.join(format!("{clean}.jsonl"));
-        let existing_count = std::fs::read_to_string(&journal_path)
-            .ok()
-            .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count() as u64)
-            .unwrap_or(0);
+        let existing_count = count_non_empty_lines_streaming(&journal_path);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&journal_path)
+            .ok()?;
+        let state = WorkflowJournalWriterState {
+            writer: std::io::BufWriter::with_capacity(16 * 1024, file),
+            next_seq: existing_count + 1,
+            unflushed_events: 0,
+        };
         Some(Self {
             run_id: clean,
             journal_path,
-            next_seq: existing_count + 1,
+            state: std::sync::Arc::new(std::sync::Mutex::new(state)),
         })
     }
 
@@ -145,22 +202,30 @@ impl WorkflowRunJournal {
         &self.journal_path
     }
 
+    pub fn flush(&self) {
+        if let Ok(mut guard) = self.state.lock() {
+            let _ = guard.writer.flush();
+            guard.unflushed_events = 0;
+        }
+    }
+
     pub fn append(&mut self, payload: WorkflowJournalPayload) -> Option<WorkflowJournalEvent> {
+        let force_flush = payload_requires_immediate_flush(&payload);
+        let mut guard = self.state.lock().ok()?;
         let ev = WorkflowJournalEvent {
-            seq: self.next_seq,
+            seq: guard.next_seq,
             timestamp_ms: now_epoch_ms(),
             run_id: self.run_id.clone(),
             payload,
         };
-        self.next_seq += 1;
         let line = serde_json::to_string(&ev).ok()?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.journal_path)
-            .ok()?;
-        let _ = writeln!(file, "{line}");
-        let _ = file.flush();
+        writeln!(guard.writer, "{line}").ok()?;
+        guard.next_seq += 1;
+        guard.unflushed_events += 1;
+        if force_flush || guard.unflushed_events >= 8 {
+            let _ = guard.writer.flush();
+            guard.unflushed_events = 0;
+        }
         Some(ev)
     }
 }
@@ -1278,5 +1343,65 @@ mod tests {
         let second =
             reconcile_crashed_workflow_journals_in_dir(dir.path(), std::time::Duration::ZERO);
         assert!(second.is_empty());
+    }
+
+    #[test]
+    fn buffered_journal_handles_high_frequency_appends_without_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = WorkflowRunJournal::open_in_dir(dir.path(), "wf-burst-500").unwrap();
+        journal
+            .append(WorkflowJournalPayload::RunCreated {
+                parent_message_id: "u1".into(),
+                title: "Burst".into(),
+                model: "m".into(),
+                mode: Some("read_only".into()),
+                resumed_from: None,
+                stages: Vec::new(),
+                waiting_on: BTreeMap::new(),
+                task_specs: Vec::new(),
+            })
+            .unwrap();
+        let mut cloned_handle = journal.clone();
+        for idx in 0..250u64 {
+            journal
+                .append(WorkflowJournalPayload::ToolCallRecorded {
+                    trace: WorkflowToolTrace {
+                        stage_id: "s1".into(),
+                        node_id: "agent-0".into(),
+                        call_id: format!("c-{idx}"),
+                        tool_name: "read_file".into(),
+                        arguments: Value::Null,
+                        output_preview: "ok".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                    },
+                })
+                .unwrap();
+            cloned_handle
+                .append(WorkflowJournalPayload::ToolCallRecorded {
+                    trace: WorkflowToolTrace {
+                        stage_id: "s1".into(),
+                        node_id: "agent-1".into(),
+                        call_id: format!("d-{idx}"),
+                        tool_name: "grep".into(),
+                        arguments: Value::Null,
+                        output_preview: "ok".into(),
+                        is_error: false,
+                        duration_ms: 1,
+                    },
+                })
+                .unwrap();
+        }
+        journal
+            .append(WorkflowJournalPayload::RunSettled {
+                status: Status::Completed,
+                delivery: "done".into(),
+            })
+            .unwrap();
+
+        let loaded = load_workflow_journal_in_dir(dir.path(), "wf-burst-500").unwrap();
+        assert_eq!(loaded.len(), 502);
+        assert_eq!(loaded.first().map(|e| e.seq), Some(1));
+        assert_eq!(loaded.last().map(|e| e.seq), Some(502));
     }
 }

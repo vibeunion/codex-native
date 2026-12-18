@@ -891,7 +891,7 @@ mod tests {
         agent.tool_approvals = Some(approvals_tx);
 
         let (event_tx, _event_rx) = mpsc::channel(16);
-        let mut state = TurnState::new(0);
+        let mut state = TurnState::new(std::collections::HashSet::new());
         state.session_approved_keys.insert("*".into());
         state
             .session_approved_keys

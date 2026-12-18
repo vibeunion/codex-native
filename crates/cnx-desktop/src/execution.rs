@@ -723,6 +723,8 @@ impl PiDesktopApp {
             target.messages.push(msg);
             target.updated_at = desktop_state::now() as i64 * 1000;
         }
+        let switched_surface = is_active
+            && (self.settings_ui.show_settings || self.sidebar.selected_nav != "chat");
         if is_active {
             self.settings_ui.show_settings = false;
             self.sidebar.selected_nav = "chat";
@@ -742,7 +744,16 @@ impl PiDesktopApp {
                     .set_follow_mode(gpui::FollowMode::Tail);
                 self.scroll_ui.transcript_list.scroll_to_end();
             }
-            cx.notify();
+            if switched_surface {
+                cx.notify();
+            } else {
+                self.notify_domains(
+                    crate::ui_state::DOMAIN_TRANSCRIPT
+                        | crate::ui_state::DOMAIN_COMPOSER
+                        | crate::ui_state::DOMAIN_SIDEBAR,
+                    cx,
+                );
+            }
             if let Some(command) = local_command(&prompt_with_ide) {
                 self.start_local_command_for_session(session_id, generation, command, cx);
             } else if self.has_active_model_credential() || !self.api_key.trim().is_empty() {

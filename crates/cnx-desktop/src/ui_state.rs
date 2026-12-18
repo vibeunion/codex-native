@@ -230,6 +230,7 @@ pub(crate) struct RenderCaches {
     pub(crate) user_msg_height_cache: UserMsgHeightCache,
     pub(crate) assistant_segment_cache: AssistantSegmentCache,
     pub(crate) assistant_prefix_cache: AssistantPrefixCache,
+    pub(crate) frame_telemetry: std::cell::RefCell<crate::frame_telemetry::FrameTelemetryStore>,
     pub(crate) last_remote_snapshot_at: std::cell::Cell<Option<std::time::Instant>>,
     pub(crate) cached_voice_ready: std::cell::Cell<Option<(std::time::Instant, bool)>>,
     pub(crate) review_symbols_cache: ReviewSymbolsCache,

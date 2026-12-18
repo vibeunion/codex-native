@@ -822,7 +822,31 @@ pub fn create_thread_worktree_in(
     let wt_str = wt_path
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("Worktree path is not valid UTF-8"))?;
-    run_git(&root, &["worktree", "add", "-b", &branch, wt_str, "HEAD"])?;
+    let mut last_err = None;
+    for attempt in 0..6u64 {
+        match run_git(&root, &["worktree", "add", "-b", &branch, wt_str, "HEAD"]) {
+            Ok(_) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if attempt < 5
+                    && (msg.contains(".lock")
+                        || msg.contains("cannot lock ref")
+                        || msg.contains("File exists"))
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20 * (attempt + 1)));
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        return Err(err);
+    }
     let canonical = std::fs::canonicalize(&wt_path).unwrap_or(wt_path);
     let _ = hydrate_worktree_environment(&root, &canonical);
     Ok(WorktreeInfo {

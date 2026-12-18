@@ -724,10 +724,113 @@ impl PiDesktopApp {
                 }),
             ))
             .child(active_bucket)
+            .child(self.frame_telemetry_card(c, cx))
             .child(self.usage_analytics_card(c, cx))
             .child(self.provider_telemetry_and_search_card(c, cx))
             .child(self.budget_and_model_routing_card(c, cx))
             .child(self.audit_log_card(c, cx))
+            .into_any_element()
+    }
+
+    fn frame_telemetry_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let snap = self.caches.frame_telemetry.borrow().snapshot();
+        let sv = &snap.sub_views;
+        let pc = &snap.prefix_cache;
+        let latency_line = format!(
+            "P50 {} us · P95 {} us · P99 {} us · Max {} us",
+            snap.p50_render_us, snap.p95_render_us, snap.p99_render_us, snap.max_render_us
+        );
+        let pacing_line = format!(
+            "{} {} · {:.1} FPS · 60Hz Jank {:.2}% · 120Hz Jank {:.2}%",
+            snap.total_frames_recorded,
+            self.tr("采样帧", "frames"),
+            snap.estimated_fps,
+            snap.jank_60hz_pct,
+            snap.jank_120hz_pct
+        );
+        let isolation_line = format!(
+            "Transcript {} [skip {}] · Composer {} [skip {}] · Sidebar {} [skip {}] · Review {} [skip {}] · Terminal {} [skip {}]",
+            sv.transcript.renders,
+            sv.transcript.skipped_by_epoch_gate,
+            sv.composer.renders,
+            sv.composer.skipped_by_epoch_gate,
+            sv.sidebar.renders,
+            sv.sidebar.skipped_by_epoch_gate,
+            sv.review_pane.renders,
+            sv.review_pane.skipped_by_epoch_gate,
+            sv.terminal_drawer.renders,
+            sv.terminal_drawer.skipped_by_epoch_gate,
+        );
+        let cache_line = format!(
+            "{} {:.1}% (full {} · prefix {} · cold {} · frozen {} B)",
+            self.tr("Markdown 缓存命中率", "Markdown cache hit rate"),
+            pc.hit_rate_pct(),
+            pc.full_segment_hits,
+            pc.incremental_prefix_hits,
+            pc.cold_parses,
+            pc.last_frozen_prefix_bytes,
+        );
+
+        card(c)
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgba(c.settings_border))
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .text_size(self.ui_text(13.))
+                            .font_medium()
+                            .child(self.tr(
+                                "GPUI 帧耗时与子视图隔离遥测 (256 帧环形窗口)",
+                                "GPUI Frame Latency & Sub-View Isolation Telemetry (256-Frame Ring)",
+                            )),
+                    )
+                    .child(
+                        Button::new("reset-frame-telemetry-btn")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("重置采样", "Reset"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.caches.frame_telemetry.borrow_mut().reset();
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .v_flex()
+                    .gap(px(6.))
+                    .text_size(self.ui_text(12.))
+                    .child(
+                        div()
+                            .text_color(rgb(c.text_primary))
+                            .font_medium()
+                            .child(latency_line),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(pacing_line),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(isolation_line),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(cache_line),
+                    ),
+            )
             .into_any_element()
     }
 

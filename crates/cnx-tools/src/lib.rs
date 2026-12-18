@@ -5,6 +5,7 @@ compile_error!("Enable at least one runtime feature: codex-harness or cnx-native
 pub mod codebase_index;
 pub mod codex_memories;
 pub mod lsp;
+pub mod multicall;
 pub mod skill_recorder;
 pub mod skills;
 pub mod tools;

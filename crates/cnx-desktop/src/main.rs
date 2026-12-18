@@ -28,6 +28,7 @@ mod execution;
 pub(crate) mod extension_slots;
 mod file_summary;
 mod floating_hud;
+pub(crate) mod frame_telemetry;
 mod generative_ui;
 mod headless_platform;
 mod installer;
@@ -290,6 +291,9 @@ fn mask_api_key(key: &str, language: Language) -> String {
 }
 fn main() {
     if let Some(exit_code) = cnx_runtime::maybe_run_windows_sandbox_helper_from_args() {
+        std::process::exit(exit_code);
+    }
+    if let Some(exit_code) = cnx_runtime::multicall::maybe_run_multicall_from_env() {
         std::process::exit(exit_code);
     }
     match installer::handle_cli_args() {

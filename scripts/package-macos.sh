@@ -68,9 +68,14 @@ fi
 
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] || exit 1
 [[ ! -e "$app" ]] || { printf '%s\n' "Output app already exists: $app" >&2; exit 1; }
-for binary in codex-native office-cli calc-cli; do
-    [[ -x "$binary_dir/$binary" ]] || { printf '%s\n' "Missing executable: $binary" >&2; exit 1; }
-done
+multicall_symlink="${CODEX_NATIVE_MULTICALL_SYMLINK:-1}"
+if [[ "$multicall_symlink" == "1" ]]; then
+    [[ -x "$binary_dir/codex-native" ]] || { printf '%s\n' "Missing executable: codex-native" >&2; exit 1; }
+else
+    for binary in codex-native office-cli calc-cli; do
+        [[ -x "$binary_dir/$binary" ]] || { printf '%s\n' "Missing executable: $binary" >&2; exit 1; }
+    done
+fi
 [[ "$exe_name" != "" ]] || { printf '%s\n' "APP_EXE_NAME must not be empty" >&2; exit 1; }
 if [[ "$package_cnx_only" == "0" ]]; then
     [[ -x "$binary_dir/codex-harness" ]] || { printf '%s\n' "Missing executable: codex-harness (set CODEX_NATIVE_PACKAGE_VARIANT=cnx-only for CNX-only builds)" >&2; exit 1; }
@@ -92,21 +97,25 @@ if [[ -n "$whisper_model_path" ]]; then
 fi
 
 if [[ -n "$signing_identity" ]]; then
-    for binary in codex-native office-cli calc-cli; do
-        if [[ "$binary" == "codex-native" ]]; then
+    codesign --force --options runtime --timestamp \
+        --entitlements "$entitlements_path" \
+        --sign "$signing_identity" "$binary_dir/codex-native"
+    if [[ "$multicall_symlink" != "1" ]]; then
+        for binary in office-cli calc-cli; do
             codesign --force --options runtime --timestamp \
-                --entitlements "$entitlements_path" \
                 --sign "$signing_identity" "$binary_dir/$binary"
-        else
-            codesign --force --options runtime --timestamp \
-                --sign "$signing_identity" "$binary_dir/$binary"
-        fi
-    done
+        done
+    fi
 fi
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary_dir/codex-native" "$app/Contents/MacOS/$exe_name"
-cp "$binary_dir/office-cli" "$binary_dir/calc-cli" "$app/Contents/MacOS/"
+if [[ "$multicall_symlink" == "1" ]]; then
+    ln -sf "$exe_name" "$app/Contents/MacOS/office-cli"
+    ln -sf "$exe_name" "$app/Contents/MacOS/calc-cli"
+else
+    cp "$binary_dir/office-cli" "$binary_dir/calc-cli" "$app/Contents/MacOS/"
+fi
 cp "$script_dir/macos/Info.plist" "$app/Contents/Info.plist"
 cp "$icon_path" "$app/Contents/Resources/AppIcon.icns"
 if [[ "$package_cnx_only" == "0" ]]; then
@@ -196,11 +205,22 @@ if [[ -n "$setfile_bin" ]]; then
     dmg_mount_dir=""
 fi
 
-hdiutil convert "$rw_dmg" \
-    -format UDZO \
-    -imagekey zlib-level=9 \
-    -ov \
-    -o "$dmg_path"
+dmg_format="${CODEX_NATIVE_DMG_FORMAT:-ULMO}"
+if [[ "$dmg_format" == "ULMO" ]]; then
+    if ! hdiutil convert "$rw_dmg" -format ULMO -ov -o "$dmg_path"; then
+        hdiutil convert "$rw_dmg" \
+            -format UDZO \
+            -imagekey zlib-level=9 \
+            -ov \
+            -o "$dmg_path"
+    fi
+else
+    hdiutil convert "$rw_dmg" \
+        -format UDZO \
+        -imagekey zlib-level=9 \
+        -ov \
+        -o "$dmg_path"
+fi
 hdiutil verify "$dmg_path"
 
 if [[ -n "$signing_identity" ]]; then

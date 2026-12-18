@@ -161,36 +161,58 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn notify_domains(&self, mask: u8, cx: &mut Context<Self>) {
+        use crate::frame_telemetry::SubViewKind;
         let mut ep = self.sub_views.epochs.get();
         ep.bump_mask(mask);
         self.sub_views.epochs.set(ep);
         let mut routed = false;
-        if mask & crate::ui_state::DOMAIN_COMPOSER != 0 {
-            if let Some(view) = &self.sub_views.composer_view {
+        let mut record_routed = |bit: u8, kind: SubViewKind, present: bool| {
+            if present {
+                self.caches
+                    .frame_telemetry
+                    .borrow_mut()
+                    .record_wake_decision(kind, (mask & bit) != 0);
+            }
+        };
+        if let Some(view) = &self.sub_views.composer_view {
+            record_routed(crate::ui_state::DOMAIN_COMPOSER, SubViewKind::Composer, true);
+            if mask & crate::ui_state::DOMAIN_COMPOSER != 0 {
                 view.update(cx, |_, cx| cx.notify());
                 routed = true;
             }
         }
-        if mask & crate::ui_state::DOMAIN_TERMINAL != 0 {
-            if let Some(view) = &self.sub_views.terminal_view {
+        if let Some(view) = &self.sub_views.terminal_view {
+            record_routed(
+                crate::ui_state::DOMAIN_TERMINAL,
+                SubViewKind::TerminalDrawer,
+                true,
+            );
+            if mask & crate::ui_state::DOMAIN_TERMINAL != 0 {
                 view.update(cx, |_, cx| cx.notify());
                 routed = true;
             }
         }
-        if mask & crate::ui_state::DOMAIN_REVIEW != 0 {
-            if let Some(view) = &self.sub_views.review_pane_view {
+        if let Some(view) = &self.sub_views.review_pane_view {
+            record_routed(crate::ui_state::DOMAIN_REVIEW, SubViewKind::ReviewPane, true);
+            if mask & crate::ui_state::DOMAIN_REVIEW != 0 {
                 view.update(cx, |_, cx| cx.notify());
                 routed = true;
             }
         }
-        if mask & crate::ui_state::DOMAIN_SIDEBAR != 0 {
-            if let Some(view) = &self.sub_views.sidebar_view {
+        if let Some(view) = &self.sub_views.sidebar_view {
+            record_routed(crate::ui_state::DOMAIN_SIDEBAR, SubViewKind::Sidebar, true);
+            if mask & crate::ui_state::DOMAIN_SIDEBAR != 0 {
                 view.update(cx, |_, cx| cx.notify());
                 routed = true;
             }
         }
-        if mask & crate::ui_state::DOMAIN_TRANSCRIPT != 0 {
-            if let Some(view) = &self.sub_views.transcript_view {
+        if let Some(view) = &self.sub_views.transcript_view {
+            record_routed(
+                crate::ui_state::DOMAIN_TRANSCRIPT,
+                SubViewKind::Transcript,
+                true,
+            );
+            if mask & crate::ui_state::DOMAIN_TRANSCRIPT != 0 {
                 view.update(cx, |_, cx| cx.notify());
                 routed = true;
             }

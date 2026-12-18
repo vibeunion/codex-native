@@ -134,7 +134,7 @@ impl WorkflowControls {
         let Some(tx) = amendments.get(id) else {
             return false;
         };
-        let _ = tx.send(amendment);
+        let _ = tx.send_replace(amendment);
         true
     }
 
