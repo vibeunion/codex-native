@@ -1062,6 +1062,7 @@ pub fn apply_env_policy_preserving_sandbox(
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct LandlockRulesetAttrV4 {
     handled_access_fs: u64,
     handled_access_net: u64,
@@ -1069,16 +1070,22 @@ struct LandlockRulesetAttrV4 {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 struct LandlockNetPortAttr {
     allowed_access: u64,
     port: u64,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LANDLOCK_CREATE_RULESET_VERSION_FLAG: u32 = 1 << 0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LANDLOCK_RULE_NET_PORT_KIND: u32 = 2;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LANDLOCK_ACCESS_NET_BIND_TCP_BIT: u64 = 1 << 0;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 const LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT: u64 = 1 << 1;
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn compute_landlock_handled_net_access(
     abi_version: i32,
     allow_network: bool,

@@ -1,5 +1,23 @@
 use super::*;
 
+pub(crate) fn estimate_draft_tokens(text: &str) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut ascii_chars = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let est = ascii_chars.div_ceil(4) + (non_ascii_chars * 3).div_ceil(2);
+    est.max(1)
+}
+
 impl PiDesktopApp {
     pub(crate) fn composer(
         &self,

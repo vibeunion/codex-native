@@ -97,7 +97,7 @@ pub struct FrameTelemetrySnapshot {
 }
 
 impl FrameTelemetrySnapshot {
-    pub fn to_json_value(&self) -> Value {
+    pub fn to_json_value(self) -> Value {
         json!({
             "render_samples": self.render_samples,
             "dt_samples": self.dt_samples,

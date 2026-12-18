@@ -153,7 +153,10 @@ impl PiDesktopApp {
                 .iter()
                 .rev()
                 .take_while(|m| m.role != cnx_runtime::Role::User)
-                .any(|m| m.role == cnx_runtime::Role::Tool || !m.tool_calls.is_empty())
+                .any(|m| {
+                    m.role == cnx_runtime::Role::Tool
+                        || m.tool_calls.as_ref().is_some_and(|calls| !calls.is_empty())
+                })
         });
         let mut touches_review_or_terminal = false;
         for event in events {
@@ -213,7 +216,7 @@ impl PiDesktopApp {
                     self.task_states
                         .entry(session_id.to_string())
                         .or_default()
-                        .update_workflow(snapshot);
+                        .update_workflow(*snapshot);
                 }
             }
             AgentEvent::TextDelta(text) => {

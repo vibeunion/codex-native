@@ -510,6 +510,7 @@ impl PiDesktopApp {
             .unwrap_or(&[])
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn attach_quote_chip(
         &mut self,
         kind: crate::widget_state_model::QuoteSourceKind,

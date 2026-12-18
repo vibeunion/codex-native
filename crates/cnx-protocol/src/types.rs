@@ -629,7 +629,7 @@ impl ProviderRateLimitInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentEvent {
-    WorkflowUpdated(crate::workflow::WorkflowSnapshot),
+    WorkflowUpdated(Box<crate::workflow::WorkflowSnapshot>),
     Thought(String),
     TextDelta(String),
     ToolCallStarted {

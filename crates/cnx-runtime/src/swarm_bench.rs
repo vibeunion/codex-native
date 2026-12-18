@@ -340,14 +340,15 @@ pub async fn run_deterministic_swarm_stress_benchmark(
                         }
                         last_ts = Some(now);
                         snap_count += 1;
-                        if inject_steer && steered == 0 {
-                            if controls.steer_node(
+                        if inject_steer
+                            && steered == 0
+                            && controls.steer_node(
                                 &snap.id,
                                 "agent-0",
                                 "Prioritize latency invariants.".to_string(),
-                            ) {
-                                steered += 1;
-                            }
+                            )
+                        {
+                            steered += 1;
                         }
                         for st in &snap.stages {
                             for n in &st.nodes {

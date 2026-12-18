@@ -765,8 +765,8 @@ pub(super) fn find_stable_markdown_prefix_boundary(text: &str) -> usize {
             continue;
         }
 
-        if trimmed.starts_with("$$") {
-            if trimmed == "$$" || !trimmed[2..].trim_end().ends_with("$$") {
+        if let Some(rest) = trimmed.strip_prefix("$$") {
+            if rest.is_empty() || !rest.trim_end().ends_with("$$") {
                 in_display_math = !in_display_math;
             }
             if !in_display_math && raw_line.ends_with('\n') {
@@ -795,6 +795,22 @@ pub(super) fn find_stable_markdown_prefix_boundary(text: &str) -> usize {
     }
     let _ = in_table;
     last_safe_boundary
+}
+
+fn merge_adjacent_markdown_segments(
+    segments: Vec<CachedAssistantSegment>,
+) -> Vec<CachedAssistantSegment> {
+    let mut merged: Vec<CachedAssistantSegment> = Vec::with_capacity(segments.len());
+    for segment in segments {
+        match (merged.last_mut(), segment) {
+            (
+                Some(CachedAssistantSegment::MarkdownParts(existing)),
+                CachedAssistantSegment::MarkdownParts(parts),
+            ) => existing.extend(parts),
+            (_, segment) => merged.push(segment),
+        }
+    }
+    merged
 }
 
 fn hash_str_and_ws(slice: &str, ws: &std::path::Path) -> u64 {
@@ -841,6 +857,7 @@ pub(super) fn build_cached_assistant_content_incremental(
             let newly_closed = &text[partial_entry.prefix_len..stable_end];
             let delta_built = build_cached_assistant_content(newly_closed, workspace_dir);
             partial_entry.segments.extend(delta_built.segments);
+            partial_entry.segments = merge_adjacent_markdown_segments(partial_entry.segments);
             partial_entry.has_table = partial_entry.has_table || delta_built.has_table;
             partial_entry.prefix_len = stable_end;
             partial_entry.prefix_hash = full_prefix_hash;
@@ -875,7 +892,7 @@ pub(super) fn build_cached_assistant_content_incremental(
     let tail_slice = &text[stable_end..];
     if tail_slice.trim().is_empty() {
         return CachedAssistantContent {
-            segments: updated_entry.segments,
+            segments: merge_adjacent_markdown_segments(updated_entry.segments),
             has_table: updated_entry.has_table,
         };
     }
@@ -884,7 +901,7 @@ pub(super) fn build_cached_assistant_content_incremental(
     combined.extend(updated_entry.segments);
     combined.extend(tail_built.segments);
     CachedAssistantContent {
-        segments: combined,
+        segments: merge_adjacent_markdown_segments(combined),
         has_table: updated_entry.has_table || tail_built.has_table,
     }
 }

@@ -1,5 +1,10 @@
 use super::*;
 
+type IndexedDiffPair = (
+    Option<(usize, review::DiffLine)>,
+    Option<(usize, review::DiffLine)>,
+);
+
 impl PiDesktopApp {
     pub(super) fn review_status_surface(
         &self,
@@ -397,10 +402,7 @@ impl PiDesktopApp {
                 .into_iter()
                 .map(|hunk| {
                     let rows = if split_view {
-                        let mut indexed_pairs: Vec<(
-                            Option<(usize, review::DiffLine)>,
-                            Option<(usize, review::DiffLine)>,
-                        )> = Vec::new();
+                        let mut indexed_pairs: Vec<IndexedDiffPair> = Vec::new();
                         let mut l_cursor = 0usize;
                         let hlines = &hunk.lines;
                         while l_cursor < hlines.len() {

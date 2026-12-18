@@ -166,7 +166,7 @@ impl PiDesktopApp {
         ep.bump_mask(mask);
         self.sub_views.epochs.set(ep);
         let mut routed = false;
-        let mut record_routed = |bit: u8, kind: SubViewKind, present: bool| {
+        let record_routed = |bit: u8, kind: SubViewKind, present: bool| {
             if present {
                 self.caches
                     .frame_telemetry

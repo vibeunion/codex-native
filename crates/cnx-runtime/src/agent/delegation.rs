@@ -2972,7 +2972,9 @@ fn attach_parent_mcp_tools(
 }
 
 async fn emit(tx: &mpsc::Sender<AgentEvent>, snapshot: &WorkflowSnapshot) {
-    let _ = tx.send(AgentEvent::WorkflowUpdated(snapshot.clone())).await;
+    let _ = tx
+        .send(AgentEvent::WorkflowUpdated(Box::new(snapshot.clone())))
+        .await;
 }
 
 fn preview(value: &str) -> String {

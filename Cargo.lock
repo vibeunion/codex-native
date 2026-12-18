@@ -1485,6 +1485,7 @@ dependencies = [
  "gpui-fast-platform",
  "gpui-fps",
  "gpui-kit",
+ "image",
  "libc",
  "nsh-core",
  "nsh-platform-gpui",
