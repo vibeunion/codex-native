@@ -1,3 +1,4 @@
+pub mod agent_web;
 pub mod bridge;
 pub mod cdp;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -1027,7 +1028,7 @@ impl Tool for BrowserTool {
         "Automate a local Chromium/Chrome/Edge browser via Chrome DevTools Protocol (CDP) on macOS and Windows (shared persistent session synced with the live Pure-GPUI Preview Canvas). \
          Supports actions: open (pass attach_existing=true to reuse an active local Chrome debug port with logged-in cookies), navigate, snapshot (returns [e1], [e2] element refs), click, hover, scroll, drag, type, \
          wait_for (selector/text), batch (run up to 10 sequential browser steps in one turn), tabs (list/new/activate/close), \
-         console_log, network_log, perf_metrics, screenshot, eval, close. \
+         discover_site (3-tier probe of WebMCP document.modelContext tools, /.well-known/model-context.json, and /llms.txt), call_page_tool (invoke live page tool with mandatory confirmation gate), console_log, network_log, perf_metrics, screenshot, eval, close. \
          Pass verify_screenshot=true on click/type/scroll/drag/batch to receive an immediate post-action visual receipt."
     }
 
@@ -1053,6 +1054,8 @@ impl Tool for BrowserTool {
                         "network_log",
                         "perf_metrics",
                         "screenshot",
+                        "discover_site",
+                        "call_page_tool",
                         "eval",
                         "close"
                     ],
@@ -1239,6 +1242,24 @@ impl Tool for BrowserTool {
                     "type": "boolean",
                     "description": "Await promise returned by expression (default true)",
                     "default": true
+                },
+                "tool_name": {
+                    "type": "string",
+                    "description": "Registered WebMCP page tool name for action='call_page_tool'"
+                },
+                "tool_args": {
+                    "type": "object",
+                    "description": "JSON arguments object passed to action='call_page_tool'"
+                },
+                "user_confirmed": {
+                    "type": "boolean",
+                    "description": "Set true ONLY after explicit human confirmation for mutating/destructive call_page_tool operations (default false)",
+                    "default": false
+                },
+                "max_llms_chars": {
+                    "type": "integer",
+                    "description": "Maximum characters of /llms.txt returned by action='discover_site' (default 12000)",
+                    "default": 12000
                 }
             },
             "required": ["action"]
@@ -1271,6 +1292,7 @@ impl Tool for BrowserTool {
                         | "scroll"
                         | "drag"
                         | "type"
+                        | "call_page_tool"
                         | "eval"
                         | "close"
                 ))
@@ -1717,6 +1739,43 @@ impl Tool for BrowserTool {
                         height: shot.height,
                     }],
                 ))
+            }
+            "discover_site" => {
+                let max_llms_chars = arguments
+                    .get("max_llms_chars")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as usize)
+                    .unwrap_or(12_000);
+                let report = agent_web::discover_site_capabilities(
+                    self.backend.as_ref(),
+                    agent_web::SiteDiscoveryOptions { max_llms_chars },
+                )
+                .await?;
+                Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                    &report,
+                )?))
+            }
+            "call_page_tool" => {
+                let tool_name = arguments
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| anyhow::anyhow!("call_page_tool requires 'tool_name'"))?;
+                let empty_args = serde_json::json!({});
+                let tool_args = arguments.get("tool_args").unwrap_or(&empty_args);
+                let user_confirmed = arguments
+                    .get("user_confirmed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let outcome = agent_web::call_live_page_tool(
+                    self.backend.as_ref(),
+                    tool_name,
+                    tool_args,
+                    user_confirmed,
+                )
+                .await?;
+                Ok(ToolExecutionOutput::text(serde_json::to_string_pretty(
+                    &outcome,
+                )?))
             }
             "eval" => {
                 let expression = arguments
