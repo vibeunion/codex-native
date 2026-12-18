@@ -20,8 +20,7 @@ pub(crate) fn file_surface(colors: &ThemeColors) -> Div {
 }
 
 pub(crate) fn file_row(font_size: Pixels, colors: &ThemeColors) -> Div {
-    let mut hover = rgba(colors.hover);
-    hover.a *= 0.3;
+    let hover = rgba(colors.hover);
     div()
         .w_full()
         .min_w_0()

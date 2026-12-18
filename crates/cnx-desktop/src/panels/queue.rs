@@ -87,8 +87,7 @@ pub(super) fn items() -> Stateful<Div> {
 }
 
 pub(super) fn row(colors: &ThemeColors) -> Div {
-    let mut hover = rgba(colors.hover);
-    hover.a *= 0.3;
+    let hover = rgba(colors.hover);
     div()
         .relative()
         .h_flex()

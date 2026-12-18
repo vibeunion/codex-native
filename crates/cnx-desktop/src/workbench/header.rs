@@ -76,8 +76,8 @@ impl PiDesktopApp {
                     .items_center()
                     .justify_center()
                     .text_color(rgba(c.foreground_subtle))
-                    .hover(|s| s.bg(rgba(c.card_user_bg)).text_color(rgb(c.text_primary)))
-                    .active(|s| s.bg(rgba(c.card_border)).text_color(rgb(c.text_primary)))
+                    .hover(|s| s.bg(rgba(c.hover)).text_color(rgb(c.text_primary)))
+                    .active(|s| s.bg(rgba(c.selected)).text_color(rgb(c.text_primary)))
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(min_tip).build(window, cx)
                     })
@@ -106,8 +106,8 @@ impl PiDesktopApp {
                     .items_center()
                     .justify_center()
                     .text_color(rgba(c.foreground_subtle))
-                    .hover(|s| s.bg(rgba(c.card_user_bg)).text_color(rgb(c.text_primary)))
-                    .active(|s| s.bg(rgba(c.card_border)).text_color(rgb(c.text_primary)))
+                    .hover(|s| s.bg(rgba(c.hover)).text_color(rgb(c.text_primary)))
+                    .active(|s| s.bg(rgba(c.selected)).text_color(rgb(c.text_primary)))
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(max_tip).build(window, cx)
                     })

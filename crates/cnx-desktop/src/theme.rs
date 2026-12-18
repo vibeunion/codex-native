@@ -204,9 +204,12 @@ impl ThemeColors {
             dock_border_active: 0x0d0d0d26,
             accent_green: 0x1e8a3e,
             settings_border: 0x0d0d0d1a,
-            hover: 0x0d0d0d0d,
-            selected: 0x0d0d0d12,
-            menu_hover: 0xf0f0f2,
+            // Hover must stay perceptible on the sidebar shell (#f0f0f2),
+            // stage (#fafafb) and cards (#ffffff) alike, so interaction tints
+            // are translucent ink instead of near-identical opaque grays.
+            hover: 0x0d0d0d14,
+            selected: 0x0d0d0d1f,
+            menu_hover: 0x0d0d0d14,
             muted_foreground: 0x0d0d0d9e,
             remote_foreground_muted: 0x595959,
             shortcut_bg: 0xe6e6e6,
@@ -215,7 +218,7 @@ impl ThemeColors {
             foreground_subtlest: 0x0d0d0d66,
             workflow_bg: 0xfdfdfd,
             workflow_node_bg: 0x0d0d0d08,
-            workflow_node_hover: 0x0d0d0d0d,
+            workflow_node_hover: 0x0d0d0d14,
             workflow_active: 0xe07b00,
             workflow_error: 0xe03131,
             destructive_surface: 0xe031311a,
@@ -275,9 +278,9 @@ impl ThemeColors {
             dock_border_active: 0xffffff26,
             accent_green: 0x46bf72,
             settings_border: 0xffffff1a,
-            hover: 0xffffff0d,
-            selected: 0xffffff1a,
-            menu_hover: 0x34343a,
+            hover: 0xffffff1a,
+            selected: 0xffffff2e,
+            menu_hover: 0xffffff33,
             muted_foreground: 0xffffff9e,
             remote_foreground_muted: 0xb3b3b3,
             shortcut_bg: 0x363636,
@@ -418,6 +421,57 @@ mod tests {
         assert_eq!(f32::from(scale.meta), 12.0);
         assert_eq!(f32::from(scale.body), 14.0);
         assert_eq!(f32::from(scale.title), 16.0);
+    }
+
+    /// Composites an `0xRRGGBBAA` tint over an opaque `0xRRGGBB` surface.
+    fn composite(tint: u32, surface: u32) -> (f32, f32, f32) {
+        let a = ((tint & 0xff) as f32) / 255.0;
+        let channel = |shift: u32| {
+            let fg = ((tint >> shift) & 0xff) as f32;
+            let bg = ((surface >> shift) & 0xff) as f32;
+            fg * a + bg * (1.0 - a)
+        };
+        (channel(16), channel(8), channel(0))
+    }
+
+    fn luma_of(rgb: (f32, f32, f32)) -> f32 {
+        0.2126 * rgb.0 + 0.7152 * rgb.1 + 0.0722 * rgb.2
+    }
+
+    #[test]
+    fn hover_tokens_are_visible_on_every_surface() {
+        for colors in [ThemeColors::light(), ThemeColors::dark()] {
+            let surfaces = [
+                ("sidebar", colors.sidebar_bg),
+                ("stage", colors.root_bg),
+                ("card", colors.card_bg),
+            ];
+            for (name, surface) in surfaces {
+                let base = luma(surface);
+                let hover = luma_of(composite(colors.hover, surface));
+                assert!(
+                    (hover - base).abs() >= 8.0,
+                    "hover delta {:.1} on {name} is too faint",
+                    (hover - base).abs()
+                );
+                // Ghost buttons paint `accent` in light mode and half of it in
+                // dark mode; both must still read as a visible change.
+                let light = luma(colors.root_bg) > 128.0;
+                let a = ((colors.menu_hover & 0xff) as f32 / 255.0) * if light { 1.0 } else { 0.5 };
+                let tint = (colors.menu_hover & 0xffffff00) | (a * 255.0).round() as u32;
+                let ghost = luma_of(composite(tint, surface));
+                assert!(
+                    (ghost - base).abs() >= 8.0,
+                    "ghost hover delta {:.1} on {name} is too faint",
+                    (ghost - base).abs()
+                );
+                let selected = luma_of(composite(colors.selected, surface));
+                assert!(
+                    (selected - base).abs() > (hover - base).abs() - 0.5,
+                    "selected must not be weaker than hover on {name}"
+                );
+            }
+        }
     }
 
     #[test]

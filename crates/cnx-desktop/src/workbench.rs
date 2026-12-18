@@ -1969,9 +1969,9 @@ fn sync_component_theme(colors: &ThemeColors, font_size: Pixels, cx: &mut Contex
     palette.popover_foreground = palette.foreground;
     palette.ring = rgba(colors.dock_border_active).into();
     palette.list = palette.popover;
-    palette.accent = rgb(colors.menu_hover).into();
+    palette.accent = rgba(colors.menu_hover).into();
     palette.accent_foreground = palette.foreground;
-    palette.list_hover = rgb(colors.menu_hover).into();
+    palette.list_hover = rgba(colors.hover).into();
     palette.list_active = palette.list_hover;
     if Theme::global(cx).colors == palette && Theme::global(cx).font_size == font_size {
         return;
