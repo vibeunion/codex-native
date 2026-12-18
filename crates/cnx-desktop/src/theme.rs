@@ -427,11 +427,17 @@ mod tests {
     fn composite(tint: u32, surface: u32) -> (f32, f32, f32) {
         let a = ((tint & 0xff) as f32) / 255.0;
         let channel = |shift: u32| {
-            let fg = ((tint >> shift) & 0xff) as f32;
+            let fg = ((tint >> (shift + 8)) & 0xff) as f32;
             let bg = ((surface >> shift) & 0xff) as f32;
             fg * a + bg * (1.0 - a)
         };
         (channel(16), channel(8), channel(0))
+    }
+
+    #[test]
+    fn composite_reads_rgba_tint_over_rgb_surface() {
+        assert_eq!(composite(0x123456ff, 0xabcdef), (18., 52., 86.));
+        assert_eq!(composite(0x12345600, 0xabcdef), (171., 205., 239.));
     }
 
     fn luma_of(rgb: (f32, f32, f32)) -> f32 {
