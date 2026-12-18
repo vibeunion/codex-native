@@ -702,7 +702,7 @@ fn scan_code_line_ranges(
     mut on_span: impl FnMut(std::ops::Range<usize>, Option<u32>),
 ) {
     let file_name = file_path
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .unwrap_or(file_path);
     let ext = if file_name.eq_ignore_ascii_case("dockerfile") {
