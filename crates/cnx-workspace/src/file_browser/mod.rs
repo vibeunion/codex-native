@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
 mod code_inspect;
@@ -384,8 +385,8 @@ pub fn format_line_range_snippet(
 
 #[cfg(test)]
 mod tests {
+    use super::git_tree::cmp_ignore_case;
     use super::*;
-    use std::collections::HashSet;
 
     #[test]
     fn builds_file_tree_previews_and_formats_snippet() {
