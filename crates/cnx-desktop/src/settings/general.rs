@@ -1201,6 +1201,8 @@ impl PiDesktopApp {
                                     .unwrap_or_default();
                                 let is_managed = status.source
                                     == Some(cnx_runtime::CodexBinarySource::ManagedStore);
+                                let is_bundled_harness = status.source
+                                    == Some(cnx_runtime::CodexBinarySource::BundledHarness);
                                 Some(
                                     card(c)
                                         .child(
@@ -1222,8 +1224,8 @@ impl PiDesktopApp {
                                                             div()
                                                                 .font_medium()
                                                                 .child(self.tr(
-                                                                    "官方 Codex App-Server 内核组件",
-                                                                    "Official Codex App-Server Kernel",
+                                                                    "Codex 内核组件",
+                                                                    "Codex Kernel Component",
                                                                 )),
                                                         )
                                                         .child(
@@ -1255,30 +1257,35 @@ impl PiDesktopApp {
                                                                     },
                                                                 )),
                                                         )
-                                                        .child(
-                                                            Button::new("settings-codex-install")
-                                                                .primary()
-                                                                .small()
-                                                                .disabled(installing)
-                                                                .child(if installing {
-                                                                    self.tr("下载安装中…", "Installing…")
-                                                                } else if status.installed {
-                                                                    self.tr(
-                                                                        "更新托管内核 (gh-proxy)",
-                                                                        "Update Managed (gh-proxy)",
-                                                                    )
-                                                                } else {
-                                                                    self.tr(
-                                                                        "一键安装内核 (gh-proxy)",
-                                                                        "Install Kernel (gh-proxy)",
-                                                                    )
-                                                                })
-                                                                .on_click(cx.listener(
-                                                                    |this, _, _, cx| {
-                                                                        this.install_codex_engine_action(cx);
-                                                                    },
-                                                                )),
-                                                        )
+                                                        .when(!is_bundled_harness, |row| {
+                                                            row.child(
+                                                                Button::new("settings-codex-install")
+                                                                    .primary()
+                                                                    .small()
+                                                                    .disabled(installing)
+                                                                    .child(if installing {
+                                                                        self.tr(
+                                                                            "下载安装中…",
+                                                                            "Installing…",
+                                                                        )
+                                                                    } else if status.installed {
+                                                                        self.tr(
+                                                                            "更新托管内核 (gh-proxy)",
+                                                                            "Update Managed (gh-proxy)",
+                                                                        )
+                                                                    } else {
+                                                                        self.tr(
+                                                                            "一键安装内核 (gh-proxy)",
+                                                                            "Install Kernel (gh-proxy)",
+                                                                        )
+                                                                    })
+                                                                    .on_click(cx.listener(
+                                                                        |this, _, _, cx| {
+                                                                            this.install_codex_engine_action(cx);
+                                                                        },
+                                                                    )),
+                                                            )
+                                                        })
                                                         .when(is_managed, |row| {
                                                             row.child(
                                                                 Button::new(

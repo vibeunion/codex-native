@@ -45,8 +45,11 @@ Harness forks targeting a runtime that was not compiled.
 Release packaging also bundles a zstd-compressed `codex-harness` payload
 (`codex-harness.zst`), extracted on startup to
 `~/.codex-native/bin/codex-harness[.exe]`. When no local official `codex`
-binary is found, `codex_compatible` startup auto-installs it through the managed
-installer and `gh-proxy` mirrors. For `cnx-only` packaging set
+binary is found, that bundled `codex-harness` is treated as the installed local
+engine: the desktop skips the automatic managed download (no GitHub/`gh-proxy`
+access, suitable for intranet deployments) and turns keep using the built-in Pi
+runtime. Official Codex auto-install only runs for builds that do not ship the
+bundled harness payload. For `cnx-only` packaging set
 `CODEX_NATIVE_PACKAGE_VARIANT=cnx-only` (or `CODEX_NATIVE_CNX_ONLY=1`) so scripts and installers skip the
 `codex-harness.zst` payload while the feature build already compiles out the
 Codex engine and harness code.

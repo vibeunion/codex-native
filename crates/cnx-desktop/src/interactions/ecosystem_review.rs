@@ -3090,7 +3090,10 @@ impl PiDesktopApp {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string),
-            self.native_ui.codex_engine_status.binary_path.clone(),
+            self.native_ui
+                .codex_engine_status
+                .official_app_server_binary()
+                .map(|p| p.to_path_buf()),
         ) {
             let ws = source
                 .worktree_path
