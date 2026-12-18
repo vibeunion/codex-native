@@ -213,7 +213,9 @@ fn codex_engine_missing_notice_visible(
     if engine != cnx_runtime::EngineKind::CodexCompatible || !probed {
         return false;
     }
-    if status.installed && status.app_server_supported {
+    if status.installed {
+        // Includes the bundled `codex-harness` fallback: the engine is local
+        // and ready, so no download prompt or error banner should appear.
         return false;
     }
     installing || has_error || !dismissed
@@ -1142,6 +1144,21 @@ mod tests {
             cnx_runtime::EngineKind::CodexCompatible,
             true,
             &ready,
+            false,
+            false,
+            false,
+        ));
+        let bundled_harness = cnx_runtime::CodexEngineStatus {
+            installed: true,
+            binary_path: Some(std::path::PathBuf::from("/opt/app/codex-harness.zst")),
+            source: Some(cnx_runtime::CodexBinarySource::BundledHarness),
+            version: Some("codex-harness 0.39.2".into()),
+            app_server_supported: false,
+        };
+        assert!(!codex_engine_missing_notice_visible(
+            cnx_runtime::EngineKind::CodexCompatible,
+            true,
+            &bundled_harness,
             false,
             false,
             false,

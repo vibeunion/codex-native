@@ -74,9 +74,11 @@ selector and persisted sessions/preferences are normalized to that runtime.
 Release packages ship `codex-harness` as a zstd archive (`codex-harness.zst`, about
 13 MB for the 42 MB binary). On startup the desktop app extracts it to
 `~/.codex-native/bin/codex-harness[.exe]` when the app version or archive changes.
-For `codex_compatible` sessions, first launch also auto-installs the official
-`codex app-server` binary via the existing managed installer and `gh-proxy`
-mirrors when no local Codex binary is found.
+When no official `codex app-server` binary is found, that bundled
+`codex-harness` is reported as the installed local engine: the desktop never
+attempts an automatic network download, and turns keep running on the built-in
+Pi runtime (intranet-safe, no GitHub/gh-proxy access). The official Codex engine
+is only auto-installed for builds that do not package `codex-harness.zst`.
 
 CNX-only builds (`--no-default-features --features cnx-only`) compile out the
 official Codex engine and bundled-harness wiring. Set

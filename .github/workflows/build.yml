@@ -27,6 +27,8 @@ env:
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # Large GPUI desktop test crates can overflow rustc worker stacks on all hosted OS runners.
+  RUST_MIN_STACK: "33554432"
   # Companion dependency release tag published by .github/workflows/release-deps.yml.
   # Override via repository variables in forks/mirrors without hardcoding proxy domains.
   COMPANION_DEPS_TAG: ${{ vars.COMPANION_DEPS_TAG || 'deps-v1' }}

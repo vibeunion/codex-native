@@ -1971,6 +1971,8 @@ impl PiDesktopApp {
 
     /// Automatically installs the official Codex app-server on first launch when
     /// the active engine is `CodexCompatible` and no local binary was found.
+    /// When the installer ships the bundled `codex-harness` payload, detection
+    /// already reports it as installed, so no network download is attempted.
     /// Compiled out entirely in `cnx-only` builds.
     #[cfg(feature = "codex-harness")]
     pub(crate) fn maybe_auto_install_codex_engine(&mut self, cx: &mut Context<Self>) {
@@ -1987,6 +1989,20 @@ impl PiDesktopApp {
     #[cfg(feature = "codex-harness")]
     pub fn install_codex_engine_action(&mut self, cx: &mut Context<Self>) {
         if self.native_ui.codex_engine_installing {
+            return;
+        }
+        if self.native_ui.codex_engine_status.source
+            == Some(cnx_runtime::CodexBinarySource::BundledHarness)
+        {
+            // Bundled installs are self-contained: never reach out to GitHub or
+            // the marketplace mirror for an official engine download.
+            self.status_message = self
+                .tr(
+                    "当前已使用随包内置 codex-harness，无需下载官方 Codex 内核",
+                    "Using bundled codex-harness; no official Codex engine download needed",
+                )
+                .into();
+            cx.notify();
             return;
         }
         let is_zh = self.language == Language::Chinese;
