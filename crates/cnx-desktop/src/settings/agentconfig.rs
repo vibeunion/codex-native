@@ -823,9 +823,24 @@ impl PiDesktopApp {
                 self.preferences.reduced_motion,
             ))
             .when(self.agentconfig.agentconfig_backup_expanded, |view| {
+                let encrypt_backup = !self
+                    .agentconfig
+                    .agentconfig_backup_password_input
+                    .read(cx)
+                    .unmask_value()
+                    .trim()
+                    .is_empty();
                 view.child(self.agentconfig_field(
-                    self.tr("备份密码", "Backup password"),
+                    self.tr("备份密码（可选）", "Backup password (optional)"),
                     &self.agentconfig.agentconfig_backup_password_input,
+                    c,
+                ))
+                .child(settings_caption(
+                    self.tr(
+                        "设置密码将加密导出；留空则以明文保存 API Key，请勿分享该文件。",
+                        "Set a password to encrypt the backup; leave it empty to save the API key in plaintext. Do not share that file.",
+                    ),
+                    self.ui_text(14.),
                     c,
                 ))
                 .child(
@@ -833,7 +848,11 @@ impl PiDesktopApp {
                         "agentconfig-backup",
                         settings_secondary_button(
                             "agentconfig-backup",
-                            self.tr("导出加密备份...", "Export encrypted backup..."),
+                            if encrypt_backup {
+                                self.tr("导出加密备份...", "Export encrypted backup...")
+                            } else {
+                                self.tr("导出明文备份...", "Export plaintext backup...")
+                            },
                             Glyph::FileKey,
                             self.ui_text(14.),
                         )
@@ -844,14 +863,6 @@ impl PiDesktopApp {
                         CommandKind::Neutral,
                         c,
                         self.preferences.reduced_motion,
-                    )
-                    .disabled(
-                        self.agentconfig
-                            .agentconfig_backup_password_input
-                            .read(cx)
-                            .unmask_value()
-                            .trim()
-                            .is_empty(),
                     ),
                 )
             })

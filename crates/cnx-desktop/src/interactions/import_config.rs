@@ -400,16 +400,6 @@ impl PiDesktopApp {
             .read(cx)
             .unmask_value()
             .to_string();
-        if include_credentials && password.trim().is_empty() {
-            self.agentconfig.agentconfig_utility_status = self
-                .tr(
-                    "包含凭据的备份必须设置密码。",
-                    "A password is required for credential backups.",
-                )
-                .into();
-            cx.notify();
-            return;
-        }
         let config = ModelConfig {
             provider: "openai-compatible".into(),
             model: self.model_identifier.clone(),
@@ -418,6 +408,7 @@ impl PiDesktopApp {
             temperature: 0.2,
             max_tokens: Some(8192),
         };
+        let backup_password = (!password.trim().is_empty()).then_some(password);
         let options = ExportOptions {
             label: Some(format!("{} setup", self.identity.brand_name)),
             trust: if include_credentials {
@@ -425,7 +416,11 @@ impl PiDesktopApp {
             } else {
                 TrustMode::Shared
             },
-            password: include_credentials.then_some(password),
+            password: if include_credentials {
+                backup_password
+            } else {
+                None
+            },
             include_credentials,
         };
         let (raw, _deep_link) =

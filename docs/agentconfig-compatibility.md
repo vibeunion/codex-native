@@ -158,17 +158,20 @@ The desktop settings page exposes:
 - Use for AgentConfig links: explicitly selects Codex Native as the OS link handler.
   Startup does not silently replace another application's handler.
 - Export shared: writes a credential-free `.acfg` bundle.
-- Personal backup: collapsed by default, with an independent backup password.
-  Writes an encrypted `.acfg` bundle containing the configured provider key.
+- Personal backup: collapsed by default, with an optional independent backup password.
+  Writes an encrypted `.acfg` bundle when a password is set, or a plaintext `.acfg`
+  bundle containing the configured provider key when the password is left empty.
 
 Passwords are held only in the input control for the current operation. API
 keys are not written to the persisted desktop JSON state. A shared bundle
-cannot contain credentials, and a personal backup cannot contain credentials
-without encryption. Import replaces rather than reuses the previous provider
-key, so a new endpoint never inherits an unrelated credential. This isolation
-is persisted: restarting does not combine an imported endpoint with process
-environment credentials. A missing endpoint blocks application instead of
-silently retaining the previous endpoint or installing an empty URL.
+cannot contain credentials; a personal self backup may carry provider
+credentials either encrypted (when a password is provided) or plaintext (when
+the password is left empty, with an explicit warning in the UI). Import replaces
+rather than reuses the previous provider key, so a new endpoint never inherits
+an unrelated credential. This isolation is persisted: restarting does not
+combine an imported endpoint with process environment credentials. A missing
+endpoint blocks application instead of silently retaining the previous endpoint
+or installing an empty URL.
 
 The URL field accepts the AgentConfig protocol, not arbitrary HTTP(S) pages or
 remote downloads. Receiving a link never applies it automatically. Encrypted

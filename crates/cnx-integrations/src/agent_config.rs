@@ -255,16 +255,6 @@ pub fn export_bundle(
     if options.include_credentials && options.trust == TrustMode::Shared {
         bail!("shared AgentConfig bundles cannot carry provider credentials");
     }
-    if options.include_credentials
-        && model_config
-            .api_key
-            .as_deref()
-            .is_some_and(|key| !key.is_empty())
-        && options.password.as_deref().is_none()
-    {
-        bail!("credentials require a password-encrypted AgentConfig bundle");
-    }
-
     let public = PublicSection {
         models: vec![ModelEntry {
             provider: model_config.provider.clone(),
@@ -523,7 +513,7 @@ fn validate_bundle(bundle: &Bundle) -> Result<()> {
             let raw = decode_b64(&bundle.payload.ct)?;
             let secret: SecretSection =
                 serde_json::from_slice(&raw).context("parse AgentConfig secret section")?;
-            validate_secret_policy(&bundle.trust, &secret, false)?;
+            validate_secret_policy(&bundle.trust, &secret)?;
         }
         "PBKDF2-SHA256-AES-256-GCM" => {
             let iterations = bundle
@@ -565,7 +555,7 @@ fn reveal_secret(bundle: &Bundle, password: Option<&str>) -> Result<SecretSectio
     };
     let secret: SecretSection =
         serde_json::from_slice(&bytes).context("parse AgentConfig secret section")?;
-    validate_secret_policy(&bundle.trust, &secret, bundle.payload.alg != "none")?;
+    validate_secret_policy(&bundle.trust, &secret)?;
     Ok(secret)
 }
 
@@ -646,7 +636,7 @@ fn has_credentials(secret: &SecretSection) -> bool {
     })
 }
 
-fn validate_secret_policy(trust: &str, secret: &SecretSection, encrypted: bool) -> Result<()> {
+fn validate_secret_policy(trust: &str, secret: &SecretSection) -> Result<()> {
     for endpoint in secret.endpoints.values() {
         if !valid_endpoint(endpoint) {
             bail!("AgentConfig endpoint must be an HTTP(S) URL without credentials");
@@ -664,9 +654,6 @@ fn validate_secret_policy(trust: &str, secret: &SecretSection, encrypted: bool) 
     }
     if trust == "shared" {
         bail!("shared AgentConfig bundles cannot carry credentials");
-    }
-    if !encrypted {
-        bail!("credential-bearing AgentConfig bundles must be encrypted");
     }
     Ok(())
 }
@@ -814,6 +801,35 @@ mod tests {
         assert_eq!(
             imported.model_config.unwrap().api_key.as_deref(),
             Some("secret")
+        );
+    }
+
+    #[test]
+    fn self_plaintext_export_round_trips_credentials() {
+        let skills = SkillRegistry::with_builtin_skills();
+        let (raw, link) = export_bundle(
+            &model(Some("plaintext-secret")),
+            skills.skills(),
+            ExportOptions {
+                label: Some("Plain backup".into()),
+                trust: TrustMode::Self_,
+                password: None,
+                include_credentials: true,
+            },
+        )
+        .unwrap();
+        let preview = preview_bundle(&raw).unwrap();
+        assert_eq!(preview.trust, "self");
+        assert!(!preview.requires_password);
+        let imported = import_bundle(&raw, None).unwrap();
+        assert_eq!(
+            imported.model_config.unwrap().api_key.as_deref(),
+            Some("plaintext-secret")
+        );
+        let imported_link = import_deep_link(&link, None).unwrap();
+        assert_eq!(
+            imported_link.model_config.unwrap().api_key.as_deref(),
+            Some("plaintext-secret")
         );
     }
 
