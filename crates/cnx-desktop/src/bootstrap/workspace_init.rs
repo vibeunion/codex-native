@@ -163,21 +163,7 @@ impl PiDesktopApp {
             preferences.engine = EngineKind::default();
             preferences.policy_profile = PolicyProfile::PiUnrestricted;
         }
-        {
-            let policy = deployment_store.policy();
-            if policy.managed {
-                if policy.security.force_dlp {
-                    preferences.dlp_guard_enabled = true;
-                }
-                if policy.network.mode == cnx_protocol::NetworkMode::AirGapped {
-                    preferences.sandbox_allow_network = false;
-                }
-                if policy.network.restrict_to_allow_hosts || !policy.network.allow_hosts.is_empty()
-                {
-                    preferences.sandbox_allowed_domains = policy.network.allow_hosts.clone();
-                }
-            }
-        }
+        workspace_policy::apply_managed_preferences(&mut preferences, &deployment_store.policy());
         let language = preferences.language;
         let t = language.text();
         let provider_init::BootstrappedProviderState {

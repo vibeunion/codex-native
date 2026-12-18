@@ -6,6 +6,7 @@ mod startup_tasks;
 mod state_init;
 mod subscriptions;
 mod workspace_init;
+mod workspace_policy;
 
 impl PiDesktopApp {
     pub(crate) fn cached_tool_image(
