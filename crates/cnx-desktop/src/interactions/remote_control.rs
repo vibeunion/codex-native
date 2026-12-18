@@ -732,14 +732,44 @@ impl PiDesktopApp {
         }
     }
 
+    pub(crate) fn publish_remote_host_snapshot_throttled(
+        &self,
+        min_interval: std::time::Duration,
+    ) {
+        if !self.preferences.remote_control.enabled && !self.native_ui.remote_gateway.is_running() {
+            return;
+        }
+        if let Some(prev) = self.caches.last_remote_snapshot_at.get() {
+            if prev.elapsed() < min_interval {
+                return;
+            }
+        }
+        self.publish_remote_host_snapshot();
+    }
+
     pub(crate) fn publish_remote_host_snapshot(&self) {
         if !self.preferences.remote_control.enabled && !self.native_ui.remote_gateway.is_running() {
             return;
         }
+        self.caches
+            .last_remote_snapshot_at
+            .set(Some(std::time::Instant::now()));
         let voice_cfg = self.effective_voice_config();
         self.sync_remote_audio_transcriber(&voice_cfg);
-        let voice_transcribe_available =
-            crate::voice_input::is_offline_transcription_ready(&voice_cfg);
+        let voice_transcribe_available = match self.caches.cached_voice_ready.get() {
+            Some((checked_at, ready))
+                if checked_at.elapsed() < std::time::Duration::from_secs(5) =>
+            {
+                ready
+            }
+            _ => {
+                let ready = crate::voice_input::is_offline_transcription_ready(&voice_cfg);
+                self.caches
+                    .cached_voice_ready
+                    .set(Some((std::time::Instant::now(), ready)));
+                ready
+            }
+        };
         let is_zh = self.language == Language::Chinese;
         let mut threads: Vec<RemoteThreadSummary> = Vec::new();
         let mut transcripts: HashMap<String, Vec<RemoteMessageView>> = HashMap::new();

@@ -1,6 +1,11 @@
 use super::*;
 
 const DEFAULT_PROJECT_THREAD_VISIBLE_CAP: usize = 60;
+const SIDEBAR_VIRTUALIZE_THRESHOLD: usize = 32;
+
+pub(super) const fn sidebar_should_virtualize_thread_rows(row_count: usize) -> bool {
+    row_count > SIDEBAR_VIRTUALIZE_THRESHOLD
+}
 
 pub(super) fn external_thread_matches_sidebar_filters(
     thread: &projects::ProjectThreadItem,
@@ -1370,7 +1375,44 @@ impl PiDesktopApp {
                                             .min(unpinned_active.len())
                                     };
                                     let remaining = unpinned_active.len().saturating_sub(cap);
-                                    group_col = group_col.child(
+                                    let rows_container = if sidebar_should_virtualize_thread_rows(cap) {
+                                        let ids_arc: std::sync::Arc<Vec<String>> = std::sync::Arc::new(
+                                            unpinned_active[..cap]
+                                                .iter()
+                                                .map(|e| e.id.clone())
+                                                .collect(),
+                                        );
+                                        let c_virt = *c;
+                                        let list_h = ((cap as f32) * 29.0).min(420.0);
+                                        let app_virt = cx.entity().downgrade();
+                                        div()
+                                            .pl(px(12.))
+                                            .w_full()
+                                            .child(
+                                                gpui::uniform_list(
+                                                    "sb-active-proj-virtual-threads",
+                                                    ids_arc.len(),
+                                                    move |range, _window, cx| {
+                                                        app_virt
+                                                            .update(cx, |this, cx| {
+                                                                range
+                                                                    .map(|idx| {
+                                                                        this.render_sidebar_conversation_row(
+                                                                            &ids_arc[idx],
+                                                                            false,
+                                                                            &c_virt,
+                                                                            cx,
+                                                                        )
+                                                                    })
+                                                                    .collect::<Vec<_>>()
+                                                            })
+                                                            .unwrap_or_default()
+                                                    },
+                                                )
+                                                .h(px(list_h))
+                                                .w_full(),
+                                            )
+                                    } else {
                                         div()
                                             .v_flex()
                                             .pl(px(12.))
@@ -1380,6 +1422,12 @@ impl PiDesktopApp {
                                                     &entry.id, false, c, cx,
                                                 )
                                             }))
+                                    };
+                                    group_col = group_col.child(
+                                        div()
+                                            .v_flex()
+                                            .gap(px(1.))
+                                            .child(rows_container)
                                             .when(remaining > 0, |col| {
                                                 let more_lbl = if is_zh {
                                                     format!("显示更多 ({remaining})")
@@ -1418,7 +1466,52 @@ impl PiDesktopApp {
                                     24.min(external_unpinned.len())
                                 };
                                 let remaining = external_unpinned.len().saturating_sub(cap);
-                                group_col = group_col.child(
+                                let ext_rows_container = if sidebar_should_virtualize_thread_rows(cap) {
+                                    let items_arc: std::sync::Arc<Vec<projects::ProjectThreadItem>> =
+                                        std::sync::Arc::new(
+                                            external_unpinned[..cap]
+                                                .iter()
+                                                .map(|t| (*t).clone())
+                                                .collect(),
+                                        );
+                                    let proj_root_virt = group.root.clone();
+                                    let c_virt = *c;
+                                    let list_h = ((cap as f32) * 29.0).min(420.0);
+                                    let list_id = gpui::SharedString::from(format!(
+                                        "sb-ext-virtual-{}",
+                                        group.root.to_string_lossy()
+                                    ));
+                                    let app_virt = cx.entity().downgrade();
+                                    div()
+                                        .pl(px(12.))
+                                        .w_full()
+                                        .child(
+                                            gpui::uniform_list(
+                                                list_id,
+                                                items_arc.len(),
+                                                move |range, _window, cx| {
+                                                    app_virt
+                                                        .update(cx, |this, cx| {
+                                                            range
+                                                                .map(|idx| {
+                                                                    this.render_external_project_thread_row(
+                                                                        &proj_root_virt,
+                                                                        None,
+                                                                        &items_arc[idx],
+                                                                        false,
+                                                                        &c_virt,
+                                                                        cx,
+                                                                    )
+                                                                })
+                                                                .collect::<Vec<_>>()
+                                                        })
+                                                        .unwrap_or_default()
+                                                },
+                                            )
+                                            .h(px(list_h))
+                                            .w_full(),
+                                        )
+                                } else {
                                     div()
                                         .v_flex()
                                         .pl(px(12.))
@@ -1433,6 +1526,12 @@ impl PiDesktopApp {
                                                 cx,
                                             )
                                         }))
+                                };
+                                group_col = group_col.child(
+                                    div()
+                                        .v_flex()
+                                        .gap(px(1.))
+                                        .child(ext_rows_container)
                                         .when(remaining > 0, |col| {
                                             let more_lbl = if is_zh {
                                                 format!("显示更多 ({remaining})")
@@ -2691,5 +2790,13 @@ mod tests {
         assert!(!super::should_show_recents_section(false, 0));
         assert!(super::should_show_recents_section(false, 2));
         assert!(super::should_show_recents_section(true, 0));
+    }
+
+    #[test]
+    fn sidebar_thread_virtualization_activates_above_threshold() {
+        assert!(!super::sidebar_should_virtualize_thread_rows(12));
+        assert!(!super::sidebar_should_virtualize_thread_rows(32));
+        assert!(super::sidebar_should_virtualize_thread_rows(33));
+        assert!(super::sidebar_should_virtualize_thread_rows(1000));
     }
 }

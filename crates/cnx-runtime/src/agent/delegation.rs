@@ -85,7 +85,8 @@ pub fn schema() -> Value {
                             "resume_worker_id": {"type": "string", "description": "Optional previous worker_id returned by an earlier delegate_agents call to resume conversation and worktree"},
                             "verify_cmd": {"type": "string", "description": "Optional shell verification command to run inside the worker worktree after completion (worktree_write mode only)"},
                             "stage": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Optional sequential pipeline stage (1..=5, default 1). Tasks in stage N run in parallel and pass synthesized findings into stage N+1."},
-                            "stage_label": {"type": "string", "description": "Optional column heading for this pipeline stage"}
+                            "stage_label": {"type": "string", "description": "Optional column heading for this pipeline stage"},
+                            "workspace_root": {"type": "string", "description": "Optional target repository root path (primary workspace or an attached multi-repo workspace) for this worker"}
                         }, "required": ["label", "prompt"]}
                     }
                 },
@@ -105,6 +106,89 @@ struct TaskSpec {
     verify_cmd: Option<String>,
     stage: u32,
     stage_label: Option<String>,
+    workspace_root: Option<String>,
+}
+
+fn resolve_worker_target_repo(parent: &PiAgent, requested: Option<&str>) -> PathBuf {
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return parent.workspace_dir.clone();
+    };
+    let candidate = PathBuf::from(raw);
+    let resolved = if candidate.is_absolute() {
+        candidate
+    } else {
+        parent.workspace_dir.join(candidate)
+    };
+    let canon_resolved = std::fs::canonicalize(&resolved).unwrap_or_else(|_| resolved.clone());
+    let mut allowed_roots = vec![parent.workspace_dir.clone()];
+    allowed_roots.extend(parent.sandbox_config.writable_roots.iter().cloned());
+    let permitted = allowed_roots.iter().any(|root| {
+        let canon_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+        canon_resolved.starts_with(&canon_root)
+    });
+    if permitted && resolved.is_dir() {
+        resolved
+    } else {
+        parent.workspace_dir.clone()
+    }
+}
+
+fn wrap_worker_tool_approvals_with_provenance(
+    parent_tx: Option<&mpsc::Sender<crate::agent::ToolApprovalRequest>>,
+    stage_label: &str,
+    worker_label: &str,
+) -> Option<mpsc::Sender<crate::agent::ToolApprovalRequest>> {
+    let target_tx = parent_tx?.clone();
+    let badge = format!("[{} · {}]", stage_label.trim(), worker_label.trim());
+    let (tx, mut rx) = mpsc::channel::<crate::agent::ToolApprovalRequest>(16);
+    tokio::spawn(async move {
+        while let Some(mut req) = rx.recv().await {
+            if !req.reason.starts_with('[') {
+                req.reason = if req.reason.trim().is_empty() {
+                    badge.clone()
+                } else {
+                    format!("{badge} {}", req.reason)
+                };
+            }
+            if target_tx.send(req).await.is_err() {
+                break;
+            }
+        }
+    });
+    Some(tx)
+}
+
+fn build_live_stage_artifact(
+    workflow_id: &str,
+    stage_num: u32,
+    worker_idx: usize,
+    worker_label: &str,
+    report_text: &str,
+) -> cnx_protocol::workflow::WorkflowArtifact {
+    let trimmed = report_text.trim();
+    let is_json = trimmed.contains("```json") || (trimmed.starts_with('{') && trimmed.ends_with('}'));
+    let kind = if is_json {
+        cnx_protocol::workflow::WorkflowArtifactKind::Metrics
+    } else {
+        cnx_protocol::workflow::WorkflowArtifactKind::Markdown
+    };
+    let summary: String = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with("```") && !l.starts_with('#'))
+        .unwrap_or("Stage synthesis published")
+        .chars()
+        .take(140)
+        .collect();
+    cnx_protocol::workflow::WorkflowArtifact {
+        id: format!("{workflow_id}-s{stage_num}-a{worker_idx}"),
+        kind,
+        title: format!("Stage {stage_num} · {worker_label}"),
+        summary,
+        path: None,
+        content: Some(trimmed.chars().take(4096).collect()),
+        producer_node_id: Some(format!("agent-{worker_idx}")),
+    }
 }
 
 fn snapshot_agent_node_mut(
@@ -507,6 +591,16 @@ async fn run_worker_wave(
                 .unwrap_or(None),
             None => None,
         };
+        let target_repo_dir = resolve_worker_target_repo(parent, spec.workspace_root.as_deref());
+        let stage_badge_label = spec
+            .stage_label
+            .clone()
+            .unwrap_or_else(|| format!("Stage {}", spec.stage));
+        child.tool_approvals = wrap_worker_tool_approvals_with_provenance(
+            parent.tool_approvals.as_ref(),
+            &stage_badge_label,
+            &spec.label,
+        );
         let child_model_name = child.model_config.model.clone();
         if let Some((_, _, node)) = snapshot_agent_node_mut(snapshot, index) {
             node.model_id = Some(child_model_name.clone());
@@ -542,7 +636,7 @@ async fn run_worker_wave(
                     .as_ref()
                     .and_then(|s| s.branch_name.clone())
                     .unwrap_or_else(|| format!("resumed-{worker_id}"));
-                let repo_for_branch = parent.workspace_dir.clone();
+                let repo_for_branch = target_repo_dir.clone();
                 let base_branch = tokio::task::spawn_blocking(move || {
                     crate::worktree::current_branch(&repo_for_branch)
                         .unwrap_or_else(|_| "main".into())
@@ -559,7 +653,7 @@ async fn run_worker_wave(
                 )
             } else {
                 let wt_slug = format!("swarm-{workflow_id}-w{index}");
-                let repo_for_wt = parent.workspace_dir.clone();
+                let repo_for_wt = target_repo_dir.clone();
                 let created = match tokio::task::spawn_blocking(move || {
                     crate::worktree::create_thread_worktree(&repo_for_wt, &wt_slug)
                 })
@@ -591,7 +685,7 @@ async fn run_worker_wave(
             };
             if newly_created {
                 wt_cleanup_guard = Some(WorktreeCleanupGuard {
-                    repo_dir: parent.workspace_dir.clone(),
+                    repo_dir: target_repo_dir.clone(),
                     worktree_path: info.path.clone(),
                     branch: info.branch.clone(),
                     armed: true,
@@ -605,7 +699,8 @@ async fn run_worker_wave(
             child.tools = writable_tools_for_worktree(&info.path, parent, profile);
             wt_info = Some(info);
         } else {
-            child.tools = read_only_tools_for_profile(parent, profile);
+            child.workspace_dir = target_repo_dir;
+            child.tools = read_only_tools_for_profile(&child, profile);
         }
 
         let prompt = prompt_overrides
@@ -1355,6 +1450,12 @@ pub async fn execute(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
+            let workspace_root = task
+                .get("workspace_root")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
             Ok(TaskSpec {
                 label,
                 prompt,
@@ -1364,6 +1465,7 @@ pub async fn execute(
                 verify_cmd,
                 stage,
                 stage_label,
+                workspace_root,
             })
         })
         .collect::<Result<_>>()?;
@@ -1422,6 +1524,7 @@ pub async fn execute(
             resume_worker_id: t.resume_worker_id.clone(),
             stage_index: if has_multi_stage { Some(t.stage) } else { None },
             stage_label: t.stage_label.clone(),
+            workspace_root: t.workspace_root.clone(),
         })
         .collect();
     let (initial_stages, mut waiting_on) =
@@ -1537,15 +1640,7 @@ pub async fn execute(
             let upstream_block = if upstream_sections.is_empty() {
                 String::new()
             } else {
-                format!(
-                    "
-
-## Upstream Stage Findings
-{}",
-                    upstream_sections.join("
-
-")
-                )
+                format!("\n\n## Upstream Stage Findings\n{}", upstream_sections.join("\n\n"))
             };
             let stage_specs: Vec<(usize, TaskSpec, String)> = task_data
                 .iter()
@@ -1579,8 +1674,24 @@ pub async fn execute(
                 if spec.stage == stage_num {
                     reports[idx] = wave.reports[idx].clone();
                     if !reports[idx].trim().is_empty() {
-                        upstream_sections.push(format!("### {}
-{}", spec.label, reports[idx]));
+                        let live_artifact = build_live_stage_artifact(
+                            &workflow_id,
+                            stage_num,
+                            idx,
+                            &spec.label,
+                            &reports[idx],
+                        );
+                        let meta = snapshot.meta.get_or_insert_with(WorkflowRunMeta::default);
+                        meta.artifacts.push(live_artifact.clone());
+                        if let Some(j) = journal.as_mut() {
+                            let _ = j.append(WorkflowJournalPayload::ArtifactPublished {
+                                artifact: live_artifact.clone(),
+                            });
+                        }
+                        upstream_sections.push(format!(
+                            "### {} [artifact: {}]\n{}",
+                            spec.label, live_artifact.id, reports[idx]
+                        ));
                     }
                 }
             }
@@ -1786,7 +1897,39 @@ pub async fn execute(
         }
     }
     snapshot.delivery = preview(&report);
-    let artifacts = build_workflow_artifacts_for_snapshot(&snapshot, &report);
+    if mode == DelegationMode::WorktreeWrite && !snapshot.changes.is_empty() {
+        let mut wt_nodes: Vec<(String, PathBuf)> = Vec::new();
+        for st in &snapshot.stages {
+            for node in &st.nodes {
+                if let Some(wt) = node
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .filter(|p| p.exists())
+                {
+                    wt_nodes.push((node.id.clone(), wt));
+                }
+            }
+        }
+        if !wt_nodes.is_empty() {
+            let matrix =
+                precheck_swarm_worktree_merge_matrix(&parent.workspace_dir, &wt_nodes).await;
+            let meta = snapshot.meta.get_or_insert_with(WorkflowRunMeta::default);
+            meta.conflict_matrix = Some(matrix);
+        }
+    }
+    let mut artifacts = snapshot
+        .meta
+        .as_ref()
+        .map(|m| m.artifacts.clone())
+        .unwrap_or_default();
+    for final_art in build_workflow_artifacts_for_snapshot(&snapshot, &report) {
+        if !artifacts.iter().any(|a| a.id == final_art.id) {
+            artifacts.push(final_art);
+        }
+    }
     if let Some(meta) = snapshot.meta.as_mut() {
         meta.artifacts = artifacts.clone();
     }
@@ -2324,6 +2467,249 @@ pub async fn reverse_swarm_worktree_patch(
     reverse_patch_bytes_in_workspace(main_workspace, &diff_stdout).await
 }
 
+/// Inspects uncommitted `git diff` changes across multiple settled worker worktrees,
+/// computes pairwise file overlap (`WorkflowConflictPair`), and runs a dry-run
+/// `git apply --check --3way` of the combined patch stack against `main_workspace`
+/// without mutating any file on disk.
+pub async fn precheck_swarm_worktree_merge_matrix(
+    main_workspace: &Path,
+    worker_worktrees: &[(String, PathBuf)],
+) -> cnx_protocol::workflow::WorkflowConflictMatrix {
+    let mut per_worker_files: Vec<(String, Vec<String>)> = Vec::new();
+    let mut combined_patch: Vec<u8> = Vec::new();
+
+    for (node_id, wt_path) in worker_worktrees {
+        let mut add_cmd = Command::new("git");
+        add_cmd.args(["add", "-N", "."]).current_dir(wt_path);
+        let _ = run_tokio_command_bounded(
+            &mut add_cmd,
+            "git add -N",
+            std::time::Duration::from_secs(10),
+            64 * 1024,
+        )
+        .await;
+
+        let mut names_cmd = Command::new("git");
+        names_cmd
+            .args(["diff", "--name-only", "HEAD"])
+            .current_dir(wt_path);
+        let files: Vec<String> = match run_tokio_command_bounded(
+            &mut names_cmd,
+            "git diff --name-only",
+            std::time::Duration::from_secs(10),
+            256 * 1024,
+        )
+        .await
+        {
+            Ok((st, out, _, _)) if st.success() => String::from_utf8_lossy(&out)
+                .lines()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect(),
+            _ => Vec::new(),
+        };
+        per_worker_files.push((node_id.clone(), files));
+
+        let mut diff_cmd = Command::new("git");
+        diff_cmd.args(["diff", "--binary", "HEAD"]).current_dir(wt_path);
+        if let Ok((st, out, _, false)) = run_tokio_command_bounded(
+            &mut diff_cmd,
+            "git diff --binary",
+            std::time::Duration::from_secs(15),
+            16 * 1024 * 1024,
+        )
+        .await
+        {
+            if st.success() && !out.is_empty() {
+                combined_patch.extend_from_slice(&out);
+                if !combined_patch.ends_with(b"\n") {
+                    combined_patch.push(b'\n');
+                }
+            }
+        }
+    }
+
+    let mut pairs = Vec::new();
+    let mut conflicting_set = std::collections::BTreeSet::new();
+    for i in 0..per_worker_files.len() {
+        for j in (i + 1)..per_worker_files.len() {
+            let overlap: Vec<String> = per_worker_files[i]
+                .1
+                .iter()
+                .filter(|f| per_worker_files[j].1.contains(*f))
+                .cloned()
+                .collect();
+            if !overlap.is_empty() {
+                for f in &overlap {
+                    conflicting_set.insert(f.clone());
+                }
+                pairs.push(cnx_protocol::workflow::WorkflowConflictPair {
+                    left_node_id: per_worker_files[i].0.clone(),
+                    right_node_id: per_worker_files[j].0.clone(),
+                    overlapping_files: overlap,
+                });
+            }
+        }
+    }
+
+    let dry_run_clean = if combined_patch.is_empty() {
+        true
+    } else {
+        check_patch_bytes_clean_in_workspace(main_workspace, &combined_patch)
+            .await
+            .is_ok()
+    };
+    let clean_atomic_apply = dry_run_clean && pairs.is_empty();
+    cnx_protocol::workflow::WorkflowConflictMatrix {
+        checked: true,
+        clean_atomic_apply,
+        conflicting_files: conflicting_set.into_iter().collect(),
+        pairs,
+    }
+}
+
+async fn check_patch_bytes_clean_in_workspace(
+    main_workspace: &Path,
+    patch_bytes: &[u8],
+) -> Result<()> {
+    let payload = patch_bytes.to_vec();
+    let mut child = Command::new("git")
+        .args(["apply", "--check", "--3way", "--whitespace=nowarn", "-"])
+        .current_dir(main_workspace)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn git apply --check")?;
+    let child_stdin = child.stdin.take();
+    let child_stderr = child.stderr.take();
+    let io_fut = async move {
+        let write_fut = async move {
+            if let Some(mut pipe) = child_stdin {
+                let _ = pipe.write_all(&payload).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let err_fut = async move {
+            match child_stderr {
+                Some(p) => read_async_pipe_bounded(p, 128 * 1024).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let ((), err_res, wait_res) = tokio::join!(write_fut, err_fut, child.wait());
+        Ok::<_, std::io::Error>((wait_res?, err_res?.0))
+    };
+    let (status, stderr_b) = tokio::time::timeout(std::time::Duration::from_secs(20), io_fut)
+        .await
+        .context("git apply --check timed out")?
+        .context("git apply --check IO error")?;
+    if !status.success() {
+        bail!(
+            "Pre-merge check detected conflicts: {}",
+            String::from_utf8_lossy(&stderr_b).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Atomically pre-checks and applies all uncommitted diffs from `worker_worktrees` into
+/// `main_workspace`. If any slice conflicts, zero files in `main_workspace` are modified.
+pub async fn apply_all_swarm_worktree_patches_atomic(
+    main_workspace: &Path,
+    worker_worktrees: &[PathBuf],
+) -> Result<String> {
+    let mut combined_patch: Vec<u8> = Vec::new();
+    let mut slice_count = 0usize;
+    for wt in worker_worktrees {
+        if !wt.exists() {
+            continue;
+        }
+        let mut add_cmd = Command::new("git");
+        add_cmd.args(["add", "-N", "."]).current_dir(wt);
+        let _ = run_tokio_command_bounded(
+            &mut add_cmd,
+            "git add -N",
+            std::time::Duration::from_secs(10),
+            64 * 1024,
+        )
+        .await;
+
+        let mut diff_cmd = Command::new("git");
+        diff_cmd.args(["diff", "--binary", "HEAD"]).current_dir(wt);
+        let (st, out, err_b, trunc) = run_tokio_command_bounded(
+            &mut diff_cmd,
+            "git diff --binary",
+            std::time::Duration::from_secs(15),
+            16 * 1024 * 1024,
+        )
+        .await
+        .context("Failed to extract worker diff for atomic apply")?;
+        if !st.success() {
+            bail!(
+                "git diff failed in {}: {}",
+                wt.display(),
+                String::from_utf8_lossy(&err_b).trim()
+            );
+        }
+        anyhow::ensure!(!trunc, "Worker diff exceeded 16 MiB cap");
+        if !out.is_empty() {
+            slice_count += 1;
+            combined_patch.extend_from_slice(&out);
+            if !combined_patch.ends_with(b"\n") {
+                combined_patch.push(b'\n');
+            }
+        }
+    }
+    if combined_patch.is_empty() {
+        return Ok("No uncommitted changes across worker worktrees to apply.".into());
+    }
+    check_patch_bytes_clean_in_workspace(main_workspace, &combined_patch).await?;
+
+    let total_bytes = combined_patch.len();
+    let mut child = Command::new("git")
+        .args(["apply", "--3way", "--whitespace=nowarn", "-"])
+        .current_dir(main_workspace)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn atomic git apply in main workspace")?;
+    let child_stdin = child.stdin.take();
+    let child_stderr = child.stderr.take();
+    let io_fut = async move {
+        let write_fut = async move {
+            if let Some(mut pipe) = child_stdin {
+                let _ = pipe.write_all(&combined_patch).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let err_fut = async move {
+            match child_stderr {
+                Some(p) => read_async_pipe_bounded(p, 128 * 1024).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let ((), err_res, wait_res) = tokio::join!(write_fut, err_fut, child.wait());
+        Ok::<_, std::io::Error>((wait_res?, err_res?.0))
+    };
+    let (status, stderr_b) = tokio::time::timeout(std::time::Duration::from_secs(30), io_fut)
+        .await
+        .context("atomic git apply timed out")?
+        .context("atomic git apply IO failed")?;
+    if !status.success() {
+        bail!(
+            "Atomic multi-worktree apply failed: {}",
+            String::from_utf8_lossy(&stderr_b).trim()
+        );
+    }
+    Ok(format!(
+        "Atomically applied {slice_count} worker slice(s) ({total_bytes} bytes) cleanly to main workspace."
+    ))
+}
+
 pub async fn cleanup_swarm_worktree(
     main_workspace: &Path,
     worker_worktree: &Path,
@@ -2722,6 +3108,7 @@ mod tests {
                 verify_cmd: None,
                 stage: 1,
                 stage_label: Some("Discovery".into()),
+                workspace_root: None,
             },
             TaskSpec {
                 label: "Patch handler".into(),
@@ -2732,6 +3119,7 @@ mod tests {
                 verify_cmd: None,
                 stage: 2,
                 stage_label: Some("Implementation".into()),
+                workspace_root: None,
             },
         ];
         let (stages, waiting_on) =
@@ -2803,5 +3191,120 @@ mod tests {
 "
         );
         let _ = cleanup_swarm_worktree(main_dir.path(), &wt.path, Some(&wt.branch)).await;
+    }
+    #[tokio::test]
+    async fn conflict_matrix_and_atomic_apply_detect_overlap_and_merge_disjoint_slices() {
+        let main_dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@local.dev"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            assert!(std::process::Command::new("git")
+                .args(args)
+                .current_dir(main_dir.path())
+                .status()
+                .unwrap()
+                .success());
+        }
+        std::fs::write(main_dir.path().join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(main_dir.path().join("b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(main_dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "base"])
+            .current_dir(main_dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let wt1 = crate::worktree::create_thread_worktree(main_dir.path(), "slice-a").unwrap();
+        let wt2 = crate::worktree::create_thread_worktree(main_dir.path(), "slice-b").unwrap();
+        std::fs::write(wt1.path.join("a.rs"), "pub fn a() -> i32 { 10 }\n").unwrap();
+        std::fs::write(wt2.path.join("b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
+
+        let matrix = precheck_swarm_worktree_merge_matrix(
+            main_dir.path(),
+            &[
+                ("agent-0".into(), wt1.path.clone()),
+                ("agent-1".into(), wt2.path.clone()),
+            ],
+        )
+        .await;
+        assert!(matrix.checked);
+        assert!(matrix.clean_atomic_apply);
+        assert!(matrix.pairs.is_empty());
+
+        std::fs::write(wt2.path.join("a.rs"), "pub fn a() -> i32 { 99 }\n").unwrap();
+        let conflict_matrix = precheck_swarm_worktree_merge_matrix(
+            main_dir.path(),
+            &[
+                ("agent-0".into(), wt1.path.clone()),
+                ("agent-1".into(), wt2.path.clone()),
+            ],
+        )
+        .await;
+        assert!(!conflict_matrix.clean_atomic_apply);
+        assert_eq!(conflict_matrix.conflicting_files, vec!["a.rs".to_string()]);
+        assert!(apply_all_swarm_worktree_patches_atomic(
+            main_dir.path(),
+            &[wt1.path.clone(), wt2.path.clone()]
+        )
+        .await
+        .is_err());
+        assert_eq!(
+            std::fs::read_to_string(main_dir.path().join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 1 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(main_dir.path().join("b.rs")).unwrap(),
+            "pub fn b() -> i32 { 2 }\n"
+        );
+
+        std::fs::write(wt2.path.join("a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        apply_all_swarm_worktree_patches_atomic(
+            main_dir.path(),
+            &[wt1.path.clone(), wt2.path.clone()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(main_dir.path().join("a.rs")).unwrap(),
+            "pub fn a() -> i32 { 10 }\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(main_dir.path().join("b.rs")).unwrap(),
+            "pub fn b() -> i32 { 20 }\n"
+        );
+        let _ = cleanup_swarm_worktree(main_dir.path(), &wt1.path, Some(&wt1.branch)).await;
+        let _ = cleanup_swarm_worktree(main_dir.path(), &wt2.path, Some(&wt2.branch)).await;
+    }
+
+    #[tokio::test]
+    async fn approval_provenance_wrapper_stamps_stage_and_worker_badge() {
+        let (parent_tx, mut parent_rx) = mpsc::channel(4);
+        let wrapped =
+            wrap_worker_tool_approvals_with_provenance(Some(&parent_tx), "Stage 2", "Patch API")
+                .unwrap();
+        let (dec_tx, _dec_rx) = tokio::sync::oneshot::channel();
+        wrapped
+            .send(crate::agent::ToolApprovalRequest {
+                call: crate::types::ToolCall {
+                    id: "c1".into(),
+                    name: "bash".into(),
+                    arguments: serde_json::json!({"command": "cargo test"}),
+                },
+                reason: "Needs approval".into(),
+                approval_key: "bash:cargo test".into(),
+                decision: dec_tx,
+            })
+            .await
+            .unwrap();
+        let received = parent_rx.recv().await.unwrap();
+        assert_eq!(received.reason, "[Stage 2 · Patch API] Needs approval");
     }
 }

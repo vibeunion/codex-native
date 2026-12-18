@@ -1663,7 +1663,7 @@ struct WarmCodexDaemon {
     last_used: std::time::Instant,
 }
 
-const MAX_WARM_CODEX_DAEMONS: usize = 4;
+const MAX_WARM_CODEX_DAEMONS: usize = 8;
 const WARM_DAEMON_IDLE_TTL: Duration = Duration::from_secs(900);
 
 static CODEX_APP_SERVER_POOL: std::sync::OnceLock<tokio::sync::Mutex<Vec<WarmCodexDaemon>>> =
@@ -1827,6 +1827,59 @@ async fn checkin_warm_daemon(mut daemon: WarmCodexDaemon) {
         let _ = evicted.child.start_kill();
     }
     pool.push(daemon);
+}
+
+/// Sweeps dead or idle-expired warm app-server daemons from the background pool.
+pub async fn evict_unhealthy_warm_codex_daemons() -> usize {
+    let mut pool = codex_daemon_pool().lock().await;
+    let before = pool.len();
+    pool.retain_mut(|d| {
+        let alive = d.child.try_wait().ok().flatten().is_none();
+        let fresh = d.last_used.elapsed() < WARM_DAEMON_IDLE_TTL;
+        if !alive || !fresh {
+            let _ = d.child.start_kill();
+            false
+        } else {
+            true
+        }
+    });
+    before.saturating_sub(pool.len())
+}
+
+/// Silently pre-warms an initialized app-server daemon for `(binary_path, workspace_dir, model_config)`
+/// so the first prompt or subagent delegation experiences zero cold-spawn handshake latency.
+pub async fn prewarm_codex_app_server_daemon(
+    binary_path: &std::path::Path,
+    workspace_dir: &std::path::Path,
+    model_config: &ModelConfig,
+    personality: Option<cnx_protocol::types::AgentPersonality>,
+) -> Result<bool> {
+    if !binary_path.is_file() || !workspace_dir.is_dir() {
+        return Ok(false);
+    }
+    let mut spec = minimal_rpc_turn_spec(binary_path, workspace_dir);
+    spec.model_config = model_config.clone();
+    spec.personality = personality;
+    let target_key = build_daemon_pool_key(&spec);
+    {
+        let mut pool = codex_daemon_pool().lock().await;
+        pool.retain_mut(|d| {
+            let alive = d.child.try_wait().ok().flatten().is_none();
+            let fresh = d.last_used.elapsed() < WARM_DAEMON_IDLE_TTL;
+            if !alive || !fresh {
+                let _ = d.child.start_kill();
+                false
+            } else {
+                true
+            }
+        });
+        if pool.iter().any(|d| d.key == target_key) {
+            return Ok(false);
+        }
+    }
+    let daemon = checkout_or_spawn_warm_daemon(&spec).await?;
+    checkin_warm_daemon(daemon).await;
+    Ok(true)
 }
 
 fn minimal_rpc_turn_spec(

@@ -187,7 +187,12 @@ impl PiDesktopApp {
             if let Some(cached) = hit {
                 cached
             } else {
-                let parsed = std::sync::Arc::new(build_cached_assistant_content(text, &ws));
+                let parsed = std::sync::Arc::new(build_cached_assistant_content_incremental(
+                    message_id,
+                    text,
+                    &ws,
+                    &mut self.caches.assistant_prefix_cache.borrow_mut(),
+                ));
                 let mut cache = self.caches.assistant_segment_cache.borrow_mut();
                 upsert_assistant_segment_cache(
                     &mut cache,
@@ -703,6 +708,163 @@ impl PiDesktopApp {
 
 const MAX_ASSISTANT_SEGMENT_CACHE_ENTRIES: usize = 256;
 
+/// Returns the byte index immediately following the last closed top-level `\n\n`
+/// boundary in `text` that is NOT inside an open fenced code block (``` or ~~~),
+/// an open `$$` display-math block, or an active Markdown pipe table.
+pub(super) fn find_stable_markdown_prefix_boundary(text: &str) -> usize {
+    if text.len() < 96 {
+        return 0;
+    }
+    let mut active_fence: Option<(&str, usize)> = None;
+    let mut in_display_math = false;
+    let mut in_table = false;
+    let mut last_safe_boundary = 0usize;
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        offset += raw_line.len();
+        let trimmed = raw_line.trim();
+
+        if let Some((fence_char, fence_len)) = active_fence {
+            let count = trimmed.chars().take_while(|c| fence_char.starts_with(*c)).count();
+            if count >= fence_len && trimmed[count..].trim().is_empty() {
+                active_fence = None;
+            }
+            continue;
+        }
+
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let ch = if trimmed.starts_with('`') { "`" } else { "~" };
+            let count = trimmed.chars().take_while(|c| ch.starts_with(*c)).count();
+            active_fence = Some((ch, count));
+            in_table = false;
+            continue;
+        }
+
+        if trimmed.starts_with("$$") {
+            if trimmed == "$$" || !trimmed[2..].trim_end().ends_with("$$") {
+                in_display_math = !in_display_math;
+            }
+            if !in_display_math && raw_line.ends_with('\n') {
+                // Wait for blank line after display math before sealing.
+            }
+            continue;
+        }
+
+        if in_display_math {
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            in_table = false;
+            if raw_line.ends_with('\n') && offset < text.len() {
+                last_safe_boundary = offset;
+            }
+            continue;
+        }
+
+        if trimmed.contains('|') && (trimmed.starts_with('|') || trimmed.ends_with('|')) {
+            in_table = true;
+        } else if in_table && !trimmed.contains('|') {
+            in_table = false;
+        }
+    }
+    let _ = in_table;
+    last_safe_boundary
+}
+
+fn hash_str_and_ws(slice: &str, ws: &std::path::Path) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    slice.hash(&mut hasher);
+    ws.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub(super) fn build_cached_assistant_content_incremental(
+    message_id: &str,
+    text: &str,
+    workspace_dir: &std::path::Path,
+    prefix_cache: &mut HashMap<String, crate::ui_state::AssistantPrefixCacheEntry>,
+) -> CachedAssistantContent {
+    let stable_end = find_stable_markdown_prefix_boundary(text);
+    if stable_end == 0 {
+        return build_cached_assistant_content(text, workspace_dir);
+    }
+
+    let prefix_slice = &text[..stable_end];
+    let full_prefix_hash = hash_str_and_ws(prefix_slice, workspace_dir);
+
+    let mut frozen_entry = prefix_cache.get(message_id).cloned();
+    let usable_incremental = frozen_entry.as_ref().and_then(|entry| {
+        if entry.workspace != workspace_dir || entry.prefix_len > stable_end {
+            return None;
+        }
+        if entry.prefix_len == stable_end && entry.prefix_hash == full_prefix_hash {
+            return Some((true, entry.clone()));
+        }
+        if text.is_char_boundary(entry.prefix_len)
+            && hash_str_and_ws(&text[..entry.prefix_len], workspace_dir) == entry.prefix_hash
+        {
+            return Some((false, entry.clone()));
+        }
+        None
+    });
+
+    let updated_entry = match usable_incremental {
+        Some((true, exact_entry)) => exact_entry,
+        Some((false, mut partial_entry)) => {
+            let newly_closed = &text[partial_entry.prefix_len..stable_end];
+            let delta_built = build_cached_assistant_content(newly_closed, workspace_dir);
+            partial_entry.segments.extend(delta_built.segments);
+            partial_entry.has_table = partial_entry.has_table || delta_built.has_table;
+            partial_entry.prefix_len = stable_end;
+            partial_entry.prefix_hash = full_prefix_hash;
+            if !prefix_cache.contains_key(message_id)
+                && prefix_cache.len() >= MAX_ASSISTANT_SEGMENT_CACHE_ENTRIES
+            {
+                prefix_cache.clear();
+            }
+            prefix_cache.insert(message_id.to_string(), partial_entry.clone());
+            partial_entry
+        }
+        None => {
+            let prefix_built = build_cached_assistant_content(prefix_slice, workspace_dir);
+            let fresh = crate::ui_state::AssistantPrefixCacheEntry {
+                workspace: workspace_dir.to_path_buf(),
+                prefix_len: stable_end,
+                prefix_hash: full_prefix_hash,
+                segments: prefix_built.segments,
+                has_table: prefix_built.has_table,
+            };
+            if !prefix_cache.contains_key(message_id)
+                && prefix_cache.len() >= MAX_ASSISTANT_SEGMENT_CACHE_ENTRIES
+            {
+                prefix_cache.clear();
+            }
+            prefix_cache.insert(message_id.to_string(), fresh.clone());
+            fresh
+        }
+    };
+    let _ = &mut frozen_entry;
+
+    let tail_slice = &text[stable_end..];
+    if tail_slice.trim().is_empty() {
+        return CachedAssistantContent {
+            segments: updated_entry.segments,
+            has_table: updated_entry.has_table,
+        };
+    }
+    let tail_built = build_cached_assistant_content(tail_slice, workspace_dir);
+    let mut combined = Vec::with_capacity(updated_entry.segments.len() + tail_built.segments.len());
+    combined.extend(updated_entry.segments);
+    combined.extend(tail_built.segments);
+    CachedAssistantContent {
+        segments: combined,
+        has_table: updated_entry.has_table || tail_built.has_table,
+    }
+}
+
 pub(super) fn upsert_assistant_segment_cache<T>(
     cache: &mut HashMap<String, (usize, u64, std::sync::Arc<T>)>,
     message_id: &str,
@@ -750,5 +912,46 @@ mod tests {
         assert_eq!(cache.len(), 256);
         assert!(cache.contains_key("msg-old-0"));
         assert_eq!(cache.get("msg-stream").map(|(l, _, _)| *l), Some(300));
+    }
+
+    #[test]
+    fn incremental_prefix_cache_never_splits_open_code_fences_and_matches_full_parse() {
+        let mut prefix_cache = HashMap::new();
+        let ws = std::path::Path::new("/tmp");
+        let chunk1 = "First settled paragraph with enough characters to exceed the 96-byte minimum threshold for prefix freezing.
+
+```rust
+fn demo() {
+    let x = 1;
+";
+        let b1 = super::find_stable_markdown_prefix_boundary(chunk1);
+        assert!(b1 > 0);
+        assert!(!chunk1[..b1].contains("fn demo"));
+
+        let c1 = super::build_cached_assistant_content_incremental(
+            "m1",
+            chunk1,
+            ws,
+            &mut prefix_cache,
+        );
+        assert_eq!(prefix_cache.get("m1").map(|e| e.prefix_len), Some(b1));
+        assert!(!c1.segments.is_empty());
+
+        let chunk2 = format!("{chunk1}}}
+```
+
+Trailing live summary sentence");
+        let b2 = super::find_stable_markdown_prefix_boundary(&chunk2);
+        assert!(b2 > b1);
+        let c2 = super::build_cached_assistant_content_incremental(
+            "m1",
+            &chunk2,
+            ws,
+            &mut prefix_cache,
+        );
+        assert_eq!(prefix_cache.get("m1").map(|e| e.prefix_len), Some(b2));
+        let full = crate::workbench::build_cached_assistant_content(&chunk2, ws);
+        assert_eq!(c2.has_table, full.has_table);
+        assert_eq!(c2.segments.len(), full.segments.len());
     }
 }

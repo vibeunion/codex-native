@@ -92,6 +92,7 @@ pub(crate) struct CachedComposerPopup {
     pub data: Arc<ComposerPopupData>,
 }
 
+#[derive(Clone)]
 pub(crate) enum CachedMarkdownPart {
     Prose(SharedString),
     CodeBlock {
@@ -104,6 +105,7 @@ pub(crate) enum CachedMarkdownPart {
     },
 }
 
+#[derive(Clone)]
 pub(crate) enum CachedAssistantSegment {
     MarkdownParts(Vec<CachedMarkdownPart>),
     GenerativeUi(Box<crate::generative_ui::UiNode>),

@@ -819,6 +819,104 @@ impl PiDesktopApp {
                     })
                     .child(div().flex_1())
                     .map(|row| {
+                        let conflict_matrix = workflow
+                            .meta
+                            .as_ref()
+                            .and_then(|m| m.conflict_matrix.as_ref());
+                        let already_applied_all = workflow
+                            .meta
+                            .as_ref()
+                            .is_some_and(|m| m.changes_applied_all);
+                        let worktree_count = workflow
+                            .stages
+                            .iter()
+                            .flat_map(|st| st.nodes.iter())
+                            .filter(|n| {
+                                n.worktree_path
+                                    .as_deref()
+                                    .is_some_and(|p| !p.trim().is_empty())
+                            })
+                            .count();
+                        let sid_act = scope.session.to_string();
+                        let wid_act = workflow.id.clone();
+                        let sid_res = sid_act.clone();
+                        let wid_res = wid_act.clone();
+                        let row = if let Some(matrix) = conflict_matrix.filter(|m| m.checked) {
+                            let (badge_txt, badge_fg) = if matrix.clean_atomic_apply {
+                                (
+                                    self.tr("零冲突 · 可原子合入", "Clean · Atomic ready")
+                                        .to_string(),
+                                    rgb(c.accent_green),
+                                )
+                            } else {
+                                let n = matrix.conflicting_files.len().max(matrix.pairs.len()).max(1);
+                                (
+                                    if self.language == Language::Chinese {
+                                        format!("{n} 处重叠冲突")
+                                    } else {
+                                        format!("{n} overlap(s)")
+                                    },
+                                    rgb(c.workflow_error),
+                                )
+                            };
+                            let row = row.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(6.))
+                                    .border_1()
+                                    .border_color(rgba(c.settings_border))
+                                    .text_size(px(11.))
+                                    .text_color(badge_fg)
+                                    .child(badge_txt),
+                            );
+                            if !matrix.clean_atomic_apply
+                                && workflow.status != Status::Running
+                                && sid_res == self.session.id
+                            {
+                                row.child(
+                                    Button::new(format!("workflow-resolve-conflicts-{}", workflow.id))
+                                        .ghost()
+                                        .small()
+                                        .child(Icon::new(Glyph::GitCompareArrows).size(px(12.)))
+                                        .child(self.tr("消解冲突", "Resolve"))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.prepare_workflow_conflict_resolver_draft(
+                                                &sid_res, &wid_res, window, cx,
+                                            );
+                                        })),
+                                )
+                            } else {
+                                row
+                            }
+                        } else {
+                            row
+                        };
+                        if worktree_count > 0 && workflow.status != Status::Running {
+                            let clean_ok = conflict_matrix
+                                .map(|m| !m.checked || m.clean_atomic_apply)
+                                .unwrap_or(true);
+                            let apply_lbl = if already_applied_all {
+                                self.tr("已合入", "Applied")
+                            } else {
+                                self.tr("一键合入", "Apply All")
+                            };
+                            row.child(
+                                Button::new(format!("workflow-apply-all-{}", workflow.id))
+                                    .ghost()
+                                    .small()
+                                    .disabled(already_applied_all || !clean_ok)
+                                    .child(Icon::new(Glyph::Check).size(px(12.)))
+                                    .child(apply_lbl)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.apply_all_workflow_changes_action(&sid_act, &wid_act, cx);
+                                    })),
+                            )
+                        } else {
+                            row
+                        }
+                    })
+                    .map(|row| {
                         let already_undone = workflow
                             .meta
                             .as_ref()

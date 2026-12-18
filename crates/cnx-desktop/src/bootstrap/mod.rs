@@ -160,44 +160,66 @@ impl PiDesktopApp {
             Some(cx.new(|cx| sub_views::TranscriptView::new(app_entity, cx)));
     }
 
-    pub(crate) fn notify_transcript(&self, cx: &mut Context<Self>) {
-        if let Some(view) = &self.sub_views.transcript_view {
-            view.update(cx, |_, cx| cx.notify());
-        } else {
-            cx.notify();
+    pub(crate) fn notify_domains(&self, mask: u8, cx: &mut Context<Self>) {
+        let mut ep = self.sub_views.epochs.get();
+        ep.bump_mask(mask);
+        self.sub_views.epochs.set(ep);
+        let mut routed = false;
+        if mask & crate::ui_state::DOMAIN_COMPOSER != 0 {
+            if let Some(view) = &self.sub_views.composer_view {
+                view.update(cx, |_, cx| cx.notify());
+                routed = true;
+            }
         }
+        if mask & crate::ui_state::DOMAIN_TERMINAL != 0 {
+            if let Some(view) = &self.sub_views.terminal_view {
+                view.update(cx, |_, cx| cx.notify());
+                routed = true;
+            }
+        }
+        if mask & crate::ui_state::DOMAIN_REVIEW != 0 {
+            if let Some(view) = &self.sub_views.review_pane_view {
+                view.update(cx, |_, cx| cx.notify());
+                routed = true;
+            }
+        }
+        if mask & crate::ui_state::DOMAIN_SIDEBAR != 0 {
+            if let Some(view) = &self.sub_views.sidebar_view {
+                view.update(cx, |_, cx| cx.notify());
+                routed = true;
+            }
+        }
+        if mask & crate::ui_state::DOMAIN_TRANSCRIPT != 0 {
+            if let Some(view) = &self.sub_views.transcript_view {
+                view.update(cx, |_, cx| cx.notify());
+                routed = true;
+            }
+        }
+        if !routed {
+            self.sub_views.domain_gate_active.set(true);
+            cx.notify();
+            self.sub_views.domain_gate_active.set(false);
+        }
+    }
+
+    pub(crate) fn notify_transcript(&self, cx: &mut Context<Self>) {
+        self.notify_domains(crate::ui_state::DOMAIN_TRANSCRIPT, cx);
     }
 
     pub(crate) fn notify_composer(&self, cx: &mut Context<Self>) {
-        if let Some(view) = &self.sub_views.composer_view {
-            view.update(cx, |_, cx| cx.notify());
-        } else {
-            cx.notify();
-        }
+        self.notify_domains(crate::ui_state::DOMAIN_COMPOSER, cx);
     }
 
     pub(crate) fn notify_terminal(&self, cx: &mut Context<Self>) {
-        if let Some(view) = &self.sub_views.terminal_view {
-            view.update(cx, |_, cx| cx.notify());
-        } else {
-            cx.notify();
-        }
+        self.notify_domains(crate::ui_state::DOMAIN_TERMINAL, cx);
     }
 
     pub(crate) fn notify_review(&self, cx: &mut Context<Self>) {
-        if let Some(view) = &self.sub_views.review_pane_view {
-            view.update(cx, |_, cx| cx.notify());
-        } else {
-            cx.notify();
-        }
+        self.notify_domains(crate::ui_state::DOMAIN_REVIEW, cx);
     }
 
     pub(crate) fn notify_sidebar(&self, cx: &mut Context<Self>) {
-        if let Some(view) = &self.sub_views.sidebar_view {
-            view.update(cx, |_, cx| cx.notify());
-        } else {
-            cx.notify();
-        }
+        self.notify_domains(crate::ui_state::DOMAIN_SIDEBAR, cx);
     }
 
     pub(crate) fn now_unix_ms() -> i64 {

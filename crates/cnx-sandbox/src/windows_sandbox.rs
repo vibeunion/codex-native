@@ -494,6 +494,83 @@ pub fn build_windows_sandbox_env_overrides(
     envs
 }
 
+/// RAII guard that temporarily locks protected repository/assistant metadata files
+/// (`.git/hooks/*`, `.git/config`, `.codex/*`) as read-only (and holds shared-read file
+/// handles so unprivileged child processes cannot unlink or overwrite them) while a
+/// `WorkspaceWrite` command runs, restoring original permission bits on `Drop`.
+pub struct ProtectedMetadataReadOnlyGuard {
+    saved_permissions: Vec<(PathBuf, bool)>,
+    held_handles: Vec<std::fs::File>,
+}
+
+impl ProtectedMetadataReadOnlyGuard {
+    pub fn acquire_for_workspace(workspace_dir: &Path, writable_roots: &[PathBuf]) -> Self {
+        let mut targets = Vec::new();
+        let mut roots = Vec::with_capacity(1 + writable_roots.len());
+        roots.push(workspace_dir.to_path_buf());
+        for extra in writable_roots {
+            if !roots.contains(extra) {
+                roots.push(extra.clone());
+            }
+        }
+        for root_dir in &roots {
+            for rel in [".git/config", ".git/hooks", ".codex"] {
+                let candidate = root_dir.join(rel);
+                if candidate.is_file() {
+                    targets.push(candidate);
+                } else if candidate.is_dir() {
+                    targets.push(candidate.clone());
+                    if let Ok(entries) = std::fs::read_dir(&candidate) {
+                        for entry in entries.flatten().take(128) {
+                            let p = entry.path();
+                            if p.is_file() {
+                                targets.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut saved_permissions = Vec::new();
+        let mut held_handles = Vec::new();
+        for path in targets {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let was_readonly = meta.permissions().readonly();
+                if !was_readonly {
+                    let mut perms = meta.permissions();
+                    perms.set_readonly(true);
+                    if std::fs::set_permissions(&path, perms).is_ok() {
+                        saved_permissions.push((path.clone(), false));
+                    }
+                }
+                if meta.is_file() {
+                    if let Ok(file) = std::fs::File::open(&path) {
+                        held_handles.push(file);
+                    }
+                }
+            }
+        }
+        Self {
+            saved_permissions,
+            held_handles,
+        }
+    }
+}
+
+impl Drop for ProtectedMetadataReadOnlyGuard {
+    fn drop(&mut self) {
+        self.held_handles.clear();
+        for (path, orig_readonly) in self.saved_permissions.drain(..).rev() {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let mut perms = meta.permissions();
+                perms.set_readonly(orig_readonly);
+                let _ = std::fs::set_permissions(&path, perms);
+            }
+        }
+    }
+}
+
 /// Parses a serialized sandbox mode token (`read_only` | `workspace_write` | `full_access`).
 pub fn parse_windows_restriction_level(raw: &str) -> WindowsRestrictionLevel {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -1219,6 +1296,40 @@ mod imp {
             return 126;
         }
 
+        if level == WindowsRestrictionLevel::WorkspaceWrite {
+            let check_str = if let Some(ref prog) = direct_prog {
+                let mut s = prog.clone();
+                for a in &direct_args {
+                    s.push(' ');
+                    s.push_str(a);
+                }
+                s
+            } else {
+                shell_cmd.clone().unwrap_or_default()
+            };
+            if let Some(protected) =
+                crate::command_guard::command_writes_protected_metadata(&check_str)
+            {
+                eprintln!(
+                    "Sandbox blocked write to protected metadata ({protected})"
+                );
+                return 126;
+            }
+        }
+
+        let writable_roots_from_env: Vec<PathBuf> = std::env::var(ENV_WIN_SANDBOX_WRITABLE_ROOTS)
+            .ok()
+            .map(|raw| {
+                raw.split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let _metadata_guard = (level == WindowsRestrictionLevel::WorkspaceWrite)
+            .then(|| ProtectedMetadataReadOnlyGuard::acquire_for_workspace(&cwd, &writable_roots_from_env));
+
         let Some(job) = create_hardened_job_object() else {
             eprintln!("cnx windows sandbox helper: failed creating hardened Win32 JobObject");
             return 125;
@@ -1655,5 +1766,26 @@ mod tests {
         );
         let written = std::fs::read_to_string(&ww_probe).unwrap();
         assert_eq!(written.trim(), "sandbox=windows_restricted_process:0");
+    }
+    #[test]
+    fn protected_metadata_readonly_guard_locks_and_restores_permissions_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let hooks_dir = dir.path().join(".git").join("hooks");
+        let codex_dir = dir.path().join(".codex");
+        std::fs::create_dir_all(&hooks_dir).unwrap();
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let hook_file = hooks_dir.join("pre-commit");
+        let cfg_file = codex_dir.join("config.toml");
+        std::fs::write(&hook_file, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&cfg_file, "model = \"default\"\n").unwrap();
+        assert!(!std::fs::metadata(&hook_file).unwrap().permissions().readonly());
+        assert!(!std::fs::metadata(&cfg_file).unwrap().permissions().readonly());
+        {
+            let _guard = ProtectedMetadataReadOnlyGuard::acquire_for_workspace(dir.path(), &[]);
+            assert!(std::fs::metadata(&hook_file).unwrap().permissions().readonly());
+            assert!(std::fs::metadata(&cfg_file).unwrap().permissions().readonly());
+        }
+        assert!(!std::fs::metadata(&hook_file).unwrap().permissions().readonly());
+        assert!(!std::fs::metadata(&cfg_file).unwrap().permissions().readonly());
     }
 }

@@ -708,6 +708,95 @@ impl PiDesktopApp {
             }
         })
         .detach();
+        #[cfg(feature = "codex-harness")]
+        {
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1400))
+                    .await;
+                let prewarm_args = this
+                    .read_with(cx, |this, _| {
+                        if this.preferences.engine != cnx_runtime::EngineKind::CodexCompatible {
+                            return None;
+                        }
+                        let bin = this.native_ui.codex_engine_status.binary_path.clone()?;
+                        let ws = this.active_workspace_dir();
+                        let (cfg, _) = this.resolve_basic_model_config()?;
+                        let personality = Some(this.preferences.personality);
+                        Some((bin, ws, cfg, personality))
+                    })
+                    .ok()
+                    .flatten();
+                if let Some((bin, ws, cfg, personality)) = prewarm_args {
+                    let _ = crate::shared_desktop_runtime()
+                        .spawn(async move {
+                            let _ = cnx_runtime::prewarm_codex_app_server_daemon(
+                                &bin,
+                                &ws,
+                                &cfg,
+                                personality,
+                            )
+                            .await;
+                        })
+                        .await;
+                }
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(120))
+                        .await;
+                    if this.read_with(cx, |_, _| ()).is_err() {
+                        break;
+                    }
+                    let _ = crate::shared_desktop_runtime()
+                        .spawn(async {
+                            cnx_runtime::evict_unhealthy_warm_codex_daemons().await;
+                        })
+                        .await;
+                }
+            })
+            .detach();
+        }
+        cx.spawn(async move |this, cx| {
+            let recovered = cx
+                .background_executor()
+                .spawn(async { cnx_runtime::reconcile_crashed_workflow_journals() })
+                .await;
+            if recovered.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                let mut attached = 0usize;
+                for snap in recovered {
+                    let matching_sid = if this
+                        .session
+                        .messages
+                        .iter()
+                        .any(|m| m.id == snap.parent_message_id)
+                    {
+                        Some(this.session.id.clone())
+                    } else {
+                        this.session_history
+                            .iter()
+                            .find(|(_, s)| {
+                                s.messages.iter().any(|m| m.id == snap.parent_message_id)
+                            })
+                            .map(|(sid, _)| sid.clone())
+                    };
+                    if let Some(sid) = matching_sid {
+                        this.task_states
+                            .entry(sid)
+                            .or_default()
+                            .update_workflow(snap);
+                        attached += 1;
+                    }
+                }
+                if attached > 0 {
+                    this.persist_active_session();
+                    this.notify_transcript(cx);
+                }
+            });
+        })
+        .detach();
         let backfill_store = self.persistence._store.clone();
         let backfill_targets: Vec<(String, i64)> = self
             .session_summaries

@@ -27,6 +27,18 @@ pub(crate) type AssistantSegmentCache = std::cell::RefCell<
         ),
     >,
 >;
+
+#[derive(Clone)]
+pub(crate) struct AssistantPrefixCacheEntry {
+    pub(crate) workspace: PathBuf,
+    pub(crate) prefix_len: usize,
+    pub(crate) prefix_hash: u64,
+    pub(crate) segments: Vec<workbench::CachedAssistantSegment>,
+    pub(crate) has_table: bool,
+}
+
+pub(crate) type AssistantPrefixCache =
+    std::cell::RefCell<HashMap<String, AssistantPrefixCacheEntry>>;
 pub(crate) type CrossToolRulesCache =
     std::cell::RefCell<Option<(PathBuf, std::time::Instant, String)>>;
 pub(crate) type TeamConfigExistsCache =
@@ -217,6 +229,9 @@ pub(crate) struct RenderCaches {
     pub(crate) search_merged_cache: SearchMergedCache,
     pub(crate) user_msg_height_cache: UserMsgHeightCache,
     pub(crate) assistant_segment_cache: AssistantSegmentCache,
+    pub(crate) assistant_prefix_cache: AssistantPrefixCache,
+    pub(crate) last_remote_snapshot_at: std::cell::Cell<Option<std::time::Instant>>,
+    pub(crate) cached_voice_ready: std::cell::Cell<Option<(std::time::Instant, bool)>>,
     pub(crate) review_symbols_cache: ReviewSymbolsCache,
     pub(crate) review_search_hits_cache: ReviewSearchHitsCache,
     pub(crate) file_outline_cache: FileOutlineCache,
@@ -389,6 +404,42 @@ pub(crate) struct ActivityState {
     pub(crate) activity_status_filter: u8,
 }
 
+pub(crate) const DOMAIN_COMPOSER: u8 = 1 << 0;
+pub(crate) const DOMAIN_TERMINAL: u8 = 1 << 1;
+pub(crate) const DOMAIN_REVIEW: u8 = 1 << 2;
+pub(crate) const DOMAIN_SIDEBAR: u8 = 1 << 3;
+pub(crate) const DOMAIN_TRANSCRIPT: u8 = 1 << 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DomainRenderEpochs {
+    pub(crate) root_broadcast: u64,
+    pub(crate) composer: u64,
+    pub(crate) terminal: u64,
+    pub(crate) review: u64,
+    pub(crate) sidebar: u64,
+    pub(crate) transcript: u64,
+}
+
+impl DomainRenderEpochs {
+    pub(crate) fn bump_mask(&mut self, mask: u8) {
+        if mask & DOMAIN_COMPOSER != 0 {
+            self.composer = self.composer.wrapping_add(1);
+        }
+        if mask & DOMAIN_TERMINAL != 0 {
+            self.terminal = self.terminal.wrapping_add(1);
+        }
+        if mask & DOMAIN_REVIEW != 0 {
+            self.review = self.review.wrapping_add(1);
+        }
+        if mask & DOMAIN_SIDEBAR != 0 {
+            self.sidebar = self.sidebar.wrapping_add(1);
+        }
+        if mask & DOMAIN_TRANSCRIPT != 0 {
+            self.transcript = self.transcript.wrapping_add(1);
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct SubViews {
     pub(crate) composer_view: Option<Entity<sub_views::ComposerView>>,
@@ -396,6 +447,8 @@ pub(crate) struct SubViews {
     pub(crate) review_pane_view: Option<Entity<sub_views::ReviewPaneView>>,
     pub(crate) sidebar_view: Option<Entity<sub_views::SidebarView>>,
     pub(crate) transcript_view: Option<Entity<sub_views::TranscriptView>>,
+    pub(crate) epochs: std::cell::Cell<DomainRenderEpochs>,
+    pub(crate) domain_gate_active: std::cell::Cell<bool>,
 }
 
 pub(crate) struct ScrollUiState {

@@ -82,6 +82,26 @@ pub struct SavedWorkflowTaskSpec {
     pub stage_index: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowConflictPair {
+    pub left_node_id: String,
+    pub right_node_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overlapping_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkflowConflictMatrix {
+    pub checked: bool,
+    pub clean_atomic_apply: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicting_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pairs: Vec<WorkflowConflictPair>,
 }
 
 fn default_inherit_tier() -> String {
@@ -126,6 +146,10 @@ pub struct WorkflowRunMeta {
     pub model_tier_override: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub changes_undone: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_applied_all: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_matrix: Option<WorkflowConflictMatrix>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

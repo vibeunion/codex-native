@@ -348,9 +348,7 @@ impl ProcessManager {
         }
         #[cfg(unix)]
         if let Some(pid) = child.id().filter(|&p| p > 0 && p <= i32::MAX as u32) {
-            unsafe {
-                libc::kill(-(pid as i32), libc::SIGTERM);
-            }
+            terminate_unix_process_tree(pid, libc::SIGTERM);
         }
         let _ = child.kill().await;
         let _ = child.wait().await;
@@ -447,10 +445,7 @@ impl ProcessManager {
             let pid = proc.pid.swap(0, Ordering::AcqRel);
             #[cfg(unix)]
             if pid > 0 && pid <= i32::MAX as u32 {
-                unsafe {
-                    libc::kill(-(pid as i32), libc::SIGKILL);
-                    libc::kill(pid as i32, libc::SIGKILL);
-                }
+                terminate_unix_process_tree(pid, libc::SIGKILL);
             }
             if let Ok(mut child) = proc.child.try_lock() {
                 let _ = child.start_kill();
@@ -779,6 +774,85 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Extracts the numeric parent PID (`ppid`) from Linux `/proc/<pid>/stat` content,
+/// safely handling `comm` fields containing spaces or nested parentheses.
+pub fn parse_ppid_from_proc_stat(stat_content: &str) -> Option<u32> {
+    let close_paren = stat_content.rfind(')')?;
+    let rest = stat_content.get(close_paren + 1..)?.trim_start();
+    let mut fields = rest.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn collect_unix_descendant_pids(root_pid: u32) -> Vec<u32> {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = std::fs::read_dir("/proc") {
+        for entry in entries.flatten() {
+            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if let Ok(stat_raw) = std::fs::read_to_string(entry.path().join("stat")) {
+                if let Some(ppid) = parse_ppid_from_proc_stat(&stat_raw) {
+                    children_map.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if let Ok(out) = std::process::Command::new("ps")
+        .args(["-axo", "pid=,ppid="])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(Ok(pid)), Some(Ok(ppid))) = (
+                    parts.next().map(str::parse::<u32>),
+                    parts.next().map(str::parse::<u32>),
+                ) {
+                    children_map.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+    }
+
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    let mut descendants = Vec::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(cur) = queue.pop_front() {
+        if let Some(kids) = children_map.get(&cur) {
+            for &kid in kids {
+                if kid > 1 && visited.insert(kid) {
+                    descendants.push(kid);
+                    queue.push_back(kid);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+#[cfg(unix)]
+fn terminate_unix_process_tree(root_pid: u32, sig: i32) {
+    let descendants = collect_unix_descendant_pids(root_pid);
+    unsafe {
+        let _ = libc::kill(-(root_pid as i32), sig);
+        for &desc_pid in descendants.iter().rev() {
+            if desc_pid <= i32::MAX as u32 {
+                let _ = libc::kill(desc_pid as i32, sig);
+            }
+        }
+        let _ = libc::kill(root_pid as i32, sig);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -973,5 +1047,17 @@ mod tests {
             "output={:?}",
             out.output
         );
+    }
+    #[test]
+    fn parse_ppid_from_proc_stat_handles_parens_and_spaces_in_comm() {
+        assert_eq!(
+            parse_ppid_from_proc_stat("4123 (node (worker 2)) S 3980 3980 3980 0 -1 4194304"),
+            Some(3980)
+        );
+        assert_eq!(
+            parse_ppid_from_proc_stat("99 (sh) R 1 99 99 0 -1"),
+            Some(1)
+        );
+        assert_eq!(parse_ppid_from_proc_stat("malformed"), None);
     }
 }

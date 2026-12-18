@@ -324,6 +324,136 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    pub(crate) fn apply_all_workflow_changes_action(
+        &mut self,
+        session_id: &str,
+        workflow_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workflow) = self
+            .task_states
+            .get(session_id)
+            .and_then(|s| s.workflows.iter().find(|w| w.id == workflow_id))
+            .cloned()
+        else {
+            return;
+        };
+        if workflow.status == Status::Running {
+            return;
+        }
+        let worktrees: Vec<PathBuf> = workflow
+            .stages
+            .iter()
+            .flat_map(|st| st.nodes.iter())
+            .filter_map(|n| {
+                n.worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+            })
+            .collect();
+        if worktrees.is_empty() {
+            return;
+        }
+        let main_ws = self.active_workspace_dir();
+        let sid_owned = session_id.to_string();
+        let wid_owned = workflow_id.to_string();
+        self.run_error = None;
+        let task = self.runtime.spawn(async move {
+            cnx_runtime::apply_all_swarm_worktree_patches_atomic(&main_ws, &worktrees).await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(msg)) => {
+                        if let Some(state) = this.task_states.get_mut(&sid_owned) {
+                            if let Some(wf) =
+                                state.workflows.iter_mut().find(|w| w.id == wid_owned)
+                            {
+                                let meta = wf.meta.get_or_insert_with(
+                                    cnx_runtime::workflow::WorkflowRunMeta::default,
+                                );
+                                meta.changes_applied_all = true;
+                                meta.changes_undone = false;
+                                wf.revision = wf.revision.saturating_add(1);
+                            }
+                        }
+                        this.review_ui.review_visible = true;
+                        this.overlay_ui.right_panel_tab = RightPanelTab::Diff;
+                        this.status_message = msg;
+                        this.persist_active_session();
+                        this.refresh_review(cx);
+                    }
+                    Ok(Err(err)) => {
+                        this.run_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.run_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn prepare_workflow_conflict_resolver_draft(
+        &mut self,
+        session_id: &str,
+        workflow_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workflow) = self
+            .task_states
+            .get(session_id)
+            .and_then(|s| s.workflows.iter().find(|w| w.id == workflow_id))
+            .cloned()
+        else {
+            return;
+        };
+        let files_list = workflow
+            .meta
+            .as_ref()
+            .and_then(|m| m.conflict_matrix.as_ref())
+            .map(|m| m.conflicting_files.join(", "))
+            .unwrap_or_default();
+        let wt_summary: Vec<String> = workflow
+            .stages
+            .iter()
+            .flat_map(|s| s.nodes.iter())
+            .filter_map(|n| {
+                let wt = n.worktree_path.as_deref()?;
+                Some(format!("- `{}` ({}): `{wt}`", n.label, n.id))
+            })
+            .collect();
+        let draft = if self.language == Language::Chinese {
+            format!(
+                "工作流 `{}` 的并行 Worktree 切片在文件 [{}] 上存在重叠冲突。请启动独立集成 Worktree 子智能体读取以下切片分支并完成无损三方合并与验证：\n{}",
+                workflow.title,
+                files_list,
+                wt_summary.join("\n")
+            )
+        } else {
+            format!(
+                "Parallel worktree slices in workflow `{}` overlap on [{}]. Spawn an isolated integration worktree subagent to perform a clean 3-way merge and run verification across:\n{}",
+                workflow.title,
+                files_list,
+                wt_summary.join("\n")
+            )
+        };
+        self.input_state.update(cx, |inp, cx| {
+            inp.set_value(draft.clone(), window, cx);
+        });
+        self.draft_state
+            .drafts
+            .insert(self.session.id.clone(), draft);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn undo_workflow_changes_action(
         &mut self,
         session_id: &str,

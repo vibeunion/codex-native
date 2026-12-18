@@ -696,6 +696,7 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                 },
                 SavedWorkflowTaskSpec {
                     label: "架构边界与安全审计".into(),
@@ -706,6 +707,7 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                 },
             ],
         },
@@ -725,6 +727,7 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                 },
                 SavedWorkflowTaskSpec {
                     label: "调用方适配与静态检查".into(),
@@ -735,6 +738,7 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                 },
             ],
         },
@@ -754,6 +758,7 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                 },
                 SavedWorkflowTaskSpec {
                     label: "近期变更与配置比对".into(),
@@ -764,6 +769,7 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                 },
             ],
         },
@@ -853,6 +859,7 @@ pub fn snapshot_to_saved_workflow(snapshot: &WorkflowSnapshot) -> SavedWorkflowS
                             resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                         })
                         .collect()
                 })
@@ -975,6 +982,85 @@ pub fn build_workflow_artifacts_for_snapshot(
     artifacts
 }
 
+/// Scans persisted `*.jsonl` workflow journals in `dir` and self-heals any abandoned
+/// `Running` or `Waiting` workflows older than `stale_grace` (e.g. after an unexpected
+/// host exit) by appending an idempotent `RunSettled(Interrupted)` event and returning
+/// the recovered `WorkflowSnapshot`s ready for 1-click `Amend & Resume`.
+pub fn reconcile_crashed_workflow_journals_in_dir(
+    dir: &Path,
+    stale_grace: std::time::Duration,
+) -> Vec<WorkflowSnapshot> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let now = std::time::SystemTime::now();
+    let mut recovered = Vec::new();
+    for entry in entries.flatten().take(128) {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        if !stale_grace.is_zero() {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                if let Ok(modified) = meta.modified() {
+                    if now.duration_since(modified).unwrap_or_default() < stale_grace {
+                        continue;
+                    }
+                }
+            }
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(events) = load_workflow_journal_in_dir(dir, stem) else {
+            continue;
+        };
+        let already_settled = events
+            .iter()
+            .any(|e| matches!(e.payload, WorkflowJournalPayload::RunSettled { .. }));
+        if already_settled {
+            continue;
+        }
+        let Some((mut snap, _)) = reduce_workflow_journal(&events) else {
+            continue;
+        };
+        if !matches!(snap.status, Status::Running | Status::Waiting) {
+            continue;
+        }
+        snap.interrupt();
+        if snap.delivery.trim().is_empty() {
+            snap.delivery =
+                "Recovered interrupted workflow after host restart; ready to Amend & Resume.".into();
+        }
+        let next_seq = events.last().map(|e| e.seq + 1).unwrap_or(1);
+        let settle_ev = WorkflowJournalEvent {
+            seq: next_seq,
+            timestamp_ms: now_epoch_ms(),
+            run_id: snap.id.clone(),
+            payload: WorkflowJournalPayload::RunSettled {
+                status: Status::Interrupted,
+                delivery: snap.delivery.clone(),
+            },
+        };
+        if let Ok(line) = serde_json::to_string(&settle_ev) {
+            if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(&path) {
+                let _ = writeln!(file, "{line}");
+                let _ = file.flush();
+            }
+        }
+        snap.revision = next_seq;
+        recovered.push(snap);
+    }
+    recovered
+}
+
+pub fn reconcile_crashed_workflow_journals() -> Vec<WorkflowSnapshot> {
+    reconcile_crashed_workflow_journals_in_dir(
+        &default_workflow_journals_dir(),
+        std::time::Duration::from_secs(5),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,6 +1131,7 @@ mod tests {
                     resume_worker_id: None,
                     stage_index: None,
                     stage_label: None,
+                    workspace_root: None,
                 }],
             })
             .unwrap();
@@ -1142,5 +1229,54 @@ mod tests {
         let tampered_report = verify_workflow_replay_fixture(&tampered).unwrap();
         assert!(!tampered_report.ok);
         assert!(!tampered_report.mismatches.is_empty());
+    }
+    #[test]
+    fn reconcile_crashed_workflow_journals_marks_unfinished_runs_interrupted_idempotently() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut journal = WorkflowRunJournal::open_in_dir(dir.path(), "wf-crashed-1").unwrap();
+        journal.append(WorkflowJournalPayload::RunCreated {
+            parent_message_id: "msg-u1".into(),
+            title: "Crashed swarm".into(),
+            model: "test-model".into(),
+            mode: Some("worktree_write".into()),
+            resumed_from: None,
+            stages: vec![Stage {
+                id: "analysis".into(),
+                label: "Swarm".into(),
+                status: Status::Running,
+                progress: Some(StageProgress {
+                    settled: 0,
+                    observed: 1,
+                }),
+                nodes: vec![Node {
+                    id: "agent-0".into(),
+                    label: "Slice A".into(),
+                    kind: cnx_protocol::workflow::NodeKind::Agent,
+                    avatar_index: Some(0),
+                    status: Status::Running,
+                    detail: "working...".into(),
+                    worktree_path: Some("/tmp/wt-0".into()),
+                    branch_name: Some("swarm-0".into()),
+                    diff_stat: None,
+                    patch_preview: None,
+                    test_summary: None,
+                    model_id: None,
+                    worker_id: Some("wf-crashed-1-w0".into()),
+                }],
+            }],
+            waiting_on: BTreeMap::new(),
+            task_specs: Vec::new(),
+        });
+
+        let first =
+            reconcile_crashed_workflow_journals_in_dir(dir.path(), std::time::Duration::ZERO);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].status, Status::Interrupted);
+        assert_eq!(first[0].stages[0].nodes[0].status, Status::Interrupted);
+
+        // Second pass must be a no-op because RunSettled is now persisted.
+        let second =
+            reconcile_crashed_workflow_journals_in_dir(dir.path(), std::time::Duration::ZERO);
+        assert!(second.is_empty());
     }
 }

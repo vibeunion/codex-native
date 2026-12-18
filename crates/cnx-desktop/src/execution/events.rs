@@ -148,10 +148,21 @@ impl PiDesktopApp {
                         | AgentEvent::WorkflowUpdated(_)
                 )
             });
+        let mut touches_review_or_terminal = false;
         for event in events {
+            if matches!(
+                &event,
+                AgentEvent::ToolCallFinished { .. } | AgentEvent::Completed { .. }
+            ) {
+                touches_review_or_terminal = true;
+            }
             self.apply_agent_event_for_session_inner(session_id, event, cx);
         }
-        self.publish_remote_host_snapshot();
+        if transcript_only_delta {
+            self.publish_remote_host_snapshot_throttled(std::time::Duration::from_millis(120));
+        } else {
+            self.publish_remote_host_snapshot();
+        }
         if self.session.id == session_id && self.scroll_ui.scroll_pinned {
             self.scroll_ui
                 .transcript_list
@@ -161,6 +172,14 @@ impl PiDesktopApp {
         if transcript_only_delta {
             self.schedule_save_throttled(std::time::Duration::from_millis(1500), cx);
             self.notify_transcript(cx);
+        } else if !touches_review_or_terminal && !self.settings_ui.show_settings {
+            self.schedule_save(cx);
+            self.notify_domains(
+                crate::ui_state::DOMAIN_TRANSCRIPT
+                    | crate::ui_state::DOMAIN_SIDEBAR
+                    | crate::ui_state::DOMAIN_COMPOSER,
+                cx,
+            );
         } else {
             self.schedule_save(cx);
             cx.notify();

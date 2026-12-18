@@ -1,15 +1,50 @@
 use super::*;
 
+fn should_wake_sub_view(
+    gate_active: bool,
+    root_epoch: u64,
+    domain_epoch: u64,
+    last_seen: &mut (u64, u64),
+) -> bool {
+    let current = (root_epoch, domain_epoch);
+    if !gate_active {
+        *last_seen = current;
+        return true;
+    }
+    if *last_seen != current {
+        *last_seen = current;
+        return true;
+    }
+    false
+}
+
 /// Independent GPUI entity sub-view for the bottom composer bar.
 /// Typing in `input_state` notifies only this entity instead of the full window.
 pub(crate) struct ComposerView {
     app: Entity<PiDesktopApp>,
+    last_seen_epochs: (u64, u64),
 }
 
 impl ComposerView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { app }
+        let ep = app.read(cx).sub_views.epochs.get();
+        cx.observe(&app, |this, app, cx| {
+            let sv = &app.read(cx).sub_views;
+            let cur = sv.epochs.get();
+            if should_wake_sub_view(
+                sv.domain_gate_active.get(),
+                cur.root_broadcast,
+                cur.composer,
+                &mut this.last_seen_epochs,
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            app,
+            last_seen_epochs: (ep.root_broadcast, ep.composer),
+        }
     }
 }
 
@@ -37,12 +72,29 @@ impl Render for ComposerView {
 /// High-frequency PTY polling notifies only this entity instead of the full window.
 pub(crate) struct TerminalDrawerView {
     app: Entity<PiDesktopApp>,
+    last_seen_epochs: (u64, u64),
 }
 
 impl TerminalDrawerView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { app }
+        let ep = app.read(cx).sub_views.epochs.get();
+        cx.observe(&app, |this, app, cx| {
+            let sv = &app.read(cx).sub_views;
+            let cur = sv.epochs.get();
+            if should_wake_sub_view(
+                sv.domain_gate_active.get(),
+                cur.root_broadcast,
+                cur.terminal,
+                &mut this.last_seen_epochs,
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            app,
+            last_seen_epochs: (ep.root_broadcast, ep.terminal),
+        }
     }
 }
 
@@ -81,12 +133,29 @@ impl Render for TerminalDrawerView {
 /// Independent GPUI entity sub-view for the right-hand Side-Pane Island (or detached side-pane window).
 pub(crate) struct ReviewPaneView {
     app: Entity<PiDesktopApp>,
+    last_seen_epochs: (u64, u64),
 }
 
 impl ReviewPaneView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { app }
+        let ep = app.read(cx).sub_views.epochs.get();
+        cx.observe(&app, |this, app, cx| {
+            let sv = &app.read(cx).sub_views;
+            let cur = sv.epochs.get();
+            if should_wake_sub_view(
+                sv.domain_gate_active.get(),
+                cur.root_broadcast,
+                cur.review,
+                &mut this.last_seen_epochs,
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            app,
+            last_seen_epochs: (ep.root_broadcast, ep.review),
+        }
     }
 }
 
@@ -111,12 +180,29 @@ impl Render for ReviewPaneView {
 /// Independent GPUI entity sub-view for the left navigation & session sidebar.
 pub(crate) struct SidebarView {
     app: Entity<PiDesktopApp>,
+    last_seen_epochs: (u64, u64),
 }
 
 impl SidebarView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { app }
+        let ep = app.read(cx).sub_views.epochs.get();
+        cx.observe(&app, |this, app, cx| {
+            let sv = &app.read(cx).sub_views;
+            let cur = sv.epochs.get();
+            if should_wake_sub_view(
+                sv.domain_gate_active.get(),
+                cur.root_broadcast,
+                cur.sidebar,
+                &mut this.last_seen_epochs,
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            app,
+            last_seen_epochs: (ep.root_broadcast, ep.sidebar),
+        }
     }
 }
 
@@ -136,12 +222,29 @@ impl Render for SidebarView {
 /// `SidebarView`, `ReviewPaneView`, and `TerminalDrawerView` clean during token streaming.
 pub(crate) struct TranscriptView {
     app: Entity<PiDesktopApp>,
+    last_seen_epochs: (u64, u64),
 }
 
 impl TranscriptView {
     pub(crate) fn new(app: Entity<PiDesktopApp>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&app, |_, _, cx| cx.notify()).detach();
-        Self { app }
+        let ep = app.read(cx).sub_views.epochs.get();
+        cx.observe(&app, |this, app, cx| {
+            let sv = &app.read(cx).sub_views;
+            let cur = sv.epochs.get();
+            if should_wake_sub_view(
+                sv.domain_gate_active.get(),
+                cur.root_broadcast,
+                cur.transcript,
+                &mut this.last_seen_epochs,
+            ) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            app,
+            last_seen_epochs: (ep.root_broadcast, ep.transcript),
+        }
     }
 }
 
@@ -153,5 +256,20 @@ impl Render for TranscriptView {
             ThemeColors::light()
         };
         self.app.update(cx, |app, cx| app.chat(window, &colors, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_wake_sub_view;
+
+    #[test]
+    fn domain_gated_sub_view_skips_unrelated_epoch_updates() {
+        let mut seen = (0u64, 0u64);
+        assert!(!should_wake_sub_view(true, 0, 0, &mut seen));
+        assert!(should_wake_sub_view(true, 0, 1, &mut seen));
+        assert_eq!(seen, (0, 1));
+        assert!(!should_wake_sub_view(true, 0, 1, &mut seen));
+        assert!(should_wake_sub_view(false, 0, 1, &mut seen));
     }
 }
