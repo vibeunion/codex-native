@@ -24,17 +24,42 @@ pub struct FloatingHudView {
     _ticker: Task<()>,
 }
 
+fn next_hud_second_tick_delay(elapsed: Duration) -> Duration {
+    let next_whole_sec = Duration::from_secs(elapsed.as_secs().saturating_add(1));
+    next_whole_sec
+        .saturating_sub(elapsed)
+        .max(Duration::from_millis(25))
+}
+
 impl FloatingHudView {
     pub fn new(
         state: Arc<Mutex<HudSnapshot>>,
         stop_tx: tokio::sync::mpsc::UnboundedSender<()>,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ticker_state = Arc::clone(&state);
+        let mut last_rendered = {
+            let snap = ticker_state.lock().unwrap();
+            (snap.started_at, snap.started_at.elapsed().as_secs())
+        };
         let ticker = cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(500))
-                .await;
-            if this.update(cx, |_, cx| cx.notify()).is_err() {
+            let elapsed = ticker_state.lock().unwrap().started_at.elapsed();
+            let delay = next_hud_second_tick_delay(elapsed);
+            cx.background_executor().timer(delay).await;
+            let current = {
+                let snap = ticker_state.lock().unwrap();
+                (snap.started_at, snap.started_at.elapsed().as_secs())
+            };
+            let should_notify = current != last_rendered;
+            last_rendered = current;
+            let alive = this
+                .update(cx, |_, cx| {
+                    if should_notify {
+                        cx.notify();
+                    }
+                })
+                .is_ok();
+            if !alive {
                 break;
             }
         });
@@ -402,4 +427,30 @@ unsafe fn configure_windows_overlay(hwnd: isize, ignores_mouse_events: bool) {
         0,
         SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_hud_second_tick_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn hud_second_tick_delay_aligns_to_next_whole_second_with_floor() {
+        assert_eq!(
+            next_hud_second_tick_delay(Duration::from_millis(0)),
+            Duration::from_millis(1000)
+        );
+        assert_eq!(
+            next_hud_second_tick_delay(Duration::from_millis(250)),
+            Duration::from_millis(750)
+        );
+        assert_eq!(
+            next_hud_second_tick_delay(Duration::from_millis(1400)),
+            Duration::from_millis(600)
+        );
+        assert_eq!(
+            next_hud_second_tick_delay(Duration::from_millis(1990)),
+            Duration::from_millis(25)
+        );
+    }
 }

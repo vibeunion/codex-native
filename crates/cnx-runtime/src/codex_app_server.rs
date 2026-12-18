@@ -824,6 +824,8 @@ async fn handle_server_reverse_request(
                     question,
                     options,
                     multi_select,
+                    non_blocking: false,
+                    default_assumption: None,
                 });
             }
             let (ans_tx, ans_rx) = oneshot::channel();
@@ -1391,11 +1393,11 @@ where
                                 messages.push(asst_msg);
 
                                 let _ = event_tx
-                                    .send(AgentEvent::ToolCallStarted {
-                                        id: call_id,
-                                        name: tool_name,
+                                    .send(AgentEvent::tool_call_started(
+                                        call_id,
+                                        tool_name,
                                         arguments,
-                                    })
+                                    ))
                                     .await;
                             }
                         }
@@ -1423,11 +1425,11 @@ where
                                     }
                                 });
                             let _ = event_tx
-                                .send(AgentEvent::ToolOutputDelta {
-                                    id: item_id,
+                                .send(AgentEvent::tool_output_delta(
+                                    item_id,
                                     name,
-                                    chunk: delta.to_string(),
-                                })
+                                    delta.to_string(),
+                                ))
                                 .await;
                         }
                     }
@@ -1537,11 +1539,11 @@ where
                                         }]);
                                         messages.push(asst_msg);
                                         let _ = event_tx
-                                            .send(AgentEvent::ToolCallStarted {
-                                                id: cid,
-                                                name: tname,
-                                                arguments: targs,
-                                            })
+                                            .send(AgentEvent::tool_call_started(
+                                                cid,
+                                                tname,
+                                                targs,
+                                            ))
                                             .await;
                                     }
                                 }
@@ -1558,13 +1560,13 @@ where
                                     is_error,
                                 ));
                                 let _ = event_tx
-                                    .send(AgentEvent::ToolCallFinished {
-                                        id: item_id,
-                                        name: tool_name,
+                                    .send(AgentEvent::tool_call_finished(
+                                        item_id,
+                                        tool_name,
                                         output,
                                         is_error,
                                         images,
-                                    })
+                                    ))
                                     .await;
                             }
                             _ => {}
@@ -1598,7 +1600,7 @@ where
                             ..Default::default()
                         };
                         if info.has_any() {
-                            let _ = event_tx.send(AgentEvent::ProviderTelemetry(info)).await;
+                            let _ = event_tx.send(AgentEvent::provider_telemetry(info)).await;
                         }
                     }
                     "turn/completed" => {
@@ -2147,12 +2149,12 @@ pub async fn run_turn_with_codex_primary_and_fallback(
                 tracing::warn!(
                     "codex app-server failed before side effects ({err:#}); falling back to built-in PiAgent"
                 );
-                let _ = event_tx.try_send(AgentEvent::ProviderRetry {
-                    attempt: 1,
-                    max_retries: 1,
-                    delay_ms: 0,
-                    reason: "Fallback -> Built-in Pi Runtime".into(),
-                });
+                let _ = event_tx.try_send(AgentEvent::provider_retry(
+                    1,
+                    1,
+                    0,
+                    "Fallback -> Built-in Pi Runtime",
+                ));
                 let (fb_res, fb_msgs) = run_turn_with_failover(
                     fallback_agent,
                     snapshot_before,
@@ -2562,7 +2564,7 @@ mod tests {
             .any(|e| matches!(e, AgentEvent::Thought(t) if t.contains("Checking tests"))));
         assert!(events
             .iter()
-            .any(|e| matches!(e, AgentEvent::ToolCallStarted { name, .. } if name == "bash")));
+            .any(|e| matches!(e, AgentEvent::ToolCallStarted(ref ev) if ev.name == "bash")));
         assert!(events.iter().any(
             |e| matches!(e, AgentEvent::SteerInjected { content } if content == "also check clippy")
         ));
@@ -2932,8 +2934,8 @@ mod tests {
 
         let mut saw_img = false;
         while let Some(ev) = event_rx.recv().await {
-            if let AgentEvent::ToolCallFinished { images, .. } = ev {
-                if images.len() == 1 && images[0].data_base64 == "aGVsbG8=" {
+            if let AgentEvent::ToolCallFinished(done) = ev {
+                if done.images.len() == 1 && done.images[0].data_base64 == "aGVsbG8=" {
                     saw_img = true;
                 }
             }

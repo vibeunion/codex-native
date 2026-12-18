@@ -280,6 +280,14 @@ pub struct Preferences {
     pub review_delivery_detached: bool,
     #[serde(default)]
     pub workspace_workbench_layouts: HashMap<String, PersistedWorkspaceWorkbenchLayout>,
+    #[serde(default)]
+    pub onboarding_completed: bool,
+    #[serde(default)]
+    pub settings_expert_mode: bool,
+    #[serde(default)]
+    pub bg_automation_daemon_enabled: bool,
+    #[serde(default)]
+    pub im_bots: cnx_runtime::im_bot::ImBotGatewayConfig,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -915,6 +923,10 @@ impl Default for Preferences {
             window_capture_destination: WindowCaptureDestination::Automatic,
             review_delivery_detached: false,
             workspace_workbench_layouts: HashMap::new(),
+            onboarding_completed: false,
+            settings_expert_mode: false,
+            bg_automation_daemon_enabled: false,
+            im_bots: cnx_runtime::im_bot::ImBotGatewayConfig::default(),
         }
     }
 }
@@ -1303,5 +1315,37 @@ mod tests {
         let decoded: Preferences = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.model_routing.review_model, "review-specialist-v1");
         assert!(decoded.review_delivery_detached);
+    }
+
+    #[test]
+    fn onboarding_expert_mode_and_im_bot_preferences_roundtrip() {
+        let defaults = Preferences::default();
+        assert!(!defaults.onboarding_completed);
+        assert!(!defaults.settings_expert_mode);
+        assert!(!defaults.bg_automation_daemon_enabled);
+        assert!(!defaults.im_bots.enabled);
+
+        let mut prefs = Preferences {
+            onboarding_completed: true,
+            settings_expert_mode: true,
+            bg_automation_daemon_enabled: true,
+            ..Preferences::default()
+        };
+        prefs.im_bots.enabled = true;
+        prefs.im_bots.telegram.enabled = true;
+        prefs.im_bots.telegram.bot_token = "12345:test-token".into();
+        prefs.im_bots.allowed_workspaces = vec!["/repo/alpha".into()];
+
+        let raw = serde_json::to_string(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_str(&raw).unwrap();
+        assert!(restored.onboarding_completed);
+        assert!(restored.settings_expert_mode);
+        assert!(restored.bg_automation_daemon_enabled);
+        assert!(restored.im_bots.enabled);
+        assert_eq!(restored.im_bots.telegram.bot_token, "12345:test-token");
+        assert_eq!(
+            restored.im_bots.allowed_workspaces,
+            vec!["/repo/alpha".to_string()]
+        );
     }
 }

@@ -161,7 +161,7 @@ impl PiDesktopApp {
         let mut touches_review_or_terminal = false;
         for event in events {
             match &event {
-                AgentEvent::ToolCallFinished { .. } => {
+                AgentEvent::ToolCallFinished(_) => {
                     touches_review_or_terminal = true;
                 }
                 AgentEvent::Completed { .. } if turn_had_tools => {
@@ -255,11 +255,12 @@ impl PiDesktopApp {
                     }
                 }
             }
-            AgentEvent::ToolCallStarted {
-                id,
-                name,
-                arguments,
-            } => {
+            AgentEvent::ToolCallStarted(ev) => {
+                let cnx_protocol::ToolCallStartedEvent {
+                    id,
+                    name,
+                    arguments,
+                } = *ev;
                 self.finalize_active_reasoning_durations(session_id);
                 let status = format!("{}: {name}", self.tr("运行工具", "Running tool"));
                 if let Some(run) = self.active_runs.get_mut(session_id) {
@@ -315,7 +316,8 @@ impl PiDesktopApp {
                     target.messages.push(message);
                 }
             }
-            AgentEvent::ToolOutputDelta { id, chunk, .. } => {
+            AgentEvent::ToolOutputDelta(ev) => {
+                let cnx_protocol::ToolOutputDeltaEvent { id, chunk, .. } = *ev;
                 const MAX_LIVE_TOOL_OUTPUT_BYTES: usize = 16 * 1024;
                 if let Some(run) = self.active_runs.get_mut(session_id) {
                     let entry = run.live_tool_outputs.entry(id).or_default();
@@ -331,13 +333,14 @@ impl PiDesktopApp {
                     }
                 }
             }
-            AgentEvent::ToolCallFinished {
-                id,
-                name,
-                output,
-                is_error,
-                images,
-            } => {
+            AgentEvent::ToolCallFinished(ev) => {
+                let cnx_protocol::ToolCallFinishedEvent {
+                    id,
+                    name,
+                    output,
+                    is_error,
+                    images,
+                } = *ev;
                 if let Some(run) = self.active_runs.get_mut(session_id) {
                     run.live_tool_outputs.remove(&id);
                     run.llm_step_started_at = std::time::Instant::now();
@@ -432,12 +435,13 @@ impl PiDesktopApp {
                     };
                 }
             }
-            AgentEvent::HookExecuted {
-                event,
-                name,
-                ok,
-                output,
-            } => {
+            AgentEvent::HookExecuted(ev) => {
+                let cnx_protocol::HookExecutedEvent {
+                    event,
+                    name,
+                    ok,
+                    output,
+                } = *ev;
                 if self.session.id == session_id {
                     let preview: String = output.chars().take(60).collect();
                     self.status_message = if ok {
@@ -493,12 +497,13 @@ impl PiDesktopApp {
                     }
                 }
             }
-            AgentEvent::ProviderRetry {
-                attempt,
-                max_retries,
-                delay_ms,
-                reason,
-            } => {
+            AgentEvent::ProviderRetry(ev) => {
+                let cnx_protocol::ProviderRetryEvent {
+                    attempt,
+                    max_retries,
+                    delay_ms,
+                    reason,
+                } = *ev;
                 if let Some(run) = self.active_runs.get_mut(session_id) {
                     run.active_retry = Some(super::ActiveRetryStatus {
                         attempt,
@@ -515,7 +520,8 @@ impl PiDesktopApp {
                     };
                 }
             }
-            AgentEvent::DlpRedacted { count, categories } => {
+            AgentEvent::DlpRedacted(ev) => {
+                let cnx_protocol::DlpRedactedEvent { count, categories } = *ev;
                 self.policy_hooks.dlp_redacted_count =
                     self.policy_hooks.dlp_redacted_count.saturating_add(count);
                 if self.session.id == session_id {
@@ -527,11 +533,12 @@ impl PiDesktopApp {
                     };
                 }
             }
-            AgentEvent::LoopGuardTriggered {
-                tool_name,
-                repeat_count,
-                summary,
-            } => {
+            AgentEvent::LoopGuardTriggered(ev) => {
+                let cnx_protocol::LoopGuardTriggeredEvent {
+                    tool_name,
+                    repeat_count,
+                    summary,
+                } = *ev;
                 let msg = if self.language == Language::Chinese {
                     format!(
                         "[Doom-Loop 熔断] 工具 `{tool_name}` 连续失败 {repeat_count} 次，已自动暂停执行：{summary}"

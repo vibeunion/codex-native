@@ -765,6 +765,168 @@ impl PiDesktopApp {
                                 )
                         }),
                     )
+                    // Monorepo Package Scope Pill, Local Environment Quick-Config & 1-Click Skill Crystallize
+                    .when(!compact && !self.is_standalone_active_workspace(), |bar| {
+                        thread_local! {
+                            static MONOREPO_PKGS_CACHE: std::cell::RefCell<
+                                Option<(PathBuf, u64, Vec<cnx_runtime::monorepo::MonorepoPackage>)>,
+                            > = const { std::cell::RefCell::new(None) };
+                        }
+                        let active_dir = self.active_workspace_dir();
+                        let bucket = desktop_state::now() / 15;
+                        let pkgs = MONOREPO_PKGS_CACHE.with(|slot| {
+                            let mut guard = slot.borrow_mut();
+                            if let Some((cached_dir, cached_b, cached_pkgs)) = guard.as_ref() {
+                                if cached_dir == &active_dir && *cached_b == bucket {
+                                    return cached_pkgs.clone();
+                                }
+                            }
+                            let found = cnx_runtime::monorepo::discover_monorepo_packages(&active_dir);
+                            *guard = Some((active_dir.clone(), bucket, found.clone()));
+                            found
+                        });
+                        let is_zh = self.language == Language::Chinese;
+                        let cur_scope = self.session.package_scope.clone();
+                        let can_crystallize = self
+                            .session
+                            .messages
+                            .iter()
+                            .any(|m| m.role == cnx_runtime::Role::User)
+                            && self
+                                .session
+                                .messages
+                                .iter()
+                                .any(|m| m.role == cnx_runtime::Role::Assistant);
+                        let mut bar = if !pkgs.is_empty() {
+                            let scope_app = cx.entity().downgrade();
+                            let scope_lbl = cur_scope
+                                .as_deref()
+                                .and_then(|rel| pkgs.iter().find(|p| p.rel_path == rel))
+                                .map(|p| p.name.clone())
+                                .or_else(|| cur_scope.clone())
+                                .unwrap_or_else(|| self.tr("全仓", "All pkgs").to_string());
+                            bar.child(
+                                Button::new("hdr-monorepo-scope-pill")
+                                    .ghost()
+                                    .small()
+                                    .h(px(28.))
+                                    .px(px(7.))
+                                    .rounded(px(8.))
+                                    .selected(cur_scope.is_some())
+                                    .tooltip(self.tr(
+                                        "聚焦 Monorepo 子包作用域（自动优先 @文件、子包 AGENTS.md 与终端目录）",
+                                        "Focus Monorepo sub-package scope (@file rank, local AGENTS.md, and PTY cwd)",
+                                    ))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(self.ui_text(11.5))
+                                            .text_color(if cur_scope.is_some() {
+                                                gpui::Hsla::from(rgb(c.link))
+                                            } else {
+                                                gpui::Hsla::from(rgba(c.foreground_subtle))
+                                            })
+                                            .child(Icon::new(Glyph::Folder).size(px(12.)))
+                                            .child(scope_lbl),
+                                    )
+                                    .dropdown_menu_with_anchor(
+                                        Anchor::BottomRight,
+                                        move |mut menu, _, _| {
+                                            let all_app = scope_app.clone();
+                                            let all_lbl = if is_zh {
+                                                "全仓作用域 (All Workspace)"
+                                            } else {
+                                                "All Workspace Packages"
+                                            };
+                                            menu = menu
+                                                .item(
+                                                    PopupMenuItem::new(all_lbl)
+                                                        .checked(cur_scope.is_none())
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = all_app.update(cx, |this, cx| {
+                                                                this.set_session_package_scope(None, cx);
+                                                            });
+                                                        }),
+                                                )
+                                                .separator();
+                                            for pkg in pkgs.iter().take(24) {
+                                                let item_app = scope_app.clone();
+                                                let rel = pkg.rel_path.clone();
+                                                let checked = cur_scope.as_deref() == Some(rel.as_str());
+                                                let lbl = format!("{} ({})", pkg.name, pkg.rel_path);
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(lbl)
+                                                        .checked(checked)
+                                                        .on_click(move |_, _, cx| {
+                                                            let next_rel = rel.clone();
+                                                            let _ = item_app.update(cx, |this, cx| {
+                                                                this.set_session_package_scope(
+                                                                    Some(next_rel),
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        },
+                                    ),
+                            )
+                        } else {
+                            bar
+                        };
+                        bar = bar.child(
+                            Button::new("hdr-local-env-config-btn")
+                                .ghost()
+                                .small()
+                                .h(px(28.))
+                                .px(px(6.))
+                                .rounded(px(8.))
+                                .selected(self.overlay_ui.local_env_editor_open)
+                                .tooltip(self.tr(
+                                    "可视化配置本地环境 (.codex/environment.toml)",
+                                    "Configure Local Environment (.codex/environment.toml)",
+                                ))
+                                .child(Icon::new(Glyph::SlidersHorizontal).size(px(13.)))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_local_env_editor(window, cx);
+                                })),
+                        );
+                        if can_crystallize {
+                            bar = bar.child(
+                                Button::new("hdr-crystallize-skill-btn")
+                                    .ghost()
+                                    .small()
+                                    .h(px(28.))
+                                    .px(px(7.))
+                                    .rounded(px(8.))
+                                    .tooltip(self.tr(
+                                        "将当前会话轨迹一键提炼为项目共享技能 (.codex/skills/*/SKILL.md)",
+                                        "Crystallize session into a DLP-redacted project skill (.codex/skills/*/SKILL.md)",
+                                    ))
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(self.ui_text(11.5))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(Icon::new(Glyph::Sparkles).size(px(12.)))
+                                            .child(self.tr("提炼技能", "Save Skill")),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = this.crystallize_active_session_to_skill_action(
+                                            cnx_runtime::skill_crystallizer::SkillSaveScope::WorkspaceShared,
+                                            None,
+                                            cx,
+                                        );
+                                    })),
+                            );
+                        }
+                        bar
+                    })
                     // Official Local Environment Actions (`.codex/environment.toml` / auto-detected Run & Test)
                     .when(!compact && !self.is_standalone_active_workspace(), |bar| {
                         thread_local! {
@@ -1391,7 +1553,72 @@ impl PiDesktopApp {
                                                 });
                                             }),
                                         );
+                                    let app_share_ro = app.clone();
+                                    let app_share_fork = app.clone();
+                                    let app_stage_site = app.clone();
+                                    m = m
+                                        .separator()
+                                        .item(
+                                            PopupMenuItem::new(if is_zh {
+                                                "导出脱敏分享包（只读 · 7 天有效）"
+                                            } else {
+                                                "Export DLP Share Bundle (View-Only · 7d TTL)"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = app_share_ro.update(cx, |this, cx| {
+                                                    this.export_turn_selective_share_bundle_action(
+                                                        cnx_app::github::ShareAccessMode::ViewOnly,
+                                                        Some(168),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(if is_zh {
+                                                "导出可复刻续聊分享包（自动密钥脱敏）"
+                                            } else {
+                                                "Export Forkable DLP Share Bundle"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = app_share_fork.update(cx, |this, cx| {
+                                                    this.export_turn_selective_share_bundle_action(
+                                                        cnx_app::github::ShareAccessMode::ForkAndContinue,
+                                                        None,
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new(if is_zh {
+                                                "生成零密钥静态预览站点目录"
+                                            } else {
+                                                "Stage Secret-Free Static Preview Site"
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                let _ = app_stage_site.update(cx, |this, cx| {
+                                                    this.stage_sanitized_static_preview_site_action(
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                        );
                                 }
+
+                                let app_import_share = app.clone();
+                                m = m.item(
+                                    PopupMenuItem::new(if is_zh {
+                                        "从剪贴板导入分享会话包"
+                                    } else {
+                                        "Import Shared Session Bundle from Clipboard"
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        let _ = app_import_share.update(cx, |this, cx| {
+                                            this.import_shared_bundle_from_clipboard_action(cx);
+                                        });
+                                    }),
+                                );
 
                                 m = m.separator();
                                 let app_act = app.clone();
@@ -1925,5 +2152,142 @@ impl PiDesktopApp {
                     ),
             )
             .into_any_element()
+    }
+
+    pub(crate) fn export_turn_selective_share_bundle_action(
+        &mut self,
+        access_mode: cnx_app::github::ShareAccessMode,
+        ttl_hours: Option<u64>,
+        cx: &mut Context<Self>,
+    ) {
+        let mut selected: Vec<usize> = self
+            .overlay_ui
+            .share_selected_turns
+            .iter()
+            .copied()
+            .collect();
+        selected.sort_unstable();
+        let Ok(report) = cnx_app::github::build_turn_selective_share_bundle(
+            &self.session,
+            &selected,
+            access_mode,
+            ttl_hours,
+            &self.preferences.dlp_custom_patterns,
+        ) else {
+            return;
+        };
+        let out_dir = cnx_app::desktop_state::state_root().join("shares");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let out_path = out_dir.join(format!("share-{}.json", report.share_id));
+        let html_path = out_dir.join(format!("share-{}.html", report.share_id));
+        let _ = std::fs::write(&out_path, &report.bundle_json);
+        let _ = std::fs::write(&html_path, &report.standalone_html);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.bundle_json));
+        let notice = if self.language == Language::Chinese {
+            format!(
+                "已导出并复制脱敏分享包（{} 轮对话，自动脱敏 {} 处敏感凭证）：{}",
+                report.turns_included,
+                report.dlp_redactions_applied,
+                out_path.display()
+            )
+        } else {
+            format!(
+                "Exported & copied DLP share bundle ({} turns, {} secrets redacted): {}",
+                report.turns_included,
+                report.dlp_redactions_applied,
+                out_path.display()
+            )
+        };
+        self.overlay_ui.share_last_notice = notice.clone();
+        self.aux_ui.export_notice = notice.clone();
+        self.status_message = notice;
+        cx.notify();
+    }
+
+    pub(crate) fn import_shared_bundle_from_clipboard_action(&mut self, cx: &mut Context<Self>) {
+        let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.status_message = self
+                .tr("剪贴板中未找到分享包 JSON", "No share bundle JSON in clipboard")
+                .into();
+            cx.notify();
+            return;
+        };
+        match cnx_app::github::import_shared_session_bundle(&raw, None) {
+            Ok(mut imported) => {
+                imported.set_engine(self.preferences.engine);
+                let sid = imported.id.clone();
+                let title = imported.title.clone();
+                self.session_summaries.insert(
+                    sid.clone(),
+                    desktop_state::SessionSummary::from_session(&imported),
+                );
+                self.session_history.insert(sid.clone(), imported.clone());
+                self.conversations.insert(
+                    0,
+                    ConversationItem {
+                        id: sid.clone(),
+                        title,
+                        is_active: true,
+                    },
+                );
+                for c in &mut self.conversations {
+                    c.is_active = c.id == sid;
+                }
+                self.session = imported;
+                self.persist_active_session();
+                self.status_message = if self.language == Language::Chinese {
+                    "已成功导入并分叉分享会话包".into()
+                } else {
+                    "Imported shared session bundle".into()
+                };
+            }
+            Err(err) => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("导入分享包失败：{err}")
+                } else {
+                    format!("Share import failed: {err}")
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn stage_sanitized_static_preview_site_action(&mut self, cx: &mut Context<Self>) {
+        let stage_root = cnx_app::desktop_state::state_root()
+            .join("staged-sites")
+            .join(cnx_app::desktop_state::new_id());
+        match cnx_app::github::stage_static_preview_site(&self.workspace_dir, &stage_root) {
+            Ok(report) => {
+                let index_candidate = report.staging_dir.join(&report.entry_html_rel);
+                if index_candidate.is_file() {
+                    let _ = crate::open_external::launch_in_default_browser(
+                        index_candidate.as_os_str(),
+                    );
+                }
+                self.status_message = if self.language == Language::Chinese {
+                    format!(
+                        "已生成零密钥静态预览包（{} 个文件，拦截 {} 个敏感文件）：{}",
+                        report.files_copied,
+                        report.skipped_sensitive_files.len(),
+                        report.staging_dir.display()
+                    )
+                } else {
+                    format!(
+                        "Staged sanitized preview site ({} files, {} sensitive skipped): {}",
+                        report.files_copied,
+                        report.skipped_sensitive_files.len(),
+                        report.staging_dir.display()
+                    )
+                };
+            }
+            Err(err) => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("生成静态预览站点失败：{err}")
+                } else {
+                    format!("Failed staging preview site: {err}")
+                };
+            }
+        }
+        cx.notify();
     }
 }

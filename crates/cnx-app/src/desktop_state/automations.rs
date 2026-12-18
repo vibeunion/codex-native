@@ -130,6 +130,10 @@ pub struct Automation {
     pub memory_note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub codex_memory_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<cnx_runtime::SandboxMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_network: Option<bool>,
 }
 
 impl Default for Automation {
@@ -156,6 +160,8 @@ impl Default for Automation {
             reasoning_effort: None,
             memory_note: String::new(),
             codex_memory_path: None,
+            sandbox_mode: None,
+            allow_network: None,
         }
     }
 }
@@ -514,6 +520,121 @@ impl Default for AutomationInboxItem {
     }
 }
 
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomationSandboxPreflight {
+    pub warning_zh: String,
+    pub warning_en: String,
+    pub recommended_mode: cnx_runtime::SandboxMode,
+    pub recommended_allow_network: bool,
+}
+
+impl Automation {
+    pub fn effective_sandbox_mode(
+        &self,
+        fallback: cnx_runtime::SandboxMode,
+    ) -> cnx_runtime::SandboxMode {
+        self.sandbox_mode.unwrap_or(fallback)
+    }
+
+    pub fn effective_allow_network(&self, fallback: bool) -> bool {
+        self.allow_network.unwrap_or(fallback)
+    }
+
+    /// Static preflight checking whether an unattended automation prompt requires
+    /// workspace-write or network permissions that its effective sandbox currently blocks.
+    pub fn diagnose_automation_sandbox_preflight(
+        &self,
+        fallback_mode: cnx_runtime::SandboxMode,
+        fallback_allow_network: bool,
+    ) -> Option<AutomationSandboxPreflight> {
+        let mode = self.effective_sandbox_mode(fallback_mode);
+        let allow_net = self.effective_allow_network(fallback_allow_network)
+            || mode == cnx_runtime::SandboxMode::FullAccess;
+        let lower = self.prompt.to_ascii_lowercase();
+
+        let needs_write = [
+            "git commit",
+            "git push",
+            "git apply",
+            "cargo fix",
+            "npm run lint -- --fix",
+            "write ",
+            "fix ",
+            "update ",
+            "refactor ",
+            "format ",
+            "patch ",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+            || ["修复", "修改", "写入", "提交", "更新", "重构", "自动格式化"]
+                .iter()
+                .any(|kw| self.prompt.contains(kw));
+
+        let needs_network = [
+            "http://",
+            "https://",
+            "curl ",
+            "wget ",
+            "gh pr",
+            "gh issue",
+            "git fetch",
+            "git pull",
+            "git push",
+            "npm install",
+            "pnpm install",
+            "cargo update",
+            "webhook",
+        ]
+        .iter()
+        .any(|kw| lower.contains(kw))
+            || ["联网", "拉取", "推送", "下载", "巡检线上"]
+                .iter()
+                .any(|kw| self.prompt.contains(kw));
+
+        let blocked_write = needs_write && mode == cnx_runtime::SandboxMode::ReadOnly;
+        let blocked_net = needs_network && !allow_net;
+        if !blocked_write && !blocked_net {
+            return None;
+        }
+
+        let recommended_mode = if blocked_write {
+            cnx_runtime::SandboxMode::WorkspaceWrite
+        } else {
+            mode
+        };
+        let recommended_allow_network = if blocked_net {
+            true
+        } else {
+            self.effective_allow_network(fallback_allow_network)
+        };
+
+        let (warning_zh, warning_en) = match (blocked_write, blocked_net) {
+            (true, true) => (
+                "沙盒预检：该后台任务包含文件修改与联网操作，但当前为只读且禁网，无人值守执行可能失败。".into(),
+                "Sandbox preflight: prompt mutates files and uses network, but current policy is Read-Only without network.".into(),
+            ),
+            (true, false) => (
+                "沙盒预检：该后台任务包含文件写入/修复指令，但当前沙盒为只读模式。".into(),
+                "Sandbox preflight: prompt mutates workspace files, but current sandbox is Read-Only.".into(),
+            ),
+            (false, true) => (
+                "沙盒预检：该后台任务包含远程拉取或 HTTP 请求，但当前沙盒未开启网络访问。".into(),
+                "Sandbox preflight: prompt requires network access, which is currently disabled.".into(),
+            ),
+            (false, false) => unreachable!(),
+        };
+
+        Some(AutomationSandboxPreflight {
+            warning_zh,
+            warning_en,
+            recommended_mode,
+            recommended_allow_network,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -584,5 +705,26 @@ mod tests {
 
         assert!(Automation::parse_quick_automate_spec("badcron | test", false).is_err());
         assert!(Automation::parse_quick_automate_spec("daily", false).is_err());
+    }
+
+    #[test]
+    fn automation_sandbox_preflight_flags_readonly_write_and_disabled_network() {
+        let mut job = Automation {
+            id: "auto-sb".into(),
+            name: "Auto Fix & Push".into(),
+            prompt: "Fix failing lint and git push https://example.com/repo.git".into(),
+            ..Default::default()
+        };
+        let diag = job
+            .diagnose_automation_sandbox_preflight(cnx_runtime::SandboxMode::ReadOnly, false)
+            .expect("should warn");
+        assert_eq!(diag.recommended_mode, cnx_runtime::SandboxMode::WorkspaceWrite);
+        assert!(diag.recommended_allow_network);
+
+        job.sandbox_mode = Some(diag.recommended_mode);
+        job.allow_network = Some(diag.recommended_allow_network);
+        assert!(job
+            .diagnose_automation_sandbox_preflight(cnx_runtime::SandboxMode::ReadOnly, false)
+            .is_none());
     }
 }

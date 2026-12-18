@@ -505,17 +505,40 @@ impl PiDesktopApp {
                                     text,
                                     x_pct,
                                     y_pct,
+                                    source_location,
                                 } => {
+                                    let ws_dir = this.active_workspace_dir();
+                                    let resolved_src =
+                                        crate::cdp_canvas::resolve_dom_element_to_workspace_source(
+                                            &ws_dir,
+                                            &selector,
+                                            &tag,
+                                            &text,
+                                            source_location.as_deref(),
+                                        );
+                                    let src_suffix = if let Some((ref rel_file, line_no)) = resolved_src {
+                                        let entry = this
+                                            .draft_state
+                                            .draft_files
+                                            .entry(this.session.id.clone())
+                                            .or_default();
+                                        if !entry.contains(rel_file) {
+                                            entry.push(rel_file.clone());
+                                        }
+                                        format!(" @{rel_file}:{line_no}")
+                                    } else {
+                                        String::new()
+                                    };
                                     let existing = this.input_state.read(cx).value().to_string();
                                     let trimmed_text = text.trim();
                                     let coord = format!("{x_pct:.0}%,{y_pct:.0}%");
                                     let line = if trimmed_text.is_empty() {
                                         format!(
-                                            "[Browser Canvas Element `{selector}` <{tag}> ({coord})]"
+                                            "[Browser Canvas Element `{selector}` <{tag}> ({coord}){src_suffix}]"
                                         )
                                     } else {
                                         format!(
-                                            "[Browser Canvas Element `{selector}` <{tag}> ({coord})] {trimmed_text}"
+                                            "[Browser Canvas Element `{selector}` <{tag}> ({coord}){src_suffix}] {trimmed_text}"
                                         )
                                     };
                                     let composed = if existing.trim().is_empty() {

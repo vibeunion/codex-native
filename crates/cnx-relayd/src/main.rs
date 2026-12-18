@@ -1,3 +1,7 @@
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::{Context, Result};
 use cnx_relayd::{start_relay_server, RelayServerConfig};
 use std::net::SocketAddr;

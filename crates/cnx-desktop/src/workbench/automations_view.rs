@@ -268,6 +268,24 @@ impl PiDesktopApp {
                             .items_center()
                             .gap_2()
                             .child(
+                                Button::new("toggle-os-bg-scheduler")
+                                    .secondary()
+                                    .small()
+                                    .selected(self.preferences.bg_automation_daemon_enabled)
+                                    .tooltip(self.tr(
+                                        "注册操作系统级后台定时唤醒任务（macOS LaunchAgent / Linux systemd --user / Windows 计划任务），关闭窗口后仍可按时执行到期自动化",
+                                        "Register OS-level unattended scheduler (LaunchAgent / systemd --user / schtasks) so due automations run even while the app window is closed",
+                                    ))
+                                    .child(if self.preferences.bg_automation_daemon_enabled {
+                                        self.tr("✓ 关窗后台守护", "✓ Unattended Daemon")
+                                    } else {
+                                        self.tr("关窗后台守护", "Unattended Daemon")
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_os_background_scheduler_action(cx);
+                                    })),
+                            )
+                            .child(
                                 Button::new("create-automation")
                                     .primary()
                                     .small()
@@ -1170,6 +1188,126 @@ impl PiDesktopApp {
                                     )
                                 },
                             )
+                            .child({
+                                let prompt_live = self
+                                    .auto_state
+                                    .inputs
+                                    .as_ref()
+                                    .map(|inp| inp.automation_prompt.read(cx).value().to_string())
+                                    .unwrap_or_default();
+                                let probe_job = desktop_state::Automation {
+                                    prompt: prompt_live,
+                                    sandbox_mode: self.overlay_ui.automation_form_sandbox_mode,
+                                    allow_network: self.overlay_ui.automation_form_allow_network,
+                                    ..Default::default()
+                                };
+                                let preflight = probe_job.diagnose_automation_sandbox_preflight(
+                                    self.preferences.sandbox_mode,
+                                    self.preferences.sandbox_allow_network,
+                                );
+                                let cur_sb = self.overlay_ui.automation_form_sandbox_mode;
+                                let cur_net = self.overlay_ui.automation_form_allow_network;
+                                div()
+                                    .v_flex()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(self.tr("任务专属沙箱：", "Job Sandbox:")),
+                                            )
+                                            .child(
+                                                Button::new("auto-sb-inherit")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .selected(cur_sb.is_none())
+                                                    .child(self.tr("跟随默认", "Inherit"))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.overlay_ui.automation_form_sandbox_mode = None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .children(cnx_runtime::SandboxMode::ALL.into_iter().map(|m| {
+                                                let lbl = if is_zh { m.label_zh() } else { m.label_en() };
+                                                Button::new(format!("auto-sb-{m:?}"))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .selected(cur_sb == Some(m))
+                                                    .child(lbl)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.overlay_ui.automation_form_sandbox_mode = Some(m);
+                                                        cx.notify();
+                                                    }))
+                                            }))
+                                            .child(
+                                                Button::new("auto-sb-net-toggle")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .selected(cur_net == Some(true))
+                                                    .child(match cur_net {
+                                                        Some(true) => self.tr("允许联网", "Network: Allow"),
+                                                        Some(false) => self.tr("禁止联网", "Network: Block"),
+                                                        None => self.tr("联网：跟随默认", "Network: Inherit"),
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.overlay_ui.automation_form_allow_network = match this.overlay_ui.automation_form_allow_network {
+                                                            None => Some(true),
+                                                            Some(true) => Some(false),
+                                                            Some(false) => None,
+                                                        };
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                    .when_some(preflight, |col, diag| {
+                                        let rec_mode = diag.recommended_mode;
+                                        let rec_net = diag.recommended_allow_network;
+                                        let warn_txt = if is_zh { diag.warning_zh } else { diag.warning_en };
+                                        col.child(
+                                            div()
+                                                .id("automation-sandbox-preflight-banner")
+                                                .px_3()
+                                                .py_2()
+                                                .rounded(px(8.))
+                                                .border_1()
+                                                .border_color(rgb(c.workflow_active))
+                                                .bg(rgba((c.workflow_active << 8) | 0x14))
+                                                .h_flex()
+                                                .flex_wrap()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_2()
+                                                .child(
+                                                    div()
+                                                        .min_w_0()
+                                                        .flex_1()
+                                                        .text_size(px(11.5))
+                                                        .text_color(rgb(c.workflow_active))
+                                                        .child(warn_txt),
+                                                )
+                                                .child(
+                                                    Button::new("auto-sb-apply-recommended")
+                                                        .secondary()
+                                                        .xsmall()
+                                                        .child(self.tr(
+                                                            "一键应用推荐权限",
+                                                            "Apply Recommended Permissions",
+                                                        ))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            this.overlay_ui.automation_form_sandbox_mode = Some(rec_mode);
+                                                            this.overlay_ui.automation_form_allow_network = Some(rec_net);
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        )
+                                    })
+                            })
                             .when(!self.auto_state.automation_error.is_empty(), |view| {
                                 view.child(
                                     div()
@@ -1563,5 +1701,61 @@ impl PiDesktopApp {
                 },
             )
             .into_any_element()
+    }
+
+    pub(crate) fn toggle_os_background_scheduler_action(&mut self, cx: &mut Context<Self>) {
+        let is_zh = self.language == Language::Chinese;
+        if self.preferences.bg_automation_daemon_enabled {
+            match cnx_runtime::bg_scheduler::uninstall_os_background_scheduler() {
+                Ok(_) => {
+                    self.preferences.bg_automation_daemon_enabled = false;
+                    self.auto_state.automation_gh_notice = if is_zh {
+                        "已卸载系统后台自动化定时守护（仅在应用窗口开启时调度）。".to_string()
+                    } else {
+                        "Uninstalled OS background automation scheduler.".to_string()
+                    };
+                    self.persist_active_session();
+                }
+                Err(err) => {
+                    self.auto_state.automation_gh_notice = if is_zh {
+                        format!("卸载系统后台守护失败：{err}")
+                    } else {
+                        format!("Failed to uninstall OS background scheduler: {err}")
+                    };
+                }
+            }
+        } else {
+            let exe_opt = std::env::current_exe().ok();
+            match cnx_runtime::bg_scheduler::install_os_background_scheduler(exe_opt.as_deref()) {
+                Ok(status) => {
+                    self.preferences.bg_automation_daemon_enabled = true;
+                    let loc = status
+                        .descriptor_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| status.platform_mechanism.to_string());
+                    self.auto_state.automation_gh_notice = if is_zh {
+                        format!(
+                            "已开启关窗后台自动化守护（{} · {}），每 60 秒检查并执行到期规则。",
+                            status.platform_mechanism, loc
+                        )
+                    } else {
+                        format!(
+                            "Enabled unattended OS scheduler ({} · {}), polling due rules every 60s.",
+                            status.platform_mechanism, loc
+                        )
+                    };
+                    self.persist_active_session();
+                }
+                Err(err) => {
+                    self.auto_state.automation_gh_notice = if is_zh {
+                        format!("安装系统后台守护失败：{err}")
+                    } else {
+                        format!("Failed to install OS background scheduler: {err}")
+                    };
+                }
+            }
+        }
+        cx.notify();
     }
 }

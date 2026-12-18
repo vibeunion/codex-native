@@ -1839,6 +1839,7 @@ impl PiDesktopApp {
                         && c.workspace_files_len == workspace_files_len
                         && c.workspace_symbols_len == workspace_symbols_len
                         && c.subagents_ver == subagents_ver
+                        && c.package_scope == self.session.package_scope
                         && c.is_zh == is_zh
                         && now.duration_since(c.built_at) < std::time::Duration::from_secs(2)
                 })
@@ -1931,11 +1932,23 @@ impl PiDesktopApp {
                     data.file_mention_token = Some(token_start);
                     data.virtual_mention_suggestions = mentions::filter_virtual_mentions(query);
                     data.dynamic_at_suggestions = dyn_hits;
-                    data.file_suggestions =
-                        mentions::filter_workspace_files(&self.ws_index.workspace_files, query)
-                            .into_iter()
-                            .map(str::to_string)
-                            .collect();
+                    let prioritized_ws_files = if self.session.package_scope.is_some() {
+                        let mut cloned = self.ws_index.workspace_files.clone();
+                        cnx_runtime::monorepo::prioritize_paths_for_package_scope(
+                            &mut cloned,
+                            self.session.package_scope.as_deref(),
+                        );
+                        Some(cloned)
+                    } else {
+                        None
+                    };
+                    let files_pool = prioritized_ws_files
+                        .as_deref()
+                        .unwrap_or(&self.ws_index.workspace_files);
+                    data.file_suggestions = mentions::filter_workspace_files(files_pool, query)
+                        .into_iter()
+                        .map(str::to_string)
+                        .collect();
                 }
                 None => {}
             }
@@ -1949,6 +1962,7 @@ impl PiDesktopApp {
             workspace_files_len,
             workspace_symbols_len,
             subagents_ver,
+            package_scope: self.session.package_scope.clone(),
             is_zh,
             built_at: now,
             data: Arc::clone(&arc),

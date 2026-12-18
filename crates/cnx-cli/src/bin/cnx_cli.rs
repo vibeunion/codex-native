@@ -1,5 +1,9 @@
 //! Interactive terminal REPL & subcommands (`cnx-cli`) sharing credentials & sessions with `codex-native`.
 
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use cnx_runtime::auth::CredentialStore;
 use cnx_runtime::cli_handoff::{
@@ -34,26 +38,25 @@ async fn run_single_turn_with_failover(
                     print!("{chunk}");
                     let _ = io::stdout().flush();
                 }
-                AgentEvent::ToolCallStarted { name, .. } => {
-                    eprintln!("\n[tool: {name}]");
+                AgentEvent::ToolCallStarted(ev) => {
+                    eprintln!("\n[tool: {}]", ev.name);
                 }
-                AgentEvent::ToolOutputDelta { chunk, .. } => {
-                    eprint!("{chunk}");
+                AgentEvent::ToolOutputDelta(ev) => {
+                    eprint!("{}", ev.chunk);
                     let _ = io::stderr().flush();
                 }
-                AgentEvent::DlpRedacted { count, categories } => {
+                AgentEvent::DlpRedacted(ev) => {
                     eprintln!(
-                        "\n[DLP] redacted {count} secret(s): {}",
-                        categories.join(", ")
+                        "\n[DLP] redacted {} secret(s): {}",
+                        ev.count,
+                        ev.categories.join(", ")
                     );
                 }
-                AgentEvent::ProviderRetry {
-                    attempt,
-                    max_retries,
-                    delay_ms,
-                    reason,
-                } => {
-                    eprintln!("\n[retry {attempt}/{max_retries}, {delay_ms}ms] {reason}");
+                AgentEvent::ProviderRetry(ev) => {
+                    eprintln!(
+                        "\n[retry {}/{}, {}ms] {}",
+                        ev.attempt, ev.max_retries, ev.delay_ms, ev.reason
+                    );
                 }
                 AgentEvent::Error(err) => {
                     eprintln!("\n[error] {err}");
@@ -82,6 +85,15 @@ async fn main() -> Result<()> {
         std::process::exit(exit_code);
     }
     let raw_cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if raw_cli_args
+        .first()
+        .is_some_and(|a| a == "run-due-automations" || a == "--run-due-automations")
+    {
+        let dry_run = raw_cli_args.iter().any(|a| a == "--dry-run");
+        let count = cnx_app::desktop_state::run_due_scheduled_automations_headless(dry_run).await?;
+        println!("Executed {count} due background automation(s).");
+        return Ok(());
+    }
     if raw_cli_args
         .first()
         .is_some_and(|a| a == "swarm-bench" || a == "--swarm-bench")

@@ -1,3 +1,7 @@
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use anyhow::Result;
 use cnx_sandboxd::{serve, DaemonConfig, DaemonState, RuntimeMode};
 use std::path::PathBuf;

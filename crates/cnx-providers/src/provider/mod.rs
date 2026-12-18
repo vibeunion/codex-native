@@ -965,12 +965,12 @@ impl LlmClient {
                     {
                         let delay = compute_retry_delay(self.retry_policy, attempt, retry_after);
                         attempt += 1;
-                        let _ = tx.try_send(AgentEvent::ProviderRetry {
+                        let _ = tx.try_send(AgentEvent::provider_retry(
                             attempt,
-                            max_retries: self.retry_policy.max_retries,
-                            delay_ms: delay.as_millis() as u64,
-                            reason: format!("HTTP {status}"),
-                        });
+                            self.retry_policy.max_retries,
+                            delay.as_millis() as u64,
+                            format!("HTTP {status}"),
+                        ));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -986,12 +986,12 @@ impl LlmClient {
                             &format!("{err_no_url:#}"),
                             config.api_key.as_deref(),
                         );
-                        let _ = tx.try_send(AgentEvent::ProviderRetry {
+                        let _ = tx.try_send(AgentEvent::provider_retry(
                             attempt,
-                            max_retries: self.retry_policy.max_retries,
-                            delay_ms: delay.as_millis() as u64,
-                            reason: format!("Transient connection error: {err_text}"),
-                        });
+                            self.retry_policy.max_retries,
+                            delay.as_millis() as u64,
+                            format!("Transient connection error: {err_text}"),
+                        ));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -1001,12 +1001,12 @@ impl LlmClient {
                     if attempt + 1 < max_attempts {
                         let delay = compute_retry_delay(self.retry_policy, attempt, None);
                         attempt += 1;
-                        let _ = tx.try_send(AgentEvent::ProviderRetry {
+                        let _ = tx.try_send(AgentEvent::provider_retry(
                             attempt,
-                            max_retries: self.retry_policy.max_retries,
-                            delay_ms: delay.as_millis() as u64,
-                            reason: "Response headers timed out".into(),
-                        });
+                            self.retry_policy.max_retries,
+                            delay.as_millis() as u64,
+                            "Response headers timed out",
+                        ));
                         tokio::time::sleep(delay).await;
                         continue;
                     }
@@ -1015,7 +1015,7 @@ impl LlmClient {
             }
         };
         if let Some(rate_info) = parse_rate_limit_headers(response.headers()) {
-            let _ = tx.try_send(AgentEvent::ProviderTelemetry(rate_info));
+            let _ = tx.try_send(AgentEvent::provider_telemetry(rate_info));
         }
         tokio::time::timeout_at(
             deadline,

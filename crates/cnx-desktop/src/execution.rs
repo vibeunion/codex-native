@@ -11,7 +11,11 @@ mod mentions;
 mod rewind;
 mod turn;
 use mentions::{expand_virtual_mentions_async, prompt_needs_async_mention_expansion};
-pub(super) use turn::{resolve_effective_policy_profile, resolve_effective_sandbox_mode};
+pub(crate) use turn::{
+    format_session_sandbox_mode_override, parse_session_policy_profile_override,
+    parse_session_sandbox_mode_override, resolve_effective_policy_profile,
+    resolve_effective_sandbox_mode,
+};
 
 pub(crate) struct PendingApproval {
     pub call: cnx_runtime::ToolCall,
@@ -285,7 +289,11 @@ impl PiDesktopApp {
         &self,
         session_id: &str,
     ) -> cnx_runtime::PolicyProfile {
+        let sess_override = self
+            .session_ref(session_id)
+            .and_then(|s| parse_session_policy_profile_override(s.policy_profile_override.as_deref()));
         resolve_effective_policy_profile(
+            sess_override,
             self.project_overrides.policy_profile,
             self.preferences.policy_profile,
             self.preferences.engine,
@@ -294,6 +302,13 @@ impl PiDesktopApp {
     }
 
     pub fn effective_sandbox_config(&self) -> cnx_runtime::SandboxConfig {
+        self.effective_sandbox_config_for_session(&self.session.id)
+    }
+
+    pub fn effective_sandbox_config_for_session(
+        &self,
+        session_id: &str,
+    ) -> cnx_runtime::SandboxConfig {
         let img = self.preferences.sandbox_container_image.trim();
         let writable_roots: Vec<std::path::PathBuf> = self
             .project_overrides
@@ -304,10 +319,14 @@ impl PiDesktopApp {
                 (!t.is_empty()).then(|| std::path::PathBuf::from(t))
             })
             .collect();
-        let plan_mode = self.plan_mode_sessions.contains(&self.session.id);
-        let effective_profile = self.effective_policy_profile_for_session(&self.session.id);
+        let plan_mode = self.plan_mode_sessions.contains(session_id);
+        let effective_profile = self.effective_policy_profile_for_session(session_id);
+        let sess_sb = self
+            .session_ref(session_id)
+            .and_then(|s| parse_session_sandbox_mode_override(s.sandbox_mode_override.as_deref()));
         let mode = resolve_effective_sandbox_mode(
             plan_mode,
+            sess_sb,
             self.project_overrides.sandbox_mode,
             self.preferences.sandbox_mode,
             effective_profile,
@@ -610,10 +629,11 @@ impl PiDesktopApp {
         if self.aux_ui.armed_goal_sessions.remove(&session_id) {
             let obj = prompt.trim().to_string();
             if !obj.is_empty() {
+                let goal_ws = self.session_workspace_dir(&session_id);
                 self.task_states
                     .entry(session_id.clone())
                     .or_default()
-                    .set_goal(obj);
+                    .set_goal_for_workspace(obj, Some(&goal_ws));
             }
         }
         {
@@ -681,7 +701,7 @@ impl PiDesktopApp {
             }
         }
         let raw_trimmed = prompt.trim().to_string();
-        let prompt_with_ide = if is_active && self.codex_eco.ide_context_attached {
+        let mut prompt_with_ide = if is_active && self.codex_eco.ide_context_attached {
             if let Some(ref ide_ctx) = self.codex_eco.ide_context {
                 let ws_dir = self.session_workspace_dir(&session_id);
                 if let Some(block) = cnx_runtime::format_ide_context_prompt(ide_ctx, &ws_dir) {
@@ -695,6 +715,14 @@ impl PiDesktopApp {
         } else {
             raw_trimmed.clone()
         };
+        if let Some(ann_queue) = self.draft_state.inline_annotations.remove(&session_id) {
+            if let Some(ann_appendix) =
+                ann_queue.format_prompt_appendix(self.language == Language::Chinese)
+            {
+                prompt_with_ide = format!("{prompt_with_ide}\n\n{ann_appendix}");
+            }
+        }
+        self.draft_state.active_annotation_target = None;
         let needs_async_mentions = prompt_needs_async_mention_expansion(
             &raw_trimmed,
             &self.project_overrides.pinned_files,
@@ -1562,6 +1590,7 @@ mod tests {
             super::resolve_effective_sandbox_mode(
                 false,
                 None,
+                None,
                 SandboxMode::WorkspaceWrite,
                 PolicyProfile::PiUnrestricted,
             ),
@@ -1572,6 +1601,7 @@ mod tests {
             super::resolve_effective_sandbox_mode(
                 false,
                 None,
+                None,
                 SandboxMode::ReadOnly,
                 PolicyProfile::PiUnrestricted,
             ),
@@ -1580,6 +1610,7 @@ mod tests {
         assert_eq!(
             super::resolve_effective_sandbox_mode(
                 false,
+                None,
                 Some(SandboxMode::WorkspaceWrite),
                 SandboxMode::WorkspaceWrite,
                 PolicyProfile::PiUnrestricted,
@@ -1590,6 +1621,7 @@ mod tests {
         assert_eq!(
             super::resolve_effective_sandbox_mode(
                 true,
+                Some(SandboxMode::FullAccess),
                 Some(SandboxMode::FullAccess),
                 SandboxMode::FullAccess,
                 PolicyProfile::PiUnrestricted,
@@ -1604,6 +1636,7 @@ mod tests {
 
         assert_eq!(
             super::resolve_effective_policy_profile(
+                None,
                 Some(PolicyProfile::PiUnrestricted),
                 PolicyProfile::CodexStrict,
                 EngineKind::CodexCompatible,
@@ -1614,6 +1647,7 @@ mod tests {
         assert_eq!(
             super::resolve_effective_policy_profile(
                 None,
+                None,
                 PolicyProfile::PiUnrestricted,
                 EngineKind::PiNative,
                 Some(EngineKind::PiNative),
@@ -1623,6 +1657,7 @@ mod tests {
         assert_eq!(
             super::resolve_effective_policy_profile(
                 None,
+                None,
                 PolicyProfile::CodexStrict,
                 EngineKind::CodexCompatible,
                 Some(EngineKind::PiNative),
@@ -1631,6 +1666,7 @@ mod tests {
         );
         assert_eq!(
             super::resolve_effective_policy_profile(
+                None,
                 None,
                 PolicyProfile::PiUnrestricted,
                 EngineKind::PiNative,

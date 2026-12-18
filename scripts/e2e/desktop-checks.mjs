@@ -1,5 +1,5 @@
-// Desktop GPUI RPC feature verification steps (01-09) for codex-native E2E tour.
-// Supports both offline deterministic mock mode and live OpenAI-compatible LLM mode (e.g. SenseNova).
+// Desktop GPUI RPC feature verification steps for codex-native E2E tour.
+// Supports both offline deterministic mock mode and live LLM gateway mode (e.g. SenseNova).
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -199,6 +199,96 @@ export async function runDesktopFeatureChecks({
         fetchedModels,
         detectedVisionOnActiveModel: targetModelMeta?.detected_vision ?? null,
         policyProfile: cfgAlt.policy_profile,
+      };
+    },
+  );
+
+  await recordCheck(
+    "02a-desktop-onboarding-and-progressive-settings",
+    "桌面端 30 秒首屏引导卡片、一键填入示例任务与设置页精简/专家视图渐进披露校验",
+    async () => {
+      const initialSnap = await driver.call("ui/snapshot");
+      assert.equal(
+        initialSnap.onboarding?.completed,
+        false,
+        "Fresh isolated sandbox must start with onboarding_completed === false",
+      );
+      assert.equal(
+        initialSnap.onboarding?.wizard_visible,
+        true,
+        "Empty stage must surface the 30-second quick-start onboarding card on first run",
+      );
+      assert.equal(
+        initialSnap.onboarding?.settings_expert_mode,
+        false,
+        "Settings must default to Essential progressive disclosure mode",
+      );
+
+      await driver.call("ui/navigate", {
+        settings_section: "general",
+        show_settings: true,
+      });
+      const essentialSnap = await driver.call("ui/snapshot");
+      assert.deepEqual(
+        essentialSnap.onboarding.visible_settings_sections,
+        ["general", "providers", "shortcuts"],
+        "Essential mode must filter non-essential expert nav sections from the default rail",
+      );
+
+      const searchInEssential = await driver.call("ui/onboarding", {
+        settings_search_query: "subagent",
+      });
+      assert.equal(searchInEssential.onboarding.settings_expert_mode, false);
+      assert.ok(
+        searchInEssential.onboarding.settings_search_hits_count >= 1,
+        "Settings Search must preserve 100% reachability for expert items while in Essential mode",
+      );
+
+      const expertSnap = await driver.call("ui/onboarding", {
+        settings_search_query: "",
+        settings_expert_mode: true,
+      });
+      assert.equal(expertSnap.onboarding.settings_expert_mode, true);
+      assert.deepEqual(expertSnap.onboarding.visible_settings_sections, [
+        "general",
+        "providers",
+        "shortcuts",
+        "agent-capabilities",
+        "subagents",
+        "activity",
+      ]);
+
+      await driver.call("ui/onboarding", {
+        settings_expert_mode: false,
+      });
+      await driver.call("ui/navigate", {
+        nav: "chat",
+        show_settings: false,
+      });
+
+      const starterRes = await driver.call("ui/onboarding", {
+        action: "try_starter_task",
+      });
+      assert.equal(starterRes.onboarding.completed, true);
+      assert.equal(starterRes.onboarding.wizard_visible, false);
+      assert.ok(
+        String(starterRes.composer_draft || "").includes("工作区"),
+        `Starter task action must prefill composer draft, got: ${starterRes.composer_draft}`,
+      );
+
+      const cleared = await driver.call("ui/onboarding", {
+        action: "clear_draft",
+      });
+      assert.equal(cleared.composer_draft, "");
+
+      return {
+        essentialSectionCount:
+          essentialSnap.onboarding.visible_settings_sections.length,
+        expertSectionCount:
+          expertSnap.onboarding.visible_settings_sections.length,
+        searchHitsInEssentialMode:
+          searchInEssential.onboarding.settings_search_hits_count,
+        starterDraftPrefilled: true,
       };
     },
   );
@@ -524,6 +614,115 @@ export async function runDesktopFeatureChecks({
   );
 
   await recordCheck(
+    "05b-desktop-inline-span-annotations",
+    "主会话段落与代码块 ① ② ③ 多点编号批注、删除重排与 <inline_annotations> 自动注入校验",
+    async () => {
+      const q1 = await driver.call("ui/annotation", {
+        action: "queue",
+        kind: "paragraph",
+        anchor_key: "e2e-msg:p:0:0:0",
+        target_title: "Paragraph #1",
+        excerpt: "增量前缀缓存与子视图零无关重绘校验完成",
+        comment: "补充 P99 帧预算阈值说明",
+      });
+      assert.equal(q1.count, 1);
+      assert.equal(q1.items[0].badge, "①");
+
+      const q2 = await driver.call("ui/annotation", {
+        action: "queue",
+        kind: "code",
+        anchor_key: "e2e-msg:code:0:1",
+        target_title: "src/lib.rs",
+        excerpt: "pub fn verify_frame_isolation(renders: u64) -> bool",
+        comment: "将该断言函数改为 const fn",
+      });
+      assert.equal(q2.count, 2);
+      assert.equal(q2.items[1].badge, "②");
+
+      const q3 = await driver.call("ui/annotation", {
+        action: "queue",
+        kind: "reasoning",
+        anchor_key: "e2e-msg:reason:0:2",
+        target_title: "Reasoning #1",
+        excerpt: "核对子视图重绘域掩码路由",
+        comment: "确认终端抽屉域掩码保持隔离",
+      });
+      assert.equal(q3.count, 3);
+      assert.equal(q3.items[2].badge, "③");
+
+      // Remove annotation #2 and verify remaining items renumber cleanly to ① and ②.
+      const afterRemove = await driver.call("ui/annotation", {
+        action: "remove",
+        number: 2,
+      });
+      assert.equal(afterRemove.count, 2);
+      assert.equal(afterRemove.items[0].badge, "①");
+      assert.equal(afterRemove.items[1].badge, "②");
+      assert.equal(
+        afterRemove.items[1].comment,
+        "确认终端抽屉域掩码保持隔离",
+      );
+      assert.ok(
+        String(afterRemove.prompt_appendix_preview || "").includes(
+          "<inline_annotations>",
+        ),
+      );
+
+      const beforeTurnSnap = await driver.call("ui/snapshot");
+      const prevMsgCount = beforeTurnSnap.active_session.message_count;
+      const submitPrompt = liveCfg.enabled
+        ? "请确认收到上述编号批注，仅用一句话回复“编号批注已全部处理”（不要调用任何工具）。"
+        : "请按编号批注逐条响应修订要求";
+      await driver.call("ui/chat_submit", { prompt: submitPrompt });
+
+      const finishedSnap = await pollUntil(
+        "inline span annotations turn finish",
+        async () => {
+          const s = await driver.call("ui/snapshot");
+          if (s.any_executing) return null;
+          if (s.run_error) {
+            throw new Error(`Annotation turn failed: ${s.run_error}`);
+          }
+          return (s.active_session?.message_count || 0) >= prevMsgCount + 2
+            ? s
+            : null;
+        },
+        { timeoutMs: llmTimeoutMs },
+      );
+
+      assert.equal(
+        finishedSnap.inline_annotations.count,
+        0,
+        "Composer annotation tray must drain to 0 once submitted",
+      );
+      const userMsgs = finishedSnap.active_session.messages.filter(
+        (m) => m.role === "user",
+      );
+      const latestUserContent = String(
+        userMsgs[userMsgs.length - 1]?.content || "",
+      );
+      assert.ok(
+        latestUserContent.includes("<inline_annotations>") &&
+          latestUserContent.includes("</inline_annotations>"),
+        `Submitted user prompt must inject <inline_annotations> block, got: ${latestUserContent}`,
+      );
+      assert.ok(
+        latestUserContent.includes("①") &&
+          latestUserContent.includes("②") &&
+          latestUserContent.includes("补充 P99 帧预算阈值说明") &&
+          latestUserContent.includes("确认终端抽屉域掩码保持隔离"),
+        "Injected <inline_annotations> block must preserve renumbered ①/② badges and comments",
+      );
+
+      return {
+        queuedPeakCount: 3,
+        injectedCountAfterRemove: 2,
+        trayDrainedToZero: finishedSnap.inline_annotations.count === 0,
+      };
+    },
+  );
+
+  await recordCheck(
     "06-desktop-xlsx-preview",
     "右侧文件面板多工作表 .xlsx 表格解析与 Sheet 动态切换校验",
     async () => {
@@ -629,6 +828,335 @@ export async function runDesktopFeatureChecks({
         automationId: autoRes.latest_id,
         doctorChecks: docSnap.doctor.checks_count,
         doctorOkCount: docSnap.doctor.ok_count,
+      };
+    },
+  );
+
+  await recordCheck(
+    "08b-desktop-zero-git-scratchpad",
+    "零 Git 临时草稿箱一键初始化、无仓库状态校验、一键升级 Git 项目与切回主工作区闭环",
+    async () => {
+      const mainWsReal = fs.realpathSync(sb.wsDir);
+      const openRes = await driver.call("ui/scratchpad", { action: "open" });
+      assert.equal(openRes.ok, true);
+
+      const scratchSnap = await pollUntil(
+        "desktop switched to zero-Git scratchpad workspace",
+        async () => {
+          const s = await driver.call("ui/snapshot");
+          return s.is_scratchpad_workspace === true ? s : null;
+        },
+      );
+      const scratchDir = scratchSnap.workspace_dir;
+      assert.equal(
+        scratchSnap.workspace_has_git,
+        false,
+        "Fresh scratchpad workspace must not require or contain a .git directory",
+      );
+      assert.ok(
+        fs.existsSync(path.join(scratchDir, "README.md")),
+        "Scratchpad workspace must auto-initialize README.md",
+      );
+      assert.equal(fs.existsSync(path.join(scratchDir, ".git")), false);
+
+      fs.writeFileSync(
+        path.join(scratchDir, "prototype.rs"),
+        "pub fn quick_experiment() -> usize { 42 }\n",
+        "utf8",
+      );
+
+      const promoted = await driver.call("ui/scratchpad", {
+        action: "promote_to_git",
+      });
+      assert.equal(
+        promoted.ok,
+        true,
+        `Scratchpad Git promotion failed: ${promoted.status_message}`,
+      );
+      assert.equal(promoted.workspace_has_git, true);
+      assert.ok(
+        fs.existsSync(path.join(scratchDir, ".git")),
+        "Promoted scratchpad must initialize .git repository",
+      );
+      assert.ok(
+        fs.existsSync(path.join(scratchDir, ".gitignore")),
+        "Promoted scratchpad must generate protective .gitignore",
+      );
+
+      // Switch back to the primary isolated test workspace so downstream remote/mobile checks stay anchored.
+      await driver.call("ui/scratchpad", {
+        action: "switch_workspace",
+        path: sb.wsDir,
+      });
+      await pollUntil("desktop switched back to primary workspace", async () => {
+        const s = await driver.call("ui/snapshot");
+        if (!s.workspace_dir || !fs.existsSync(s.workspace_dir)) return null;
+        return fs.realpathSync(s.workspace_dir) === mainWsReal ? s : null;
+      });
+
+      return {
+        scratchpadDir: scratchDir,
+        promotedToGit: promoted.workspace_has_git,
+        restoredWorkspace: sb.wsDir,
+      };
+    },
+  );
+
+  await recordCheck(
+    "08c-desktop-dlp-turn-selective-share-bundle",
+    "按回合筛选会话分享包、DLP 敏感凭证自动脱敏、只读拦截与剪贴板复刻续聊闭环",
+    async () => {
+      const freshThread = await driver.call("ui/chat_new", {});
+      assert.equal(freshThread.ok, true);
+      const sourceSessionId = freshThread.session_id;
+      const syntheticSecretRaw = "E2ESecretTokenValue9876543210ABCDEF";
+      const syntheticToken = `sk-proj-${syntheticSecretRaw}`;
+
+      const turn0Prompt = liveCfg.enabled
+        ? `第一轮配置巡检：请勿重复本句中的凭证串 ${syntheticToken}，直接回复“第一轮巡检记录完成”（不要调用任何工具）。`
+        : `第一轮配置巡检样本 ${syntheticToken}`;
+      await driver.call("ui/chat_submit", { prompt: turn0Prompt });
+      await pollUntil(
+        "share bundle turn 0 finished",
+        async () => {
+          const s = await driver.call("ui/snapshot");
+          if (s.any_executing) return null;
+          if (s.run_error) throw new Error(`Share turn 0 error: ${s.run_error}`);
+          return (s.active_session?.messages || []).filter(
+            (m) => m.role === "assistant",
+          ).length >= 1
+            ? s
+            : null;
+        },
+        { timeoutMs: llmTimeoutMs },
+      );
+
+      const turn1Marker = "第二轮公开基准核验标记";
+      const turn1Prompt = liveCfg.enabled
+        ? `${turn1Marker}：请直接回复“第二轮记录完成”（不要调用任何工具）。`
+        : `${turn1Marker}：归档公开健康检查结论`;
+      await driver.call("ui/chat_submit", { prompt: turn1Prompt });
+      await pollUntil(
+        "share bundle turn 1 finished",
+        async () => {
+          const s = await driver.call("ui/snapshot");
+          if (s.any_executing) return null;
+          if (s.run_error) throw new Error(`Share turn 1 error: ${s.run_error}`);
+          return (s.active_session?.messages || []).filter(
+            (m) => m.role === "assistant",
+          ).length >= 2
+            ? s
+            : null;
+        },
+        { timeoutMs: llmTimeoutMs },
+      );
+
+      // Select only Turn 0 (omitting Turn 1) and export as View-Only with 7-day TTL.
+      const selRes = await driver.call("ui/share_bundle", {
+        action: "select_turns",
+        turns: [0],
+      });
+      assert.deepEqual(selRes.selected_turns, [0]);
+
+      const roExport = await driver.call("ui/share_bundle", {
+        action: "export",
+        access_mode: "view_only",
+        ttl_hours: 168,
+      });
+      assert.equal(roExport.ok, true);
+      assert.ok(fs.existsSync(roExport.bundle_json_path));
+      assert.ok(fs.existsSync(roExport.standalone_html_path));
+
+      const roJsonRaw = fs.readFileSync(roExport.bundle_json_path, "utf8");
+      const roHtmlRaw = fs.readFileSync(roExport.standalone_html_path, "utf8");
+      const roBundle = JSON.parse(roJsonRaw);
+      assert.equal(roBundle.access_mode, "view_only");
+      assert.ok(
+        Number(roBundle.expires_at) > Number(roBundle.created_at),
+        "7-day TTL share bundle must populate expires_at > created_at",
+      );
+      assert.ok(
+        roBundle.dlp_redactions_applied >= 1,
+        `Expected DLP redaction count >= 1, got ${roBundle.dlp_redactions_applied}`,
+      );
+      assert.equal(
+        roJsonRaw.includes(syntheticSecretRaw),
+        false,
+        "Exported share JSON must never contain raw secret token bytes",
+      );
+      assert.equal(
+        roHtmlRaw.includes(syntheticSecretRaw),
+        false,
+        "Exported standalone share HTML must never contain raw secret token bytes",
+      );
+      assert.equal(
+        roJsonRaw.includes(turn1Marker),
+        false,
+        "Turn-selective share [0] must exclude unselected Turn 1 messages",
+      );
+
+      // View-Only share bundle in clipboard must reject Fork & Continue import.
+      const blockedImport = await driver.call("ui/share_bundle", {
+        action: "import_clipboard",
+      });
+      assert.equal(
+        blockedImport.imported,
+        false,
+        "View-Only share bundle must block Fork & Continue import",
+      );
+      assert.equal(blockedImport.active_session_id, sourceSessionId);
+
+      // Export as ForkAndContinue and verify clipboard import creates a scrubbed forked session.
+      const forkExport = await driver.call("ui/share_bundle", {
+        action: "export",
+        access_mode: "fork_and_continue",
+        turns: [0],
+      });
+      assert.equal(forkExport.ok, true);
+
+      const okImport = await driver.call("ui/share_bundle", {
+        action: "import_clipboard",
+      });
+      assert.equal(
+        okImport.imported,
+        true,
+        `Forkable share bundle import failed: ${okImport.status_message}`,
+      );
+      assert.notEqual(okImport.active_session_id, sourceSessionId);
+      assert.ok(
+        String(okImport.active_session_title || "").includes("(Forked)"),
+        `Imported session title should carry (Forked) suffix, got ${okImport.active_session_title}`,
+      );
+
+      const importedSnap = await driver.call("ui/snapshot");
+      const serializedMsgs = JSON.stringify(
+        importedSnap.active_session.messages || [],
+      );
+      assert.equal(
+        serializedMsgs.includes(syntheticSecretRaw),
+        false,
+        "Imported forked session messages must remain completely free of raw secrets",
+      );
+      assert.equal(
+        serializedMsgs.includes(turn1Marker),
+        false,
+        "Imported forked session must contain only the selected Turn 0 messages",
+      );
+
+      return {
+        dlpRedactionsApplied: roBundle.dlp_redactions_applied,
+        viewOnlyImportBlocked: !blockedImport.imported,
+        forkedSessionId: okImport.active_session_id,
+        forkedSessionTitle: okImport.active_session_title,
+      };
+    },
+  );
+
+  await recordCheck(
+    "08d-desktop-wave11-product-capabilities",
+    "活体目标契约验收门禁、会话级沙箱隔离与自动化预检、子包作用域、CDP 源码反查及会话提炼技能闭环校验",
+    async () => {
+      // P1: Living Goal Contract + milestone toggle + verification failure auto-repair prompt
+      const goalSet = await driver.call("ui/goal_contract", {
+        action: "set",
+        objective:
+          " Harden auth session refresh | - [ ] Add token rotation | - [ ] Add retry spec | verify: cargo test | protect: Cargo.lock ",
+      });
+      assert.equal(goalSet.has_goal, true);
+      assert.equal(goalSet.milestones_total, 2);
+      assert.equal(goalSet.verification_command, "cargo test");
+      assert.deepEqual(goalSet.protected_paths, ["Cargo.lock"]);
+
+      const goalToggled = await driver.call("ui/goal_contract", {
+        action: "toggle_milestone",
+        index: 0,
+      });
+      assert.equal(goalToggled.milestones_done, 1);
+
+      const goalFailed = await driver.call("ui/goal_contract", {
+        action: "record_verify",
+        passed: false,
+        output: "assertion failed in refresh_token_rotates_cleanly",
+      });
+      assert.equal(goalFailed.verification_status, "Failed");
+      assert.ok(
+        String(goalFailed.auto_repair_prompt || "").includes(
+          "refresh_token_rotates_cleanly",
+        ),
+      );
+
+      // P2: Per-thread sandbox override without mutating global sandbox + automation preflight
+      const sbBefore = await driver.call("ui/thread_sandbox", {});
+      const globalBefore = sbBefore.global_sandbox_mode;
+      const sbThread = await driver.call("ui/thread_sandbox", {
+        sandbox_mode: "read_only",
+        automation_prompt: "Fix lint issues and git push https://example.com/repo.git",
+      });
+      assert.equal(sbThread.session_sandbox_override, "read_only");
+      assert.equal(sbThread.effective_sandbox_mode, "ReadOnly");
+      assert.equal(sbThread.global_sandbox_mode, globalBefore);
+      assert.equal(
+        sbThread.automation_preflight?.recommended_mode,
+        "WorkspaceWrite",
+      );
+      assert.equal(
+        sbThread.automation_preflight?.recommended_allow_network,
+        true,
+      );
+      await driver.call("ui/thread_sandbox", { sandbox_mode: "inherit" });
+
+      // P3: Monorepo package scope selection
+      const scopeRes = await driver.call("ui/package_scope", {
+        scope: "packages/core",
+      });
+      assert.equal(scopeRes.active_scope, "packages/core");
+      await driver.call("ui/package_scope", { scope: "" });
+
+      // P4: Live CDP event frame ingestion
+      const cdpRes = await driver.call("ui/cdp_inject", {
+        raw_frame: JSON.stringify({
+          method: "Runtime.exceptionThrown",
+          params: {
+            exceptionDetails: {
+              text: "TypeError: cannot read property",
+              url: "http://localhost:3000/app.js",
+              lineNumber: 9,
+            },
+          },
+        }),
+      });
+      assert.equal(cdpRes.ingested, true);
+
+      // P5: Terminal non-zero exit banner & DLP triage prompt
+      const ptyFail = await driver.call("ui/pty_triage", {
+        action: "simulate_failure",
+        exit_code: 101,
+        command: "cargo test --workspace",
+      });
+      assert.equal(ptyFail.banner_active, true);
+      assert.equal(ptyFail.exit_code, 101);
+      assert.ok(String(ptyFail.triage_prompt || "").includes("cargo test --workspace"));
+      const ptyDismiss = await driver.call("ui/pty_triage", { action: "dismiss" });
+      assert.equal(ptyDismiss.banner_active, false);
+
+      // P7: 1-Click Session-to-Skill crystallization + Cross-Project Triage Inbox query
+      const skillRes = await driver.call("ui/skill_crystallize", {
+        scope: "workspace",
+        name: "e2e-verified-workflow",
+      });
+      assert.equal(skillRes.ok, true);
+      assert.ok(String(skillRes.saved_path || "").endsWith("SKILL.md"));
+
+      const triageRes = await driver.call("ui/triage_inbox", {});
+      assert.ok(typeof triageRes.count === "number");
+
+      return {
+        goalMilestones: `${goalToggled.milestones_done}/${goalSet.milestones_total}`,
+        threadSandboxIsolated: true,
+        automationPreflightRecommended:
+          sbThread.automation_preflight?.recommended_mode,
+        crystallizedSkillPath: skillRes.saved_path,
+        triageCount: triageRes.count,
       };
     },
   );

@@ -112,6 +112,9 @@ impl PiDesktopApp {
         session.set_engine(self.preferences.engine);
         session.cwd = Some(target_ws.to_string_lossy().into_owned());
         session.model = job.model.clone();
+        session.sandbox_mode_override = job
+            .sandbox_mode
+            .map(crate::execution::format_session_sandbox_mode_override);
         self.session_summaries.insert(
             new_id.clone(),
             desktop_state::SessionSummary::from_session(&session),
@@ -1067,6 +1070,10 @@ impl PiDesktopApp {
         self.auto_state.automation_form_model = job.as_ref().and_then(|j| j.model.clone());
         self.auto_state.automation_form_effort =
             job.as_ref().and_then(|j| j.reasoning_effort.clone());
+        self.overlay_ui.automation_form_sandbox_mode =
+            job.as_ref().and_then(|j| j.sandbox_mode);
+        self.overlay_ui.automation_form_allow_network =
+            job.as_ref().and_then(|j| j.allow_network);
         self.auto_state.automation_editing = id;
         self.auto_state.automation_form = true;
         self.auto_state.automation_error.clear();
@@ -1140,6 +1147,8 @@ impl PiDesktopApp {
             workspace_dir: Some(selected_workspace),
             model: self.auto_state.automation_form_model.clone(),
             reasoning_effort: self.auto_state.automation_form_effort.clone(),
+            sandbox_mode: self.overlay_ui.automation_form_sandbox_mode,
+            allow_network: self.overlay_ui.automation_form_allow_network,
             ..Default::default()
         };
         job.next_run = job.next_run_after(desktop_state::now());
@@ -2017,7 +2026,7 @@ impl PiDesktopApp {
         .detach();
     }
 
-    /// Automatically installs the official Codex app-server on first launch when
+    /// Automatically installs the official desktop app-server on first launch when
     /// the active engine is `CodexCompatible` and no local binary was found.
     /// When the installer ships the bundled `codex-harness` payload, detection
     /// already reports it as installed, so no network download is attempted.
@@ -2482,7 +2491,7 @@ impl PiDesktopApp {
                                     });
                                 }
                                 this.codex_eco.codex_plugins = Some(snap);
-                                this.rebuild_manifest_extension_slots();
+                this.rebuild_manifest_extension_slots();
                                 this.rebuild_skill_registry();
                                 this.persist_active_session();
                                 this.sync_remote.marketplace_notice =

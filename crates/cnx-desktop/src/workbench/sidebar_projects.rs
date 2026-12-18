@@ -3,6 +3,57 @@ use super::*;
 const DEFAULT_PROJECT_THREAD_VISIBLE_CAP: usize = 60;
 const SIDEBAR_VIRTUALIZE_THRESHOLD: usize = 32;
 
+impl PiDesktopApp {
+    pub(crate) fn open_zero_git_scratchpad_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cnx_runtime::scratchpad::ensure_default_scratchpad_workspace() {
+            Ok(dir) => {
+                self.preferences.trusted_workspaces.insert(
+                    cnx_app::workspace_trust::canonical_workspace_key(&dir),
+                );
+                self.persist_active_session();
+                self.select_project(Some(dir), window, cx);
+            }
+            Err(err) => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("初始化零 Git 草稿箱失败：{err}")
+                } else {
+                    format!("Failed to initialize scratchpad: {err}")
+                };
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn promote_active_scratchpad_to_git_action(&mut self, cx: &mut Context<Self>) {
+        match cnx_runtime::scratchpad::promote_scratchpad_to_git_project(&self.workspace_dir, None)
+        {
+            Ok(repo_path) => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("已将草稿箱升级为 Git 项目：{}", repo_path.display())
+                } else {
+                    format!(
+                        "Promoted scratchpad to Git repository: {}",
+                        repo_path.display()
+                    )
+                };
+                cx.emit(projects::ProjectEvent::RefreshTree);
+            }
+            Err(err) => {
+                self.status_message = if self.language == Language::Chinese {
+                    format!("升级 Git 项目失败：{err}")
+                } else {
+                    format!("Failed to promote scratchpad: {err}")
+                };
+            }
+        }
+        cx.notify();
+    }
+}
+
 pub(super) const fn sidebar_should_virtualize_thread_rows(row_count: usize) -> bool {
     row_count > SIDEBAR_VIRTUALIZE_THRESHOLD
 }
@@ -760,6 +811,12 @@ impl PiDesktopApp {
                             self.tr("从 Codex 导入...", "Import from Codex...");
                         let standalone_chat_lbl =
                             self.tr("新建无项目独立会话", "New Standalone Thread");
+                        let scratchpad_lbl =
+                            self.tr("打开零 Git 草稿箱 (Scratchpad)", "Open Zero-Git Scratchpad");
+                        let promote_scratchpad_lbl =
+                            self.tr("将当前草稿箱升级为 Git 项目", "Promote Scratchpad to Git Repo");
+                        let active_is_scratchpad =
+                            cnx_runtime::scratchpad::is_scratchpad_workspace(&self.workspace_dir);
                         div()
                             .h_flex()
                             .items_center()
@@ -841,18 +898,52 @@ impl PiDesktopApp {
                                                 );
                                             let app_extra = app4.clone();
                                             let app_standalone = app4.clone();
-                                            let mut menu = menu.separator().item(
-                                                PopupMenuItem::new(standalone_chat_lbl).on_click(
-                                                    move |_, _, cx| {
-                                                        let _ =
-                                                            app_standalone.update(cx, |this, cx| {
-                                                                this.start_standalone_conversation(
-                                                                    cx,
-                                                                );
-                                                            });
-                                                    },
-                                                ),
-                                            );
+                                            let app_scratch = app4.clone();
+                                            let app_promote = app4.clone();
+                                            let mut menu = menu
+                                                .separator()
+                                                .item(
+                                                    PopupMenuItem::new(scratchpad_lbl).on_click(
+                                                        move |_, window, cx| {
+                                                            let _ = app_scratch.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.open_zero_git_scratchpad_action(
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        },
+                                                    ),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(standalone_chat_lbl)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = app_standalone.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.start_standalone_conversation(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        }),
+                                                );
+                                            if active_is_scratchpad {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(promote_scratchpad_lbl)
+                                                        .on_click(move |_, _, cx| {
+                                                            let _ = app_promote.update(
+                                                                cx,
+                                                                |this, cx| {
+                                                                    this.promote_active_scratchpad_to_git_action(
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                        }),
+                                                );
+                                            }
                                             if !active_is_standalone {
                                                 menu = menu.item(
                                                     PopupMenuItem::new(attach_extra_top_lbl)

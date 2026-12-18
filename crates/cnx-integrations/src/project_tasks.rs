@@ -255,6 +255,119 @@ pub fn discover_project_tasks(workspace: &Path) -> Vec<ProjectTaskSpec> {
     tasks
 }
 
+/// Discovers tasks prioritizing an optional monorepo `package_scope` relative directory
+/// (e.g. `"crates/cnx-app"` or `"apps/web"`), falling back to root workspace tasks.
+pub fn discover_project_tasks_scoped(
+    workspace: &Path,
+    package_scope: Option<&str>,
+) -> Vec<ProjectTaskSpec> {
+    let Some(scope) = package_scope
+        .map(str::trim)
+        .map(|s| s.trim_matches('/'))
+        .filter(|s| !s.is_empty() && !s.contains(".."))
+    else {
+        return discover_project_tasks(workspace);
+    };
+
+    let sub_dir = workspace.join(scope);
+    if !sub_dir.is_dir() {
+        return discover_project_tasks(workspace);
+    }
+
+    let mut out: Vec<ProjectTaskSpec> = Vec::new();
+    // 1. Cargo sub-crate (`cargo check -p <name>`, `cargo test -p <name>`, `cargo clippy -p <name>`)
+    if let Ok(raw_cargo) = std::fs::read_to_string(sub_dir.join("Cargo.toml")) {
+        if let Ok(doc) = toml::from_str::<toml::Value>(&raw_cargo) {
+            if let Some(pkg) = doc
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str())
+                .filter(|n| {
+                    !n.is_empty()
+                        && n.chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+                })
+            {
+                let src = format!("{scope}/Cargo.toml");
+                out.push(ProjectTaskSpec {
+                    id: "scoped-cargo-check".into(),
+                    label: format!("check ({pkg})"),
+                    command: format!("cargo check -p {pkg}"),
+                    kind: ProjectTaskKind::Build,
+                    source: src.clone(),
+                });
+                out.push(ProjectTaskSpec {
+                    id: "scoped-cargo-test".into(),
+                    label: format!("test ({pkg})"),
+                    command: format!("cargo test -p {pkg}"),
+                    kind: ProjectTaskKind::Test,
+                    source: src.clone(),
+                });
+                out.push(ProjectTaskSpec {
+                    id: "scoped-cargo-clippy".into(),
+                    label: format!("clippy ({pkg})"),
+                    command: format!("cargo clippy -p {pkg} --all-targets"),
+                    kind: ProjectTaskKind::Lint,
+                    source: src,
+                });
+            }
+        }
+    }
+
+    // 2. Node sub-package (`pnpm --dir <scope> <script>` / `npm --prefix <scope> run <script>`)
+    if sub_dir.join("package.json").is_file() {
+        let runner = detect_node_runner(workspace);
+        for sub_task in discover_project_tasks(&sub_dir) {
+            if sub_task.source == "package.json" && out.len() < 12 {
+                let script_name = sub_task.label.as_str();
+                let cmd = if runner == "pnpm" {
+                    format!("pnpm --dir {scope} {script_name}")
+                } else if runner == "yarn" {
+                    format!("yarn --cwd {scope} {script_name}")
+                } else if runner == "bun run" {
+                    format!("bun --cwd {scope} run {script_name}")
+                } else {
+                    format!("npm --prefix {scope} run {script_name}")
+                };
+                out.push(ProjectTaskSpec {
+                    id: format!("scoped-node-{}", out.len()),
+                    label: format!("{script_name} ({scope})"),
+                    command: cmd,
+                    kind: sub_task.kind,
+                    source: format!("{scope}/package.json"),
+                });
+            }
+        }
+    }
+
+    // 3. Python sub-package (`pytest <scope>`)
+    if sub_dir.join("pyproject.toml").is_file() || sub_dir.join("tests").is_dir() {
+        let runner = if workspace.join("uv.lock").exists() {
+            "uv run "
+        } else {
+            ""
+        };
+        out.push(ProjectTaskSpec {
+            id: "scoped-pytest".into(),
+            label: format!("pytest ({scope})"),
+            command: format!("{runner}pytest {scope}"),
+            kind: ProjectTaskKind::Test,
+            source: format!("{scope}/pyproject.toml"),
+        });
+    }
+
+    // Append non-duplicate root tasks up to 16 total
+    for root_task in discover_project_tasks(workspace) {
+        if out.len() >= 16 {
+            break;
+        }
+        if !out.iter().any(|t| t.command == root_task.command) {
+            out.push(root_task);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

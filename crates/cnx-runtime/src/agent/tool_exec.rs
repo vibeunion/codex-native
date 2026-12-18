@@ -207,13 +207,13 @@ impl PiAgent {
         if let Err(error) = self.checkpoint_tool(tc).await {
             let output = format!("{error:#}");
             let _ = event_tx
-                .send(AgentEvent::ToolCallFinished {
-                    id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    output: output.clone(),
-                    is_error: true,
-                    images: Vec::new(),
-                })
+                .send(AgentEvent::tool_call_finished(
+                    tc.id.clone(),
+                    tc.name.clone(),
+                    output.clone(),
+                    true,
+                    Vec::new(),
+                ))
                 .await;
             messages.push(Message::tool_result(
                 tc.id.clone(),
@@ -244,11 +244,11 @@ impl PiAgent {
         let mut results: Vec<BatchItem> = Vec::with_capacity(batch.len());
         for (bidx, tc) in batch {
             event_tx
-                .send(AgentEvent::ToolCallStarted {
-                    id: tc.id.clone(),
-                    name: tc.name.clone(),
-                    arguments: tc.arguments.clone(),
-                })
+                .send(AgentEvent::tool_call_started(
+                    tc.id.clone(),
+                    tc.name.clone(),
+                    tc.arguments.clone(),
+                ))
                 .await
                 .map_err(|_| anyhow::anyhow!("Tool was not started: event receiver closed"))?;
             self.emit_checkpoint_and_fail(&tc, messages, event_tx)
@@ -376,13 +376,13 @@ impl PiAgent {
         let persisted_output = bound_mcp_history_output(&tc.name, &output, is_error);
         bound_mcp_assistant_call_args_in_history(messages, &tc.id, &tc.name);
         let _ = event_tx
-            .send(AgentEvent::ToolCallFinished {
-                id: tc.id.clone(),
-                name: tc.name.clone(),
-                output: persisted_output.clone(),
+            .send(AgentEvent::tool_call_finished(
+                tc.id.clone(),
+                tc.name.clone(),
+                persisted_output.clone(),
                 is_error,
-                images: images.clone(),
-            })
+                images.clone(),
+            ))
             .await;
         messages.push(Message::tool_result_with_images(
             tc.id.clone(),
@@ -461,11 +461,11 @@ impl PiAgent {
         }
 
         let _ = event_tx
-            .send(AgentEvent::ToolOutputDelta {
-                id: tc.id.clone(),
-                name: tc.name.clone(),
-                chunk: "\n[sandbox escalated -> retrying outside OS sandbox]\n".into(),
-            })
+            .send(AgentEvent::tool_output_delta(
+                tc.id.clone(),
+                tc.name.clone(),
+                "\n[sandbox escalated -> retrying outside OS sandbox]\n",
+            ))
             .await;
 
         let escalated_tool = crate::tools::bash::BashTool::with_sandbox_and_policy(
@@ -484,11 +484,11 @@ impl PiAgent {
         let forwarder = tokio::spawn(async move {
             while let Some(chunk) = stream_rx.recv().await {
                 let _ = forward_tx
-                    .send(AgentEvent::ToolOutputDelta {
-                        id: forward_id.clone(),
-                        name: forward_name.clone(),
+                    .send(AgentEvent::tool_output_delta(
+                        forward_id.clone(),
+                        forward_name.clone(),
                         chunk,
-                    })
+                    ))
                     .await;
             }
         });
@@ -512,11 +512,11 @@ impl PiAgent {
         allow_delegation: bool,
     ) -> Result<MiddlewareFlow> {
         event_tx
-            .send(AgentEvent::ToolCallStarted {
-                id: tc.id.clone(),
-                name: tc.name.clone(),
-                arguments: tc.arguments.clone(),
-            })
+            .send(AgentEvent::tool_call_started(
+                tc.id.clone(),
+                tc.name.clone(),
+                tc.arguments.clone(),
+            ))
             .await
             .map_err(|_| anyhow::anyhow!("Tool was not started: event receiver closed"))?;
         self.emit_checkpoint_and_fail(&tc, messages, event_tx)
@@ -701,11 +701,11 @@ impl PiAgent {
         let forwarder = tokio::spawn(async move {
             while let Some(chunk) = stream_rx.recv().await {
                 let _ = forward_tx
-                    .send(AgentEvent::ToolOutputDelta {
-                        id: forward_id.clone(),
-                        name: forward_name.clone(),
+                    .send(AgentEvent::tool_output_delta(
+                        forward_id.clone(),
+                        forward_name.clone(),
                         chunk,
-                    })
+                    ))
                     .await;
             }
         });

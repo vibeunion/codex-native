@@ -1281,6 +1281,298 @@ impl PiDesktopApp {
                 )
             })
     }
+
+    pub(super) fn im_bot_gateway_card(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_zh = self.language == Language::Chinese;
+        let cfg = &self.preferences.im_bots;
+        let bind_hint = self
+            .native_ui
+            .im_bot_bind_code
+            .as_ref()
+            .filter(|(_, exp)| *exp > cnx_app::desktop_state::now())
+            .map(|(code, _)| code.clone());
+        let tg_paired = usize::from(cfg.telegram.bound_chat_id.is_some());
+        let fs_paired = usize::from(!cfg.feishu.bound_open_chat_id.trim().is_empty());
+        let (gran_zh, gran_en) = cfg.reply_granularity.label_zh_en();
+        let gran_label = if is_zh { gran_zh } else { gran_en };
+
+        div()
+            .id("im-bot-gateway-card")
+            .w_full()
+            .p_4()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgba(c.settings_border))
+            .bg(rgb(c.card_bg))
+            .v_flex()
+            .gap(px(10.))
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(13.5))
+                                    .font_semibold()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "双向 IM 机器人协作网关（飞书 / Telegram）",
+                                        "Bidirectional IM Bot Gateway (Feishu / Telegram)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_text(11.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr(
+                                        "纯出站长轮询免公网端口映射；通过 /bind 一次性配对码绑定聊天，远程下发任务、切换工作区与审批工具。",
+                                        "Outbound-only long-polling without public port exposure; pair via one-time /bind code to run tasks, switch workspaces, and approve tools.",
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                Button::new("im-bot-gen-bind-code")
+                                    .secondary()
+                                    .xsmall()
+                                    .child(self.tr("生成 /bind 配对码", "New /bind Code"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.generate_im_bot_bind_code_action(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("im-bot-toggle-enabled")
+                                    .primary()
+                                    .xsmall()
+                                    .selected(cfg.enabled)
+                                    .child(if cfg.enabled {
+                                        self.tr("✓ 网关运行中", "✓ Gateway Active")
+                                    } else {
+                                        self.tr("启动 IM 网关", "Enable Gateway")
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_im_bot_gateway_action(window, cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .when_some(bind_hint, |card, code| {
+                let copy_cmd = format!("/bind {code}");
+                card.child(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(c.link))
+                        .bg(rgba(c.card_user_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .text_size(px(12.))
+                                .text_color(rgb(c.link))
+                                .child(if is_zh {
+                                    format!("请在机器人私聊发送：/bind {code} （10 分钟内有效）")
+                                } else {
+                                    format!("Send in bot DM: /bind {code} (valid for 10 min)")
+                                }),
+                        )
+                        .child(
+                            Button::new("im-bot-copy-bind-cmd")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("复制指令", "Copy"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        copy_cmd.clone(),
+                                    ));
+                                    this.native_ui.im_bot_notice = this
+                                        .tr("已复制 /bind 配对指令", "Copied /bind command")
+                                        .into();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("im-bot-tg-toggle")
+                            .ghost()
+                            .xsmall()
+                            .selected(cfg.telegram.enabled)
+                            .child(if is_zh {
+                                format!("Telegram 长轮询（已配对 {tg_paired}）")
+                            } else {
+                                format!("Telegram Long-Poll ({tg_paired} paired)")
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ensure_im_bot_inputs(window, cx);
+                                this.preferences.im_bots.telegram.enabled =
+                                    !this.preferences.im_bots.telegram.enabled;
+                                this.persist_active_session();
+                                this.sync_im_bot_gateway_poller(cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("im-bot-feishu-toggle")
+                            .ghost()
+                            .xsmall()
+                            .selected(cfg.feishu.enabled)
+                            .child(if is_zh {
+                                format!("飞书卡片通道（已配对 {fs_paired}）")
+                            } else {
+                                format!("Feishu Card Channel ({fs_paired} paired)")
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ensure_im_bot_inputs(window, cx);
+                                this.preferences.im_bots.feishu.enabled =
+                                    !this.preferences.im_bots.feishu.enabled;
+                                this.persist_active_session();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("im-bot-cycle-granularity")
+                            .ghost()
+                            .xsmall()
+                            .child(format!(
+                                "{}: {gran_label}",
+                                self.tr("回推粒度", "Reply Detail")
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.preferences.im_bots.reply_granularity =
+                                    this.preferences.im_bots.reply_granularity.next();
+                                this.persist_active_session();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("im-bot-allowlist-active-ws")
+                            .ghost()
+                            .xsmall()
+                            .child(if is_zh {
+                                format!(
+                                    "授权当前工作区（白名单 {}）",
+                                    cfg.allowed_workspaces.len()
+                                )
+                            } else {
+                                format!(
+                                    "Allow Active Workspace ({} allowed)",
+                                    cfg.allowed_workspaces.len()
+                                )
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let ws = this.workspace_dir.to_string_lossy().into_owned();
+                                if !this
+                                    .preferences
+                                    .im_bots
+                                    .allowed_workspaces
+                                    .iter()
+                                    .any(|p| p == &ws)
+                                {
+                                    this.preferences.im_bots.allowed_workspaces.push(ws);
+                                    this.persist_active_session();
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .when_some(self.native_ui.im_bot_tg_token_input.as_ref(), |card, tg_inp| {
+                card.child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .w(px(130.))
+                                .text_size(px(11.5))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child("Telegram Bot Token"),
+                        )
+                        .child(div().flex_1().child(Input::new(tg_inp).h(px(28.)))),
+                )
+            })
+            .when_some(
+                self.native_ui.im_bot_feishu_webhook_input.as_ref(),
+                |card, fs_inp| {
+                    card.child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(130.))
+                                    .text_size(px(11.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(self.tr("飞书机器人 Webhook", "Feishu Bot Webhook")),
+                            )
+                            .child(div().flex_1().child(Input::new(fs_inp).h(px(28.))))
+                            .child(
+                                Button::new("im-bot-save-creds")
+                                    .secondary()
+                                    .xsmall()
+                                    .child(self.tr("保存凭证", "Save Keys"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_im_bot_credentials_action(cx);
+                                    })),
+                            ),
+                    )
+                },
+            )
+            .when(self.native_ui.im_bot_tg_token_input.is_none(), |card| {
+                card.child(
+                    div().h_flex().justify_end().child(
+                        Button::new("im-bot-open-cred-inputs")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr(
+                                "配置 Telegram Token / 飞书 Webhook 密钥…",
+                                "Configure Telegram Token / Feishu Webhook…",
+                            ))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.ensure_im_bot_inputs(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
+            .when(!self.native_ui.im_bot_notice.is_empty(), |card| {
+                card.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(self.native_ui.im_bot_notice.clone()),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 /// Masks the 256-bit `k=...` Base64URL secret when displaying the pairing link on screen

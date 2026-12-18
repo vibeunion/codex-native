@@ -49,6 +49,9 @@ fn recover_session_from_meta(
         session.cwd = summary.cwd.clone();
         session.codex_thread_id = summary.codex_thread_id.clone();
         session.tags = summary.tags.clone();
+        session.sandbox_mode_override = summary.sandbox_mode_override.clone();
+        session.policy_profile_override = summary.policy_profile_override.clone();
+        session.package_scope = summary.package_scope.clone();
     }
     if journal_path.exists() {
         let _ = replay_session_journal(journal_path, &mut session);
@@ -119,6 +122,12 @@ pub struct SessionSummary {
     pub codex_thread_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_profile_override: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_scope: Option<String>,
 }
 
 impl SessionSummary {
@@ -150,6 +159,9 @@ impl SessionSummary {
             cwd: s.cwd.clone(),
             codex_thread_id: s.codex_thread_id.clone(),
             tags: s.tags.clone(),
+            sandbox_mode_override: s.sandbox_mode_override.clone(),
+            policy_profile_override: s.policy_profile_override.clone(),
+            package_scope: s.package_scope.clone(),
         }
     }
 }
@@ -378,6 +390,12 @@ struct CompactSessionRef<'a> {
     model_provider: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     codex_project_id: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sandbox_mode_override: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    policy_profile_override: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    package_scope: &'a Option<String>,
 }
 
 #[derive(Serialize)]
@@ -505,6 +523,9 @@ pub fn serialize_session_compact(session: &Session) -> anyhow::Result<Vec<u8>> {
         model: &session.model,
         model_provider: &session.model_provider,
         codex_project_id: &session.codex_project_id,
+        sandbox_mode_override: &session.sandbox_mode_override,
+        policy_profile_override: &session.policy_profile_override,
+        package_scope: &session.package_scope,
     };
     Ok(serde_json::to_vec(&compact)?)
 }
@@ -546,7 +567,10 @@ impl Store {
     }
 
     pub fn for_workspace(workspace: &Path) -> Self {
-        let root = state_root();
+        Self::for_workspace_in_root(&state_root(), workspace)
+    }
+
+    pub fn for_workspace_in_root(root: &Path, workspace: &Path) -> Self {
         // Fixed FNV-1a isolates workspaces without storing chat history inside Git repositories.
         let hash = workspace
             .to_string_lossy()

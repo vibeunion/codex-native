@@ -133,6 +133,122 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> Div {
         dock.when_some(
+            self.overlay_ui.handoff_preflight_notice.clone(),
+            |dock, notice| {
+                dock.child(
+                    div()
+                        .id("worktree-handoff-preflight-banner")
+                        .w(target_width)
+                        .max_w_full()
+                        .mb(px(6.))
+                        .px(px(10.))
+                        .py(px(7.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(c.link))
+                        .bg(rgb(c.card_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(rgb(c.text_primary))
+                                .child(notice),
+                        )
+                        .child(
+                            Button::new("dismiss-handoff-preflight")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("关闭", "Dismiss"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.overlay_ui.handoff_preflight_notice = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            },
+        )
+        .when(self.overlay_ui.local_env_editor_open, |dock| {
+            dock.child(
+                div()
+                    .id("local-env-visual-editor-card")
+                    .w(target_width)
+                    .max_w_full()
+                    .mb(px(6.))
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(c.link))
+                    .bg(rgb(c.card_bg))
+                    .v_flex()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_semibold()
+                                    .child(self.tr(
+                                        "本地环境可视化配置 (.codex/environment.toml)",
+                                        "Local Environment Configuration (.codex/environment.toml)",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("local-env-save-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .child(self.tr("保存", "Save"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_local_env_editor_action(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("local-env-cancel-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("关闭", "Close"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.overlay_ui.local_env_editor_open = false;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(Input::new(&self.overlay_ui.local_env_setup_input).h(px(28.)))
+                    .child(
+                        div()
+                            .h_flex()
+                            .gap_2()
+                            .child(div().flex_1().child(Input::new(&self.overlay_ui.local_env_run_input).h(px(28.))))
+                            .child(div().flex_1().child(Input::new(&self.overlay_ui.local_env_test_input).h(px(28.)))),
+                    ),
+            )
+        })
+        .when_some(
+            self.render_worktree_zero_config_doctor_banner(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
+            self.render_non_blocking_clarification_bar(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
+            self.render_inline_annotations_tray_and_editor(target_width, c, cx),
+            |dock, el| dock.child(el),
+        )
+        .when_some(
             self.render_composer_todo_panel(target_width, c, cx),
             |dock, el| dock.child(el),
         )
@@ -1439,150 +1555,7 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let state = self.task_states.get(&self.session.id)?;
-        let goal = state.goal.as_ref()?;
-        let is_paused = goal.is_paused();
-        let is_completed = goal.is_completed();
-        if goal.started_at_ms > 0 && !is_paused && !is_completed {
-            self.arm_reasoning_roll_wake(
-                std::time::Instant::now() + std::time::Duration::from_secs(1),
-                cx,
-            );
-        }
-        let elapsed_label = goal.format_elapsed_now();
-        let status_display = match goal.status.as_str() {
-            "paused" => self.tr("已暂停", "Paused"),
-            "completed" => self.tr("已完成", "Completed"),
-            "needs_continuation" => self.tr("需要继续", "Needs continuation"),
-            "failed" => self.tr("异常暂停", "Failed"),
-            _ => self.tr("推进中", "Running"),
-        };
-        let status_fg = if is_completed {
-            rgb(c.accent_green)
-        } else if is_paused {
-            rgba(c.foreground_subtle)
-        } else if goal.status == "failed" {
-            rgb(c.workflow_error)
-        } else {
-            rgb(c.workflow_active)
-        };
-        Some(
-            div()
-                .id("conversation-goal-banner")
-                .w_full()
-                .h_flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py(px(6.))
-                .border_b_1()
-                .border_color(rgba(c.dock_border))
-                .bg(rgb(c.card_bg))
-                .text_size(self.ui_text(12.))
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(rgba(c.card_user_bg))
-                        .text_size(px(11.))
-                        .font_medium()
-                        .text_color(status_fg)
-                        .child(self.tr("目标", "Goal")),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .text_color(rgb(c.text_primary))
-                        .child(goal.objective.clone()),
-                )
-                .child(
-                    div()
-                        .id("goal-elapsed-pill")
-                        .flex_shrink_0()
-                        .rounded(px(4.))
-                        .bg(rgba(c.card_user_bg))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .font_family(cx.theme().mono_font_family.clone())
-                        .text_size(px(11.))
-                        .text_color(status_fg)
-                        .child(format!("⏱ {elapsed_label}")),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgba(c.dock_border))
-                        .px(px(6.))
-                        .py(px(2.))
-                        .text_color(rgba(c.foreground_subtle))
-                        .child(format!("{status_display} · #{}", goal.iteration)),
-                )
-                .when(!is_completed, |bar| {
-                    bar.child(
-                        Button::new("goal-manual-complete")
-                            .ghost()
-                            .xsmall()
-                            .tooltip(self.tr(
-                                "由用户确认目标已验收完成",
-                                "Mark goal accepted and completed by user",
-                            ))
-                            .child(self.tr("✓ 标记完成", "✓ Mark done"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let sid = this.session.id.clone();
-                                if let Some(state) = this.task_states.get_mut(&sid) {
-                                    let _ = state.complete_goal();
-                                    state.queue_paused = false;
-                                }
-                                this.aux_ui.persistent_goal_sessions.remove(&sid);
-                                this.persist_active_session();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("goal-pause-resume")
-                            .ghost()
-                            .xsmall()
-                            .selected(is_paused)
-                            .tooltip(if is_paused {
-                                self.tr(
-                                    "恢复计时并从当前断点继续推进目标",
-                                    "Resume timer and continue objective",
-                                )
-                            } else {
-                                self.tr(
-                                    "暂停目标自动推进并冻结耗时计量",
-                                    "Pause goal progression and freeze elapsed timer",
-                                )
-                            })
-                            .child(if is_paused {
-                                self.tr("▶ 继续推进", "▶ Resume")
-                            } else {
-                                self.tr("⏸ 暂停", "⏸ Pause")
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_active_goal_paused(cx);
-                            })),
-                    )
-                })
-                .child(
-                    icon_button("goal-clear", self.tr("清除目标", "Clear goal"), Glyph::X)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let sid = this.session.id.clone();
-                            this.aux_ui.persistent_goal_sessions.remove(&sid);
-                            if let Some(state) = this.task_states.get_mut(&sid) {
-                                state.goal = None;
-                            }
-                            this.persist_active_session();
-                            cx.notify();
-                        })),
-                )
-                .into_any_element(),
-        )
+        self.render_living_goal_contract_card(c, cx)
     }
 
     pub(crate) fn draft_onboard_banner(
@@ -1654,6 +1627,543 @@ impl PiDesktopApp {
                             })),
                         ),
                     ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    pub(crate) fn open_inline_annotation_editor(
+        &mut self,
+        kind: crate::inline_annotations::AnnotationTargetKind,
+        anchor_key: String,
+        title: String,
+        excerpt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_comment = self
+            .draft_state
+            .inline_annotations
+            .get(&self.session.id)
+            .and_then(|q| q.items().iter().find(|i| i.anchor_key == anchor_key))
+            .map(|i| i.comment.clone())
+            .unwrap_or_default();
+        self.draft_state.active_annotation_target = Some((kind, anchor_key, title, excerpt));
+        self.overlay_ui
+            .annotation_comment_input
+            .update(cx, |inp, cx| {
+                inp.set_value(existing_comment, window, cx);
+                inp.focus(window, cx);
+            });
+        self.notify_domains(
+            crate::ui_state::DOMAIN_COMPOSER | crate::ui_state::DOMAIN_TRANSCRIPT,
+            cx,
+        );
+    }
+
+    pub(crate) fn commit_active_inline_annotation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let comment = self
+            .overlay_ui
+            .annotation_comment_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if comment.is_empty() {
+            return;
+        }
+        let Some((kind, anchor_key, title, excerpt)) =
+            self.draft_state.active_annotation_target.take()
+        else {
+            return;
+        };
+        self.draft_state
+            .inline_annotations
+            .entry(self.session.id.clone())
+            .or_default()
+            .upsert(kind, anchor_key, title, excerpt, comment);
+        self.overlay_ui
+            .annotation_comment_input
+            .update(cx, |inp, cx| inp.clean(window, cx));
+        self.focus_composer(window, cx);
+        self.notify_domains(
+            crate::ui_state::DOMAIN_COMPOSER | crate::ui_state::DOMAIN_TRANSCRIPT,
+            cx,
+        );
+    }
+
+    fn render_inline_annotations_tray_and_editor(
+        &self,
+        target_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let active_target = self.draft_state.active_annotation_target.clone();
+        let queued_items: Vec<crate::inline_annotations::InlineSpanAnnotation> = self
+            .draft_state
+            .inline_annotations
+            .get(&self.session.id)
+            .map(|q| q.items().to_vec())
+            .unwrap_or_default();
+        if active_target.is_none() && queued_items.is_empty() {
+            return None;
+        }
+        let is_zh = self.language == Language::Chinese;
+        Some(
+            div()
+                .id("inline-annotations-composer-tray")
+                .w(target_width)
+                .max_w_full()
+                .mb(px(6.))
+                .p(px(8.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(c.link))
+                .bg(rgb(c.card_bg))
+                .v_flex()
+                .gap(px(6.))
+                .when_some(
+                    active_target,
+                    |card, (kind, _key, title, excerpt)| {
+                        let preview: String = excerpt.chars().take(72).collect();
+                        card.child(
+                            div()
+                                .v_flex()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_size(px(11.5))
+                                                .font_medium()
+                                                .text_color(rgb(c.link))
+                                                .child(format!(
+                                                    "{}: {} — {}",
+                                                    kind.label(is_zh),
+                                                    title,
+                                                    preview.replace('\n', " ")
+                                                )),
+                                        )
+                                        .child(
+                                            Button::new("ann-editor-cancel")
+                                                .ghost()
+                                                .xsmall()
+                                                .child("×")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.draft_state.active_annotation_target =
+                                                        None;
+                                                    this.focus_composer(window, cx);
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div().flex_1().child(
+                                                Input::new(
+                                                    &self.overlay_ui.annotation_comment_input,
+                                                )
+                                                .h(px(28.)),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("ann-editor-save")
+                                                .primary()
+                                                .xsmall()
+                                                .child(self.tr("加入批注队列", "Queue Note"))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.commit_active_inline_annotation(
+                                                        window, cx,
+                                                    );
+                                                })),
+                                        ),
+                                ),
+                        )
+                    },
+                )
+                .when(!queued_items.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_semibold()
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(if is_zh {
+                                        format!(
+                                            "待随下一条消息一并注入的多处批注 ({})",
+                                            queued_items.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Queued Span Annotations ({}) — injected on next send",
+                                            queued_items.len()
+                                        )
+                                    }),
+                            )
+                            .child(
+                                Button::new("ann-tray-clear-all")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(self.tr("清空批注", "Clear All"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.draft_state
+                                            .inline_annotations
+                                            .remove(&this.session.id);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .children(queued_items.into_iter().map(|ann| {
+                        let num = ann.number;
+                        let badge = crate::inline_annotations::circled_annotation_badge(num);
+                        let edit_kind = ann.kind;
+                        let edit_key = ann.anchor_key.clone();
+                        let edit_title = ann.target_title.clone();
+                        let edit_exc = ann.excerpt.clone();
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(6.))
+                            .bg(rgba(c.card_user_bg))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(c.text_primary))
+                                    .child(format!(
+                                        "{badge} [{}] {}: {}",
+                                        ann.kind.label(is_zh),
+                                        ann.target_title,
+                                        ann.comment
+                                    )),
+                            )
+                            .child(
+                                Button::new(format!("ann-item-edit-{num}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .child("✎")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_inline_annotation_editor(
+                                            edit_kind,
+                                            edit_key.clone(),
+                                            edit_title.clone(),
+                                            edit_exc.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new(format!("ann-item-del-{num}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .child("×")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(q) = this
+                                            .draft_state
+                                            .inline_annotations
+                                            .get_mut(&this.session.id)
+                                        {
+                                            q.remove_by_number(num);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                    }))
+                })
+                .into_any_element(),
+        )
+    }
+
+    fn render_non_blocking_clarification_bar(
+        &self,
+        target_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let items = self
+            .overlay_ui
+            .pending_inline_clarifications
+            .get(&self.session.id)
+            .filter(|v| !v.is_empty())?
+            .clone();
+        let first = items.first()?.clone();
+        let assumed = first.resolved_assumption();
+        let is_zh = self.language == Language::Chinese;
+        Some(
+            div()
+                .id("non-blocking-inline-clarification-bar")
+                .w(target_width)
+                .max_w_full()
+                .mb(px(6.))
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(c.link))
+                .bg(rgb(c.card_bg))
+                .v_flex()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_size(px(12.))
+                                .font_medium()
+                                .text_color(rgb(c.text_primary))
+                                .child(if is_zh {
+                                    format!(
+                                        "非阻塞确认（已按默认假设「{}」继续推进，可随时点选纠偏）：{}",
+                                        assumed, first.question
+                                    )
+                                } else {
+                                    format!(
+                                        "Proceeding with assumption '{}'; tap to steer: {}",
+                                        assumed, first.question
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new("nb-clarify-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("保持默认", "Keep Default"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(list) = this
+                                        .overlay_ui
+                                        .pending_inline_clarifications
+                                        .get_mut(&this.session.id)
+                                    {
+                                        if !list.is_empty() {
+                                            list.remove(0);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(
+                    div().h_flex().flex_wrap().gap(px(5.)).children(
+                        first.options.into_iter().enumerate().map(|(oidx, opt)| {
+                            let lbl = opt.label.clone();
+                            let q_txt = first.question.clone();
+                            Button::new(format!("nb-clarify-opt-{oidx}"))
+                                .secondary()
+                                .xsmall()
+                                .child(lbl.clone())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let sid = this.session.id.clone();
+                                    if let Some(list) = this
+                                        .overlay_ui
+                                        .pending_inline_clarifications
+                                        .get_mut(&sid)
+                                    {
+                                        if !list.is_empty() {
+                                            list.remove(0);
+                                        }
+                                    }
+                                    let steer_msg = if this.language == Language::Chinese {
+                                        format!(
+                                            "针对问题「{q_txt}」，请改按以下选择执行：{lbl}"
+                                        )
+                                    } else {
+                                        format!(
+                                            "For '{q_txt}', switch to option: {lbl}"
+                                        )
+                                    };
+                                    if let Some(run) = this.active_runs.get(&sid) {
+                                        if let Ok(mut q) = run.steer_queue.lock() {
+                                            q.push_back(steer_msg);
+                                        }
+                                        this.status_message = this
+                                            .tr(
+                                                "已将新偏好注入运行中回合",
+                                                "Steered active run with selected option",
+                                            )
+                                            .into();
+                                        cx.notify();
+                                    } else {
+                                        this.submit_prompt(steer_msg, cx);
+                                    }
+                                }))
+                        }),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn render_worktree_zero_config_doctor_banner(
+        &self,
+        target_width: Pixels,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let wt_str = self
+            .session
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let wt_path = PathBuf::from(wt_str);
+        if self
+            .overlay_ui
+            .dismissed_worktree_bootstrap
+            .contains(&wt_path)
+            || wt_path == self.workspace_dir
+            || !wt_path.is_dir()
+        {
+            return None;
+        }
+        let suggestions = cnx_runtime::worktree::detect_worktree_bootstrap_suggestions(
+            &self.workspace_dir,
+            &wt_path,
+        );
+        if suggestions.is_empty() {
+            return None;
+        }
+        let names: Vec<String> = suggestions
+            .missing_dependency_dirs
+            .iter()
+            .chain(suggestions.missing_env_files.iter())
+            .take(5)
+            .cloned()
+            .collect();
+        let wt_apply = wt_path.clone();
+        let wt_save = wt_path.clone();
+        let wt_dismiss = wt_path;
+        let is_zh = self.language == Language::Chinese;
+        Some(
+            div()
+                .id("worktree-zero-config-doctor-banner")
+                .w(target_width)
+                .max_w_full()
+                .mb(px(6.))
+                .px(px(10.))
+                .py(px(7.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(c.link))
+                .bg(rgb(c.card_bg))
+                .h_flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_size(px(11.5))
+                        .text_color(rgb(c.text_primary))
+                        .child(if is_zh {
+                            format!(
+                                "隔离树环境自愈检测：发现主仓库已有 {}，可一键软链依赖缓存并同步环境变量（免重复安装）。",
+                                names.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "Worktree Doctor: found {} in main repo — link dependency caches & copy env in 1 click.",
+                                names.join(", ")
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Button::new("wt-doctor-apply-once")
+                                .primary()
+                                .xsmall()
+                                .child(self.tr("一键软链并同步", "Link & Sync"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Ok(done) =
+                                        cnx_runtime::worktree::apply_worktree_zero_config_bootstrap(
+                                            &this.workspace_dir,
+                                            &wt_apply,
+                                            false,
+                                        )
+                                    {
+                                        let count = done.copied.len() + done.symlinked.len();
+                                        this.status_message = if this.language == Language::Chinese {
+                                            format!("已完成隔离树依赖软链与环境同步 ({count} 项)")
+                                        } else {
+                                            format!("Bootstrapped worktree ({count} items)")
+                                        };
+                                    }
+                                    this.overlay_ui
+                                        .dismissed_worktree_bootstrap
+                                        .insert(wt_apply.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("wt-doctor-apply-and-save")
+                                .secondary()
+                                .xsmall()
+                                .tooltip(self.tr(
+                                    "执行并保存至 .codex/worktree.json 供后续新建隔离树自动生效",
+                                    "Apply now and persist in .codex/worktree.json for future worktrees",
+                                ))
+                                .child(self.tr("同步并记住配置", "Sync & Save Rule"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let _ =
+                                        cnx_runtime::worktree::apply_worktree_zero_config_bootstrap(
+                                            &this.workspace_dir,
+                                            &wt_save,
+                                            true,
+                                        );
+                                    this.overlay_ui
+                                        .dismissed_worktree_bootstrap
+                                        .insert(wt_save.clone());
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("wt-doctor-dismiss")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("忽略", "Dismiss"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.overlay_ui
+                                        .dismissed_worktree_bootstrap
+                                        .insert(wt_dismiss.clone());
+                                    cx.notify();
+                                })),
+                        ),
                 )
                 .into_any_element(),
         )

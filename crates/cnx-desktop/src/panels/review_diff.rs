@@ -1,10 +1,5 @@
 use super::*;
 
-type IndexedDiffPair = (
-    Option<(usize, review::DiffLine)>,
-    Option<(usize, review::DiffLine)>,
-);
-
 impl PiDesktopApp {
     pub(super) fn review_status_surface(
         &self,
@@ -402,7 +397,10 @@ impl PiDesktopApp {
                 .into_iter()
                 .map(|hunk| {
                     let rows = if split_view {
-                        let mut indexed_pairs: Vec<IndexedDiffPair> = Vec::new();
+                        let mut indexed_pairs: Vec<(
+                            Option<(usize, review::DiffLine)>,
+                            Option<(usize, review::DiffLine)>,
+                        )> = Vec::new();
                         let mut l_cursor = 0usize;
                         let hlines = &hunk.lines;
                         while l_cursor < hlines.len() {
@@ -671,7 +669,7 @@ impl PiDesktopApp {
                                 if let Some(line_comments) = comments_by_line.get(&lnum) {
                                     for comment in line_comments {
                                         built_rows.push(FlatReviewRow::Comment {
-                                            comment: (*comment).clone(),
+                                            comment: Box::new((*comment).clone()),
                                         });
                                     }
                                 }
@@ -691,7 +689,7 @@ impl PiDesktopApp {
                             if let Some(line_comments) = comments_by_line.get(&line_num) {
                                 for comment in line_comments {
                                     built_rows.push(FlatReviewRow::Comment {
-                                        comment: (*comment).clone(),
+                                        comment: Box::new((*comment).clone()),
                                     });
                                 }
                             }
@@ -744,6 +742,7 @@ impl PiDesktopApp {
         let active_hunk_idx = self.review.active_hunk_index;
         let diff_word_wrap = self.preferences.diff_word_wrap;
         let copy_hunk_lbl: SharedString = self.tr("复制", "Copy").into();
+        let ide_hunk_lbl: SharedString = "IDE ↗".into();
         let ai_hunk_lbl: SharedString = "AI".into();
 
         let virtual_list = gpui::list(
@@ -754,13 +753,24 @@ impl PiDesktopApp {
                     FlatReviewRow::HunkHeader { hunk_idx } => {
                         let hidx = *hunk_idx;
                         let header_text = hunks_arc[hidx].header.clone();
+                        let hunk_target_line = header_text
+                            .split('+')
+                            .nth(1)
+                            .and_then(|s| {
+                                s.split([',', ' ']).next().and_then(|n| n.parse::<usize>().ok())
+                            })
+                            .unwrap_or(1)
+                            .max(1);
+                        let hunk_rel_file = selected_file_clone.clone();
                         let is_active_hunk = hidx == active_hunk_idx;
                         let app_stage = app_entity.clone();
                         let app_discard = app_entity.clone();
                         let app_unstage = app_entity.clone();
                         let app_copy = app_entity.clone();
+                        let app_ide = app_entity.clone();
                         let app_ai = app_entity.clone();
                         let c_lbl = copy_hunk_lbl.clone();
+                        let ide_lbl = ide_hunk_lbl.clone();
                         let a_lbl = ai_hunk_lbl.clone();
                         div()
                             .w_full()
@@ -800,6 +810,27 @@ impl PiDesktopApp {
                                             .items_center()
                                             .gap(px(4.))
                                             .flex_shrink_0()
+                                            .when(!hunk_rel_file.is_empty(), |row| {
+                                                let rel_f = hunk_rel_file.clone();
+                                                row.child(
+                                                    Button::new(format!("hunk-open-ide-{hidx}"))
+                                                        .ghost()
+                                                        .small()
+                                                        .h(px(20.))
+                                                        .px(px(6.))
+                                                        .child(ide_lbl.clone())
+                                                        .on_click(move |_, _, cx| {
+                                                            let target_rel = rel_f.clone();
+                                                            app_ide.update(cx, |this, cx| {
+                                                                this.open_path_line_in_ide(
+                                                                    target_rel,
+                                                                    hunk_target_line,
+                                                                    cx,
+                                                                );
+                                                            });
+                                                        }),
+                                                )
+                                            })
                                             .child(
                                                 Button::new(format!("hunk-copy-{hidx}"))
                                                     .ghost()

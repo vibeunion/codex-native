@@ -100,9 +100,12 @@ enum FlatReviewRow {
     HunkHeader { hunk_idx: usize },
     SplitRow { hunk_idx: usize, row_idx: usize },
     UnifiedLine { hunk_idx: usize, line_idx: usize },
-    Comment { comment: review::ReviewComment },
+    Comment { comment: Box<review::ReviewComment> },
     CommentComposer { hunk_idx: usize, line_idx: usize },
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<FlatReviewRow>() <= 24);
 
 #[derive(Clone, Debug)]
 pub(crate) enum AllFilesDiffRow {
@@ -1105,5 +1108,11 @@ mod layout_tests {
             .expect("3..4 bg only");
         assert!(bg_only.1.color.is_none());
         assert!(bg_only.1.background_color.is_some());
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn flat_review_row_stays_within_24_byte_cache_budget() {
+        assert_eq!(std::mem::size_of::<super::FlatReviewRow>(), 24);
     }
 }

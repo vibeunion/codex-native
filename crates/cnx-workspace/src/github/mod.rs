@@ -4,6 +4,13 @@ mod gitlab;
 mod issues;
 mod prs;
 mod security;
+mod share_bundle;
+
+pub use share_bundle::{
+    build_turn_selective_share_bundle, collect_session_turn_ranges, import_shared_session_bundle,
+    stage_static_preview_site, ShareAccessMode, SharePreflightReport, StagedStaticPreviewSite,
+    TurnSelectiveShareBundle,
+};
 
 pub use gitlab::{
     detect_code_review_host, detect_code_review_host_opt, fetch_gitlab_mr_diff,

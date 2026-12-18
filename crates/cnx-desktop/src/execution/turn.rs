@@ -1,13 +1,51 @@
 use super::*;
 
+pub(crate) fn parse_session_sandbox_mode_override(
+    raw: Option<&str>,
+) -> Option<cnx_runtime::SandboxMode> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "read_only" | "read-only" | "readonly" => Some(cnx_runtime::SandboxMode::ReadOnly),
+        "workspace_write" | "workspace-write" => Some(cnx_runtime::SandboxMode::WorkspaceWrite),
+        "full_access" | "full-access" | "danger-full-access" | "full" => {
+            Some(cnx_runtime::SandboxMode::FullAccess)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn format_session_sandbox_mode_override(mode: cnx_runtime::SandboxMode) -> String {
+    match mode {
+        cnx_runtime::SandboxMode::ReadOnly => "read_only".into(),
+        cnx_runtime::SandboxMode::WorkspaceWrite => "workspace_write".into(),
+        cnx_runtime::SandboxMode::FullAccess => "full_access".into(),
+    }
+}
+
+pub(crate) fn parse_session_policy_profile_override(
+    raw: Option<&str>,
+) -> Option<cnx_runtime::PolicyProfile> {
+    match raw?.trim().to_ascii_lowercase().as_str() {
+        "codex_strict" | "strict" | "untrusted" => Some(cnx_runtime::PolicyProfile::CodexStrict),
+        "pi_balanced" | "balanced" | "on-request" => Some(cnx_runtime::PolicyProfile::PiBalanced),
+        "pi_unrestricted" | "unrestricted" | "yolo" | "never" => {
+            Some(cnx_runtime::PolicyProfile::PiUnrestricted)
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn resolve_effective_sandbox_mode(
     plan_mode: bool,
+    session_override: Option<cnx_runtime::SandboxMode>,
     project_override: Option<cnx_runtime::SandboxMode>,
     preferences_mode: cnx_runtime::SandboxMode,
     effective_profile: cnx_runtime::PolicyProfile,
 ) -> cnx_runtime::SandboxMode {
     if plan_mode {
         return cnx_runtime::SandboxMode::ReadOnly;
+    }
+    if let Some(mode) = session_override {
+        return mode;
     }
     if let Some(mode) = project_override {
         return mode;
@@ -21,11 +59,15 @@ pub(crate) fn resolve_effective_sandbox_mode(
 }
 
 pub(crate) fn resolve_effective_policy_profile(
+    session_override: Option<cnx_runtime::PolicyProfile>,
     project_override: Option<cnx_runtime::PolicyProfile>,
     preferences_profile: cnx_runtime::PolicyProfile,
     preferences_engine: cnx_runtime::EngineKind,
     session_engine: Option<cnx_runtime::EngineKind>,
 ) -> cnx_runtime::PolicyProfile {
+    if let Some(profile) = session_override {
+        return profile;
+    }
     if let Some(profile) = project_override {
         return profile;
     }
@@ -289,7 +331,7 @@ impl PiDesktopApp {
         let mut reasoning_effort = self.effective_reasoning_effort();
         let reasoning_summary = self.preferences.reasoning_summary;
         let web_search_enabled = self.preferences.web_search_enabled;
-        let mut sandbox_cfg = self.effective_sandbox_config();
+        let mut sandbox_cfg = self.effective_sandbox_config_for_session(&session_id);
         let mut project_service_tier: Option<String> = None;
         if run_workspace_trusted {
             if let Some(proj_cfg) =
@@ -305,6 +347,11 @@ impl PiDesktopApp {
                         reasoning_effort = parsed;
                     }
                 }
+                let has_session_sb = self
+                    .session_ref(&session_id)
+                    .and_then(|s| parse_session_sandbox_mode_override(s.sandbox_mode_override.as_deref()))
+                    .is_some();
+                if !has_session_sb {
                 if let Some(sb) = proj_cfg.sandbox_mode.as_deref() {
                     sandbox_cfg.mode = match sb.trim().to_ascii_lowercase().as_str() {
                         "read-only" | "read_only" | "readonly" => {
@@ -315,6 +362,7 @@ impl PiDesktopApp {
                         }
                         _ => cnx_runtime::SandboxMode::WorkspaceWrite,
                     };
+                }
                 }
                 if let Some(pol) = proj_cfg.approval_policy.as_deref() {
                     profile = match pol.trim().to_ascii_lowercase().as_str() {
@@ -340,6 +388,19 @@ impl PiDesktopApp {
             .and_then(cnx_runtime::parse_reasoning_effort_token)
         {
             reasoning_effort = auto_eff;
+        }
+        if let Some(auto_job) = self
+            .active_runs
+            .get(&session_id)
+            .and_then(|r| r.automation_source.as_ref())
+            .and_then(|(aid, _)| self.auto_state.automations.iter().find(|a| &a.id == aid))
+        {
+            if let Some(sb) = auto_job.sandbox_mode {
+                sandbox_cfg.mode = sb;
+            }
+            if let Some(net) = auto_job.allow_network {
+                sandbox_cfg.allow_network = net;
+            }
         }
         let is_dry_run_session = self
             .session_ref(&session_id)
@@ -375,11 +436,43 @@ impl PiDesktopApp {
             ));
         }
 
+        if let Some(goal) = self
+            .task_states
+            .get(&session_id)
+            .and_then(|st| st.goal.as_ref())
+            .filter(|g| !g.is_completed() && !g.is_paused())
+        {
+            if !custom_note.is_empty() {
+                custom_note.push_str("\n\n");
+            }
+            custom_note.push_str(&goal.format_prompt_contract_header());
+        }
+        let session_pkg_scope = self
+            .session_ref(&session_id)
+            .and_then(|s| s.package_scope.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref pkg_rel) = session_pkg_scope {
+            if !custom_note.is_empty() {
+                custom_note.push_str("\n\n");
+            }
+            custom_note.push_str(&format!(
+                "[Active Monorepo Package Focus]: Prioritize file search, edits, and verification commands inside sub-package `{pkg_rel}` unless cross-package changes are required."
+            ));
+        }
+
         let mut active_ctx_paths: Vec<PathBuf> = self
             .active_draft_files()
             .iter()
             .map(|f| run_workspace.join(f))
             .collect();
+        if let Some(ref pkg_rel) = session_pkg_scope {
+            let scoped_agents = run_workspace.join(pkg_rel).join("AGENTS.md");
+            if scoped_agents.is_file() {
+                active_ctx_paths.push(scoped_agents);
+            }
+        }
         if let Some(ide_file) = self
             .codex_eco
             .ide_context
@@ -785,7 +878,7 @@ impl PiDesktopApp {
         #[cfg(feature = "codex-harness")]
         {
             let engine_run_status = if codex_primary_spec.is_some() {
-                self.tr("正在执行 · Codex App-Server", "Running · Codex App-Server")
+                self.tr("正在执行 · desktop app-Server", "Running · desktop app-Server")
                     .to_string()
             } else if session_engine == cnx_runtime::EngineKind::CodexCompatible {
                 self.tr(
@@ -1002,6 +1095,35 @@ impl PiDesktopApp {
                         true
                     }
                     TurnLoopAction::Question(pending_events, q_req) => {
+                        if q_req.is_non_blocking() {
+                            let q_items = q_req.questions;
+                            let _ = this.update(cx, |this, cx| {
+                                let is_current = this
+                                    .active_runs
+                                    .get(&session_id)
+                                    .is_some_and(|r| r.generation == generation && !r.stopped);
+                                if !is_current {
+                                    return;
+                                }
+                                this.apply_agent_event_batch_for_session(
+                                    &session_id,
+                                    pending_events,
+                                    cx,
+                                );
+                                let entry = this
+                                    .overlay_ui
+                                    .pending_inline_clarifications
+                                    .entry(session_id.clone())
+                                    .or_default();
+                                entry.extend(q_items);
+                                this.notify_domains(
+                                    crate::ui_state::DOMAIN_COMPOSER
+                                        | crate::ui_state::DOMAIN_TRANSCRIPT,
+                                    cx,
+                                );
+                            });
+                            return true;
+                        }
                         let waiting_q_label: String = this
                             .update(cx, |this, _| {
                                 this.tr("等待选择回答", "Awaiting answer").to_string()
@@ -1142,20 +1264,20 @@ mod tests {
         let (approval_tx, approvals) = tokio::sync::mpsc::channel(1);
         let (question_tx, questions) = tokio::sync::mpsc::unbounded_channel();
 
-        tx.send(AgentEvent::ToolCallStarted {
-            id: "tc-1".into(),
-            name: "read_file".into(),
-            arguments: serde_json::json!({"path": "C:\\Users\\27852\\Desktop\\test.md"}),
-        })
+        tx.send(AgentEvent::tool_call_started(
+            "tc-1",
+            "read_file",
+            serde_json::json!({"path": "C:\\Users\\27852\\Desktop\\test.md"}),
+        ))
         .await
         .unwrap();
-        tx.send(AgentEvent::ToolCallFinished {
-            id: "tc-1".into(),
-            name: "read_file".into(),
-            output: "Error: Path escapes the workspace".into(),
-            is_error: true,
-            images: Vec::new(),
-        })
+        tx.send(AgentEvent::tool_call_finished(
+            "tc-1",
+            "read_file",
+            "Error: Path escapes the workspace",
+            true,
+            Vec::new(),
+        ))
         .await
         .unwrap();
 
@@ -1191,11 +1313,11 @@ mod tests {
         assert_eq!(recorded_events.len(), 2);
         assert!(matches!(
             &recorded_events[0],
-            AgentEvent::ToolCallStarted { name, .. } if name == "read_file"
+            AgentEvent::ToolCallStarted(ref ev) if ev.name == "read_file"
         ));
         assert!(matches!(
             &recorded_events[1],
-            AgentEvent::ToolCallFinished { is_error: true, .. }
+            AgentEvent::ToolCallFinished(ref ev) if ev.is_error
         ));
     }
 
@@ -1270,11 +1392,11 @@ mod tests {
             tx.send(AgentEvent::Thought("thinking...".into()))
                 .await
                 .unwrap();
-            tx.send(AgentEvent::ToolCallStarted {
-                id: "tc-2".into(),
-                name: "bash".into(),
-                arguments: serde_json::json!({"command": "echo hi"}),
-            })
+            tx.send(AgentEvent::tool_call_started(
+                "tc-2",
+                "bash",
+                serde_json::json!({"command": "echo hi"}),
+            ))
             .await
             .unwrap();
             let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();

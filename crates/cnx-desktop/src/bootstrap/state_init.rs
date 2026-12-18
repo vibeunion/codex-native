@@ -1843,3 +1843,82 @@ pub(super) fn init_aux_ui_state(
         pending_codex_rollbacks: HashMap::new(),
     }
 }
+
+pub(super) fn init_overlay_ui_state(
+    t: &'static I18nText,
+    preferences: &desktop_state::Preferences,
+    session_id: &str,
+    window: &mut Window,
+    cx: &mut Context<PiDesktopApp>,
+) -> ui_state::OverlayUiState {
+    let palette_query = new_input(t.ph_palette_query, window, cx);
+    let user_question_input = new_input(t.ph_user_question, window, cx);
+    let summary_draft_input =
+        new_input("记录待评审草稿 / Auto-saved review draft...", window, cx);
+    if let Some(saved_draft) = preferences.summary_comment_drafts.get(session_id).cloned() {
+        if !saved_draft.is_empty() {
+            summary_draft_input.update(cx, |inp, cx| inp.set_value(saved_draft, window, cx));
+        }
+    }
+    let annotation_comment_input = new_input(
+        "输入针对此段落 / 代码块的修改或追问意见（回车加入 ①②③ 批注队列）...",
+        window,
+        cx,
+    );
+    ui_state::OverlayUiState {
+        palette_open: false,
+        palette_query,
+        palette_selected: 0,
+        editing_message_id: None,
+        user_question_input,
+        pending_mcp_elicitation: None,
+        pending_mcp_sampling: None,
+        nav_back_stack: Vec::new(),
+        nav_forward_stack: Vec::new(),
+        right_panel_tab: RightPanelTab::Diff,
+        preview_mode: PreviewInteractionMode::default(),
+        active_splitter_drag: None,
+        ephemeral_slash_card: None,
+        composer_prediction: None,
+        summary_section_filter: 0,
+        summary_draft_input,
+        trajectory_search_input: new_input(
+            "搜索轨迹节点或工具参数 / Filter trajectory...",
+            window,
+            cx,
+        ),
+        trajectory_role_filter: 0,
+        expanded_trajectory_keys: HashSet::new(),
+        terminal_more_open: false,
+        review_toolbar_more_open: false,
+        pinned_inspector_tabs: Vec::new(),
+        active_pinned_tab_id: None,
+        focused_island_index: 0,
+        toast_stack: crate::toast_stack::ToastStack::new(),
+        toast_expiry_task: None,
+        admission_popover_open: false,
+        read_admission_digests: HashSet::new(),
+        ignored_admission_digests: HashSet::new(),
+        ext_logs_source_filter: "all".to_string(),
+        ext_logs_level_filter: 0,
+        ext_logs_auto_scroll: true,
+        ext_logs_cleared_at_ms: 0,
+        file_tree_create_open: false,
+        side_pane_full_view: false,
+        side_pane_float_minimized: false,
+        side_pane_float_answer_dismissed_id: None,
+        expanded_plugin_config_id: None,
+        annotation_comment_input,
+        pending_inline_clarifications: HashMap::new(),
+        dismissed_worktree_bootstrap: HashSet::new(),
+        share_selected_turns: HashSet::new(),
+        share_last_notice: String::new(),
+        automation_form_sandbox_mode: None,
+        automation_form_allow_network: None,
+        local_env_editor_open: false,
+        local_env_setup_input: new_input("setup 命令 (如 pnpm install / cargo fetch)...", window, cx),
+        local_env_run_input: new_input("Run 动作命令 (如 cargo run / pnpm dev)...", window, cx),
+        local_env_test_input: new_input("Test 动作命令 (如 cargo test / pnpm test)...", window, cx),
+        handoff_preflight_notice: None,
+    }
+}

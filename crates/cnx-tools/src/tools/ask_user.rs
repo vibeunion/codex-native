@@ -19,6 +19,22 @@ pub struct UserQuestionItem {
     pub options: Vec<UserQuestionOption>,
     #[serde(default)]
     pub multi_select: bool,
+    #[serde(default)]
+    pub non_blocking: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_assumption: Option<String>,
+}
+
+impl UserQuestionItem {
+    pub fn resolved_assumption(&self) -> String {
+        self.default_assumption
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| self.options.first().map(|opt| opt.label.clone()))
+            .unwrap_or_else(|| "Proceed with reasonable default".to_string())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -32,6 +48,12 @@ pub struct UserQuestionRequest {
     pub id: String,
     pub questions: Vec<UserQuestionItem>,
     pub answer_tx: oneshot::Sender<UserQuestionResponse>,
+}
+
+impl UserQuestionRequest {
+    pub fn is_non_blocking(&self) -> bool {
+        !self.questions.is_empty() && self.questions.iter().all(|q| q.non_blocking)
+    }
 }
 
 #[derive(Default)]
@@ -58,13 +80,22 @@ impl Tool for AskUserQuestionTool {
     }
 
     fn description(&self) -> &str {
-        "Ask the user 1-3 structured single-select or multi-select clarification questions when requirements or design choices are ambiguous."
+        "Ask the user 1-3 structured single-select or multi-select clarification questions. Set non_blocking=true with default_assumption when a safe reversible default exists so execution continues while pinning an inline override bar in the UI."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
+                "non_blocking": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "When true, pin the clarification inline for asynchronous user override and continue immediately using default_assumption."
+                },
+                "default_assumption": {
+                    "type": "string",
+                    "description": "Default choice or assumption applied immediately when non_blocking is true."
+                },
                 "questions": {
                     "type": "array",
                     "minItems": 1,
@@ -80,6 +111,15 @@ impl Tool for AskUserQuestionTool {
                                 "type": "boolean",
                                 "default": false,
                                 "description": "Whether multiple options may be selected."
+                            },
+                            "non_blocking": {
+                                "type": "boolean",
+                                "default": false,
+                                "description": "Whether this question should proceed immediately with default_assumption while remaining pinned in the UI."
+                            },
+                            "default_assumption": {
+                                "type": "string",
+                                "description": "Default option label or assumption used when non_blocking is true."
                             },
                             "options": {
                                 "type": "array",
@@ -103,13 +143,67 @@ impl Tool for AskUserQuestionTool {
     }
 
     async fn execute(&self, arguments: Value) -> Result<String> {
+        let top_non_blocking = arguments
+            .get("non_blocking")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let top_assumption = arguments
+            .get("default_assumption")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let raw_questions = arguments
             .get("questions")
             .ok_or_else(|| anyhow::anyhow!("Missing 'questions' argument"))?
             .clone();
-        let questions: Vec<UserQuestionItem> = serde_json::from_value(raw_questions)
+        let mut questions: Vec<UserQuestionItem> = serde_json::from_value(raw_questions)
             .map_err(|err| anyhow::anyhow!("Invalid 'questions' payload: {err}"))?;
         anyhow::ensure!(!questions.is_empty(), "'questions' must not be empty");
+
+        for q in &mut questions {
+            if top_non_blocking {
+                q.non_blocking = true;
+            }
+            if q.default_assumption.is_none() {
+                q.default_assumption = top_assumption.clone();
+            }
+        }
+        let all_non_blocking = questions.iter().all(|q| q.non_blocking);
+
+        let request_id = format!(
+            "uq-{:x}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+
+        if all_non_blocking {
+            if let Some(handler) = &self.handler {
+                let (answer_tx, _answer_rx) = oneshot::channel();
+                let _ = handler.send(UserQuestionRequest {
+                    id: request_id.clone(),
+                    questions: questions.clone(),
+                    answer_tx,
+                });
+            }
+            let assumed: Vec<Value> = questions
+                .iter()
+                .map(|item| {
+                    json!({
+                        "question": item.question,
+                        "assumed": item.resolved_assumption(),
+                    })
+                })
+                .collect();
+            return Ok(serde_json::to_string_pretty(&json!({
+                "status": "assumed_and_continuing",
+                "request_id": request_id,
+                "message": "Clarification pinned inline for the user; continue execution under the stated assumptions unless steered otherwise.",
+                "assumptions": assumed,
+            }))?);
+        }
 
         let Some(handler) = &self.handler else {
             return Ok(serde_json::to_string_pretty(&json!({
@@ -119,13 +213,6 @@ impl Tool for AskUserQuestionTool {
             }))?);
         };
 
-        let request_id = format!(
-            "uq-{:x}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
         let (answer_tx, answer_rx) = oneshot::channel();
         handler
             .send(UserQuestionRequest {
@@ -179,6 +266,7 @@ mod tests {
             let req = rx.recv().await.expect("question request");
             assert_eq!(req.questions.len(), 1);
             assert_eq!(req.questions[0].options.len(), 2);
+            assert!(!req.is_non_blocking());
             let _ = req.answer_tx.send(UserQuestionResponse {
                 answers: vec![vec!["PostgreSQL".into()]],
                 cancelled: false,
@@ -200,6 +288,33 @@ mod tests {
         responder.await.unwrap();
         assert!(out.contains("\"status\": \"answered\""));
         assert!(out.contains("PostgreSQL"));
+    }
+
+    #[tokio::test]
+    async fn ask_user_question_non_blocking_returns_immediately_with_default_assumption() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let tool = AskUserQuestionTool::with_handler(tx);
+
+        let out = tool
+            .execute(json!({
+                "non_blocking": true,
+                "default_assumption": "SQLite",
+                "questions": [{
+                    "question": "Which storage backend should we scaffold first?",
+                    "options": [
+                        { "label": "SQLite" },
+                        { "label": "PostgreSQL" }
+                    ]
+                }]
+            }))
+            .await
+            .unwrap();
+        assert!(out.contains("\"status\": \"assumed_and_continuing\""));
+        assert!(out.contains("SQLite"));
+
+        let received = rx.recv().await.expect("UI receives inline clarification");
+        assert!(received.is_non_blocking());
+        assert_eq!(received.questions[0].resolved_assumption(), "SQLite");
     }
 
     #[tokio::test]

@@ -338,12 +338,12 @@ pub async fn run_turn_with_failover(
                 if let Some(hdr) = candidate.account_id_header {
                     retry_headers.push(("chatgpt-account-id".to_string(), hdr));
                 }
-                let _ = event_tx.try_send(AgentEvent::ProviderRetry {
-                    attempt: idx + 1,
-                    max_retries: total_fallbacks,
-                    delay_ms: 0,
-                    reason: format!("Account failover -> {}", candidate.label),
-                });
+                let _ = event_tx.try_send(AgentEvent::provider_retry(
+                    idx + 1,
+                    total_fallbacks,
+                    0,
+                    format!("Account failover -> {}", candidate.label),
+                ));
                 agent.model_config.api_key = Some(token);
                 agent.client = failover
                     .client_settings
@@ -365,12 +365,12 @@ pub async fn run_turn_with_failover(
         {
             let total_fallbacks = failover.fallback_targets.len();
             for (idx, (fb_model, fb_headers)) in failover.fallback_targets.into_iter().enumerate() {
-                let _ = event_tx.try_send(AgentEvent::ProviderRetry {
-                    attempt: idx + 1,
-                    max_retries: total_fallbacks,
-                    delay_ms: 0,
-                    reason: format!("Failover -> {}", fb_model.model),
-                });
+                let _ = event_tx.try_send(AgentEvent::provider_retry(
+                    idx + 1,
+                    total_fallbacks,
+                    0,
+                    format!("Failover -> {}", fb_model.model),
+                ));
                 agent.model_config = fb_model;
                 agent.client = failover
                     .client_settings

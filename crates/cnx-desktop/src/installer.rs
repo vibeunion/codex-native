@@ -339,6 +339,14 @@ fn handle_cli_args_with(args: &[String]) -> Result<bool> {
             cnx_runtime::write_ide_context_from_args(&args[2..])?;
             Ok(true)
         }
+        "--run-due-automations" => {
+            attach_console_if_windows();
+            let dry_run = args[2..].iter().any(|a| a == "--dry-run");
+            let count = crate::shared_desktop_runtime()
+                .block_on(crate::desktop_state::run_due_scheduled_automations_headless(dry_run))?;
+            println!("Executed {count} due background automation(s).");
+            Ok(true)
+        }
         #[cfg(target_os = "linux")]
         "--linux-tray-helper" => {
             crate::linux_tray::run_linux_tray_daemon()?;

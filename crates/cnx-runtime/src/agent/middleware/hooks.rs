@@ -30,12 +30,12 @@ fn deliver_drained_async_hooks(ctx: &mut TurnContext<'_>) {
             .clone()
             .or_else(|| out.additional_context.clone())
             .unwrap_or_else(|| out.stdout.clone());
-        let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-            event: "async_background".into(),
-            name: out.hook_name.clone(),
-            ok: out.exit_code == 0,
-            output: summary,
-        });
+        let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+            "async_background",
+            out.hook_name.clone(),
+            out.exit_code == 0,
+            summary,
+        ));
         if let Some(extra) = out.additional_context.filter(|s| !s.trim().is_empty()) {
             if let Some(last_user) = ctx.messages.iter_mut().rev().find(|m| m.role == Role::User) {
                 last_user.content.push_str(&format!(
@@ -88,12 +88,12 @@ pub(crate) async fn run_compact_lifecycle_hooks(
                     out.stderr.clone()
                 }
             });
-        let _ = event_tx.try_send(AgentEvent::HookExecuted {
-            event: event.as_str().into(),
-            name: out.hook_name,
-            ok: !out.blocked && !out.skipped_untrusted && out.exit_code == 0,
-            output: combined,
-        });
+        let _ = event_tx.try_send(AgentEvent::hook_executed(
+            event.as_str(),
+            out.hook_name,
+            !out.blocked && !out.skipped_untrusted && out.exit_code == 0,
+            combined,
+        ));
     }
 }
 
@@ -154,12 +154,12 @@ impl TurnMiddleware for HooksMiddleware {
                             out.stderr.clone()
                         }
                     });
-                let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                    event: ev.as_str().into(),
-                    name: out.hook_name.clone(),
-                    ok: !out.blocked && !out.skipped_untrusted && out.exit_code == 0,
-                    output: combined.clone(),
-                });
+                let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                    ev.as_str(),
+                    out.hook_name.clone(),
+                    !out.blocked && !out.skipped_untrusted && out.exit_code == 0,
+                    combined.clone(),
+                ));
                 if out.blocked {
                     anyhow::bail!(
                         "Blocked by {} hook '{}': {}",
@@ -227,12 +227,12 @@ impl TurnMiddleware for HooksMiddleware {
                         out.stderr.clone()
                     }
                 });
-            let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                event: "pre_tool_use".into(),
-                name: out.hook_name.clone(),
+            let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                "pre_tool_use",
+                out.hook_name.clone(),
                 ok,
-                output: combined.clone(),
-            });
+                combined.clone(),
+            ));
             if out.blocked {
                 return Ok(ToolGateVerdict::Block(anyhow::anyhow!(
                     "Blocked by PreToolUse hook '{}': {}",
@@ -289,12 +289,12 @@ impl TurnMiddleware for HooksMiddleware {
         .await;
         for out in post_outcomes {
             if out.skipped_untrusted {
-                let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                    event: "post_tool_use".into(),
-                    name: out.hook_name,
-                    ok: false,
-                    output: out.stderr,
-                });
+                let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                    "post_tool_use",
+                    out.hook_name,
+                    false,
+                    out.stderr,
+                ));
                 continue;
             }
             let ok = !out.blocked && out.exit_code == 0;
@@ -311,12 +311,12 @@ impl TurnMiddleware for HooksMiddleware {
                         format!("{}\n{}", out.stdout, out.stderr).trim().to_string()
                     }
                 });
-            let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                event: "post_tool_use".into(),
-                name: out.hook_name.clone(),
+            let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                "post_tool_use",
+                out.hook_name.clone(),
                 ok,
-                output: combined.clone(),
-            });
+                combined.clone(),
+            ));
             if out.blocked {
                 *output = format!(
                     "[Tool output replaced by PostToolUse hook '{}']\n{}",
@@ -353,12 +353,12 @@ impl TurnMiddleware for HooksMiddleware {
             .await;
             for out in fail_outcomes {
                 if out.skipped_untrusted {
-                    let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                        event: "post_tool_use_failure".into(),
-                        name: out.hook_name,
-                        ok: false,
-                        output: out.stderr,
-                    });
+                    let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                        "post_tool_use_failure",
+                        out.hook_name,
+                        false,
+                        out.stderr,
+                    ));
                     continue;
                 }
                 let ok = !out.blocked && out.exit_code == 0;
@@ -375,12 +375,12 @@ impl TurnMiddleware for HooksMiddleware {
                             format!("{}\n{}", out.stdout, out.stderr).trim().to_string()
                         }
                     });
-                let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                    event: "post_tool_use_failure".into(),
-                    name: out.hook_name.clone(),
+                let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                    "post_tool_use_failure",
+                    out.hook_name.clone(),
                     ok,
-                    output: recovery.clone(),
-                });
+                    recovery.clone(),
+                ));
                 if !recovery.trim().is_empty() {
                     output.push_str(&format!(
                         "\n[PostToolUseFailure Hook '{}': {}]",
@@ -434,12 +434,12 @@ impl TurnMiddleware for HooksMiddleware {
                         out.stderr.clone()
                     }
                 });
-            let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                event: "stop".into(),
-                name: out.hook_name.clone(),
+            let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                "stop",
+                out.hook_name.clone(),
                 ok,
-                output: combined.clone(),
-            });
+                combined.clone(),
+            ));
             if out.blocked {
                 let mut reason = format!(
                     "Hook '{}' requested continuation (exit {}):\n{}",

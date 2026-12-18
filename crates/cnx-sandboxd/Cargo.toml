@@ -17,6 +17,9 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 regex = { workspace = true }
 
+[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
+mimalloc = { workspace = true }
+
 [dev-dependencies]
 cnx-runtime = { path = "../cnx-runtime" }
 tempfile = "3.27.0"

@@ -205,10 +205,6 @@ impl PiDesktopApp {
             .first()
             .map(|s| s.id.clone())
             .unwrap_or_default();
-        let palette_query =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t.ph_palette_query));
-        let user_question_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(t.ph_user_question));
         let initial_extra_roots: Vec<PathBuf> = saved
             .project_overrides
             .additional_workspaces
@@ -299,14 +295,8 @@ impl PiDesktopApp {
                 .map(PathBuf::from),
         );
         let live_skill_recorder = skill_capture::LiveSkillRecorder::new();
-        let summary_draft_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("记录待评审草稿 / Auto-saved review draft...")
-        });
-        if let Some(saved_draft) = preferences.summary_comment_drafts.get(&session.id).cloned() {
-            if !saved_draft.is_empty() {
-                summary_draft_input.update(cx, |inp, cx| inp.set_value(saved_draft, window, cx));
-            }
-        }
+        let overlay_ui =
+            state_init::init_overlay_ui_state(t, &preferences, &session.id, window, cx);
         let headless_test = crate::headless_platform::is_headless_requested();
         let native_tray = native_tray::NativeTrayController::new();
         if preferences.native_tray_enabled && !headless_test {
@@ -346,6 +336,8 @@ impl PiDesktopApp {
             expanded_pasted_snippet_id: None,
             attachment_notice: None,
             attachment_notice_seq: 0,
+            inline_annotations: HashMap::new(),
+            active_annotation_target: None,
         };
         let activity = ui_state::ActivityState {
             activity_events: std::collections::VecDeque::new(),
@@ -470,49 +462,7 @@ impl PiDesktopApp {
                 greeting_refresh: std::cell::RefCell::new(None),
                 copy_reset: std::cell::RefCell::new(None),
             },
-            overlay_ui: ui_state::OverlayUiState {
-                palette_open: false,
-                palette_query,
-                palette_selected: 0,
-                editing_message_id: None,
-                user_question_input,
-                pending_mcp_elicitation: None,
-                pending_mcp_sampling: None,
-                nav_back_stack: Vec::new(),
-                nav_forward_stack: Vec::new(),
-                right_panel_tab: RightPanelTab::Diff,
-                preview_mode: PreviewInteractionMode::default(),
-                active_splitter_drag: None,
-                ephemeral_slash_card: None,
-                composer_prediction: None,
-                summary_section_filter: 0,
-                summary_draft_input,
-                trajectory_search_input: cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .placeholder("搜索轨迹节点或工具参数 / Filter trajectory...")
-                }),
-                trajectory_role_filter: 0,
-                expanded_trajectory_keys: HashSet::new(),
-                terminal_more_open: false,
-                review_toolbar_more_open: false,
-                pinned_inspector_tabs: Vec::new(),
-                active_pinned_tab_id: None,
-                focused_island_index: 0,
-                toast_stack: crate::toast_stack::ToastStack::new(),
-                toast_expiry_task: None,
-                admission_popover_open: false,
-                read_admission_digests: HashSet::new(),
-                ignored_admission_digests: HashSet::new(),
-                ext_logs_source_filter: "all".to_string(),
-                ext_logs_level_filter: 0,
-                ext_logs_auto_scroll: true,
-                ext_logs_cleared_at_ms: 0,
-                file_tree_create_open: false,
-                side_pane_full_view: false,
-                side_pane_float_minimized: false,
-                side_pane_float_answer_dismissed_id: None,
-                expanded_plugin_config_id: None,
-            },
+            overlay_ui,
             transcript_ui: ui_state::TranscriptUiState {
                 expanded_tools: saved.expanded_tools,
                 expanded_compaction_ids: HashSet::new(),
@@ -554,6 +504,11 @@ impl PiDesktopApp {
                 remote_cmd_poller: None,
                 last_user_activity_at: std::time::Instant::now(),
                 dismissed_cu_perm_wizard: false,
+                im_bot_poller: None,
+                im_bot_bind_code: None,
+                im_bot_tg_token_input: None,
+                im_bot_feishu_webhook_input: None,
+                im_bot_notice: String::new(),
             },
             ws_index: ui_state::WorkspaceIndexState {
                 workspace_files: Vec::new(),
@@ -636,6 +591,9 @@ impl PiDesktopApp {
         app.sync_keep_awake_state();
         if app.preferences.remote_control.enabled {
             app.sync_remote_control_gateway(cx);
+        }
+        if app.preferences.im_bots.enabled && !headless_test {
+            app.sync_im_bot_gateway_poller(cx);
         }
         if app.preferences.native_tray_enabled && !headless_test {
             app.ensure_native_helper_poller(cx);

@@ -3,8 +3,8 @@ use crate::ui_primitives::{
     CycleModelQuick, Dismiss, EditPromptExternal, EmergencyStop, FindInThread, FocusComposer,
     NewTask, OpenProjectPicker, PasteImage, Settings, SettingsSection, ToggleActivityView,
     ToggleBrowserPreview, ToggleConversationOnly, TogglePlanMode, TogglePromptHistorySearch,
-    ToggleQuickAsk, ToggleReview, ToggleSearch, ToggleShortcutsModal, ToggleSidebar,
-    ToggleTerminal, ZoomIn, ZoomOut, ZoomReset,
+    ToggleQuickAsk, ToggleReview, ToggleSearch, ToggleShortcutsModal, ToggleSidebar, ToggleTerminal,
+    ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::StatefulInteractiveElement;
 use gpui_kit::assets::IconName as Glyph;
@@ -26,6 +26,7 @@ mod composer_predictions;
 mod composer_toolbar;
 mod draft_prompts;
 mod empty_suggestions;
+mod goal_contract_card;
 mod header;
 pub(crate) mod inline_diff_cards;
 mod math_render;
@@ -87,6 +88,7 @@ pub(crate) struct CachedComposerPopup {
     pub workspace_files_len: usize,
     pub workspace_symbols_len: usize,
     pub subagents_ver: u64,
+    pub package_scope: Option<String>,
     pub is_zh: bool,
     pub built_at: std::time::Instant,
     pub data: Arc<ComposerPopupData>,
@@ -1179,9 +1181,25 @@ fn gradient_glyph_alphas(text: &str, progress: f32) -> Vec<f32> {
         .collect()
 }
 
-#[cfg(test)]
-pub(super) use composer::estimate_draft_tokens;
 pub(super) use ui_compact_token_count as compact_token_count;
+
+pub(super) fn estimate_draft_tokens(text: &str) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let mut ascii_chars = 0usize;
+    let mut non_ascii_chars = 0usize;
+    for ch in trimmed.chars() {
+        if ch.is_ascii() {
+            ascii_chars += 1;
+        } else {
+            non_ascii_chars += 1;
+        }
+    }
+    let est = ascii_chars.div_ceil(4) + (non_ascii_chars * 3).div_ceil(2);
+    est.max(1)
+}
 
 fn split_md_table_row(line: &str) -> Vec<String> {
     let mut s = line.trim();
@@ -1434,22 +1452,14 @@ impl Render for PiDesktopApp {
                 this.sidebar.sidebar_visible = !this.sidebar.sidebar_visible;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleConversationOnly, _, cx| {
-                this.toggle_conversation_only_mode(cx)
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
-                this.open_command_palette(window, cx)
-            }))
+            .on_action(cx.listener(|this, _: &ToggleConversationOnly, _, cx| this.toggle_conversation_only_mode(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| this.open_command_palette(window, cx)))
             .on_action(cx.listener(|this, _: &Settings, _, cx| {
                 this.settings_ui.show_settings = !this.settings_ui.show_settings;
                 cx.notify();
             }))
-            .on_action(
-                cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBrowserPreview, window, cx| {
                 this.toggle_browser_preview_shortcut(window, cx)
             }))
@@ -1681,13 +1691,11 @@ impl Render for PiDesktopApp {
                     this.handle_dropped_external_paths(&paths.0, window, cx);
                 },
             ))
-            .bg(rgb(
-                if viewport_width >= px(560.) || !self.settings_ui.show_settings {
-                    colors.sidebar_bg
-                } else {
-                    colors.root_bg
-                },
-            ))
+            .bg(rgb(if viewport_width >= px(560.) || !self.settings_ui.show_settings {
+                colors.sidebar_bg
+            } else {
+                colors.root_bg
+            }))
             .font_family(crate::theme::UI_FONT_FAMILY)
             .text_color(rgb(colors.text_primary))
             .text_size(self.type_scale().body)
@@ -1708,11 +1716,7 @@ impl Render for PiDesktopApp {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .bg(rgb(if viewport_width >= px(560.) {
-                            colors.sidebar_bg
-                        } else {
-                            colors.root_bg
-                        }))
+                        .bg(rgb(if viewport_width >= px(560.) { colors.sidebar_bg } else { colors.root_bg }))
                         .when(!self.persistence.storage_error.is_empty(), |root| {
                             root.child(
                                 div()

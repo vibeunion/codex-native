@@ -239,19 +239,90 @@ impl PiDesktopApp {
                                 for (m_idx, chunk) in math_chunks.into_iter().enumerate() {
                                     match chunk {
                                         math_render::ProseOrMathChunk::Prose(p_str) => {
-                                            elements.push(
-                                                assistant_markdown(
-                                                    font_size,
-                                                    format!(
-                                                        "assistant-{message_id}-{idx}-{part_idx}-{m_idx}"
+                                            let ann_key = format!("{message_id}:p:{idx}:{part_idx}:{m_idx}");
+                                            let ann_num = self
+                                                .draft_state
+                                                .inline_annotations
+                                                .get(&self.session.id)
+                                                .and_then(|q| q.badge_number(&ann_key));
+                                            let is_active_ann = self
+                                                .draft_state
+                                                .active_annotation_target
+                                                .as_ref()
+                                                .is_some_and(|(_, k, _, _)| k == &ann_key);
+                                            let excerpt_raw = p_str.trim().to_string();
+                                            let show_ann_btn = excerpt_raw.chars().count() >= 12;
+                                            let md_el = assistant_markdown(
+                                                font_size,
+                                                format!(
+                                                    "assistant-{message_id}-{idx}-{part_idx}-{m_idx}"
+                                                ),
+                                                p_str,
+                                                c,
+                                                fade && idx == 0 && part_idx == 0 && m_idx == 0,
+                                                cx,
+                                            )
+                                            .into_any_element();
+                                            if show_ann_btn {
+                                                let badge_txt = match ann_num {
+                                                    Some(n) => format!(
+                                                        "{} {}",
+                                                        crate::inline_annotations::circled_annotation_badge(n),
+                                                        self.tr("已批注", "Annotated")
                                                     ),
-                                                    p_str,
-                                                    c,
-                                                    fade && idx == 0 && part_idx == 0 && m_idx == 0,
-                                                    cx,
-                                                )
-                                                .into_any_element(),
-                                            );
+                                                    None => self.tr("+ 批注", "+ Annotate").to_string(),
+                                                };
+                                                let key_click = ann_key.clone();
+                                                let title_click = if self.language == Language::Chinese {
+                                                    format!("回复段落 #{}", part_idx + 1)
+                                                } else {
+                                                    format!("Reply Paragraph #{}", part_idx + 1)
+                                                };
+                                                elements.push(
+                                                    div()
+                                                        .w_full()
+                                                        .v_flex()
+                                                        .gap(px(2.))
+                                                        .when(ann_num.is_some() || is_active_ann, |d| {
+                                                            d.pl_2()
+                                                                .border_l_2()
+                                                                .border_color(rgb(c.link))
+                                                        })
+                                                        .child(md_el)
+                                                        .child(
+                                                            div()
+                                                                .w_full()
+                                                                .h_flex()
+                                                                .justify_end()
+                                                                .child(
+                                                                    Button::new(format!(
+                                                                        "prose-ann-{message_id}-{idx}-{part_idx}-{m_idx}"
+                                                                    ))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .selected(ann_num.is_some() || is_active_ann)
+                                                                    .tooltip(self.tr(
+                                                                        "对此段落添加编号批注（支持多处批注合并发送，流式输出期间亦可用）",
+                                                                        "Add numbered span annotation (supports multi-span batching even while streaming)",
+                                                                    ))
+                                                                    .child(div().text_size(px(10.5)).child(badge_txt))
+                                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                                        this.open_inline_annotation_editor(
+                                                                            crate::inline_annotations::AnnotationTargetKind::Paragraph,
+                                                                            key_click.clone(),
+                                                                            title_click.clone(),
+                                                                            excerpt_raw.clone(),
+                                                                            window,
+                                                                            cx,
+                                                                        );
+                                                                    })),
+                                                                ),
+                                                        )
+                                                        .into_any_element(),
+                                                );
+                                            } else {
+                                                elements.push(md_el);
+                                            }
                                         }
                                         math_render::ProseOrMathChunk::DisplayMath { raw } => {
                                             elements.push(self.render_display_math_block(
@@ -429,6 +500,47 @@ impl PiDesktopApp {
                                                                     },
                                                                 )),
                                                             )
+                                                        })
+                                                        .child({
+                                                            let ann_key = format!("{message_id}:code:{idx}:{part_idx}");
+                                                            let ann_num = self
+                                                                .draft_state
+                                                                .inline_annotations
+                                                                .get(&self.session.id)
+                                                                .and_then(|q| q.badge_number(&ann_key));
+                                                            let ann_lbl = match ann_num {
+                                                                Some(n) => format!(
+                                                                    "{} {}",
+                                                                    crate::inline_annotations::circled_annotation_badge(n),
+                                                                    self.tr("批注", "Note")
+                                                                ),
+                                                                None => self.tr("+ 批注", "+ Note").to_string(),
+                                                            };
+                                                            let ann_code = code.to_string();
+                                                            let ann_hdr = header_label.to_string();
+                                                            Button::new(format!(
+                                                                "code-annot-{message_id}-{idx}-{part_idx}"
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .selected(ann_num.is_some())
+                                                            .tooltip(self.tr(
+                                                                "对此代码块添加 ①②③ 编号批注并排入输入框托盘",
+                                                                "Add numbered ①②③ annotation on this code block",
+                                                            ))
+                                                            .child(ann_lbl)
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_inline_annotation_editor(
+                                                                        crate::inline_annotations::AnnotationTargetKind::CodeBlock,
+                                                                        ann_key.clone(),
+                                                                        ann_hdr.clone(),
+                                                                        ann_code.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
                                                         })
                                                         .child({
                                                             let quote_code = code.clone();
@@ -765,8 +877,8 @@ pub(super) fn find_stable_markdown_prefix_boundary(text: &str) -> usize {
             continue;
         }
 
-        if let Some(rest) = trimmed.strip_prefix("$$") {
-            if rest.is_empty() || !rest.trim_end().ends_with("$$") {
+        if trimmed.starts_with("$$") {
+            if trimmed == "$$" || !trimmed[2..].trim_end().ends_with("$$") {
                 in_display_math = !in_display_math;
             }
             if !in_display_math && raw_line.ends_with('\n') {
@@ -795,22 +907,6 @@ pub(super) fn find_stable_markdown_prefix_boundary(text: &str) -> usize {
     }
     let _ = in_table;
     last_safe_boundary
-}
-
-fn merge_adjacent_markdown_segments(
-    segments: Vec<CachedAssistantSegment>,
-) -> Vec<CachedAssistantSegment> {
-    let mut merged: Vec<CachedAssistantSegment> = Vec::with_capacity(segments.len());
-    for segment in segments {
-        match (merged.last_mut(), segment) {
-            (
-                Some(CachedAssistantSegment::MarkdownParts(existing)),
-                CachedAssistantSegment::MarkdownParts(parts),
-            ) => existing.extend(parts),
-            (_, segment) => merged.push(segment),
-        }
-    }
-    merged
 }
 
 fn hash_str_and_ws(slice: &str, ws: &std::path::Path) -> u64 {
@@ -857,7 +953,6 @@ pub(super) fn build_cached_assistant_content_incremental(
             let newly_closed = &text[partial_entry.prefix_len..stable_end];
             let delta_built = build_cached_assistant_content(newly_closed, workspace_dir);
             partial_entry.segments.extend(delta_built.segments);
-            partial_entry.segments = merge_adjacent_markdown_segments(partial_entry.segments);
             partial_entry.has_table = partial_entry.has_table || delta_built.has_table;
             partial_entry.prefix_len = stable_end;
             partial_entry.prefix_hash = full_prefix_hash;
@@ -892,7 +987,7 @@ pub(super) fn build_cached_assistant_content_incremental(
     let tail_slice = &text[stable_end..];
     if tail_slice.trim().is_empty() {
         return CachedAssistantContent {
-            segments: merge_adjacent_markdown_segments(updated_entry.segments),
+            segments: updated_entry.segments,
             has_table: updated_entry.has_table,
         };
     }
@@ -901,7 +996,7 @@ pub(super) fn build_cached_assistant_content_incremental(
     combined.extend(updated_entry.segments);
     combined.extend(tail_built.segments);
     CachedAssistantContent {
-        segments: merge_adjacent_markdown_segments(combined),
+        segments: combined,
         has_table: updated_entry.has_table || tail_built.has_table,
     }
 }

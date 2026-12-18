@@ -73,11 +73,11 @@ impl TurnMiddleware for DoomLoopMiddleware {
         } else if streak >= 4 {
             let _ = ctx
                 .event_tx
-                .send(AgentEvent::LoopGuardTriggered {
-                    tool_name: tc.name.clone(),
-                    repeat_count: streak,
-                    summary: output.chars().take(200).collect(),
-                })
+                .send(AgentEvent::loop_guard_triggered(
+                    tc.name.clone(),
+                    streak,
+                    output.chars().take(200).collect::<String>(),
+                ))
                 .await;
             return Ok(MiddlewareFlow::StopTurn);
         }
@@ -177,10 +177,7 @@ mod tests {
         let ev = rx.recv().await.unwrap();
         assert!(matches!(
             ev,
-            AgentEvent::LoopGuardTriggered {
-                repeat_count: 4,
-                ..
-            }
+            AgentEvent::LoopGuardTriggered(ref payload) if payload.repeat_count == 4
         ));
     }
 }

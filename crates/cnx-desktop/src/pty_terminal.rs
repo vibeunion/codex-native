@@ -590,6 +590,9 @@ pub struct PtyTab {
     pub cwd: PathBuf,
     tracked_cwd: Arc<Mutex<Option<PathBuf>>>,
     last_exit_code: Arc<Mutex<Option<i32>>>,
+    last_command: Arc<Mutex<Option<String>>>,
+    exit_seq: Arc<AtomicU64>,
+    dismissed_exit_seq: AtomicU64,
     buffer: Arc<Mutex<String>>,
     buffer_epoch: Arc<AtomicU64>,
     output_version: Arc<AtomicU64>,
@@ -804,6 +807,8 @@ impl PtyTab {
             let child_slot = Arc::new(Mutex::new(None));
             let tracked_cwd = Arc::new(Mutex::new(None));
             let last_exit_code = Arc::new(Mutex::new(None));
+            let last_command = Arc::new(Mutex::new(None));
+            let exit_seq = Arc::new(AtomicU64::new(0));
             let shell = resolve_preferred_shell(preferred_shell);
 
             let mut master_fd: libc::c_int = -1;
@@ -886,6 +891,7 @@ impl PtyTab {
             let ver_clone = output_version.clone();
             let cwd_clone = tracked_cwd.clone();
             let code_clone = last_exit_code.clone();
+            let exit_seq_clone = exit_seq.clone();
             std::thread::Builder::new()
                 .name(format!("pty-read-{id}"))
                 .spawn(move || {
@@ -909,6 +915,9 @@ impl PtyTab {
                                             if let Ok(mut g) = code_clone.lock() {
                                                 *g = Some(c);
                                             }
+                                            if c != 0 {
+                                                exit_seq_clone.fetch_add(1, Ordering::AcqRel);
+                                            }
                                         }
                                     }
                                 }
@@ -930,6 +939,9 @@ impl PtyTab {
                 cwd,
                 tracked_cwd,
                 last_exit_code,
+                last_command,
+                exit_seq,
+                dismissed_exit_seq: AtomicU64::new(0),
                 buffer,
                 buffer_epoch,
                 output_version,
@@ -953,7 +965,72 @@ impl PtyTab {
         self.last_exit_code.lock().ok().and_then(|g| *g)
     }
 
+    pub fn last_command(&self) -> Option<String> {
+        self.last_command.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn record_command_exit(&self, code: i32, command_hint: Option<&str>) {
+        if let Some(cmd) = command_hint.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Ok(mut g) = self.last_command.lock() {
+                *g = Some(cmd.to_string());
+            }
+        }
+        if let Ok(mut g) = self.last_exit_code.lock() {
+            *g = Some(code);
+        }
+        if code != 0 {
+            self.exit_seq.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn active_failure_banner(&self) -> Option<(i32, Option<String>)> {
+        let code = self.last_exit_code().filter(|&c| c != 0)?;
+        let seq = self.exit_seq.load(Ordering::Acquire);
+        let dismissed = self.dismissed_exit_seq.load(Ordering::Acquire);
+        if seq == 0 || seq <= dismissed {
+            return None;
+        }
+        Some((code, self.last_command()))
+    }
+
+    pub fn dismiss_failure_banner(&self) {
+        let seq = self.exit_seq.load(Ordering::Acquire);
+        self.dismissed_exit_seq.store(seq, Ordering::Release);
+    }
+
+    pub fn build_redacted_terminal_triage_prompt(&self, max_lines: usize, chinese: bool) -> String {
+        let code = self.last_exit_code().unwrap_or(1);
+        let cmd = self
+            .last_command()
+            .unwrap_or_else(|| "(interactive shell command)".into());
+        let cwd_str = self.display_cwd().display().to_string();
+        let raw_tail = self.tail_plain_text(max_lines.max(10));
+        let dlp = cnx_runtime::DlpConfig::default();
+        let (clean_tail, _) = cnx_runtime::dlp::redact_outbound_text(raw_tail.trim(), &dlp);
+        if chinese {
+            format!(
+                "终端命令 `{cmd}` 在目录 `{cwd_str}` 中执行失败（退出码 {code}）。请分析以下已脱敏的终端输出尾部，定位根因并给出修复方案：
+```text
+{clean_tail}
+```"
+            )
+        } else {
+            format!(
+                "Terminal command `{cmd}` exited with status {code} in `{cwd_str}`. Diagnose the root cause from the redacted terminal output below and fix it:
+```text
+{clean_tail}
+```"
+            )
+        }
+    }
+
     pub fn write_line(&self, line: &str) -> Result<()> {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            if let Ok(mut g) = self.last_command.lock() {
+                *g = Some(trimmed.to_string());
+            }
+        }
         let mut payload = line.to_string();
         if !payload.ends_with('\n') {
             payload.push('\n');
@@ -1730,5 +1807,29 @@ mod tests {
             );
             assert_eq!(styled_lines[2].1, Some(("src/lib.rs".into(), 12)));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pty_failure_banner_and_redacted_triage_prompt_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let tab = PtyTab::spawn("t-fail".into(), "term".into(), dir.path().to_path_buf()).unwrap();
+        assert!(tab.active_failure_banner().is_none());
+
+        if let Ok(mut buf) = tab.buffer.lock() {
+            buf.push_str("\x1b[31mError:\x1b[0m auth failed with token sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456\n");
+        }
+        tab.record_command_exit(101, Some("cargo test --all"));
+        let (code, cmd) = tab.active_failure_banner().expect("failure banner active");
+        assert_eq!(code, 101);
+        assert_eq!(cmd.as_deref(), Some("cargo test --all"));
+
+        let prompt = tab.build_redacted_terminal_triage_prompt(40, false);
+        assert!(prompt.contains("cargo test --all"));
+        assert!(prompt.contains("101"));
+        assert!(!prompt.contains("sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456"));
+
+        tab.dismiss_failure_banner();
+        assert!(tab.active_failure_banner().is_none());
     }
 }

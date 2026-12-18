@@ -62,6 +62,15 @@ pub struct Session {
     /// Per-session interactive generative widget states (`widget_id -> WidgetStateEntry` JSON).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub widget_states: HashMap<String, Value>,
+    /// Optional per-thread sandbox mode override (`"read_only"` | `"workspace_write"` | `"full_access"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode_override: Option<String>,
+    /// Optional per-thread approval policy override (`"codex_strict"` | `"pi_balanced"` | `"pi_unrestricted"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_profile_override: Option<String>,
+    /// Optional monorepo sub-package relative directory focus scope (e.g. `"crates/cnx-app"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_scope: Option<String>,
 }
 
 impl Default for Session {
@@ -101,6 +110,9 @@ impl Session {
             tags: Vec::new(),
             dry_run: false,
             widget_states: HashMap::new(),
+            sandbox_mode_override: None,
+            policy_profile_override: None,
+            package_scope: None,
         }
     }
 

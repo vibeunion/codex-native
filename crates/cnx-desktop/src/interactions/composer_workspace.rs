@@ -1624,18 +1624,42 @@ impl PiDesktopApp {
             .into();
         cx.notify();
         let worker = self.runtime.spawn_blocking(move || {
-            cnx_runtime::worktree::handoff_worktree_changes_to_local(
+            let preflight = cnx_runtime::worktree::preview_worktree_handoff(&wt_path, &repo_dir)?;
+            if !preflight.clean_apply_possible {
+                let conflicts = if preflight.conflicting_target_files.is_empty() {
+                    preflight.check_error.clone().unwrap_or_else(|| "patch conflict".into())
+                } else {
+                    preflight.conflicting_target_files.join(", ")
+                };
+                anyhow::bail!("Handoff preflight blocked due to target conflicts: {conflicts}");
+            }
+            let (bytes, untracked) = cnx_runtime::worktree::handoff_worktree_changes_to_local(
                 &repo_dir,
                 &wt_path,
                 false,
                 wt_branch.as_deref(),
-            )
+            )?;
+            Ok((bytes, untracked, preflight))
         });
         cx.spawn(async move |this, cx| {
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(Ok((patch_bytes, untracked_n))) => {
+                    Ok(Ok((patch_bytes, untracked_n, preflight))) => {
+                        if !preflight.ignored_untransferred_files.is_empty() {
+                            let sample = preflight
+                                .ignored_untransferred_files
+                                .iter()
+                                .take(4)
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            this.overlay_ui.handoff_preflight_notice = Some(if this.language == Language::Chinese {
+                                format!("交接预检提示：已迁移 {} 个改动文件；以下 .gitignore 忽略项未自动覆盖本地：{sample}", preflight.total_transfer_files())
+                            } else {
+                                format!("Handoff preflight: transferred {} file(s); gitignored items kept untouched: {sample}", preflight.total_transfer_files())
+                            });
+                        }
                         this.session.worktree_path = None;
                         this.session.worktree_branch = None;
                         this.project_nav.draft_execution_target =
@@ -1766,6 +1790,11 @@ impl PiDesktopApp {
             return;
         };
         let branch = self.session.worktree_branch.clone();
+        let _ = cnx_runtime::worktree::archive_worktree_before_eviction(
+            &self.workspace_dir,
+            std::path::Path::new(&wt_path),
+            &Self::worktree_snapshots_dir(),
+        );
         match cnx_runtime::worktree::remove_thread_worktree(
             &self.workspace_dir,
             std::path::Path::new(&wt_path),
@@ -2267,6 +2296,158 @@ impl PiDesktopApp {
                 }
             }
         }
+    }
+
+
+    pub(crate) fn set_thread_sandbox_mode_override(
+        &mut self,
+        mode: Option<cnx_runtime::SandboxMode>,
+        cx: &mut Context<Self>,
+    ) {
+        self.session.sandbox_mode_override =
+            mode.map(crate::execution::format_session_sandbox_mode_override);
+        self.persist_active_session();
+        self.status_message = match mode {
+            Some(m) => {
+                let lbl = if self.language == Language::Chinese {
+                    m.label_zh()
+                } else {
+                    m.label_en()
+                };
+                if self.language == Language::Chinese {
+                    format!("已设置本会话专属沙箱隔离策略：{lbl}")
+                } else {
+                    format!("Set thread-only sandbox override: {lbl}")
+                }
+            }
+            None => self
+                .tr(
+                    "已恢复本会话沙箱策略跟随工作区/全局设置",
+                    "Thread sandbox restored to workspace/global setting",
+                )
+                .into(),
+        };
+        this_notify_composer_and_root(self, cx);
+    }
+
+    pub(crate) fn set_session_package_scope(
+        &mut self,
+        scope: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean = scope
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.session.package_scope = clean.clone();
+        *self.caches.composer_popup_cache.borrow_mut() = None;
+        self.persist_active_session();
+        self.refresh_project_tasks(cx);
+        self.status_message = match clean {
+            Some(pkg) => {
+                if self.language == Language::Chinese {
+                    format!("已聚焦子包作用域：{pkg}")
+                } else {
+                    format!("Focused monorepo package scope: {pkg}")
+                }
+            }
+            None => self
+                .tr("已恢复全仓作用域", "Cleared monorepo package scope (All workspace)")
+                .into(),
+        };
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_local_env_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = !self.overlay_ui.local_env_editor_open;
+        self.overlay_ui.local_env_editor_open = next;
+        if next {
+            let ws = self.active_workspace_dir();
+            let cfg = cnx_runtime::worktree::load_local_environment_config(&ws);
+            let run_cmd = cfg
+                .actions
+                .iter()
+                .find(|a| !a.icon.eq_ignore_ascii_case("test"))
+                .map(|a| a.command.clone())
+                .unwrap_or_default();
+            let test_cmd = cfg
+                .actions
+                .iter()
+                .find(|a| a.icon.eq_ignore_ascii_case("test") || a.label.eq_ignore_ascii_case("test"))
+                .map(|a| a.command.clone())
+                .unwrap_or_default();
+            self.overlay_ui
+                .local_env_setup_input
+                .update(cx, |inp, cx| inp.set_value(cfg.setup, window, cx));
+            self.overlay_ui
+                .local_env_run_input
+                .update(cx, |inp, cx| inp.set_value(run_cmd, window, cx));
+            self.overlay_ui
+                .local_env_test_input
+                .update(cx, |inp, cx| inp.set_value(test_cmd, window, cx));
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_local_env_editor_action(&mut self, cx: &mut Context<Self>) {
+        let ws = self.active_workspace_dir();
+        let mut cfg = cnx_runtime::worktree::load_local_environment_config(&ws);
+        cfg.setup = self
+            .overlay_ui
+            .local_env_setup_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let run_cmd = self
+            .overlay_ui
+            .local_env_run_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let test_cmd = self
+            .overlay_ui
+            .local_env_test_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        let mut actions = Vec::new();
+        if !run_cmd.is_empty() {
+            actions.push(cnx_runtime::worktree::LocalEnvironmentAction {
+                id: "env-run".into(),
+                label: "Run".into(),
+                command: run_cmd,
+                icon: "run".into(),
+            });
+        }
+        if !test_cmd.is_empty() {
+            actions.push(cnx_runtime::worktree::LocalEnvironmentAction {
+                id: "env-test".into(),
+                label: "Test".into(),
+                command: test_cmd,
+                icon: "test".into(),
+            });
+        }
+        cfg.actions = actions;
+        match cnx_runtime::worktree::save_local_environment_config(&ws, &cfg) {
+            Ok(path) => {
+                self.overlay_ui.local_env_editor_open = false;
+                self.status_message = if self.language == Language::Chinese {
+                    format!("已保存本地环境配置：{}", path.display())
+                } else {
+                    format!("Saved local environment config: {}", path.display())
+                };
+            }
+            Err(err) => {
+                self.run_error = Some(err.to_string());
+            }
+        }
+        cx.notify();
     }
 
     pub(crate) fn set_sandbox_mode(
@@ -3783,10 +3964,7 @@ impl PiDesktopApp {
                 self.sidebar.sidebar_visible = saved_left;
                 self.review_ui.review_visible = saved_right;
                 self.status_message = self
-                    .tr(
-                        "已退出纯对话专注模式，恢复侧栏布局",
-                        "Exited Conversation-Only Focus mode",
-                    )
+                    .tr("已退出纯对话专注模式，恢复侧栏布局", "Exited Conversation-Only Focus mode")
                     .into();
                 cx.notify();
                 return;
@@ -3806,7 +3984,9 @@ impl PiDesktopApp {
                 .into();
         } else {
             self.sidebar.sidebar_visible = true;
-            self.status_message = self.tr("已恢复侧栏视图", "Restored sidebar chrome").into();
+            self.status_message = self
+                .tr("已恢复侧栏视图", "Restored sidebar chrome")
+                .into();
         }
         cx.notify();
     }
@@ -4007,7 +4187,11 @@ impl PiDesktopApp {
         out
     }
 
-    pub(crate) fn reload_extension_slot(&mut self, extension_id: String, cx: &mut Context<Self>) {
+    pub(crate) fn reload_extension_slot(
+        &mut self,
+        extension_id: String,
+        cx: &mut Context<Self>,
+    ) {
         self.aux_ui.stopped_extension_ids.remove(&extension_id);
         if let Some(mcp_id) = extension_id.strip_prefix("mcp:") {
             self.restart_mcp_server(mcp_id, cx);
@@ -4045,17 +4229,9 @@ impl PiDesktopApp {
         let msg = if self.language == Language::Chinese {
             format!("已从远程进度无缝接管会话「{}」", self.session.title)
         } else {
-            format!(
-                "Took over active session \"{}\" from remote progress",
-                self.session.title
-            )
+            format!("Took over active session \"{}\" from remote progress", self.session.title)
         };
-        self.push_toast(
-            crate::toast_stack::ToastKind::Success,
-            msg.clone(),
-            None,
-            cx,
-        );
+        self.push_toast(crate::toast_stack::ToastKind::Success, msg.clone(), None, cx);
         self.status_message = msg;
         self.notify_transcript(cx);
         cx.notify();
@@ -4440,4 +4616,9 @@ mod attachment_tests {
             other => panic!("expected ExternalTextChip for pptx, got {other:?}"),
         }
     }
+}
+
+fn this_notify_composer_and_root(app: &mut PiDesktopApp, cx: &mut Context<PiDesktopApp>) {
+    app.notify_composer(cx);
+    cx.notify();
 }

@@ -9,6 +9,24 @@ fn now_epoch_ms() -> u64 {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoalMilestone {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalVerificationStatus {
+    #[default]
+    Pending,
+    Running,
+    Passed,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoalState {
     pub objective: String,
     pub status: String,
@@ -17,6 +35,16 @@ pub struct GoalState {
     pub started_at_ms: u64,
     #[serde(default)]
     pub accumulated_ms: u64,
+    #[serde(default)]
+    pub milestones: Vec<GoalMilestone>,
+    #[serde(default)]
+    pub verification_command: Option<String>,
+    #[serde(default)]
+    pub protected_paths: Vec<String>,
+    #[serde(default)]
+    pub verification_status: GoalVerificationStatus,
+    #[serde(default)]
+    pub last_verification_output: Option<String>,
 }
 
 impl GoalState {
@@ -39,6 +67,249 @@ impl GoalState {
 
     pub fn format_elapsed_now(&self) -> String {
         Self::format_duration_ms(self.elapsed_ms(now_epoch_ms()))
+    }
+
+    pub fn detect_default_verification_command(workspace: &std::path::Path) -> Option<String> {
+        if workspace.join("Cargo.toml").is_file() {
+            return Some("cargo test".to_string());
+        }
+        let pkg_json = workspace.join("package.json");
+        if let Ok(raw) = std::fs::read_to_string(&pkg_json) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if val
+                    .get("scripts")
+                    .and_then(|s| s.as_object())
+                    .is_some_and(|s| s.contains_key("test"))
+                {
+                    let runner = if workspace.join("pnpm-lock.yaml").is_file() {
+                        "pnpm"
+                    } else if workspace.join("bun.lockb").is_file()
+                        || workspace.join("bun.lock").is_file()
+                    {
+                        "bun"
+                    } else if workspace.join("yarn.lock").is_file() {
+                        "yarn"
+                    } else {
+                        "npm"
+                    };
+                    return Some(format!("{runner} test"));
+                }
+            }
+        }
+        if workspace.join("pyproject.toml").is_file() || workspace.join("pytest.ini").is_file() {
+            return Some("pytest".to_string());
+        }
+        if workspace.join("go.mod").is_file() {
+            return Some("go test ./...".to_string());
+        }
+        None
+    }
+
+    pub fn parse_spec_from_objective(
+        raw: &str,
+        default_verify_cmd: Option<String>,
+        now_ms: u64,
+    ) -> Self {
+        let mut objective_lines = Vec::new();
+        let mut milestones = Vec::new();
+        let mut verification_command = None;
+        let mut protected_paths = Vec::new();
+
+        for segment in raw.lines().flat_map(|line| line.split('|')) {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(rest) = lower
+                .strip_prefix("verify:")
+                .or_else(|| lower.strip_prefix("gate:"))
+            {
+                let cmd = trimmed[trimmed.len() - rest.len()..].trim();
+                if !cmd.is_empty() {
+                    verification_command = Some(cmd.to_string());
+                }
+                continue;
+            }
+            if let Some(rest) = lower
+                .strip_prefix("protect:")
+                .or_else(|| lower.strip_prefix("protected:"))
+            {
+                let list_str = trimmed[trimmed.len() - rest.len()..].trim();
+                for item in list_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !protected_paths.iter().any(|p| p == item) {
+                        protected_paths.push(item.to_string());
+                    }
+                }
+                continue;
+            }
+            if let Some(ms_body) = trimmed
+                .strip_prefix("- [ ] ")
+                .or_else(|| trimmed.strip_prefix("* [ ] "))
+            {
+                milestones.push(GoalMilestone {
+                    id: format!("m{}", milestones.len() + 1),
+                    title: ms_body.trim().to_string(),
+                    done: false,
+                });
+                continue;
+            }
+            if let Some(ms_body) = trimmed
+                .strip_prefix("- [x] ")
+                .or_else(|| trimmed.strip_prefix("- [X] "))
+            {
+                milestones.push(GoalMilestone {
+                    id: format!("m{}", milestones.len() + 1),
+                    title: ms_body.trim().to_string(),
+                    done: true,
+                });
+                continue;
+            }
+            if let Some(ms_body) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "))
+            {
+                if !objective_lines.is_empty() {
+                    milestones.push(GoalMilestone {
+                        id: format!("m{}", milestones.len() + 1),
+                        title: ms_body.trim().to_string(),
+                        done: false,
+                    });
+                    continue;
+                }
+            }
+            objective_lines.push(trimmed.to_string());
+        }
+
+        let clean_objective = if objective_lines.is_empty() {
+            raw.trim().to_string()
+        } else {
+            objective_lines.join(" — ")
+        };
+        let effective_verify = verification_command.or(default_verify_cmd);
+        if milestones.is_empty() && !clean_objective.is_empty() {
+            milestones.push(GoalMilestone {
+                id: "m1".into(),
+                title: clean_objective.clone(),
+                done: false,
+            });
+            if let Some(ref cmd) = effective_verify {
+                milestones.push(GoalMilestone {
+                    id: "m2".into(),
+                    title: format!("Pass verification gate (`{cmd}`)"),
+                    done: false,
+                });
+            }
+        }
+
+        Self {
+            objective: clean_objective,
+            status: "running".into(),
+            iteration: 1,
+            started_at_ms: now_ms,
+            accumulated_ms: 0,
+            milestones,
+            verification_command: effective_verify,
+            protected_paths,
+            verification_status: GoalVerificationStatus::Pending,
+            last_verification_output: None,
+        }
+    }
+
+    pub fn completed_milestones_count(&self) -> usize {
+        self.milestones.iter().filter(|m| m.done).count()
+    }
+
+    pub fn toggle_milestone(&mut self, index: usize) -> bool {
+        if let Some(ms) = self.milestones.get_mut(index) {
+            ms.done = !ms.done;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn add_milestone(&mut self, title: impl Into<String>) -> bool {
+        let trimmed = title.into().trim().to_string();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let next_id = format!("m{}", self.milestones.len() + 1);
+        self.milestones.push(GoalMilestone {
+            id: next_id,
+            title: trimmed,
+            done: false,
+        });
+        true
+    }
+
+    pub fn record_verification_result(&mut self, passed: bool, output: impl Into<String>) {
+        self.verification_status = if passed {
+            GoalVerificationStatus::Passed
+        } else {
+            GoalVerificationStatus::Failed
+        };
+        let text: String = output.into().trim().chars().take(1600).collect();
+        self.last_verification_output = (!text.is_empty()).then_some(text);
+        if passed {
+            if let Some(gate_ms) = self
+                .milestones
+                .iter_mut()
+                .find(|m| m.title.contains("verification gate"))
+            {
+                gate_ms.done = true;
+            }
+        }
+    }
+
+    pub fn format_prompt_contract_header(&self) -> String {
+        let mut lines = vec![
+            "[Active Living Goal Contract]".to_string(),
+            format!("Objective: {}", self.objective),
+        ];
+        if !self.milestones.is_empty() {
+            lines.push("Acceptance Milestones:".to_string());
+            for ms in &self.milestones {
+                let mark = if ms.done { "x" } else { " " };
+                lines.push(format!("  - [{mark}] {}", ms.title));
+            }
+        }
+        if let Some(ref cmd) = self.verification_command {
+            lines.push(format!("Verification Gate Command: `{cmd}`"));
+        }
+        if !self.protected_paths.is_empty() {
+            lines.push(format!(
+                "Protected Paths (do not modify without explicit approval): {}",
+                self.protected_paths.join(", ")
+            ));
+        }
+        if self.verification_status == GoalVerificationStatus::Failed {
+            if let Some(ref out) = self.last_verification_output {
+                lines.push(format!("Latest Verification Gate Failure:
+{out}"));
+            }
+        }
+        lines.join("
+")
+    }
+
+    pub fn build_auto_repair_prompt(&self) -> Option<String> {
+        if self.verification_status != GoalVerificationStatus::Failed {
+            return None;
+        }
+        let cmd = self
+            .verification_command
+            .as_deref()
+            .unwrap_or("verification gate");
+        let detail = self
+            .last_verification_output
+            .as_deref()
+            .unwrap_or("Verification command exited with non-zero status.");
+        Some(format!(
+            "Goal verification gate `{cmd}` failed while working toward `{}`. Diagnose and fix the root cause, then re-verify:
+```
+{detail}
+```",
+            self.objective
+        ))
     }
 
     pub fn format_duration_ms(ms: u64) -> String {
@@ -157,7 +428,20 @@ impl TaskState {
             iteration: 1,
             started_at_ms: now_ms,
             accumulated_ms: 0,
+            ..Default::default()
         });
+    }
+    pub fn set_goal_for_workspace(
+        &mut self,
+        objective: String,
+        workspace: Option<&std::path::Path>,
+    ) {
+        let default_cmd = workspace.and_then(GoalState::detect_default_verification_command);
+        self.goal = Some(GoalState::parse_spec_from_objective(
+            &objective,
+            default_cmd,
+            now_epoch_ms(),
+        ));
     }
     pub fn pause_goal(&mut self) -> bool {
         self.pause_goal_at(now_epoch_ms())
@@ -359,6 +643,7 @@ mod tests {
                 iteration: 1,
                 started_at_ms: 10_000,
                 accumulated_ms: 0,
+                ..Default::default()
             })
         );
         assert_eq!(state.goal.as_ref().unwrap().elapsed_ms(25_000), 15_000);
@@ -598,5 +883,43 @@ mod workflow_visual_fixture_tests {
             }
             assert!(workflow.title.contains("离线视觉样例"));
         }
+    }
+}
+
+#[cfg(test)]
+mod living_goal_contract_tests {
+    use super::*;
+
+    #[test]
+    fn parses_structured_goal_spec_milestones_gate_and_auto_repair_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+        let mut ts = TaskState::default();
+        ts.set_goal_for_workspace(
+            "Ship token refresh | - [ ] Add refresh endpoint | - [ ] Add retry test | protect: Cargo.lock, .env".into(),
+            Some(dir.path()),
+        );
+        let goal = ts.goal.as_mut().unwrap();
+        assert_eq!(goal.objective, "Ship token refresh");
+        assert_eq!(goal.verification_command.as_deref(), Some("cargo test"));
+        assert_eq!(goal.milestones.len(), 2);
+        assert_eq!(goal.protected_paths, vec!["Cargo.lock", ".env"]);
+        assert!(goal.toggle_milestone(0));
+        assert_eq!(goal.completed_milestones_count(), 1);
+
+        goal.record_verification_result(false, "assertion failed at auth.rs:42");
+        assert_eq!(goal.verification_status, GoalVerificationStatus::Failed);
+        let header = goal.format_prompt_contract_header();
+        assert!(header.contains("[Active Living Goal Contract]"));
+        assert!(header.contains("- [x] Add refresh endpoint"));
+        assert!(header.contains("Cargo.lock"));
+        let repair = goal.build_auto_repair_prompt().unwrap();
+        assert!(repair.contains("cargo test"));
+        assert!(repair.contains("auth.rs:42"));
+
+        goal.record_verification_result(true, "test result: ok.");
+        assert_eq!(goal.verification_status, GoalVerificationStatus::Passed);
+        assert!(goal.build_auto_repair_prompt().is_none());
     }
 }

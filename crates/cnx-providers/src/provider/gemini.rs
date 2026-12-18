@@ -381,7 +381,7 @@ impl GeminiStream {
                 || self.cached_input_tokens.is_some()
             {
                 self.events
-                    .push(AgentEvent::ProviderTelemetry(ProviderRateLimitInfo {
+                    .push(AgentEvent::provider_telemetry(ProviderRateLimitInfo {
                         input_tokens: self.input_tokens,
                         cached_input_tokens: self.cached_input_tokens,
                         output_tokens: self.output_tokens,

@@ -132,10 +132,16 @@ impl PiDesktopApp {
 
     pub fn refresh_project_tasks(&mut self, cx: &mut Context<Self>) {
         let ws = self.active_workspace_dir();
+        let pkg_scope = self.session.package_scope.clone();
         cx.spawn(async move |this, cx| {
             let tasks = cx
                 .background_executor()
-                .spawn(async move { cnx_runtime::discover_project_tasks(&ws) })
+                .spawn(async move {
+                    cnx_runtime::project_tasks::discover_project_tasks_scoped(
+                        &ws,
+                        pkg_scope.as_deref(),
+                    )
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.dev_preview.project_tasks = tasks;
@@ -245,7 +251,14 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         self.sync_terminal_workspaces(cx);
-        let cwd = self.active_workspace_dir();
+        let base_cwd = self.active_workspace_dir();
+        let cwd = self
+            .session
+            .package_scope
+            .as_deref()
+            .map(|rel| base_cwd.join(rel))
+            .filter(|p| p.is_dir())
+            .unwrap_or(base_cwd);
         if let Ok(opened) = self.pty_manager.open_tab(&cwd) {
             let new_tab_id = opened.id.clone();
             let seq = self.terminal_ui.next_terminal_seq;

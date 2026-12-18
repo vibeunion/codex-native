@@ -473,7 +473,7 @@ impl ResponsesStream {
                         .and_then(Value::as_u64)
                         .or(self.cached_input_tokens);
                     if self.input_tokens.is_some() || self.cached_input_tokens.is_some() {
-                        self.events.push(AgentEvent::ProviderTelemetry(
+                        self.events.push(AgentEvent::provider_telemetry(
                             cnx_protocol::types::ProviderRateLimitInfo {
                                 input_tokens: self.input_tokens,
                                 cached_input_tokens: self.cached_input_tokens,

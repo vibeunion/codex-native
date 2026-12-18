@@ -1,8 +1,14 @@
 mod automations;
+mod headless_runner;
 mod preferences;
 mod storage;
 mod usage;
 mod worker;
+
+pub use headless_runner::{
+    run_due_scheduled_automations_for_state_root, run_due_scheduled_automations_for_store,
+    run_due_scheduled_automations_for_store_at_hour, run_due_scheduled_automations_headless,
+};
 
 #[cfg(test)]
 use crate::ThemePreference;
@@ -10,7 +16,7 @@ use crate::ThemePreference;
 use automations::next_cron_match_after;
 pub use automations::{
     export_automations_json, merge_imported_automations, ArenaCandidate, ArenaRun, Automation,
-    AutomationInboxItem, AutomationRunRecord, AutomationScheduleKind, AutomationTriggerKind,
+    AutomationInboxItem, AutomationRunRecord, AutomationSandboxPreflight, AutomationScheduleKind, AutomationTriggerKind,
     QueuedPromptItem, QueuedPromptMode,
 };
 #[cfg(test)]

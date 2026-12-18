@@ -567,6 +567,112 @@ impl PiDesktopApp {
         };
 
         root.child(ghost_header)
+            .when_some(
+                (!show_logs)
+                    .then(|| {
+                        self.pty_manager
+                            .active_tab()
+                            .and_then(|t| t.active_failure_banner().map(|(code, cmd)| (t.id.clone(), code, cmd)))
+                    })
+                    .flatten(),
+                |col, (tab_id, exit_code, last_cmd)| {
+                    let tab_id_fix = tab_id.clone();
+                    let tab_id_dismiss = tab_id;
+                    let summary = match last_cmd {
+                        Some(cmd) => {
+                            if self.language == Language::Chinese {
+                                format!("命令 `{cmd}` 退出码 {exit_code}")
+                            } else {
+                                format!("Command `{cmd}` exited with {exit_code}")
+                            }
+                        }
+                        None => {
+                            if self.language == Language::Chinese {
+                                format!("终端最近命令退出码 {exit_code}")
+                            } else {
+                                format!("Last command exited with {exit_code}")
+                            }
+                        }
+                    };
+                    col.child(
+                        div()
+                            .id("pty-nonzero-exit-triage-banner")
+                            .mx_3()
+                            .mt_1()
+                            .px_3()
+                            .py(px(5.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(colors.workflow_error))
+                            .bg(rgba(colors.destructive_surface))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(colors.workflow_error))
+                                    .child(summary),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        Button::new("pty-nonzero-diagnose-btn")
+                                            .primary()
+                                            .xsmall()
+                                            .child(self.tr("一键交给智能体排障", "Diagnose with Agent"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let is_zh = this.language == Language::Chinese;
+                                                let prompt_opt = this
+                                                    .pty_manager
+                                                    .tabs
+                                                    .iter()
+                                                    .find(|t| t.id == tab_id_fix)
+                                                    .map(|t| {
+                                                        t.dismiss_failure_banner();
+                                                        t.build_redacted_terminal_triage_prompt(80, is_zh)
+                                                    });
+                                                if let Some(prompt) = prompt_opt {
+                                                    this.draft_state
+                                                        .drafts
+                                                        .insert(this.session.id.clone(), prompt.clone());
+                                                    this.input_state.update(cx, |inp, cx| {
+                                                        inp.set_value(prompt, window, cx);
+                                                    });
+                                                    this.focus_composer(window, cx);
+                                                    this.notify_terminal(cx);
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("pty-nonzero-dismiss-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("忽略", "Dismiss"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(t) = this
+                                                    .pty_manager
+                                                    .tabs
+                                                    .iter()
+                                                    .find(|t| t.id == tab_id_dismiss)
+                                                {
+                                                    t.dismiss_failure_banner();
+                                                }
+                                                this.notify_terminal(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .when(tools_open && !show_logs, |col| {
                 col.child(self.render_terminal_tools_drawer(colors, cx))
             })

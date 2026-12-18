@@ -8,15 +8,16 @@ description = "CLI binaries and harnesses for Codex Native (office-cli, calc-cli
 
 [features]
 default = ["codex-harness", "cnx-native", "nsh-ui", "pack-tools", "elygate"]
-codex-harness = ["cnx-runtime/codex-harness", "cnx-harness/codex-harness", "cnx-tools/codex-harness"]
-cnx-native = ["cnx-runtime/cnx-native", "cnx-harness/cnx-native", "cnx-tools/cnx-native"]
+codex-harness = ["cnx-app/codex-harness", "cnx-runtime/codex-harness", "cnx-harness/codex-harness", "cnx-tools/codex-harness"]
+cnx-native = ["cnx-app/cnx-native", "cnx-runtime/cnx-native", "cnx-harness/cnx-native", "cnx-tools/cnx-native"]
 codex-only = ["codex-harness", "nsh-ui", "elygate"]
 cnx-only = ["cnx-native", "nsh-ui", "elygate"]
 nsh-ui = ["cnx-runtime/nsh-ui", "cnx-harness/nsh-ui", "cnx-tools/nsh-ui"]
 pack-tools = ["dep:zstd"]
-elygate = ["cnx-runtime/elygate", "cnx-harness/elygate", "cnx-tools/elygate"]
+elygate = ["cnx-app/elygate", "cnx-runtime/elygate", "cnx-harness/elygate", "cnx-tools/elygate"]
 
 [dependencies]
+cnx-app = { path = "../cnx-app", default-features = false }
 cnx-tools = { path = "../cnx-tools", default-features = false }
 cnx-runtime = { path = "../cnx-runtime", default-features = false }
 cnx-harness = { path = "../cnx-harness", default-features = false }
@@ -25,6 +26,9 @@ rand = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true }
 zstd = { workspace = true, optional = true }
+
+[target.'cfg(all(target_os = "linux", not(target_env = "musl")))'.dependencies]
+mimalloc = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

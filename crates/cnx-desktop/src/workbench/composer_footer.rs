@@ -1048,6 +1048,12 @@ impl PiDesktopApp {
                                                                             );
                                                                             let current_tier = tier_mode;
                                                                             let current_sandbox = eff_sandbox.mode;
+                                                                            let current_thread_sb = match self.session.sandbox_mode_override.as_deref() {
+                                                                                Some("read_only") => Some(cnx_runtime::SandboxMode::ReadOnly),
+                                                                                Some("workspace_write") => Some(cnx_runtime::SandboxMode::WorkspaceWrite),
+                                                                                Some("full_access") => Some(cnx_runtime::SandboxMode::FullAccess),
+                                                                                _ => None,
+                                                                            };
                                                                             let current_net = eff_sandbox.allow_network;
                                                                             let current_best_of_n = self.aux_ui.best_of_n;
                                                                             let xray_open = self.aux_ui.context_xray_open;
@@ -1221,6 +1227,48 @@ impl PiDesktopApp {
                                                                                                     .on_click(move |_, _, cx| {
                                                                                                         let _ = sandbox_app.update(cx, |this, cx| {
                                                                                                             this.set_sandbox_mode(mode, cx);
+                                                                                                        });
+                                                                                                    }),
+                                                                                            );
+                                                                                        }
+                                                                                        let thread_hdr = if is_zh {
+                                                                                            "本会话专属沙箱覆盖 (不改动全局)"
+                                                                                        } else {
+                                                                                            "Thread-Only Sandbox Override"
+                                                                                        };
+                                                                                        sub = sub.separator().item(PopupMenuItem::label(thread_hdr));
+                                                                                        let clear_sb_app = sandbox_app.clone();
+                                                                                        let inherit_lbl = if is_zh {
+                                                                                            "跟随工作区 / 全局默认"
+                                                                                        } else {
+                                                                                            "Inherit Workspace / Global"
+                                                                                        };
+                                                                                        sub = sub.item(
+                                                                                            PopupMenuItem::new(inherit_lbl)
+                                                                                                .checked(current_thread_sb.is_none())
+                                                                                                .on_click(move |_, _, cx| {
+                                                                                                    let _ = clear_sb_app.update(cx, |this, cx| {
+                                                                                                        this.set_thread_sandbox_mode_override(None, cx);
+                                                                                                    });
+                                                                                                }),
+                                                                                        );
+                                                                                        for t_mode in [
+                                                                                            cnx_runtime::SandboxMode::ReadOnly,
+                                                                                            cnx_runtime::SandboxMode::WorkspaceWrite,
+                                                                                            cnx_runtime::SandboxMode::FullAccess,
+                                                                                        ] {
+                                                                                            let t_app = sandbox_app.clone();
+                                                                                            let t_lbl = if is_zh {
+                                                                                                format!("仅本会话：{}", t_mode.label_zh())
+                                                                                            } else {
+                                                                                                format!("Thread only: {}", t_mode.label_en())
+                                                                                            };
+                                                                                            sub = sub.item(
+                                                                                                PopupMenuItem::new(t_lbl)
+                                                                                                    .checked(current_thread_sb == Some(t_mode))
+                                                                                                    .on_click(move |_, _, cx| {
+                                                                                                        let _ = t_app.update(cx, |this, cx| {
+                                                                                                            this.set_thread_sandbox_mode_override(Some(t_mode), cx);
                                                                                                         });
                                                                                                     }),
                                                                                             );
@@ -1985,7 +2033,10 @@ impl PiDesktopApp {
             return div().into_any_element();
         }
         let collapsed = self.aux_ui.composer_ext_status_collapsed;
-        let stopped_slot = slots.iter().find(|s| s.needs_reload_action()).cloned();
+        let stopped_slot = slots
+            .iter()
+            .find(|s| s.needs_reload_action())
+            .cloned();
         if let Some(stopped) = stopped_slot {
             let reload_id = stopped.extension_id.clone();
             let lbl = if self.language == Language::Chinese {

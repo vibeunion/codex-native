@@ -996,10 +996,11 @@ impl PiDesktopApp {
                     return;
                 }
                 crate::workbench::SlashCommand::SendGoal { objective } => {
+                    let ws_for_goal = self.active_workspace_dir();
                     self.task_states
                         .entry(self.session.id.clone())
                         .or_default()
-                        .set_goal(objective.clone());
+                        .set_goal_for_workspace(objective.clone(), Some(&ws_for_goal));
                     let skills = self
                         .draft_state
                         .draft_skills
@@ -1658,6 +1659,28 @@ impl PiDesktopApp {
                     self.handle_detach_slash_command(target.as_deref(), cx);
                     return;
                 }
+                crate::workbench::SlashCommand::SaveSessionSkill { arg } => {
+                    let raw = arg.unwrap_or_default();
+                    let trimmed = raw.trim();
+                    let (scope, custom_name) = if let Some(rest) = trimmed.strip_prefix("global") {
+                        (
+                            cnx_runtime::skill_crystallizer::SkillSaveScope::PersonalGlobal,
+                            (!rest.trim().is_empty()).then(|| rest.trim().to_string()),
+                        )
+                    } else if let Some(rest) = trimmed.strip_prefix("workspace") {
+                        (
+                            cnx_runtime::skill_crystallizer::SkillSaveScope::WorkspaceShared,
+                            (!rest.trim().is_empty()).then(|| rest.trim().to_string()),
+                        )
+                    } else {
+                        (
+                            cnx_runtime::skill_crystallizer::SkillSaveScope::WorkspaceShared,
+                            (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                        )
+                    };
+                    self.crystallize_active_session_to_skill_action(scope, custom_name, cx);
+                    return;
+                }
                 crate::workbench::SlashCommand::OpenKeymap => {
                     self.toggle_shortcuts_modal(window, cx);
                     return;
@@ -2063,5 +2086,172 @@ impl PiDesktopApp {
             return;
         }
         self.submit_prompt_with_attachments(prompt, skills, files, images, cx);
+    }
+
+    pub(crate) fn toggle_active_goal_milestone(&mut self, index: usize, cx: &mut Context<Self>) {
+        let sid = self.session.id.clone();
+        if let Some(goal) = self
+            .task_states
+            .get_mut(&sid)
+            .and_then(|st| st.goal.as_mut())
+        {
+            if goal.toggle_milestone(index) {
+                self.persist_active_session();
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn run_active_goal_verification_gate(&mut self, cx: &mut Context<Self>) {
+        let sid = self.session.id.clone();
+        let Some(cmd_str) = self
+            .task_states
+            .get_mut(&sid)
+            .and_then(|st| st.goal.as_mut())
+            .and_then(|goal| {
+                let cmd = goal.verification_command.clone()?;
+                goal.verification_status = cnx_app::task_state::GoalVerificationStatus::Running;
+                Some(cmd)
+            })
+        else {
+            return;
+        };
+        let ws = self.session_workspace_dir(&sid);
+        cx.notify();
+        let rt = self.runtime;
+        cx.spawn(async move |this, cx| {
+            let outcome = rt
+                .spawn_blocking(move || {
+                    let mut cmd = if cfg!(windows) {
+                        let mut c = std::process::Command::new("cmd");
+                        c.args(["/C", &cmd_str]);
+                        c
+                    } else {
+                        let mut c = std::process::Command::new("sh");
+                        c.args(["-c", &cmd_str]);
+                        c
+                    };
+                    cmd.current_dir(&ws);
+                    match crate::file_browser::run_std_command_bounded(
+                        &mut cmd,
+                        "goal verification gate",
+                        std::time::Duration::from_secs(60),
+                        64 * 1024,
+                    ) {
+                        Ok(out) => {
+                            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                            let err_s = String::from_utf8_lossy(&out.stderr);
+                            if !err_s.trim().is_empty() {
+                                if !combined.is_empty() {
+                                    combined.push('\n');
+                                }
+                                combined.push_str(&err_s);
+                            }
+                            (out.status.success(), combined)
+                        }
+                        Err(err) => (false, err.to_string()),
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let (passed, output) = match outcome {
+                    Ok(pair) => pair,
+                    Err(err) => (false, err.to_string()),
+                };
+                if let Some(goal) = this
+                    .task_states
+                    .get_mut(&sid)
+                    .and_then(|st| st.goal.as_mut())
+                {
+                    goal.record_verification_result(passed, output);
+                }
+                this.status_message = if passed {
+                    this.tr(
+                        "目标验收门禁已通过",
+                        "Goal verification gate passed",
+                    )
+                    .into()
+                } else {
+                    this.tr(
+                        "目标验收门禁未通过，可点击「一键回喂修复」交给智能体闭环",
+                        "Goal verification gate failed — click Auto-Repair to feed back",
+                    )
+                    .into()
+                };
+                this.persist_active_session();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn trigger_goal_auto_repair(&mut self, cx: &mut Context<Self>) {
+        let prompt_opt = self
+            .task_states
+            .get(&self.session.id)
+            .and_then(|st| st.goal.as_ref())
+            .and_then(|g| g.build_auto_repair_prompt());
+        if let Some(repair_prompt) = prompt_opt {
+            self.submit_prompt(repair_prompt, cx);
+        }
+    }
+
+    pub(crate) fn crystallize_active_session_to_skill_action(
+        &mut self,
+        scope: cnx_runtime::skill_crystallizer::SkillSaveScope,
+        custom_name: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        let dlp = cnx_runtime::DlpConfig {
+            enabled: true,
+            custom_patterns: self.preferences.dlp_custom_patterns.clone(),
+        };
+        let artifact = match cnx_runtime::skill_crystallizer::crystallize_session_to_skill(
+            &self.session,
+            custom_name.as_deref(),
+            &dlp,
+        ) {
+            Ok(art) => art,
+            Err(err) => {
+                self.run_error = Some(err.to_string());
+                cx.notify();
+                return None;
+            }
+        };
+        let ws = self.active_workspace_dir();
+        let global_skills_dir = desktop_state::state_root().join("skills");
+        match cnx_runtime::skill_crystallizer::save_crystallized_skill(
+            &artifact,
+            scope,
+            &ws,
+            &global_skills_dir,
+        ) {
+            Ok(saved_path) => {
+                self.skill_registry = cnx_runtime::SkillRegistry::with_workspace_skills(&ws);
+                let msg = if self.language == Language::Chinese {
+                    format!(
+                        "已将当前会话提炼为可复用技能 `{}`（已自动 DLP 脱敏）：`{}`",
+                        artifact.slug,
+                        saved_path.display()
+                    )
+                } else {
+                    format!(
+                        "Crystallized session into DLP-redacted skill `{}` at `{}`",
+                        artifact.slug,
+                        saved_path.display()
+                    )
+                };
+                self.status_message = msg.clone();
+                self.session.messages.push(Message::assistant(msg));
+                self.persist_active_session();
+                cx.notify();
+                Some(saved_path)
+            }
+            Err(err) => {
+                self.run_error = Some(err.to_string());
+                cx.notify();
+                None
+            }
+        }
     }
 }

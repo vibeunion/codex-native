@@ -154,24 +154,24 @@ impl TurnMiddleware for BudgetMiddleware {
                             sys.content.push_str(&note);
                         }
                     }
-                    let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
-                        event: "rollout_budget_warning".into(),
-                        name: "Rollout Token Budget".into(),
-                        ok: true,
-                        output: note,
-                    });
+                    let _ = ctx.event_tx.try_send(AgentEvent::hook_executed(
+                        "rollout_budget_warning",
+                        "Rollout Token Budget",
+                        true,
+                        note,
+                    ));
                 }
                 RolloutBudgetVerdict::Exhausted { used, limit } => {
                     let _ = ctx
                         .event_tx
-                        .send(AgentEvent::HookExecuted {
-                            event: "rollout_budget_exhausted".into(),
-                            name: "Rollout Token Budget".into(),
-                            ok: false,
-                            output: format!(
+                        .send(AgentEvent::hook_executed(
+                            "rollout_budget_exhausted",
+                            "Rollout Token Budget",
+                            false,
+                            format!(
                                 "Rollout token budget exhausted ({used}/{limit} tokens)."
                             ),
-                        })
+                        ))
                         .await;
                     let _ = ctx
                         .event_tx

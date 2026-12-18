@@ -52,30 +52,20 @@ async fn main() -> Result<()> {
             AgentEvent::TextDelta(delta) => {
                 print!("{}", delta);
             }
-            AgentEvent::ToolCallStarted {
-                id,
-                name,
-                arguments,
-            } => {
+            AgentEvent::ToolCallStarted(ev) => {
                 println!(
                     "\n>>> [TOOL CALL START] {} (id: {}): {}",
-                    name, id, arguments
+                    ev.name, ev.id, ev.arguments
                 );
             }
-            AgentEvent::ToolOutputDelta { .. } => {}
-            AgentEvent::ToolCallFinished {
-                id,
-                name,
-                output,
-                is_error,
-                ..
-            } => {
-                tool_failed |= is_error;
+            AgentEvent::ToolOutputDelta(_) => {}
+            AgentEvent::ToolCallFinished(ev) => {
+                tool_failed |= ev.is_error;
                 verified_tool_output |=
-                    !is_error && name == "bash" && output.trim() == EXPECTED_OUTPUT;
+                    !ev.is_error && ev.name == "bash" && ev.output.trim() == EXPECTED_OUTPUT;
                 println!(
                     "<<< [TOOL CALL FINISHED] {} (id: {}, err: {}):\n{}",
-                    name, id, is_error, output
+                    ev.name, ev.id, ev.is_error, ev.output
                 );
             }
             AgentEvent::SteerInjected { content } => {
@@ -87,36 +77,32 @@ async fn main() -> Result<()> {
             } => {
                 println!("\n[AUTO-COMPACT] {} -> {}", pre_tokens, post_tokens);
             }
-            AgentEvent::HookExecuted {
-                event, name, ok, ..
-            } => {
-                println!("\n[HOOK {event}:{name}] ok={ok}");
+            AgentEvent::HookExecuted(ev) => {
+                println!("\n[HOOK {}:{}] ok={}", ev.event, ev.name, ev.ok);
             }
             AgentEvent::ProviderTelemetry(info) => {
                 if let Some(rem) = info.requests_remaining {
                     println!("\n[TELEMETRY] requests_remaining={rem}");
                 }
             }
-            AgentEvent::ProviderRetry {
-                attempt,
-                max_retries,
-                delay_ms,
-                reason,
-            } => {
-                eprintln!("\n[RETRY {attempt}/{max_retries}] {reason} (waiting {delay_ms}ms)");
-            }
-            AgentEvent::DlpRedacted { count, categories } => {
+            AgentEvent::ProviderRetry(ev) => {
                 eprintln!(
-                    "\n[DLP] redacted {count} secret(s): {}",
-                    categories.join(", ")
+                    "\n[RETRY {}/{}] {} (waiting {}ms)",
+                    ev.attempt, ev.max_retries, ev.reason, ev.delay_ms
                 );
             }
-            AgentEvent::LoopGuardTriggered {
-                tool_name,
-                repeat_count,
-                summary,
-            } => {
-                eprintln!("\n[LOOP GUARD] {tool_name} failed {repeat_count}x: {summary}");
+            AgentEvent::DlpRedacted(ev) => {
+                eprintln!(
+                    "\n[DLP] redacted {} secret(s): {}",
+                    ev.count,
+                    ev.categories.join(", ")
+                );
+            }
+            AgentEvent::LoopGuardTriggered(ev) => {
+                eprintln!(
+                    "\n[LOOP GUARD] {} failed {}x: {}",
+                    ev.tool_name, ev.repeat_count, ev.summary
+                );
             }
             AgentEvent::BudgetLimitReached {
                 spent_usd,

@@ -21,10 +21,10 @@ impl TurnMiddleware for DlpMiddleware {
         let dlp_report =
             crate::dlp::redact_messages_for_llm_in_place(llm_messages, ctx.config.dlp_config);
         if dlp_report.count > 0 {
-            let _ = ctx.event_tx.try_send(AgentEvent::DlpRedacted {
-                count: dlp_report.count,
-                categories: dlp_report.categories,
-            });
+            let _ = ctx.event_tx.try_send(AgentEvent::dlp_redacted(
+                dlp_report.count,
+                dlp_report.categories,
+            ));
         }
         Ok(())
     }
@@ -91,7 +91,7 @@ mod tests {
         assert!(!llm_messages[0].content.contains("sk-1234567890"));
         assert!(matches!(
             rx.try_recv(),
-            Ok(AgentEvent::DlpRedacted { count, .. }) if count >= 1
+            Ok(AgentEvent::DlpRedacted(ref payload)) if payload.count >= 1
         ));
     }
 }

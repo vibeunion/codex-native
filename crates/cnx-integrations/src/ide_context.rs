@@ -681,6 +681,128 @@ pub fn jetbrains_bridge_script() -> String {
     jetbrains_bridge_script_with_exe(&executable)
 }
 
+/// Builds the CLI command and arguments to open `file_path` at an optional 1-based `line` and `column`
+/// in the user's preferred external editor (`VS Code`, `Cursor`, `Windsurf`, `Zed`, `JetBrains`, `Sublime`, or OS default).
+pub fn build_external_editor_open_command(
+    preferred_editor: Option<&str>,
+    file_path: &Path,
+    line: Option<usize>,
+    column: Option<usize>,
+) -> (String, Vec<String>) {
+    let path_str = file_path.to_string_lossy().into_owned();
+    let ln = line.filter(|l| *l > 0);
+    let col = column.filter(|c| *c > 0).unwrap_or(1);
+    let loc_spec = match ln {
+        Some(l) => format!("{path_str}:{l}:{col}"),
+        None => path_str.clone(),
+    };
+
+    let norm = preferred_editor.unwrap_or("").trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "cursor" => ("cursor".into(), vec!["--goto".into(), loc_spec]),
+        "windsurf" => ("windsurf".into(), vec!["--goto".into(), loc_spec]),
+        "zed" => ("zed".into(), vec![loc_spec]),
+        "sublime" | "subl" | "sublime text" => ("subl".into(), vec![loc_spec]),
+        "jetbrains" | "idea" | "intellij" | "rustrover" | "pycharm" | "webstorm" | "goland"
+        | "clion" => {
+            let bin = match norm.as_str() {
+                "rustrover" => "rustrover",
+                "pycharm" => "pycharm",
+                "webstorm" => "webstorm",
+                "goland" => "goland",
+                "clion" => "clion",
+                _ => "idea",
+            };
+            let mut args = Vec::new();
+            if let Some(l) = ln {
+                args.push("--line".into());
+                args.push(l.to_string());
+                args.push("--column".into());
+                args.push(col.to_string());
+            }
+            args.push(path_str);
+            (bin.into(), args)
+        }
+        "code" | "vscode" | "vs code" | "visual studio code" => {
+            ("code".into(), vec!["--goto".into(), loc_spec])
+        }
+        _ => {
+            // Default to `code --goto` when blank or unrecognized, with OS fallback in `open_file_in_external_editor`.
+            ("code".into(), vec!["--goto".into(), loc_spec])
+        }
+    }
+}
+
+/// Launches the user's external editor at `file_path:line:column`, falling back cleanly to the OS file opener
+/// (`open` on macOS, `xdg-open` on Linux, `cmd /C start` on Windows) if the editor CLI is not on `PATH`.
+pub fn open_file_in_external_editor(
+    preferred_editor: Option<&str>,
+    file_path: &Path,
+    line: Option<usize>,
+    column: Option<usize>,
+) -> Result<String> {
+    let (program, args) =
+        build_external_editor_open_command(preferred_editor, file_path, line, column);
+    let mut cmd = std::process::Command::new(&program);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cnx_protocol::process::hide_std_console_window(&mut cmd);
+    if cmd.spawn().is_ok() {
+        return Ok(format!("{program} {}", args.join(" ")));
+    }
+
+    // Fallback: try `cursor --goto`, `zed`, or OS default file launcher.
+    for fallback_prog in ["cursor", "zed"] {
+        if fallback_prog == program {
+            continue;
+        }
+        let (fb_bin, fb_args) =
+            build_external_editor_open_command(Some(fallback_prog), file_path, line, column);
+        let mut fb = std::process::Command::new(&fb_bin);
+        fb.args(&fb_args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cnx_protocol::process::hide_std_console_window(&mut fb);
+        if fb.spawn().is_ok() {
+            return Ok(format!("{fb_bin} {}", fb_args.join(" ")));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut os_cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(file_path);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    let mut os_cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(file_path);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut os_cmd = {
+        let mut c = std::process::Command::new("cmd");
+        c.args(["/C", "start", ""]).arg(file_path);
+        c
+    };
+    os_cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cnx_protocol::process::hide_std_console_window(&mut os_cmd);
+    os_cmd.spawn().with_context(|| {
+        format!(
+            "Failed to launch external editor for {}",
+            file_path.display()
+        )
+    })?;
+    Ok(format!("os-open {}", file_path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -778,5 +900,29 @@ mod tests {
         assert_eq!(snapshot.cursor_line, Some(42));
         assert_eq!(snapshot.selection_text.as_deref(), Some("print(1)"));
         assert!(snapshot.updated_at > 0);
+    }
+
+    #[test]
+    fn external_editor_open_command_formats_exact_file_line_column() {
+        let p = Path::new("/repo/src/lib.rs");
+        let (bin, args) = build_external_editor_open_command(Some("VS Code"), p, Some(42), Some(8));
+        assert_eq!(bin, "code");
+        assert_eq!(args, vec!["--goto", "/repo/src/lib.rs:42:8"]);
+
+        let (c_bin, c_args) = build_external_editor_open_command(Some("Cursor"), p, Some(15), None);
+        assert_eq!(c_bin, "cursor");
+        assert_eq!(c_args, vec!["--goto", "/repo/src/lib.rs:15:1"]);
+
+        let (z_bin, z_args) = build_external_editor_open_command(Some("Zed"), p, Some(9), Some(3));
+        assert_eq!(z_bin, "zed");
+        assert_eq!(z_args, vec!["/repo/src/lib.rs:9:3"]);
+
+        let (jb_bin, jb_args) =
+            build_external_editor_open_command(Some("RustRover"), p, Some(77), Some(2));
+        assert_eq!(jb_bin, "rustrover");
+        assert_eq!(
+            jb_args,
+            vec!["--line", "77", "--column", "2", "/repo/src/lib.rs"]
+        );
     }
 }

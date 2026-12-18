@@ -179,8 +179,8 @@ async fn rejected_history_prevents_execution_and_records_known_not_started() {
         assert!(run.checkpoints.recv().await.is_none());
         assert!(
             std::iter::from_fn(|| run.events.try_recv().ok()).any(|event| {
-                matches!(event, AgentEvent::ToolCallFinished { is_error: true, output, .. }
-                if output.contains("Tool was not started"))
+                matches!(event, AgentEvent::ToolCallFinished(ref ev)
+                if ev.is_error && ev.output.contains("Tool was not started"))
             })
         );
     }

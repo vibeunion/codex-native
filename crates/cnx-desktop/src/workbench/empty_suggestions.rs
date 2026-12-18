@@ -30,6 +30,9 @@ impl PiDesktopApp {
             .count();
 
         let mut cards: Vec<AnyElement> = Vec::new();
+        let is_scratchpad = cnx_runtime::scratchpad::is_scratchpad_workspace(&self.workspace_dir);
+        let active_target = self.effective_draft_execution_target();
+        let model_ready = self.has_active_model_credential() || !self.api_key.trim().is_empty();
 
         // 1. Live Dirty Diff Card
         if dirty_files > 0 {
@@ -182,15 +185,324 @@ impl PiDesktopApp {
             ));
         }
 
+        // Pre-thread execution target bar: [Local | Worktree | Zero-Git Scratchpad]
+        let env_picker_bar = div()
+            .id("empty-stage-env-picker")
+            .h_flex()
+            .flex_wrap()
+            .items_center()
+            .justify_center()
+            .gap_1p5()
+            .child(
+                div()
+                    .text_size(self.ui_px(11.5))
+                    .text_color(colors.text_muted)
+                    .child(if is_zh { "执行环境：" } else { "Target:" }),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .p(px(2.))
+                    .gap(px(2.))
+                    .rounded(px(8.))
+                    .bg(colors.panel_surface)
+                    .border_1()
+                    .border_color(colors.border_subtle)
+                    .child(
+                        Button::new("empty-env-local")
+                            .ghost()
+                            .xsmall()
+                            .selected(
+                                !is_scratchpad
+                                    && active_target == crate::ui_state::DraftExecutionTarget::Local,
+                            )
+                            .child(if is_zh { "本地工作区" } else { "Local" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_draft_execution_target(
+                                    crate::ui_state::DraftExecutionTarget::Local,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("empty-env-worktree")
+                            .ghost()
+                            .xsmall()
+                            .selected(
+                                !is_scratchpad
+                                    && active_target
+                                        == crate::ui_state::DraftExecutionTarget::Worktree,
+                            )
+                            .tooltip(if is_zh {
+                                "在独立 Git Worktree 分支隔离执行，不改动主目录"
+                            } else {
+                                "Isolate changes in a dedicated Git Worktree branch"
+                            })
+                            .child(if is_zh { "隔离树 (Worktree)" } else { "Worktree" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_draft_execution_target(
+                                    crate::ui_state::DraftExecutionTarget::Worktree,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                    .child(
+                        Button::new("empty-env-scratchpad")
+                            .ghost()
+                            .xsmall()
+                            .selected(is_scratchpad)
+                            .tooltip(if is_zh {
+                                "无需新建 Git 仓库，一键进入草稿箱快速实验并在满意后升级为正式项目"
+                            } else {
+                                "Experiment immediately in scratchpad with zero Git setup"
+                            })
+                            .child(if is_zh { "零 Git 草稿箱" } else { "Scratchpad" })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_zero_git_scratchpad_action(window, cx);
+                            })),
+                    ),
+            )
+            .when(is_scratchpad, |bar| {
+                bar.child(
+                    Button::new("empty-promote-scratchpad-git")
+                        .secondary()
+                        .xsmall()
+                        .child(if is_zh { "升级为 Git 项目" } else { "Promote to Git" })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.promote_active_scratchpad_to_git_action(cx);
+                        })),
+                )
+            });
+
+        let onboarding_wizard: Option<AnyElement> =
+            (!self.preferences.onboarding_completed).then(|| {
+                let ws_name = self
+                    .workspace_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("workspace")
+                    .to_string();
+                div()
+                    .id("first-run-onboarding-wizard")
+                    .w_full()
+                    .max_w(px(640.))
+                    .p_3p5()
+                    .rounded(px(14.))
+                    .bg(colors.panel_surface)
+                    .border_1()
+                    .border_color(colors.link)
+                    .v_flex()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .w_full()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        Icon::new(Glyph::Sparkles)
+                                            .size(px(15.))
+                                            .text_color(colors.link),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_px(13.))
+                                            .font_semibold()
+                                            .text_color(colors.text)
+                                            .child(if is_zh {
+                                                "30 秒快速上手向导"
+                                            } else {
+                                                "30-Second Quick Start"
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                Button::new("onboarding-complete-dismiss")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(if is_zh { "完成引导" } else { "Done" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preferences.onboarding_completed = true;
+                                        this.persist_active_session();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .v_flex()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_px(12.))
+                                            .text_color(colors.text)
+                                            .child(if model_ready {
+                                                if is_zh {
+                                                    format!(
+                                                        "1. 模型连接已就绪（当前：{}）",
+                                                        self.effective_model_id()
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "1. Model provider ready ({})",
+                                                        self.effective_model_id()
+                                                    )
+                                                }
+                                            } else if is_zh {
+                                                "1. 连接模型渠道或配置 API Key".to_string()
+                                            } else {
+                                                "1. Connect a model provider or API key".to_string()
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("onboarding-step-provider")
+                                            .secondary()
+                                            .xsmall()
+                                            .child(if model_ready {
+                                                if is_zh { "切换模型" } else { "Models" }
+                                            } else if is_zh {
+                                                "立即配置"
+                                            } else {
+                                                "Configure"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings_ui.show_settings = true;
+                                                this.settings_ui.settings_section =
+                                                    crate::ui_primitives::SettingsSection::Providers;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_px(12.))
+                                            .text_color(colors.text)
+                                            .child(if is_zh {
+                                                format!("2. 选择工作目录（当前：{ws_name}）")
+                                            } else {
+                                                format!("2. Choose workspace (active: {ws_name})")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new("onboarding-step-scratchpad")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .child(if is_zh {
+                                                        "进入草稿箱"
+                                                    } else {
+                                                        "Scratchpad"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.open_zero_git_scratchpad_action(
+                                                                window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("onboarding-step-open-folder")
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .child(if is_zh {
+                                                        "打开项目..."
+                                                    } else {
+                                                        "Open Folder..."
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.select_project(None, window, cx);
+                                                        },
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_px(12.))
+                                            .text_color(colors.text)
+                                            .child(if is_zh {
+                                                "3. 发起首个协作任务（支持段落/代码块 ①②③ 多处批注）"
+                                            } else {
+                                                "3. Run your first task (with ①②③ multi-span annotations)"
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new("onboarding-step-starter-prompt")
+                                            .primary()
+                                            .xsmall()
+                                            .child(if is_zh {
+                                                "填入示例任务"
+                                            } else {
+                                                "Try Starter Task"
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.preferences.onboarding_completed = true;
+                                                this.persist_active_session();
+                                                let prompt = if this.language == Language::Chinese {
+                                                    "请扫描当前工作区目录结构，总结核心模块职责并给出可立即执行的下一步改进建议。".to_string()
+                                                } else {
+                                                    "Scan this workspace layout, summarize core responsibilities, and suggest high-impact next improvements.".to_string()
+                                                };
+                                                this.prefill_composer_draft(prompt, window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
+
         div()
             .w_full()
             .max_w(max_w)
             .px_4()
-            .h_flex()
-            .flex_wrap()
-            .justify_center()
-            .gap_2p5()
-            .children(cards.into_iter().take(3))
+            .v_flex()
+            .items_center()
+            .gap_3()
+            .when_some(onboarding_wizard, |col, wiz| col.child(wiz))
+            .child(env_picker_bar)
+            .child(
+                div()
+                    .w_full()
+                    .h_flex()
+                    .flex_wrap()
+                    .justify_center()
+                    .gap_2p5()
+                    .children(cards.into_iter().take(3)),
+            )
             .into_any_element()
     }
 

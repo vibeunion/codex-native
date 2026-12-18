@@ -4,6 +4,10 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(all(target_os = "linux", not(target_env = "musl")))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use cnx_runtime::skills::{SkillCategory, SkillRegistry};
 use cnx_runtime::{
     auth::CredentialStore, AgentEvent, AppIdentity, EngineKind, Message, ModelConfig, PiAgent,
@@ -31,6 +35,7 @@ mod floating_hud;
 pub(crate) mod frame_telemetry;
 mod generative_ui;
 mod headless_platform;
+pub(crate) mod inline_annotations;
 mod installer;
 mod interactions;
 #[cfg(target_os = "linux")]

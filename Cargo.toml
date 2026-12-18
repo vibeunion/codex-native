@@ -69,6 +69,7 @@ brush-core = "0.6.0"
 brush-builtins = "0.3.0"
 uuid = { version = "1.29.3", features = ["v5"] }
 zbus = { version = "5.19.0", default-features = false, features = ["async-io", "blocking-api"] }
+mimalloc = { version = "0.1", default-features = false }
 
 # Compatibility patch for gpui-fast 0.1.23 (ScrollDelta::Pages and FontFeatures API).
 # Remove once nsh-platform-gpui publishes an upstream fix.

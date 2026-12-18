@@ -855,8 +855,8 @@ async fn run_worker_wave(
                             if matches!(
                                 &event,
                                 AgentEvent::TextDelta(_)
-                                    | AgentEvent::ToolCallStarted { .. }
-                                    | AgentEvent::ToolCallFinished { .. }
+                                    | AgentEvent::ToolCallStarted(_)
+                                    | AgentEvent::ToolCallFinished(_)
                             ) {
                                 let _ = updates_tx.send((index, event)).await;
                             }
@@ -1081,9 +1081,10 @@ async fn run_worker_wave(
                             node.detail.push_str(&text);
                             node.detail = preview(&node.detail);
                         }
-                        AgentEvent::ToolCallStarted {
-                            name, arguments, ..
-                        } => {
+                        AgentEvent::ToolCallStarted(ev) => {
+                            let crate::types::ToolCallStartedEvent {
+                                name, arguments, ..
+                            } = *ev;
                             let target_hint = ["command", "path", "file", "query", "pattern"]
                                 .iter()
                                 .find_map(|k| arguments.get(*k).and_then(|v| v.as_str()))
@@ -1101,13 +1102,14 @@ async fn run_worker_wave(
                             node.detail.push_str(&format!("\n[Running tool: {name}{target_hint}]\n"));
                             node.detail = preview(&node.detail);
                         }
-                        AgentEvent::ToolCallFinished {
-                            id,
-                            name,
-                            output,
-                            is_error,
-                            ..
-                        } => {
+                        AgentEvent::ToolCallFinished(ev) => {
+                            let crate::types::ToolCallFinishedEvent {
+                                id,
+                                name,
+                                output,
+                                is_error,
+                                ..
+                            } = *ev;
                             let status = if is_error { "error" } else { "ok" };
                             node.detail.push_str(&format!("\n[Tool done: {name} ({status})]\n"));
                             node.detail = preview(&node.detail);
@@ -1891,12 +1893,12 @@ pub async fn execute(
                 None if out.stderr.is_empty() => out.stdout,
                 None => out.stderr,
             };
-            let _ = event_tx.try_send(AgentEvent::HookExecuted {
-                event: "subagent_stop".into(),
-                name: out.hook_name,
-                ok: !out.blocked && out.exit_code == 0,
+            let _ = event_tx.try_send(AgentEvent::hook_executed(
+                "subagent_stop",
+                out.hook_name,
+                !out.blocked && out.exit_code == 0,
                 output,
-            });
+            ));
         }
     }
     snapshot.delivery = preview(&report);

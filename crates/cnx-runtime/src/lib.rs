@@ -37,10 +37,12 @@ pub use codex_app_server::{
 };
 
 pub use cnx_integrations::{
-    agent_config, cli_handoff, codex_automations, codex_import, codex_plugins, cross_import,
-    custom_prompts, dev_server, doc_cache, doctor, gist_sync, git_hooks, github_actions,
-    ide_context, keep_awake, local_memory, marketplace, multi_root, project_tasks, remote_control,
-    rewind, skill_eval, team_config, transcript_search, updater, voice_models, worktree,
+    agent_config, bg_scheduler, cli_handoff, codex_automations, codex_import, codex_plugins,
+    cross_import, custom_prompts, dev_server, doc_cache, doctor, gist_sync, git_hooks,
+    github_actions, ide_context, im_bot, keep_awake, local_memory, marketplace, monorepo,
+    multi_root, project_tasks, remote_control, rewind, scratchpad, skill_crystallizer, skill_eval,
+    team_config, transcript_search,
+    updater, voice_models, worktree,
 };
 pub use cnx_mcp as mcp;
 pub use cnx_policy::{audit_log, codex_rules, dlp, hook_trust, hooks, output_spool, runtime};
@@ -153,9 +155,10 @@ pub use hooks::{
     MIMOSA_HOOK_ID_PREFIX,
 };
 pub use ide_context::{
-    build_ide_context_snapshot_from_args, default_ide_context_path, format_ide_context_prompt,
-    inspect_ide_bridge_extensions, install_ide_bridge_extension, jetbrains_bridge_script,
-    jetbrains_bridge_script_with_exe, read_ide_context_snapshot, uninstall_ide_bridge_extension,
+    build_external_editor_open_command, build_ide_context_snapshot_from_args,
+    default_ide_context_path, format_ide_context_prompt, inspect_ide_bridge_extensions,
+    install_ide_bridge_extension, jetbrains_bridge_script, jetbrains_bridge_script_with_exe,
+    open_file_in_external_editor, read_ide_context_snapshot, uninstall_ide_bridge_extension,
     write_ide_context_from_args, write_ide_context_snapshot, IdeContextSnapshot, IdeDiagnostic,
     IdeExtensionStatus, IdeExtensionTarget,
 };

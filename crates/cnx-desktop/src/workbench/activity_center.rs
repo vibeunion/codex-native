@@ -810,6 +810,7 @@ impl PiDesktopApp {
                     ),
             )
             .child(self.render_activity_command_center_strip(c, cx))
+            .when_some(self.render_cross_project_triage_deck(c, cx), |view, deck| view.child(deck))
             .when(nothing_visible, |view| {
                 view.child(
                     div()
@@ -1129,6 +1130,186 @@ impl PiDesktopApp {
                     }),
             )
             .into_any_element()
+    }
+
+    fn render_cross_project_triage_deck(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let mut live_overlays = Vec::new();
+        for (sid, run) in &self.active_runs {
+            let awaiting = run.pending_approval.is_some() || run.pending_question.is_some();
+            if awaiting {
+                let ws_path = self.session_workspace_dir(sid);
+                let title = self
+                    .session_ref(sid)
+                    .map(|s| s.title.clone())
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| sid.clone());
+                live_overlays.push(cnx_app::triage_inbox::LiveRunTriageOverlay {
+                    workspace_dir: ws_path,
+                    session_id: sid.clone(),
+                    title,
+                    awaiting_approval_or_question: true,
+                    detail: run.status_message.clone(),
+                    error: None,
+                    updated_at_ms: normalize_epoch_ms(desktop_state::now() as i64),
+                });
+            }
+        }
+        thread_local! {
+            static TRIAGE_CACHE: std::cell::RefCell<
+                Option<(u64, usize, Vec<cnx_app::triage_inbox::CrossProjectTriageItem>)>,
+            > = const { std::cell::RefCell::new(None) };
+        }
+        let bucket = desktop_state::now() / 4;
+        let active_ws = self.active_workspace_dir();
+        let items = TRIAGE_CACHE.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if let Some((b, ov_len, cached)) = guard.as_ref() {
+                if *b == bucket && *ov_len == live_overlays.len() {
+                    return cached.clone();
+                }
+            }
+            let loaded = cnx_app::triage_inbox::collect_cross_project_triage_inbox_in_root(
+                &desktop_state::state_root(),
+                std::slice::from_ref(&active_ws),
+                &live_overlays,
+                8,
+            );
+            *guard = Some((bucket, live_overlays.len(), loaded.clone()));
+            loaded
+        });
+
+        if items.is_empty() {
+            return None;
+        }
+        let is_zh = self.language == Language::Chinese;
+        Some(
+            div()
+                .id("cross-project-urgency-triage-deck")
+                .p_4()
+                .rounded(px(14.))
+                .border_1()
+                .border_color(rgba(c.card_border))
+                .bg(rgb(c.card_bg))
+                .v_flex()
+                .gap_2()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(self.ui_text(13.))
+                                .font_semibold()
+                                .text_color(rgb(c.text_primary))
+                                .child(self.tr(
+                                    "跨项目紧急度待处理队列（待我决策 → 待审阅变更 → 执行异常 → 后台定时产出）",
+                                    "Cross-Project Urgency Triage (Decision → Review → Failed → Scheduled)",
+                                )),
+                        )
+                        .child(
+                            div()
+                                .px(px(7.))
+                                .py(px(1.))
+                                .rounded_full()
+                                .bg(rgba(c.card_user_bg))
+                                .text_size(px(11.))
+                                .text_color(rgba(c.foreground_subtle))
+                                .child(items.len().to_string()),
+                        ),
+                )
+                .children(items.into_iter().enumerate().map(|(idx, item)| {
+                    let (zh_b, en_b) = item.urgency.label_zh_en();
+                    let badge_txt = if is_zh { zh_b } else { en_b };
+                    let accent = match item.urgency {
+                        cnx_app::triage_inbox::TriageUrgency::PendingDecision => c.workflow_active,
+                        cnx_app::triage_inbox::TriageUrgency::ReadyToReview => c.link,
+                        cnx_app::triage_inbox::TriageUrgency::FailedRun => c.workflow_error,
+                        cnx_app::triage_inbox::TriageUrgency::AutomationDelivery => c.accent_green,
+                    };
+                    let target_ws = item.workspace_dir.clone();
+                    let target_sid = item.session_id.clone();
+                    div()
+                        .id(SharedString::from(format!("triage-row-{idx}")))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .flex_1()
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(rgba((accent << 8) | 0x20))
+                                        .text_size(px(10.5))
+                                        .font_medium()
+                                        .text_color(rgb(accent))
+                                        .child(badge_txt),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.))
+                                        .py(px(1.))
+                                        .rounded(px(5.))
+                                        .bg(rgba(c.card_user_bg))
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(item.workspace_name),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .font_medium()
+                                        .text_size(self.ui_text(12.5))
+                                        .child(item.title),
+                                )
+                                .when(!item.detail.is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(item.detail),
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new(format!("triage-jump-{idx}"))
+                                .secondary()
+                                .xsmall()
+                                .child(self.tr("直达处理", "Jump"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.sidebar.selected_nav = "chat";
+                                    if target_ws.is_dir() && target_ws != this.workspace_dir {
+                                        this.select_project(Some(target_ws.clone()), window, cx);
+                                    }
+                                    if this.session_ref(&target_sid).is_some() {
+                                        this.activate_conversation(&target_sid, window, cx);
+                                    }
+                                })),
+                        )
+                }))
+                .into_any_element(),
+        )
     }
 }
 

@@ -10,7 +10,14 @@ impl PiDesktopApp {
     ) {
         let run_workspace = self.session_workspace_dir(&session_id);
         let plan_mode = self.plan_mode_sessions.contains(&session_id);
+        let sess_profile_override = self
+            .session_ref(&session_id)
+            .and_then(|s| parse_session_policy_profile_override(s.policy_profile_override.as_deref()));
+        let sess_sandbox_override = self
+            .session_ref(&session_id)
+            .and_then(|s| parse_session_sandbox_mode_override(s.sandbox_mode_override.as_deref()));
         let effective_profile = resolve_effective_policy_profile(
+            sess_profile_override,
             self.project_overrides.policy_profile,
             self.preferences.policy_profile,
             self.preferences.engine,
@@ -18,6 +25,7 @@ impl PiDesktopApp {
         );
         let effective_sandbox = resolve_effective_sandbox_mode(
             plan_mode,
+            sess_sandbox_override,
             self.project_overrides.sandbox_mode,
             self.preferences.sandbox_mode,
             effective_profile,

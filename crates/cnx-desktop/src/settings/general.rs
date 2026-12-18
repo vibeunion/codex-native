@@ -1108,6 +1108,7 @@ impl PiDesktopApp {
                         .v_flex()
                         .gap(px(16.))
                         .child(self.mobile_remote_control_card(c, cx))
+                        .child(self.im_bot_gateway_card(c, cx))
                         .child(self.direct_remote_bridge_card(c, cx))
                         .child(self.optional_plugins_and_remote_sandbox_card(c, cx))
                         .into_any_element()

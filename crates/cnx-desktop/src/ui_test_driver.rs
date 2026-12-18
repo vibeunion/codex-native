@@ -1085,6 +1085,40 @@ fn parse_approval_decision_slug(raw: &str, reason: Option<String>) -> Option<Too
     }
 }
 
+fn parse_annotation_kind_slug(
+    raw: &str,
+) -> Option<crate::inline_annotations::AnnotationTargetKind> {
+    use crate::inline_annotations::AnnotationTargetKind;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "paragraph" | "para" | "p" => Some(AnnotationTargetKind::Paragraph),
+        "reasoning" | "reasoning_step" | "thought" => Some(AnnotationTargetKind::ReasoningStep),
+        "code" | "code_block" | "codeblock" => Some(AnnotationTargetKind::CodeBlock),
+        _ => None,
+    }
+}
+
+fn parse_share_access_mode_slug(raw: &str) -> Option<cnx_app::github::ShareAccessMode> {
+    use cnx_app::github::ShareAccessMode;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "view_only" | "viewonly" | "readonly" | "read_only" => Some(ShareAccessMode::ViewOnly),
+        "fork_and_continue" | "fork" | "continue" => Some(ShareAccessMode::ForkAndContinue),
+        _ => None,
+    }
+}
+
+fn extract_share_json_path_from_notice(notice: &str) -> Option<PathBuf> {
+    let tail = notice
+        .rsplit_once("）：")
+        .map(|(_, p)| p)
+        .or_else(|| notice.rsplit_once("): ").map(|(_, p)| p))?
+        .trim();
+    if tail.ends_with(".json") {
+        Some(PathBuf::from(tail))
+    } else {
+        None
+    }
+}
+
 fn role_label(role: &Role) -> &'static str {
     match role {
         Role::System => "system",
@@ -1094,7 +1128,7 @@ fn role_label(role: &Role) -> &'static str {
     }
 }
 
-fn build_ui_snapshot(app: &PiDesktopApp) -> Value {
+fn build_ui_snapshot(app: &PiDesktopApp, cx: &App) -> Value {
     let active_messages: Vec<Value> = app
         .session
         .messages
@@ -1212,6 +1246,9 @@ fn build_ui_snapshot(app: &PiDesktopApp) -> Value {
         "id": app.session.id,
         "title": app.session.title,
         "engine": format!("{:?}", app.session.engine),
+        "sandbox_mode_override": app.session.sandbox_mode_override,
+        "policy_profile_override": app.session.policy_profile_override,
+        "package_scope": app.session.package_scope,
         "message_count": app.session.messages.len(),
         "messages": active_messages,
     });
@@ -1348,9 +1385,72 @@ fn build_ui_snapshot(app: &PiDesktopApp) -> Value {
         })
         .collect();
 
+    let composer_draft = app.input_state.read(cx).value().to_string();
+    let settings_search_query = app
+        .settings_ui
+        .settings_search_input
+        .read(cx)
+        .value()
+        .to_string();
+    let has_non_system_messages = app.session.messages.iter().any(|m| m.role != Role::System);
+    let onboarding_json = json!({
+        "completed": app.preferences.onboarding_completed,
+        "wizard_visible": !app.preferences.onboarding_completed
+            && !app.settings_ui.show_settings
+            && app.sidebar.selected_nav == "chat"
+            && !has_non_system_messages,
+        "settings_expert_mode": app.preferences.settings_expert_mode,
+        "settings_search_query": settings_search_query,
+        "settings_search_hits_count": app.active_settings_search_hit_count(cx),
+        "visible_settings_sections": app.visible_settings_nav_section_keys(cx),
+    });
+
+    let ann_queue = app.draft_state.inline_annotations.get(&app.session.id);
+    let ann_items_json: Vec<Value> = ann_queue
+        .map(|q| {
+            q.items()
+                .iter()
+                .map(|it| {
+                    json!({
+                        "number": it.number,
+                        "badge": crate::inline_annotations::circled_annotation_badge(it.number),
+                        "kind": it.kind.label(false),
+                        "anchor_key": it.anchor_key,
+                        "target_title": it.target_title,
+                        "excerpt": it.excerpt,
+                        "comment": it.comment,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let inline_annotations_json = json!({
+        "count": ann_items_json.len(),
+        "active_editor_open": app.draft_state.active_annotation_target.is_some(),
+        "items": ann_items_json,
+        "prompt_appendix_preview": ann_queue
+            .and_then(|q| q.format_prompt_appendix(app.language == Language::Chinese)),
+    });
+
+    let mut selected_turns: Vec<usize> = app
+        .overlay_ui
+        .share_selected_turns
+        .iter()
+        .copied()
+        .collect();
+    selected_turns.sort_unstable();
+    let share_bundle_json = json!({
+        "selected_turns": selected_turns,
+        "last_notice": app.overlay_ui.share_last_notice,
+    });
+    let active_ws = app.active_workspace_dir();
+
     json!({
         "pid": std::process::id(),
-        "workspace_dir": app.active_workspace_dir().display().to_string(),
+        "workspace_dir": active_ws.display().to_string(),
+        "is_scratchpad_workspace": cnx_runtime::scratchpad::is_scratchpad_workspace(&active_ws),
+        "workspace_has_git": active_ws.join(".git").exists(),
+        "composer_draft": composer_draft,
         "language": if app.language == Language::Chinese { "zh" } else { "en" },
         "selected_nav": app.sidebar.selected_nav,
         "show_settings": app.settings_ui.show_settings,
@@ -1367,6 +1467,9 @@ fn build_ui_snapshot(app: &PiDesktopApp) -> Value {
         "status_message": app.status_message,
         "performance_hud_enabled": app.preferences.performance_hud_enabled,
         "run_error": app.run_error,
+        "onboarding": onboarding_json,
+        "inline_annotations": inline_annotations_json,
+        "share_bundle": share_bundle_json,
         "provider_registry": {
             "active_model_key": app.provider_ui.provider_registry.active_model_key,
             "channel_fetching_id": app.provider_ui.channel_fetching_id,
@@ -1400,7 +1503,7 @@ fn dispatch_foreground_rpc(
             "version": env!("CARGO_PKG_VERSION"),
             "brand": app.identity.brand_name,
         })),
-        "ui/snapshot" => Ok(build_ui_snapshot(app)),
+        "ui/snapshot" => Ok(build_ui_snapshot(app, cx)),
         "ui/perf_snapshot" | "perf.snapshot" => Ok(app
             .caches
             .frame_telemetry
@@ -2051,7 +2154,478 @@ fn dispatch_foreground_rpc(
                 app.publish_remote_host_snapshot();
             }
             cx.notify();
-            Ok(build_ui_snapshot(app)["remote_control"].clone())
+            Ok(build_ui_snapshot(app, cx)["remote_control"].clone())
+        }
+        "ui/onboarding" => {
+            if let Some(expert) = params.get("settings_expert_mode").and_then(Value::as_bool) {
+                app.preferences.settings_expert_mode = expert;
+                app.persist_active_session();
+            }
+            if let Some(q) = params.get("settings_search_query").and_then(Value::as_str) {
+                let query = q.to_string();
+                app.settings_ui
+                    .settings_search_input
+                    .update(cx, |inp, cx| inp.set_value(query, window, cx));
+            }
+            if let Some(act) = params.get("action").and_then(Value::as_str) {
+                match act.trim().to_ascii_lowercase().as_str() {
+                    "reset" => {
+                        app.preferences.onboarding_completed = false;
+                        app.settings_ui.show_settings = false;
+                        app.sidebar.selected_nav = "chat";
+                        if app.session.messages.iter().any(|m| m.role != Role::System) {
+                            app.new_conversation(window, cx);
+                        }
+                        app.persist_active_session();
+                    }
+                    "try_starter_task" => {
+                        app.preferences.onboarding_completed = true;
+                        app.persist_active_session();
+                        let prompt = if app.language == Language::Chinese {
+                            "请扫描当前工作区目录结构，总结核心模块职责并给出可立即执行的下一步改进建议。".to_string()
+                        } else {
+                            "Scan this workspace layout, summarize core responsibilities, and suggest high-impact next improvements.".to_string()
+                        };
+                        app.prefill_composer_draft(prompt, window, cx);
+                    }
+                    "complete" => {
+                        app.preferences.onboarding_completed = true;
+                        app.persist_active_session();
+                    }
+                    "clear_draft" => {
+                        app.prefill_composer_draft(String::new(), window, cx);
+                        app.draft_state.drafts.remove(&app.session.id);
+                    }
+                    other => {
+                        return Err((
+                            -32602,
+                            format!("Invalid ui/onboarding action '{other}'"),
+                        ));
+                    }
+                }
+            }
+            cx.notify();
+            let snap = build_ui_snapshot(app, cx);
+            Ok(json!({
+                "ok": true,
+                "onboarding": snap["onboarding"],
+                "composer_draft": snap["composer_draft"],
+            }))
+        }
+        "ui/annotation" => {
+            let act = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("queue")
+                .trim()
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "queue" => {
+                    let kind_raw = params
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("paragraph");
+                    let kind = parse_annotation_kind_slug(kind_raw).ok_or_else(|| {
+                        (-32602, format!("Invalid annotation kind '{kind_raw}'"))
+                    })?;
+                    let anchor_key = params
+                        .get("anchor_key")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| (-32602, "ui/annotation queue requires 'anchor_key'".into()))?
+                        .to_string();
+                    let target_title = params
+                        .get("target_title")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Target")
+                        .trim()
+                        .to_string();
+                    let excerpt = params
+                        .get("excerpt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let comment = params
+                        .get("comment")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| (-32602, "ui/annotation queue requires non-empty 'comment'".into()))?
+                        .to_string();
+                    app.open_inline_annotation_editor(
+                        kind,
+                        anchor_key,
+                        target_title,
+                        excerpt,
+                        window,
+                        cx,
+                    );
+                    app.overlay_ui
+                        .annotation_comment_input
+                        .update(cx, |inp, cx| inp.set_value(comment, window, cx));
+                    app.commit_active_inline_annotation(window, cx);
+                }
+                "remove" => {
+                    let num = params
+                        .get("number")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| (-32602, "ui/annotation remove requires 'number'".into()))?
+                        as usize;
+                    if let Some(q) = app.draft_state.inline_annotations.get_mut(&app.session.id) {
+                        q.remove_by_number(num);
+                    }
+                    cx.notify();
+                }
+                "clear" => {
+                    app.draft_state.inline_annotations.remove(&app.session.id);
+                    app.draft_state.active_annotation_target = None;
+                    cx.notify();
+                }
+                other => {
+                    return Err((-32602, format!("Invalid ui/annotation action '{other}'")));
+                }
+            }
+            Ok(build_ui_snapshot(app, cx)["inline_annotations"].clone())
+        }
+        "ui/scratchpad" => {
+            let act = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("open")
+                .trim()
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "open" => {
+                    let target_dir = cnx_runtime::scratchpad::default_scratchpad_dir();
+                    app.open_zero_git_scratchpad_action(window, cx);
+                    Ok(json!({
+                        "ok": true,
+                        "target_dir": target_dir.display().to_string(),
+                    }))
+                }
+                "promote_to_git" => {
+                    app.promote_active_scratchpad_to_git_action(cx);
+                    let active_ws = app.active_workspace_dir();
+                    let has_git = active_ws.join(".git").exists();
+                    Ok(json!({
+                        "ok": has_git,
+                        "workspace_dir": active_ws.display().to_string(),
+                        "workspace_has_git": has_git,
+                        "is_scratchpad_workspace": cnx_runtime::scratchpad::is_scratchpad_workspace(&active_ws),
+                        "status_message": app.status_message,
+                    }))
+                }
+                "switch_workspace" => {
+                    let raw_path = params
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            (-32602, "ui/scratchpad switch_workspace requires 'path'".into())
+                        })?;
+                    app.select_project(Some(PathBuf::from(raw_path)), window, cx);
+                    Ok(json!({
+                        "ok": true,
+                        "requested_path": raw_path,
+                    }))
+                }
+                other => Err((-32602, format!("Invalid ui/scratchpad action '{other}'"))),
+            }
+        }
+        "ui/share_bundle" => {
+            let act = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("export")
+                .trim()
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "select_turns" => {
+                    app.overlay_ui.share_selected_turns.clear();
+                    if let Some(arr) = params.get("turns").and_then(Value::as_array) {
+                        for item in arr {
+                            if let Some(idx) = item.as_u64() {
+                                app.overlay_ui.share_selected_turns.insert(idx as usize);
+                            }
+                        }
+                    }
+                    cx.notify();
+                    Ok(build_ui_snapshot(app, cx)["share_bundle"].clone())
+                }
+                "export" => {
+                    if let Some(arr) = params.get("turns").and_then(Value::as_array) {
+                        app.overlay_ui.share_selected_turns.clear();
+                        for item in arr {
+                            if let Some(idx) = item.as_u64() {
+                                app.overlay_ui.share_selected_turns.insert(idx as usize);
+                            }
+                        }
+                    }
+                    let mode_raw = params
+                        .get("access_mode")
+                        .and_then(Value::as_str)
+                        .unwrap_or("view_only");
+                    let mode = parse_share_access_mode_slug(mode_raw).ok_or_else(|| {
+                        (-32602, format!("Invalid share access_mode '{mode_raw}'"))
+                    })?;
+                    let ttl_hours = params.get("ttl_hours").and_then(Value::as_u64);
+                    app.export_turn_selective_share_bundle_action(mode, ttl_hours, cx);
+                    let shares_dir = cnx_app::desktop_state::state_root().join("shares");
+                    let json_path =
+                        extract_share_json_path_from_notice(&app.overlay_ui.share_last_notice)
+                            .unwrap_or_else(|| shares_dir.join("share.json"));
+                    let html_path = json_path.with_extension("html");
+                    Ok(json!({
+                        "ok": json_path.is_file(),
+                        "shares_dir": shares_dir.display().to_string(),
+                        "bundle_json_path": json_path.display().to_string(),
+                        "standalone_html_path": html_path.display().to_string(),
+                        "notice": app.overlay_ui.share_last_notice,
+                    }))
+                }
+                "import_clipboard" => {
+                    if let Some(raw_json) = params
+                        .get("bundle_json")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            raw_json.to_string(),
+                        ));
+                    }
+                    let prev_sid = app.session.id.clone();
+                    app.import_shared_bundle_from_clipboard_action(cx);
+                    let imported = app.session.id != prev_sid;
+                    Ok(json!({
+                        "ok": true,
+                        "imported": imported,
+                        "previous_session_id": prev_sid,
+                        "active_session_id": app.session.id,
+                        "active_session_title": app.session.title,
+                        "status_message": app.status_message,
+                    }))
+                }
+                other => Err((-32602, format!("Invalid ui/share_bundle action '{other}'"))),
+            }
+        }
+        "ui/goal_contract" => {
+            let act = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status")
+                .to_ascii_lowercase();
+            match act.as_str() {
+                "set" => {
+                    let obj = params
+                        .get("objective")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if obj.is_empty() {
+                        return Err((-32602, "ui/goal_contract set requires 'objective'".into()));
+                    }
+                    let ws = app.active_workspace_dir();
+                    app.task_states
+                        .entry(app.session.id.clone())
+                        .or_default()
+                        .set_goal_for_workspace(obj, Some(&ws));
+                    app.persist_active_session();
+                    cx.notify();
+                }
+                "toggle_milestone" => {
+                    let idx = params.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                    app.toggle_active_goal_milestone(idx, cx);
+                }
+                "record_verify" => {
+                    let passed = params.get("passed").and_then(Value::as_bool).unwrap_or(true);
+                    let output = params
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(goal) = app
+                        .task_states
+                        .get_mut(&app.session.id)
+                        .and_then(|s| s.goal.as_mut())
+                    {
+                        goal.record_verification_result(passed, output);
+                    }
+                    app.persist_active_session();
+                    cx.notify();
+                }
+                "status" => {}
+                other => return Err((-32602, format!("Invalid ui/goal_contract action '{other}'"))),
+            }
+            let goal_opt = app
+                .task_states
+                .get(&app.session.id)
+                .and_then(|s| s.goal.as_ref());
+            Ok(json!({
+                "has_goal": goal_opt.is_some(),
+                "objective": goal_opt.map(|g| g.objective.clone()),
+                "milestones_total": goal_opt.map_or(0, |g| g.milestones.len()),
+                "milestones_done": goal_opt.map_or(0, |g| g.completed_milestones_count()),
+                "verification_command": goal_opt.and_then(|g| g.verification_command.clone()),
+                "verification_status": goal_opt.map(|g| format!("{:?}", g.verification_status)),
+                "protected_paths": goal_opt.map(|g| g.protected_paths.clone()).unwrap_or_default(),
+                "auto_repair_prompt": goal_opt.and_then(|g| g.build_auto_repair_prompt()),
+            }))
+        }
+        "ui/thread_sandbox" => {
+            if let Some(mode_raw) = params.get("sandbox_mode").and_then(Value::as_str) {
+                let parsed = if mode_raw.trim().is_empty() || mode_raw.eq_ignore_ascii_case("inherit") {
+                    None
+                } else {
+                    crate::execution::parse_session_sandbox_mode_override(Some(mode_raw))
+                        .ok_or_else(|| (-32602, format!("Invalid sandbox_mode '{mode_raw}'")))
+                        .map(Some)?
+                };
+                app.set_thread_sandbox_mode_override(parsed, cx);
+            }
+            let eff = app.effective_sandbox_config();
+            let probe_prompt = params
+                .get("automation_prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let preflight = if !probe_prompt.trim().is_empty() {
+                let job = cnx_app::desktop_state::Automation {
+                    prompt: probe_prompt.to_string(),
+                    ..Default::default()
+                };
+                job.diagnose_automation_sandbox_preflight(
+                    cnx_runtime::SandboxMode::ReadOnly,
+                    false,
+                )
+                .map(|d| {
+                    json!({
+                        "warning_en": d.warning_en,
+                        "recommended_mode": format!("{:?}", d.recommended_mode),
+                        "recommended_allow_network": d.recommended_allow_network,
+                    })
+                })
+            } else {
+                None
+            };
+            Ok(json!({
+                "session_sandbox_override": app.session.sandbox_mode_override,
+                "effective_sandbox_mode": format!("{:?}", eff.mode),
+                "global_sandbox_mode": format!("{:?}", app.preferences.sandbox_mode),
+                "automation_preflight": preflight,
+            }))
+        }
+        "ui/package_scope" => {
+            if params.get("scope").is_some() {
+                let next = params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                app.set_session_package_scope(next, cx);
+            }
+            let ws = app.active_workspace_dir();
+            let pkgs = cnx_runtime::monorepo::discover_monorepo_packages(&ws);
+            Ok(json!({
+                "active_scope": app.session.package_scope,
+                "discovered_packages": pkgs.iter().map(|p| json!({
+                    "name": p.name,
+                    "rel_path": p.rel_path,
+                    "ecosystem": p.ecosystem,
+                })).collect::<Vec<_>>(),
+            }))
+        }
+        "ui/cdp_inject" => {
+            if let Some(frame_str) = params.get("raw_frame").and_then(Value::as_str) {
+                let ingested = app.native_ui.browser_canvas.ingest_cdp_json_frame(frame_str);
+                let ws = app.active_workspace_dir();
+                let resolved = params
+                    .get("selector")
+                    .and_then(Value::as_str)
+                    .and_then(|sel| {
+                        crate::cdp_canvas::resolve_dom_element_to_workspace_source(
+                            &ws,
+                            sel,
+                            params.get("tag").and_then(Value::as_str).unwrap_or("div"),
+                            params.get("text").and_then(Value::as_str).unwrap_or(""),
+                            params.get("hint").and_then(Value::as_str),
+                        )
+                    });
+                return Ok(json!({
+                    "ingested": ingested,
+                    "resolved_source": resolved.map(|(f, l)| json!({ "file": f, "line": l })),
+                }));
+            }
+            Err((-32602, "ui/cdp_inject requires 'raw_frame'".into()))
+        }
+        "ui/skill_crystallize" => {
+            let scope = match params.get("scope").and_then(Value::as_str) {
+                Some("global") => cnx_runtime::skill_crystallizer::SkillSaveScope::PersonalGlobal,
+                _ => cnx_runtime::skill_crystallizer::SkillSaveScope::WorkspaceShared,
+            };
+            let custom_name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let saved = app.crystallize_active_session_to_skill_action(scope, custom_name, cx);
+            Ok(json!({
+                "ok": saved.is_some(),
+                "saved_path": saved.map(|p| p.display().to_string()),
+                "status_message": app.status_message,
+            }))
+        }
+        "ui/pty_triage" => {
+            if app.pty_manager.tabs.is_empty() {
+                let cwd = app.active_workspace_dir();
+                let _ = app.pty_manager.open_tab(&cwd);
+            }
+            let Some(tab) = app.pty_manager.active_tab() else {
+                return Err((-32000, "No PTY tab available".into()));
+            };
+            let act = params
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("status");
+            match act {
+                "simulate_failure" => {
+                    let code = params.get("exit_code").and_then(Value::as_i64).unwrap_or(1) as i32;
+                    let cmd = params.get("command").and_then(Value::as_str);
+                    tab.record_command_exit(code, cmd);
+                    let banner = tab.active_failure_banner();
+                    let prompt = tab.build_redacted_terminal_triage_prompt(
+                        40,
+                        app.language == Language::Chinese,
+                    );
+                    Ok(json!({
+                        "banner_active": banner.is_some(),
+                        "exit_code": banner.as_ref().map(|(c, _)| *c),
+                        "last_command": banner.and_then(|(_, c)| c),
+                        "triage_prompt": prompt,
+                    }))
+                }
+                "dismiss" => {
+                    tab.dismiss_failure_banner();
+                    Ok(json!({
+                        "banner_active": tab.active_failure_banner().is_some(),
+                    }))
+                }
+                _ => Ok(json!({
+                    "banner_active": tab.active_failure_banner().is_some(),
+                })),
+            }
+        }
+        "ui/triage_inbox" => {
+            let active_ws = app.active_workspace_dir();
+            let items = cnx_app::triage_inbox::collect_cross_project_triage_inbox_in_root(
+                &cnx_app::desktop_state::state_root(),
+                std::slice::from_ref(&active_ws),
+                &[],
+                20,
+            );
+            Ok(json!({
+                "count": items.len(),
+                "items": items,
+            }))
         }
         other => Err((-32601, format!("Unknown UI test RPC method '{other}'"))),
     }
@@ -2060,14 +2634,19 @@ fn dispatch_foreground_rpc(
 #[cfg(test)]
 mod tests {
     use super::{
-        jsonrpc_ok, parse_policy_profile_slug, parse_qr_channel_slug, parse_right_panel_tab_slug,
-        serve_client_stream, verify_request_token, DriverEnvelope, InboundRpcLine,
+        extract_share_json_path_from_notice, jsonrpc_ok, parse_annotation_kind_slug,
+        parse_policy_profile_slug, parse_qr_channel_slug, parse_right_panel_tab_slug,
+        parse_share_access_mode_slug, serve_client_stream, verify_request_token, DriverEnvelope,
+        InboundRpcLine,
     };
+    use crate::inline_annotations::AnnotationTargetKind;
     use crate::RightPanelTab;
+    use cnx_app::github::ShareAccessMode;
     use cnx_runtime::{PolicyProfile, RemoteQrChannel};
     use serde_json::{json, Value};
     #[cfg(unix)]
     use std::io::{BufRead, BufReader, Write};
+    use std::path::PathBuf;
 
     #[test]
     fn verifies_request_token_in_constant_time_and_parses_slugs() {
@@ -2119,6 +2698,38 @@ mod tests {
         assert_eq!(
             parse_qr_channel_slug("tailscale"),
             Some(RemoteQrChannel::Tailscale)
+        );
+        assert_eq!(
+            parse_annotation_kind_slug("paragraph"),
+            Some(AnnotationTargetKind::Paragraph)
+        );
+        assert_eq!(
+            parse_annotation_kind_slug("code"),
+            Some(AnnotationTargetKind::CodeBlock)
+        );
+        assert_eq!(
+            parse_annotation_kind_slug("reasoning"),
+            Some(AnnotationTargetKind::ReasoningStep)
+        );
+        assert_eq!(
+            parse_share_access_mode_slug("view_only"),
+            Some(ShareAccessMode::ViewOnly)
+        );
+        assert_eq!(
+            parse_share_access_mode_slug("fork_and_continue"),
+            Some(ShareAccessMode::ForkAndContinue)
+        );
+        assert_eq!(
+            extract_share_json_path_from_notice(
+                "已导出并复制脱敏分享包（1 轮对话，自动脱敏 2 处敏感凭证）：/tmp/shares/share-1.json"
+            ),
+            Some(PathBuf::from("/tmp/shares/share-1.json"))
+        );
+        assert_eq!(
+            extract_share_json_path_from_notice(
+                "Exported & copied DLP share bundle (1 turns, 2 secrets redacted): /tmp/shares/share-2.json"
+            ),
+            Some(PathBuf::from("/tmp/shares/share-2.json"))
         );
     }
 

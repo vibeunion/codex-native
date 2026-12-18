@@ -196,7 +196,7 @@ impl ResponseStream {
                 .and_then(|d| d.cached_tokens);
             let output_tokens = usage.completion_tokens;
             if input_tokens.is_some() || cached_input_tokens.is_some() || output_tokens.is_some() {
-                self.events.push(AgentEvent::ProviderTelemetry(
+                self.events.push(AgentEvent::provider_telemetry(
                     cnx_protocol::types::ProviderRateLimitInfo {
                         input_tokens,
                         cached_input_tokens,

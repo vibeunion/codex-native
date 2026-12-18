@@ -2049,9 +2049,21 @@ impl PiDesktopApp {
 
     pub fn open_path_line_in_ide(&mut self, rel_path: String, line: usize, cx: &mut Context<Self>) {
         let ws = self.active_workspace_dir();
+        let full_path = ws.join(&rel_path);
+        let target_line = line.max(1);
+        if cnx_runtime::open_file_in_external_editor(
+            self.preferences.preferred_open_target.as_deref(),
+            &full_path,
+            Some(target_line),
+            Some(1),
+        )
+        .is_ok()
+        {
+            return;
+        }
         let target = crate::open_external::preferred_ide_target();
         if let Err(err) =
-            crate::open_external::open_file_at_line_in(target, &ws, &rel_path, line.max(1))
+            crate::open_external::open_file_at_line_in(target, &ws, &rel_path, target_line)
         {
             self.review_ui.review_action_notice = err.to_string();
             cx.notify();

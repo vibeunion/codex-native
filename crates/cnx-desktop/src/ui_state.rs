@@ -398,6 +398,10 @@ pub(crate) struct DraftState {
     pub(crate) expanded_pasted_snippet_id: Option<String>,
     pub(crate) attachment_notice: Option<String>,
     pub(crate) attachment_notice_seq: u64,
+    pub(crate) inline_annotations:
+        HashMap<String, crate::inline_annotations::InlineAnnotationQueue>,
+    pub(crate) active_annotation_target:
+        Option<(crate::inline_annotations::AnnotationTargetKind, String, String, String)>,
 }
 
 pub(crate) struct ActivityState {
@@ -728,6 +732,19 @@ pub(crate) struct OverlayUiState {
     pub(crate) side_pane_float_minimized: bool,
     pub(crate) side_pane_float_answer_dismissed_id: Option<String>,
     pub(crate) expanded_plugin_config_id: Option<String>,
+    pub(crate) annotation_comment_input: Entity<InputState>,
+    pub(crate) pending_inline_clarifications:
+        HashMap<String, Vec<cnx_runtime::UserQuestionItem>>,
+    pub(crate) dismissed_worktree_bootstrap: HashSet<PathBuf>,
+    pub(crate) share_selected_turns: HashSet<usize>,
+    pub(crate) share_last_notice: String,
+    pub(crate) automation_form_sandbox_mode: Option<cnx_runtime::SandboxMode>,
+    pub(crate) automation_form_allow_network: Option<bool>,
+    pub(crate) local_env_editor_open: bool,
+    pub(crate) local_env_setup_input: Entity<InputState>,
+    pub(crate) local_env_run_input: Entity<InputState>,
+    pub(crate) local_env_test_input: Entity<InputState>,
+    pub(crate) handoff_preflight_notice: Option<String>,
 }
 
 pub(crate) struct TranscriptUiState {
@@ -767,6 +784,11 @@ pub(crate) struct NativePlatformState {
     pub(crate) remote_cmd_poller: Option<Task<()>>,
     pub(crate) last_user_activity_at: std::time::Instant,
     pub(crate) dismissed_cu_perm_wizard: bool,
+    pub(crate) im_bot_poller: Option<Task<()>>,
+    pub(crate) im_bot_bind_code: Option<(String, u64)>,
+    pub(crate) im_bot_tg_token_input: Option<Entity<InputState>>,
+    pub(crate) im_bot_feishu_webhook_input: Option<Entity<InputState>>,
+    pub(crate) im_bot_notice: String,
 }
 
 pub(crate) struct WorkspaceIndexState {

@@ -1022,31 +1022,85 @@ impl PiDesktopApp {
     ) {
         let cfg = &self.preferences.remote_control;
         let url = cfg.push_webhook_url.trim();
-        if url.is_empty() {
-            return;
+        let allow_webhook = if is_approval_or_question {
+            cfg.push_on_approval
+        } else {
+            cfg.push_on_completion
+        };
+        if !url.is_empty() && allow_webhook {
+            let endpoint = url.to_string();
+            let proxy = self.preferences.proxy.clone();
+            let console_url = cfg
+                .enabled
+                .then(|| cfg.reachable_urls().preferred_qr_base_url().to_string());
+            let t_wh = title.clone();
+            let b_wh = body.clone();
+            self.runtime.spawn(async move {
+                let _ = cnx_runtime::send_remote_webhook_notification(
+                    &endpoint,
+                    &proxy,
+                    event_kind,
+                    &t_wh,
+                    &b_wh,
+                    console_url.as_deref(),
+                )
+                .await;
+            });
         }
-        if is_approval_or_question && !cfg.push_on_approval {
-            return;
+        if self.preferences.im_bots.enabled && self.preferences.im_bots.feishu.enabled {
+            let mut feishu_cfg = self.preferences.im_bots.feishu.clone();
+            if feishu_cfg.webhook_url.trim().is_empty() {
+                if let Some(wh) = CredentialStore::new(CredentialStore::default_path())
+                    .get_named_secret("im_bot_feishu_webhook")
+                    .ok()
+                    .flatten()
+                {
+                    feishu_cfg.webhook_url = wh;
+                }
+            }
+            if !feishu_cfg.webhook_url.trim().is_empty() {
+                let proxy = self.preferences.proxy.clone();
+                let t_copy = title.clone();
+                let b_copy = body.clone();
+                let status_tag = if is_approval_or_question {
+                    "approval"
+                } else {
+                    "completed"
+                };
+                self.runtime.spawn(async move {
+                    let _ = cnx_runtime::im_bot::send_feishu_webhook_card(
+                        &feishu_cfg,
+                        &t_copy,
+                        status_tag,
+                        &b_copy,
+                        &proxy,
+                    )
+                    .await;
+                });
+            }
         }
-        if !is_approval_or_question && !cfg.push_on_completion {
-            return;
+        if self.preferences.im_bots.enabled && self.preferences.im_bots.telegram.enabled {
+            if let Some(cid) = self.preferences.im_bots.telegram.bound_chat_id {
+                let tok_opt = (!self.preferences.im_bots.telegram.bot_token.trim().is_empty())
+                    .then(|| self.preferences.im_bots.telegram.bot_token.clone())
+                    .or_else(|| {
+                        CredentialStore::new(CredentialStore::default_path())
+                            .get_named_secret("im_bot_telegram_token")
+                            .ok()
+                            .flatten()
+                    });
+                if let Some(tg_token) = tok_opt {
+                    let proxy = self.preferences.proxy.clone();
+                    let msg_txt = format!("{title}\n\n{body}");
+                    self.runtime.spawn(async move {
+                        let _ = cnx_runtime::im_bot::send_telegram_bot_message(
+                            &tg_token, cid, &msg_txt, &proxy, None,
+                        )
+                        .await;
+                    });
+                }
+            }
         }
-        let endpoint = url.to_string();
-        let proxy = self.preferences.proxy.clone();
-        let console_url = cfg
-            .enabled
-            .then(|| cfg.reachable_urls().preferred_qr_base_url().to_string());
-        self.runtime.spawn(async move {
-            let _ = cnx_runtime::send_remote_webhook_notification(
-                &endpoint,
-                &proxy,
-                event_kind,
-                &title,
-                &body,
-                console_url.as_deref(),
-            )
-            .await;
-        });
     }
 
     pub(crate) fn build_remote_doctor_input(&self) -> cnx_runtime::doctor::RemoteDoctorInput {
@@ -1061,6 +1115,251 @@ impl PiDesktopApp {
             whisper_model_path: voice_cfg.model_path,
             direct_remote: Some(self.effective_direct_remote().clone()),
         }
+    }
+
+    pub(crate) fn ensure_im_bot_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.native_ui.im_bot_tg_token_input.is_some() {
+            return;
+        }
+        let tg_inp = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("123456789:AAH...")
+        });
+        let fs_inp = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("https://open.feishu.cn/open-apis/bot/v2/hook/...")
+        });
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        if let Some(tok) = creds
+            .get_named_secret("im_bot_telegram_token")
+            .ok()
+            .flatten()
+            .or_else(|| {
+                (!self.preferences.im_bots.telegram.bot_token.trim().is_empty())
+                    .then(|| self.preferences.im_bots.telegram.bot_token.clone())
+            })
+        {
+            tg_inp.update(cx, |s, cx| s.set_value(tok, window, cx));
+        }
+        if let Some(wh) = creds
+            .get_named_secret("im_bot_feishu_webhook")
+            .ok()
+            .flatten()
+            .or_else(|| {
+                (!self.preferences.im_bots.feishu.webhook_url.trim().is_empty())
+                    .then(|| self.preferences.im_bots.feishu.webhook_url.clone())
+            })
+        {
+            fs_inp.update(cx, |s, cx| s.set_value(wh, window, cx));
+        }
+        self.native_ui.im_bot_tg_token_input = Some(tg_inp);
+        self.native_ui.im_bot_feishu_webhook_input = Some(fs_inp);
+    }
+
+    pub(crate) fn generate_im_bot_bind_code_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_im_bot_inputs(window, cx);
+        let code = cnx_runtime::im_bot::generate_bot_bind_code();
+        let expires_at = cnx_app::desktop_state::now() + 600;
+        self.preferences.im_bots.pending_bind_code = code.clone();
+        self.native_ui.im_bot_bind_code = Some((code, expires_at));
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_im_bot_gateway_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_im_bot_inputs(window, cx);
+        self.preferences.im_bots.enabled = !self.preferences.im_bots.enabled;
+        if self.preferences.im_bots.enabled
+            && !self.preferences.im_bots.telegram.enabled
+            && !self.preferences.im_bots.feishu.enabled
+        {
+            self.preferences.im_bots.telegram.enabled = true;
+        }
+        self.persist_active_session();
+        self.sync_im_bot_gateway_poller(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn save_im_bot_credentials_action(&mut self, cx: &mut Context<Self>) {
+        let store = CredentialStore::new(CredentialStore::default_path());
+        if let Some(ref tg_inp) = self.native_ui.im_bot_tg_token_input {
+            let val = tg_inp.read(cx).value().trim().to_string();
+            let _ = if val.is_empty() {
+                store.remove_named_secret("im_bot_telegram_token")
+            } else {
+                store.save_named_secret("im_bot_telegram_token", &val)
+            };
+        }
+        if let Some(ref fs_inp) = self.native_ui.im_bot_feishu_webhook_input {
+            let val = fs_inp.read(cx).value().trim().to_string();
+            let _ = if val.is_empty() {
+                store.remove_named_secret("im_bot_feishu_webhook")
+            } else {
+                store.save_named_secret("im_bot_feishu_webhook", &val)
+            };
+        }
+        self.native_ui.im_bot_notice = self
+            .tr(
+                "已安全保存 IM 机器人凭证至系统密钥库。",
+                "Saved IM bot credentials securely.",
+            )
+            .into();
+        self.sync_im_bot_gateway_poller(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn sync_im_bot_gateway_poller(&mut self, cx: &mut Context<Self>) {
+        self.native_ui.im_bot_poller = None;
+        if !self.preferences.im_bots.enabled || !self.preferences.im_bots.telegram.enabled {
+            return;
+        }
+        let Some(token) = CredentialStore::new(CredentialStore::default_path())
+            .get_named_secret("im_bot_telegram_token")
+            .ok()
+            .flatten()
+            .or_else(|| {
+                (!self.preferences.im_bots.telegram.bot_token.trim().is_empty())
+                    .then(|| self.preferences.im_bots.telegram.bot_token.clone())
+            })
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let proxy = self.preferences.proxy.clone();
+        let mut live_cfg = self.preferences.im_bots.clone();
+        live_cfg.telegram.bot_token = token.clone();
+        let rt = self.runtime;
+        self.native_ui.im_bot_poller = Some(cx.spawn(async move |this, cx| loop {
+            let proxy_req = proxy.clone();
+            let mut cfg_req = live_cfg.clone();
+            let poll_res = rt
+                .spawn(async move {
+                    let res = cnx_runtime::im_bot::poll_telegram_updates_once(
+                        &mut cfg_req,
+                        &proxy_req,
+                        None,
+                    )
+                    .await;
+                    (cfg_req, res)
+                })
+                .await;
+            match poll_res {
+                Ok((updated_cfg, Ok(actions))) => {
+                    live_cfg = updated_cfg;
+                    if !actions.is_empty() {
+                        let tok_reply = token.clone();
+                        let proxy_reply = proxy.clone();
+                        let snap_cfg = live_cfg.clone();
+                        let ok = this
+                            .update(cx, |this, cx| {
+                                this.preferences.im_bots.telegram.last_update_offset =
+                                    snap_cfg.telegram.last_update_offset;
+                                this.preferences.im_bots.telegram.bound_chat_id =
+                                    snap_cfg.telegram.bound_chat_id;
+                                this.preferences.im_bots.telegram.bound_username =
+                                    snap_cfg.telegram.bound_username.clone();
+                                this.preferences.im_bots.pending_bind_code =
+                                    snap_cfg.pending_bind_code.clone();
+                                for (chat_id, act) in actions {
+                                    if let Some(reply_text) =
+                                        this.handle_inbound_im_bot_action(act, cx)
+                                    {
+                                        let t = tok_reply.clone();
+                                        let p = proxy_reply.clone();
+                                        this.runtime.spawn(async move {
+                                            let _ =
+                                                cnx_runtime::im_bot::send_telegram_bot_message(
+                                                    &t,
+                                                    chat_id,
+                                                    &reply_text,
+                                                    &p,
+                                                    None,
+                                                )
+                                                .await;
+                                        });
+                                    }
+                                }
+                                this.persist_active_session();
+                            })
+                            .is_ok();
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                _ => {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(5))
+                        .await;
+                }
+            }
+        }));
+    }
+
+    fn handle_inbound_im_bot_action(
+        &mut self,
+        action: cnx_runtime::im_bot::InboundBotAction,
+        cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let sid = self.session.id.clone();
+        let fallback_model = self.effective_model_id();
+        let is_exec = self.is_session_executing(&sid);
+        let outcome = cnx_app::im_bot_router::apply_inbound_im_bot_action(
+            action,
+            &self.preferences.im_bots,
+            &mut self.workspace_dir,
+            &mut self.session.model,
+            &fallback_model,
+            &mut self.preferences.reasoning_effort,
+            self.active_runs.len(),
+            is_exec,
+            self.language,
+        );
+        match outcome.effect {
+            cnx_app::im_bot_router::ImBotRouteEffect::None => {}
+            cnx_app::im_bot_router::ImBotRouteEffect::BindCompleted => {
+                self.native_ui.im_bot_bind_code = None;
+                cx.notify();
+            }
+            cnx_app::im_bot_router::ImBotRouteEffect::StateMutated => {
+                self.persist_active_session();
+                cx.notify();
+            }
+            cnx_app::im_bot_router::ImBotRouteEffect::ResolvePendingApproval { allow } => {
+                let dec = if allow {
+                    cnx_runtime::ToolApprovalDecision::AllowOnce
+                } else {
+                    cnx_runtime::ToolApprovalDecision::Deny {
+                        reason: Some("Denied from IM Bot".into()),
+                    }
+                };
+                self.resolve_tool_approval(&sid, dec, cx);
+            }
+            cnx_app::im_bot_router::ImBotRouteEffect::StopActiveTurn => {
+                self.stop_run(cx);
+            }
+            cnx_app::im_bot_router::ImBotRouteEffect::SteerActiveTurn { instruction } => {
+                if let Some(run) = self.active_runs.get(&sid) {
+                    if let Ok(mut q) = run.steer_queue.lock() {
+                        q.push_back(instruction);
+                    }
+                }
+            }
+            cnx_app::im_bot_router::ImBotRouteEffect::StartTurn { prompt, .. } => {
+                self.submit_prompt_for_session(sid, prompt, Vec::new(), Vec::new(), Vec::new(), cx);
+            }
+        }
+        Some(outcome.reply_text)
     }
 }
 

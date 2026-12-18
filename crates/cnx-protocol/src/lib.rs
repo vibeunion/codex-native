@@ -34,9 +34,10 @@ pub use sandbox_api::{CreateRemoteSandboxRequest, RemoteSandboxDiffSnapshot, Rem
 pub use session::{MessageBranchPoint, Session};
 pub use tool::{Tool, ToolExecutionOutput, ToolRegistry};
 pub use types::{
-    AgentEvent, AgentPersonality, AutomationTriggerKind, EngineKind, ImageAttachment, Message,
-    ModelConfig, ProviderRateLimitInfo, ReasoningEffort, Role, SessionSource, ToolCall, ToolResult,
-    WireApi,
+    AgentEvent, AgentPersonality, AutomationTriggerKind, DlpRedactedEvent, EngineKind,
+    HookExecutedEvent, ImageAttachment, LoopGuardTriggeredEvent, Message, ModelConfig,
+    ProviderRateLimitInfo, ProviderRetryEvent, ReasoningEffort, Role, SessionSource, ToolCall,
+    ToolCallFinishedEvent, ToolCallStartedEvent, ToolOutputDeltaEvent, ToolResult, WireApi,
 };
 pub use util::{
     clean_session_title_text, contains_ignore_case, new_task_id, unix_timestamp_now,

@@ -187,6 +187,13 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_en: "Open the Review diff pane (pass `last` to filter strictly to Last turn changes)",
     },
     SlashCommandSpec {
+        name: "skill-save",
+        aliases: &["crystallize"],
+        usage: "/skill-save [workspace|global] [name]",
+        summary_zh: "将当前已打通的会话轨迹一键提炼为脱敏可复用 SKILL.md（支持写入项目共享或个人全局技能库）",
+        summary_en: "Crystallize the active session trajectory into a DLP-redacted reusable SKILL.md (workspace or global)",
+    },
+    SlashCommandSpec {
         name: "skills",
         aliases: &[],
         usage: "/skills",
@@ -359,6 +366,7 @@ pub enum SlashCommand {
     ConfigureStatusline { mode: Option<String> },
     OpenTrajectory,
     DetachWindow { target: Option<String> },
+    SaveSessionSkill { arg: Option<String> },
 }
 
 pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
@@ -502,6 +510,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "statusline" => Some(SlashCommand::ConfigureStatusline { mode: opt_rest }),
         "trajectory" | "trace" => Some(SlashCommand::OpenTrajectory),
         "detach" | "popout" => Some(SlashCommand::DetachWindow { target: opt_rest }),
+        "skill-save" | "crystallize" => Some(SlashCommand::SaveSessionSkill { arg: opt_rest }),
         _ => None,
     }
 }

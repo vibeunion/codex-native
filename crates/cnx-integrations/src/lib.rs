@@ -2,6 +2,7 @@
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
 pub mod agent_config;
+pub mod bg_scheduler;
 #[cfg(feature = "codex-harness")]
 pub mod bundled_harness;
 pub mod cli_handoff;
@@ -19,13 +20,17 @@ pub mod gist_sync;
 pub mod git_hooks;
 pub mod github_actions;
 pub mod ide_context;
+pub mod im_bot;
 pub mod keep_awake;
 pub mod local_memory;
 pub mod marketplace;
+pub mod monorepo;
 pub mod multi_root;
 pub mod project_tasks;
 pub mod remote_control;
 pub mod rewind;
+pub mod scratchpad;
+pub mod skill_crystallizer;
 pub mod skill_eval;
 pub mod team_config;
 pub mod transcript_search;

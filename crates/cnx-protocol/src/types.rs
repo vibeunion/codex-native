@@ -627,29 +627,67 @@ impl ProviderRateLimitInfo {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallStartedEvent {
+    pub id: String,
+    pub name: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolOutputDeltaEvent {
+    pub id: String,
+    pub name: String,
+    pub chunk: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallFinishedEvent {
+    pub id: String,
+    pub name: String,
+    pub output: String,
+    pub is_error: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImageAttachment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HookExecutedEvent {
+    pub event: String,
+    pub name: String,
+    pub ok: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderRetryEvent {
+    pub attempt: usize,
+    pub max_retries: usize,
+    pub delay_ms: u64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DlpRedactedEvent {
+    pub count: usize,
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoopGuardTriggeredEvent {
+    pub tool_name: String,
+    pub repeat_count: usize,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AgentEvent {
     WorkflowUpdated(Box<crate::workflow::WorkflowSnapshot>),
     Thought(String),
     TextDelta(String),
-    ToolCallStarted {
-        id: String,
-        name: String,
-        arguments: serde_json::Value,
-    },
-    ToolOutputDelta {
-        id: String,
-        name: String,
-        chunk: String,
-    },
-    ToolCallFinished {
-        id: String,
-        name: String,
-        output: String,
-        is_error: bool,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        images: Vec<ImageAttachment>,
-    },
+    ToolCallStarted(Box<ToolCallStartedEvent>),
+    ToolOutputDelta(Box<ToolOutputDeltaEvent>),
+    ToolCallFinished(Box<ToolCallFinishedEvent>),
     SteerInjected {
         content: String,
     },
@@ -657,28 +695,11 @@ pub enum AgentEvent {
         pre_tokens: usize,
         post_tokens: usize,
     },
-    HookExecuted {
-        event: String,
-        name: String,
-        ok: bool,
-        output: String,
-    },
-    ProviderTelemetry(ProviderRateLimitInfo),
-    ProviderRetry {
-        attempt: usize,
-        max_retries: usize,
-        delay_ms: u64,
-        reason: String,
-    },
-    DlpRedacted {
-        count: usize,
-        categories: Vec<String>,
-    },
-    LoopGuardTriggered {
-        tool_name: String,
-        repeat_count: usize,
-        summary: String,
-    },
+    HookExecuted(Box<HookExecutedEvent>),
+    ProviderTelemetry(Box<ProviderRateLimitInfo>),
+    ProviderRetry(Box<ProviderRetryEvent>),
+    DlpRedacted(Box<DlpRedactedEvent>),
+    LoopGuardTriggered(Box<LoopGuardTriggeredEvent>),
     BudgetLimitReached {
         spent_usd: f64,
         limit_usd: f64,
@@ -687,6 +708,99 @@ pub enum AgentEvent {
         total_tokens: Option<u64>,
     },
     Error(String),
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<AgentEvent>() <= 32);
+
+impl AgentEvent {
+    pub fn tool_call_started(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: serde_json::Value,
+    ) -> Self {
+        Self::ToolCallStarted(Box::new(ToolCallStartedEvent {
+            id: id.into(),
+            name: name.into(),
+            arguments,
+        }))
+    }
+
+    pub fn tool_output_delta(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        chunk: impl Into<String>,
+    ) -> Self {
+        Self::ToolOutputDelta(Box::new(ToolOutputDeltaEvent {
+            id: id.into(),
+            name: name.into(),
+            chunk: chunk.into(),
+        }))
+    }
+
+    pub fn tool_call_finished(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        output: impl Into<String>,
+        is_error: bool,
+        images: Vec<ImageAttachment>,
+    ) -> Self {
+        Self::ToolCallFinished(Box::new(ToolCallFinishedEvent {
+            id: id.into(),
+            name: name.into(),
+            output: output.into(),
+            is_error,
+            images,
+        }))
+    }
+
+    pub fn hook_executed(
+        event: impl Into<String>,
+        name: impl Into<String>,
+        ok: bool,
+        output: impl Into<String>,
+    ) -> Self {
+        Self::HookExecuted(Box::new(HookExecutedEvent {
+            event: event.into(),
+            name: name.into(),
+            ok,
+            output: output.into(),
+        }))
+    }
+
+    pub fn provider_telemetry(info: ProviderRateLimitInfo) -> Self {
+        Self::ProviderTelemetry(Box::new(info))
+    }
+
+    pub fn provider_retry(
+        attempt: usize,
+        max_retries: usize,
+        delay_ms: u64,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::ProviderRetry(Box::new(ProviderRetryEvent {
+            attempt,
+            max_retries,
+            delay_ms,
+            reason: reason.into(),
+        }))
+    }
+
+    pub fn dlp_redacted(count: usize, categories: Vec<String>) -> Self {
+        Self::DlpRedacted(Box::new(DlpRedactedEvent { count, categories }))
+    }
+
+    pub fn loop_guard_triggered(
+        tool_name: impl Into<String>,
+        repeat_count: usize,
+        summary: impl Into<String>,
+    ) -> Self {
+        Self::LoopGuardTriggered(Box::new(LoopGuardTriggeredEvent {
+            tool_name: tool_name.into(),
+            repeat_count,
+            summary: summary.into(),
+        }))
+    }
 }
 
 fn now_ms() -> i64 {
@@ -730,5 +844,71 @@ mod tests {
         let m1 = Message::user("a");
         let m2 = Message::user("b");
         assert_ne!(m1.id, m2.id);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn agent_event_stays_within_32_byte_hot_path_budget() {
+        assert_eq!(std::mem::size_of::<AgentEvent>(), 32);
+    }
+
+    #[test]
+    fn boxed_agent_event_variants_preserve_externally_tagged_json_wire_format() {
+        let started = AgentEvent::tool_call_started(
+            "tc-1",
+            "bash",
+            serde_json::json!({"command": "cargo test"}),
+        );
+        let started_val = serde_json::to_value(&started).unwrap();
+        assert_eq!(
+            started_val,
+            serde_json::json!({
+                "ToolCallStarted": {
+                    "id": "tc-1",
+                    "name": "bash",
+                    "arguments": {"command": "cargo test"}
+                }
+            })
+        );
+        let decoded_started: AgentEvent = serde_json::from_value(started_val).unwrap();
+        assert!(
+            matches!(decoded_started, AgentEvent::ToolCallStarted(ev) if ev.id == "tc-1" && ev.name == "bash")
+        );
+
+        let finished = AgentEvent::tool_call_finished("tc-1", "bash", "ok", false, Vec::new());
+        let finished_val = serde_json::to_value(&finished).unwrap();
+        assert_eq!(
+            finished_val,
+            serde_json::json!({
+                "ToolCallFinished": {
+                    "id": "tc-1",
+                    "name": "bash",
+                    "output": "ok",
+                    "is_error": false
+                }
+            })
+        );
+        let decoded_finished: AgentEvent = serde_json::from_value(finished_val).unwrap();
+        assert!(
+            matches!(decoded_finished, AgentEvent::ToolCallFinished(ev) if !ev.is_error && ev.images.is_empty())
+        );
+
+        let retry = AgentEvent::provider_retry(2, 3, 500, "HTTP 429");
+        let retry_val = serde_json::to_value(&retry).unwrap();
+        assert_eq!(
+            retry_val,
+            serde_json::json!({
+                "ProviderRetry": {
+                    "attempt": 2,
+                    "max_retries": 3,
+                    "delay_ms": 500,
+                    "reason": "HTTP 429"
+                }
+            })
+        );
+        let decoded_retry: AgentEvent = serde_json::from_value(retry_val).unwrap();
+        assert!(
+            matches!(decoded_retry, AgentEvent::ProviderRetry(ev) if ev.attempt == 2 && ev.delay_ms == 500)
+        );
     }
 }

@@ -1687,6 +1687,100 @@ pub struct LocalEnvironmentAction {
     pub icon: String,
 }
 
+pub const MAX_MANAGED_WORKTREES: usize = 15;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalEnvironmentConfig {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub setup: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub setup_macos: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub setup_linux: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub setup_windows: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<LocalEnvironmentAction>,
+}
+
+/// Loads `.codex/environment.toml` (or `.codex/environment.json`) for visual editing,
+/// falling back to zero-config detected actions when no explicit actions are saved yet.
+pub fn load_local_environment_config(workspace_dir: &Path) -> LocalEnvironmentConfig {
+    let toml_path = workspace_dir.join(".codex").join("environment.toml");
+    if let Ok(raw) = std::fs::read_to_string(&toml_path) {
+        if let Ok(parsed) = toml::from_str::<RawEnvironmentToml>(&raw) {
+            let mut actions: Vec<LocalEnvironmentAction> = parsed
+                .actions
+                .into_iter()
+                .enumerate()
+                .filter(|(_, a)| !a.label.trim().is_empty() && !a.command.trim().is_empty())
+                .map(|(idx, a)| LocalEnvironmentAction {
+                    id: a.id.unwrap_or_else(|| format!("env-act-{idx}")),
+                    label: a.label.trim().to_string(),
+                    command: a.command.trim().to_string(),
+                    icon: a.icon.unwrap_or_else(|| "run".into()),
+                })
+                .collect();
+            if actions.is_empty() {
+                actions = load_or_detect_local_environment_actions(workspace_dir);
+            }
+            return LocalEnvironmentConfig {
+                setup: parsed.setup.unwrap_or_default().trim().to_string(),
+                setup_macos: parsed.setup_macos.unwrap_or_default().trim().to_string(),
+                setup_linux: parsed.setup_linux.unwrap_or_default().trim().to_string(),
+                setup_windows: parsed.setup_windows.unwrap_or_default().trim().to_string(),
+                actions,
+            };
+        }
+    }
+    LocalEnvironmentConfig {
+        actions: load_or_detect_local_environment_actions(workspace_dir),
+        ..Default::default()
+    }
+}
+
+/// Saves a structured `LocalEnvironmentConfig` to `<workspace>/.codex/environment.toml`.
+pub fn save_local_environment_config(
+    workspace_dir: &Path,
+    cfg: &LocalEnvironmentConfig,
+) -> Result<PathBuf> {
+    let cleaned = LocalEnvironmentConfig {
+        setup: cfg.setup.trim().to_string(),
+        setup_macos: cfg.setup_macos.trim().to_string(),
+        setup_linux: cfg.setup_linux.trim().to_string(),
+        setup_windows: cfg.setup_windows.trim().to_string(),
+        actions: cfg
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| !a.label.trim().is_empty() && !a.command.trim().is_empty())
+            .map(|(idx, a)| LocalEnvironmentAction {
+                id: if a.id.trim().is_empty() {
+                    format!("env-act-{idx}")
+                } else {
+                    a.id.trim().to_string()
+                },
+                label: a.label.trim().to_string(),
+                command: a.command.trim().to_string(),
+                icon: if a.icon.trim().is_empty() {
+                    "run".into()
+                } else {
+                    a.icon.trim().to_string()
+                },
+            })
+            .collect(),
+    };
+    let raw = toml::to_string_pretty(&cleaned)
+        .context("Failed to serialize LocalEnvironmentConfig as TOML")?;
+    let path = workspace_dir.join(".codex").join("environment.toml");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, raw)
+        .with_context(|| format!("Failed to write {}", path.display()))?;
+    Ok(path)
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawEnvironmentToml {
     #[serde(default)]
@@ -1877,7 +1971,7 @@ pub fn load_or_detect_local_environment_actions(
 
 // ── Official Detached-HEAD Managed Worktree, Bi-Directional Handoff & 15-Worktree Snapshot GC ──
 
-/// Creates an official Codex Desktop managed worktree in `--detach` HEAD mode
+/// Creates an managed desktop managed worktree in `--detach` HEAD mode
 /// (avoiding local branch clutter until the user clicks `Create branch here`).
 pub fn create_detached_thread_worktree(repo_dir: &Path, session_id: &str) -> Result<WorktreeInfo> {
     let root = repo_root(repo_dir)?;
@@ -1933,6 +2027,190 @@ pub fn create_branch_in_worktree(worktree_dir: &Path, branch_name: &str) -> Resu
 
 /// Reverse Handoff (`Worktree -> Local`): transfers uncommitted tracked edits + untracked files
 /// from `worktree_dir` back onto the primary `repo_dir` checkout, and optionally removes the worktree.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeHandoffPreflight {
+    pub modified_tracked_files: Vec<String>,
+    pub untracked_files: Vec<String>,
+    pub ignored_untransferred_files: Vec<String>,
+    pub conflicting_target_files: Vec<String>,
+    pub clean_apply_possible: bool,
+    pub check_error: Option<String>,
+}
+
+impl WorktreeHandoffPreflight {
+    pub fn total_transfer_files(&self) -> usize {
+        self.modified_tracked_files.len() + self.untracked_files.len()
+    }
+}
+
+/// Runs a non-destructive dry-run preflight before transferring uncommitted changes
+/// between a Local checkout and a managed Worktree (in either direction).
+pub fn preview_worktree_handoff(
+    source_dir: &Path,
+    target_dir: &Path,
+) -> Result<WorktreeHandoffPreflight> {
+    let tracked_names_raw =
+        run_git(source_dir, &["diff", "--name-only", "HEAD"]).unwrap_or_default();
+    let modified_tracked_files: Vec<String> = tracked_names_raw
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    let untracked_raw = run_git_raw(
+        source_dir,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .unwrap_or_default();
+    let untracked_files: Vec<String> = untracked_raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .filter(|rel| is_safe_relative_asset_path(rel))
+        .collect();
+
+    let ignored_raw = run_git_raw(
+        source_dir,
+        &["ls-files", "--others", "-i", "--exclude-standard", "--directory", "-z"],
+    )
+    .unwrap_or_default();
+    let ignored_untransferred_files: Vec<String> = ignored_raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).trim_end_matches('/').to_string())
+        .filter(|rel| !rel.is_empty() && !rel.starts_with(".codex/worktrees"))
+        .take(16)
+        .collect();
+
+    let target_dirty_tracked: std::collections::HashSet<String> =
+        run_git(target_dir, &["diff", "--name-only", "HEAD"])
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+    let mut conflicting_target_files = Vec::new();
+    for rel in &modified_tracked_files {
+        if target_dirty_tracked.contains(rel) {
+            conflicting_target_files.push(rel.clone());
+        }
+    }
+    for rel in &untracked_files {
+        if target_dir.join(rel).exists() && !conflicting_target_files.contains(rel) {
+            conflicting_target_files.push(rel.clone());
+        }
+    }
+
+    let tracked_patch = run_git_raw(source_dir, &["diff", "--binary", "HEAD"]).unwrap_or_default();
+    let (clean_apply_possible, check_error) = if tracked_patch.is_empty() {
+        (conflicting_target_files.is_empty(), None)
+    } else {
+        let mut cmd = Command::new("git");
+        cmd.args(["apply", "--check", "--3way", "--whitespace=nowarn", "-"])
+            .current_dir(target_dir)
+            .env("GIT_TERMINAL_PROMPT", "0");
+        match run_cmd_bounded(
+            &mut cmd,
+            "git apply --check (handoff preflight)",
+            Some(&tracked_patch),
+            std::time::Duration::from_secs(15),
+            32 * 1024,
+            64 * 1024,
+        ) {
+            Ok(out) if out.status.success() => (true, None),
+            Ok(out) => {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                (false, (!err.is_empty()).then_some(err))
+            }
+            Err(err) => (false, Some(err.to_string())),
+        }
+    };
+
+    Ok(WorktreeHandoffPreflight {
+        modified_tracked_files,
+        untracked_files,
+        ignored_untransferred_files,
+        conflicting_target_files,
+        clean_apply_possible,
+        check_error,
+    })
+}
+
+/// Captures a restorable `WorktreeArchivedSnapshot` (`.json` + `.patch`) for a single worktree
+/// right before pruning or deleting it, preventing silent loss of uncommitted work.
+pub fn archive_worktree_before_eviction(
+    repo_dir: &Path,
+    wt_path: &Path,
+    snapshots_dir: &Path,
+) -> Result<WorktreeArchivedSnapshot> {
+    let root = repo_root(repo_dir)?;
+    std::fs::create_dir_all(snapshots_dir)?;
+    let base_branch = current_branch(&root).unwrap_or_else(|_| "main".into());
+    let head_commit = run_git(wt_path, &["rev-parse", "HEAD"]).unwrap_or_else(|_| "HEAD".into());
+    let patch_bytes = run_git_raw(wt_path, &["diff", "--binary", "HEAD"]).unwrap_or_default();
+    let untracked_raw = run_git_raw(
+        wt_path,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    .unwrap_or_default();
+    let mut untracked_files = Vec::new();
+    for rel_b in untracked_raw.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+        let rel = String::from_utf8_lossy(rel_b).into_owned();
+        if is_safe_relative_asset_path(&rel) {
+            let full = wt_path.join(&rel);
+            if let Ok(meta) = std::fs::metadata(&full) {
+                if meta.is_file() && meta.len() <= 256 * 1024 {
+                    if let Ok(bytes) = std::fs::read(&full) {
+                        untracked_files.push((rel, bytes));
+                    }
+                }
+            }
+        }
+    }
+    let wt_name = wt_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wt")
+        .to_string();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let snap_id = format!("{wt_name}-{now_secs}");
+    let patch_path = snapshots_dir.join(format!("{snap_id}.patch"));
+    std::fs::write(&patch_path, &patch_bytes)?;
+    let has_changes = !patch_bytes.is_empty() || !untracked_files.is_empty();
+    let snap = WorktreeArchivedSnapshot {
+        id: snap_id.clone(),
+        worktree_name: wt_name,
+        base_branch,
+        head_commit,
+        created_at: now_secs,
+        patch_path,
+        untracked_files,
+        has_changes,
+    };
+    let meta_path = snapshots_dir.join(format!("{snap_id}.json"));
+    std::fs::write(&meta_path, serde_json::to_vec_pretty(&snap)?)?;
+    Ok(snap)
+}
+
+/// Convenience wrapper enforcing `MAX_MANAGED_WORKTREES` with automatic snapshot archiving.
+pub fn prune_managed_worktrees_with_snapshots(
+    repo_dir: &Path,
+    protected_paths: &[PathBuf],
+    snapshots_dir: &Path,
+) -> Result<Vec<WorktreeArchivedSnapshot>> {
+    enforce_managed_worktree_quota(
+        repo_dir,
+        MAX_MANAGED_WORKTREES,
+        protected_paths,
+        snapshots_dir,
+    )
+}
+
 pub fn handoff_worktree_changes_to_local(
     repo_dir: &Path,
     worktree_dir: &Path,
@@ -2009,7 +2287,7 @@ pub struct WorktreeArchivedSnapshot {
     pub has_changes: bool,
 }
 
-/// Enforces the managed worktree retention cap (default 15 in official Codex Desktop).
+/// Enforces the managed worktree retention cap (default 15 in managed desktop).
 /// Before evicting oldest unprotected worktrees, saves a restorable snapshot (`.json` + `.patch`).
 pub fn enforce_managed_worktree_quota(
     repo_dir: &Path,
@@ -2193,6 +2471,134 @@ pub fn restore_worktree_from_snapshot(
         branch: String::new(),
         base_branch: snapshot.base_branch.clone(),
     })
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeBootstrapSuggestion {
+    pub missing_env_files: Vec<String>,
+    pub missing_dependency_dirs: Vec<String>,
+}
+
+impl WorktreeBootstrapSuggestion {
+    pub fn is_empty(&self) -> bool {
+        self.missing_env_files.is_empty() && self.missing_dependency_dirs.is_empty()
+    }
+}
+
+const ZERO_CONFIG_ENV_CANDIDATES: &[&str] =
+    &[".env", ".env.local", ".env.development", ".env.test"];
+
+const ZERO_CONFIG_DEP_DIR_CANDIDATES: &[&str] = &[
+    "node_modules",
+    ".venv",
+    "venv",
+    "target",
+    "vendor",
+    ".pnpm-store",
+];
+
+pub fn detect_worktree_bootstrap_suggestions(
+    repo_dir: &Path,
+    worktree_dir: &Path,
+) -> WorktreeBootstrapSuggestion {
+    let mut out = WorktreeBootstrapSuggestion::default();
+    let Ok(canon_repo) = std::fs::canonicalize(repo_dir) else {
+        return out;
+    };
+    let Ok(canon_wt) = std::fs::canonicalize(worktree_dir) else {
+        return out;
+    };
+    if canon_repo == canon_wt {
+        return out;
+    }
+    for env_rel in ZERO_CONFIG_ENV_CANDIDATES {
+        let src = canon_repo.join(env_rel);
+        let dst = canon_wt.join(env_rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&src) {
+            if meta.is_file()
+                && !meta.file_type().is_symlink()
+                && std::fs::symlink_metadata(&dst).is_err()
+            {
+                out.missing_env_files.push((*env_rel).to_string());
+            }
+        }
+    }
+    for dep_rel in ZERO_CONFIG_DEP_DIR_CANDIDATES {
+        let src = canon_repo.join(dep_rel);
+        let dst = canon_wt.join(dep_rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&src) {
+            if meta.is_dir() && std::fs::symlink_metadata(&dst).is_err() {
+                out.missing_dependency_dirs.push((*dep_rel).to_string());
+            }
+        }
+    }
+    out
+}
+
+pub fn apply_worktree_zero_config_bootstrap(
+    repo_dir: &Path,
+    worktree_dir: &Path,
+    persist_config: bool,
+) -> Result<WorktreeHydrateReport> {
+    let canon_repo = std::fs::canonicalize(repo_dir)
+        .with_context(|| format!("Failed to canonicalize repo {}", repo_dir.display()))?;
+    let canon_wt = std::fs::canonicalize(worktree_dir)
+        .with_context(|| format!("Failed to canonicalize worktree {}", worktree_dir.display()))?;
+    let suggestion = detect_worktree_bootstrap_suggestions(&canon_repo, &canon_wt);
+    let mut report = WorktreeHydrateReport::default();
+
+    for env_rel in &suggestion.missing_env_files {
+        if !is_safe_relative_asset_path(env_rel) {
+            continue;
+        }
+        let src = canon_repo.join(env_rel);
+        let dst = canon_wt.join(env_rel);
+        if std::fs::symlink_metadata(&dst).is_err() && std::fs::copy(&src, &dst).is_ok() {
+            report.copied.push(env_rel.clone());
+        }
+    }
+
+    for dep_rel in &suggestion.missing_dependency_dirs {
+        if !is_safe_relative_asset_path(dep_rel) {
+            continue;
+        }
+        let src = canon_repo.join(dep_rel);
+        let dst = canon_wt.join(dep_rel);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            continue;
+        }
+        #[cfg(unix)]
+        let ok = std::os::unix::fs::symlink(&src, &dst).is_ok();
+        #[cfg(windows)]
+        let ok = std::os::windows::fs::symlink_dir(&src, &dst).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let ok = false;
+        if ok {
+            report.symlinked.push(dep_rel.clone());
+        }
+    }
+
+    if persist_config && (!report.copied.is_empty() || !report.symlinked.is_empty()) {
+        let cfg_path = canon_repo.join(".codex").join("worktree.json");
+        let mut cfg: WorktreeHydrateConfig = std::fs::read_to_string(&cfg_path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        for item in &report.copied {
+            if !cfg.copy_files.contains(item) {
+                cfg.copy_files.push(item.clone());
+            }
+        }
+        for item in &report.symlinked {
+            if !cfg.symlink_paths.contains(item) {
+                cfg.symlink_paths.push(item.clone());
+            }
+        }
+        let raw = serde_json::to_string_pretty(&cfg)?;
+        let _ = save_worktree_hydrate_json(&canon_repo, &raw);
+    }
+
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -2536,6 +2942,95 @@ setup_windows = "pnpm.cmd install --frozen-lockfile"
         assert_eq!(
             resolve_environment_setup_for_os(env_toml, "linux").as_deref(),
             Some("npm ci")
+        );
+    }
+
+    #[test]
+    fn zero_config_worktree_doctor_detects_and_symlinks_dependency_caches() {
+        let repo = init_temp_repo();
+        let wt_root = tempdir().unwrap();
+        let info =
+            create_detached_thread_worktree_in(repo.path(), "wt-doc", wt_root.path()).unwrap();
+
+        fs::write(repo.path().join(".env.local"), "API_PORT=9090\n").unwrap();
+        fs::create_dir_all(repo.path().join("node_modules/pkg")).unwrap();
+        fs::write(
+            repo.path().join("node_modules/pkg/index.js"),
+            "module.exports = 1;",
+        )
+        .unwrap();
+
+        let suggestion = detect_worktree_bootstrap_suggestions(repo.path(), &info.path);
+        assert_eq!(suggestion.missing_env_files, vec![".env.local".to_string()]);
+        assert_eq!(
+            suggestion.missing_dependency_dirs,
+            vec!["node_modules".to_string()]
+        );
+
+        let applied = apply_worktree_zero_config_bootstrap(repo.path(), &info.path, true).unwrap();
+        assert_eq!(applied.copied, vec![".env.local".to_string()]);
+        assert_eq!(applied.symlinked, vec!["node_modules".to_string()]);
+        assert!(info.path.join("node_modules/pkg/index.js").is_file());
+        assert!(detect_worktree_bootstrap_suggestions(repo.path(), &info.path).is_empty());
+        let (_, saved_cfg) = read_worktree_hydrate_json(repo.path());
+        assert!(saved_cfg.contains("node_modules"));
+    }
+
+    #[test]
+    fn handoff_preflight_local_env_config_and_single_snapshot_archive_work() {
+        let repo = init_temp_repo();
+        fs::write(repo.path().join(".gitignore"), "*.log\n").unwrap();
+
+        let cfg = LocalEnvironmentConfig {
+            setup: "cargo fetch".into(),
+            setup_macos: "cargo fetch --locked".into(),
+            actions: vec![LocalEnvironmentAction {
+                id: "act-check".into(),
+                label: "Verify".into(),
+                command: "cargo test --workspace".into(),
+                icon: "test".into(),
+            }],
+            ..Default::default()
+        };
+        let saved_toml = save_local_environment_config(repo.path(), &cfg).unwrap();
+        assert!(saved_toml.is_file());
+        let loaded_cfg = load_local_environment_config(repo.path());
+        assert_eq!(loaded_cfg.setup, "cargo fetch");
+        assert_eq!(loaded_cfg.setup_macos, "cargo fetch --locked");
+        assert_eq!(loaded_cfg.actions.len(), 1);
+        assert_eq!(loaded_cfg.actions[0].label, "Verify");
+
+        let wt_root = tempdir().unwrap();
+        let info =
+            create_detached_thread_worktree_in(repo.path(), "wt-preflight", wt_root.path())
+                .unwrap();
+        fs::write(info.path.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(info.path.join("README.md"), "updated in worktree\n").unwrap();
+        fs::write(info.path.join("added.txt"), "untracked payload\n").unwrap();
+        fs::write(info.path.join("debug.log"), "ignored log\n").unwrap();
+
+        let preflight = preview_worktree_handoff(&info.path, repo.path()).unwrap();
+        assert!(preflight.modified_tracked_files.contains(&"README.md".to_string()));
+        assert!(preflight.untracked_files.contains(&"added.txt".to_string()));
+        assert!(!preflight.untracked_files.contains(&"debug.log".to_string()));
+        assert!(preflight.ignored_untransferred_files.contains(&"debug.log".to_string()));
+        assert!(preflight.clean_apply_possible);
+
+        let snaps_dir = tempdir().unwrap();
+        let snap = archive_worktree_before_eviction(repo.path(), &info.path, snaps_dir.path())
+            .unwrap();
+        assert!(snap.has_changes);
+        remove_thread_worktree(repo.path(), &info.path, None, true).unwrap();
+        assert!(!info.path.exists());
+
+        let restored = restore_worktree_from_snapshot(repo.path(), &snap).unwrap();
+        assert_eq!(
+            fs::read_to_string(restored.path.join("README.md")).unwrap(),
+            "updated in worktree\n"
+        );
+        assert_eq!(
+            fs::read_to_string(restored.path.join("added.txt")).unwrap(),
+            "untracked payload\n"
         );
     }
 }

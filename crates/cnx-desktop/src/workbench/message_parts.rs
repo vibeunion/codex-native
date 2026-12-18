@@ -698,6 +698,34 @@ impl PiDesktopApp {
                                     }),
                             ),
                     )
+                    .when_some(
+                        (!tool.is_error
+                            && crate::inline_annotations::is_readonly_exploration_tool(&tool.name))
+                        .then(|| self.compute_readonly_probe_milestone(&message.id)),
+                        |row, maybe_milestone| {
+                            let Some((probe_count, file_count)) = maybe_milestone else {
+                                return row;
+                            };
+                            let lbl = crate::inline_annotations::format_readonly_milestone_label(
+                                probe_count,
+                                file_count,
+                                self.language == Language::Chinese,
+                            );
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(rgba(c.card_user_bg))
+                                    .border_1()
+                                    .border_color(rgba(c.card_border))
+                                    .text_size(px(10.5))
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .child(lbl),
+                            )
+                        },
+                    )
                     .when_some(inspectable, |row, (ins_kind, zh_lbl, en_lbl)| {
                         let ins_id = id.clone();
                         let ins_title = label.clone();
@@ -1060,6 +1088,23 @@ impl PiDesktopApp {
             reasoning.chars().count(),
             self.tr("字", "chars")
         );
+        let r_ann_key = format!("{}:reasoning", message.id);
+        let r_ann_num = self
+            .draft_state
+            .inline_annotations
+            .get(&self.session.id)
+            .and_then(|q| q.badge_number(&r_ann_key));
+        let r_ann_lbl = match r_ann_num {
+            Some(n) => format!(
+                "{} {}",
+                crate::inline_annotations::circled_annotation_badge(n),
+                self.tr("批注", "Note")
+            ),
+            None => self.tr("+ 批注", "+ Note").to_string(),
+        };
+        let r_ann_excerpt = copy_reasoning_text.clone();
+        let r_ann_title = self.tr("思考过程", "Reasoning").to_string();
+        let r_ann_msg_id = message.id.clone();
         view = view
             .child(
                 div()
@@ -1067,6 +1112,9 @@ impl PiDesktopApp {
                     .group(reasoning_group.clone())
                     .max_w_full()
                     .self_start()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(6.))
                     .child(
                         Button::new(id)
                             .text()
@@ -1206,6 +1254,27 @@ impl PiDesktopApp {
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_tool_expansion(&toggle_id);
                                 cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new(format!("reasoning-annot-{r_ann_msg_id}"))
+                            .ghost()
+                            .xsmall()
+                            .selected(r_ann_num.is_some())
+                            .tooltip(self.tr(
+                                "对此段推理思考过程添加 ①②③ 编号批注",
+                                "Add numbered ①②③ annotation on this reasoning step",
+                            ))
+                            .child(div().text_size(px(10.5)).child(r_ann_lbl))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_inline_annotation_editor(
+                                    crate::inline_annotations::AnnotationTargetKind::ReasoningStep,
+                                    r_ann_key.clone(),
+                                    r_ann_title.clone(),
+                                    r_ann_excerpt.clone(),
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
             )
@@ -1382,6 +1451,64 @@ impl PiDesktopApp {
                 view
             });
         view
+    }
+
+    pub(super) fn compute_readonly_probe_milestone(
+        &self,
+        message_id: &str,
+    ) -> Option<(usize, usize)> {
+        let msgs = &self.session.messages;
+        let idx = msgs.iter().position(|m| m.id == message_id)?;
+        let is_ro_msg = |m: &Message| -> Option<Option<String>> {
+            let tr = m.tool_result.as_ref()?;
+            if tr.is_error || !crate::inline_annotations::is_readonly_exploration_tool(&tr.name) {
+                return None;
+            }
+            Some(
+                m.files
+                    .as_ref()
+                    .and_then(|f| f.first().cloned())
+                    .or_else(|| {
+                        tr.output
+                            .lines()
+                            .next()
+                            .map(|l| l.chars().take(48).collect())
+                    }),
+            )
+        };
+        is_ro_msg(&msgs[idx])?;
+        // Only display the milestone summary on the last message of a consecutive read-only probe streak (>= 2).
+        if idx + 1 < msgs.len() && is_ro_msg(&msgs[idx + 1]).is_some() {
+            return None;
+        }
+        let mut count = 0usize;
+        let mut distinct_targets: HashSet<String> = HashSet::new();
+        let mut cur = idx;
+        loop {
+            match is_ro_msg(&msgs[cur]) {
+                Some(maybe_target) => {
+                    count += 1;
+                    if let Some(t) = maybe_target.filter(|s| !s.trim().is_empty()) {
+                        distinct_targets.insert(t);
+                    }
+                }
+                None => break,
+            }
+            if cur == 0 {
+                break;
+            }
+            // Skip assistant carrier messages that only emitted tool_calls without prose.
+            if cur >= 2
+                && msgs[cur - 1].role == cnx_runtime::Role::Assistant
+                && msgs[cur - 1].content.trim().is_empty()
+                && is_ro_msg(&msgs[cur - 2]).is_some()
+            {
+                cur -= 2;
+                continue;
+            }
+            cur -= 1;
+        }
+        (count >= 2).then_some((count, distinct_targets.len()))
     }
 }
 

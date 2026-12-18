@@ -763,20 +763,67 @@ impl PiDesktopApp {
                     )),
             )
             .when(!compact, |nav| {
+                let expert_mode = self.preferences.settings_expert_mode;
                 nav.child(
-                    div().px(px(12.)).pb(px(12.)).child(SettingsField::new(
-                        &self.settings_ui.settings_search_input,
-                        settings_input(
-                            Input::new(&self.settings_ui.settings_search_input),
-                            px(32.),
-                            self.ui_text(13.),
+                    div()
+                        .px(px(12.))
+                        .pb(px(10.))
+                        .v_flex()
+                        .gap(px(8.))
+                        .child(SettingsField::new(
+                            &self.settings_ui.settings_search_input,
+                            settings_input(
+                                Input::new(&self.settings_ui.settings_search_input),
+                                px(32.),
+                                self.ui_text(13.),
+                                c,
+                            )
+                            .w_full()
+                            .aria_label(self.tr("搜索所有设置项", "Search settings")),
                             c,
-                        )
-                        .w_full()
-                        .aria_label(self.tr("搜索所有设置项", "Search settings")),
-                        c,
-                        self.preferences.reduced_motion,
-                    )),
+                            self.preferences.reduced_motion,
+                        ))
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .p(px(2.))
+                                .gap(px(2.))
+                                .rounded(px(8.))
+                                .border_1()
+                                .border_color(rgba(c.settings_border))
+                                .bg(rgba(c.card_user_bg))
+                                .child(
+                                    Button::new("settings-mode-essential")
+                                        .ghost()
+                                        .xsmall()
+                                        .flex_1()
+                                        .selected(!expert_mode)
+                                        .tooltip(self.tr(
+                                            "仅展示日常核心设置；所有高级项仍可通过上方搜索框直接命中",
+                                            "Show core daily settings; all expert options remain 100% searchable",
+                                        ))
+                                        .child(self.tr("精简视图", "Essential"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preferences.settings_expert_mode = false;
+                                            this.persist_active_session();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("settings-mode-expert")
+                                        .ghost()
+                                        .xsmall()
+                                        .flex_1()
+                                        .selected(expert_mode)
+                                        .child(self.tr("专家视图", "Expert"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preferences.settings_expert_mode = true;
+                                            this.persist_active_session();
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
                 )
             });
         let mut nav_items = div()
@@ -810,8 +857,26 @@ impl PiDesktopApp {
                 group_view =
                     group_view.child(settings_group_label(group_label, self.ui_text(14.), c));
             }
+            let mut rendered_in_group = 0usize;
             for section in sections {
                 let section = *section;
+                let is_essential = matches!(
+                    section,
+                    Section::General
+                        | Section::Appearance
+                        | Section::Providers
+                        | Section::Shortcuts
+                        | Section::Skills
+                );
+                let currently_active = self.settings_ui.settings_section == section;
+                if !self.preferences.settings_expert_mode
+                    && !search_active
+                    && !is_essential
+                    && !currently_active
+                {
+                    continue;
+                }
+                rendered_in_group += 1;
                 let item_index = index;
                 index += 1;
                 let label = section.label(self.language);
@@ -872,7 +937,28 @@ impl PiDesktopApp {
                     self.preferences.reduced_motion,
                 ));
             }
-            nav_items = nav_items.child(group_view);
+            if rendered_in_group > 0 {
+                nav_items = nav_items.child(group_view);
+            }
+        }
+        if !self.preferences.settings_expert_mode && !search_active && !compact {
+            nav_items = nav_items.child(
+                div().px(px(4.)).child(
+                    Button::new("settings-expand-expert-pill")
+                        .ghost()
+                        .xsmall()
+                        .w_full()
+                        .child(self.tr(
+                            "展开专家设置（策略护栏 / 子智能体 / 审计统计）",
+                            "Show Expert Sections (Guardrails / Subagents / Analytics)",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.preferences.settings_expert_mode = true;
+                            this.persist_active_session();
+                            cx.notify();
+                        })),
+                ),
+            );
         }
         navigation = navigation.child(nav_items);
         if !compact {
@@ -1148,13 +1234,13 @@ mod tests {
         card, engine_index, engine_labels, engine_switch_available, interface_font_frame,
         interface_font_input, interface_font_unit, local_usage, provider_field,
         provider_field_label, section_from_key, session_tool_calls, setting_control_frame,
-        setting_row_frame, settings_caption, settings_compact_rail_width, settings_frame,
-        settings_group_label, settings_input, settings_nav_button, settings_nav_content,
-        settings_nav_groups, settings_save_button, settings_save_feedback, settings_save_row,
-        settings_select, settings_title, settings_uses_stacked_top_rail, shortcut_key_group,
-        shortcut_keycap, shortcut_row_frame, suggest_approval_prefix_from_audit, theme_index,
-        theme_labels, Glyph, Language, Message, Section, Session, SharedString, Shortcut,
-        ThemeColors, ThemePreference, INTERFACE_FONT_FIELD_HEIGHT, INTERFACE_FONT_FIELD_WIDTH,
+        setting_row_frame, settings_caption, settings_frame, settings_group_label, settings_input,
+        settings_nav_button, settings_nav_content, settings_nav_groups, settings_save_button,
+        settings_save_feedback, settings_save_row, settings_select, settings_title,
+        shortcut_key_group, shortcut_keycap, shortcut_row_frame,
+        suggest_approval_prefix_from_audit, theme_index, theme_labels, Glyph, Language, Message,
+        Section, Session, SharedString, Shortcut, ThemeColors, ThemePreference,
+        INTERFACE_FONT_FIELD_HEIGHT, INTERFACE_FONT_FIELD_WIDTH,
     };
     use gpui_kit::{
         px, relative, rgb, rgba, AlignItems, AlignSelf, FlexDirection, FlexWrap, FontWeight,

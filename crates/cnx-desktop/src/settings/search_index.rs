@@ -407,6 +407,39 @@ pub(super) fn section_search_match_counts(
 }
 
 impl PiDesktopApp {
+    pub(crate) fn active_settings_search_hit_count(&self, cx: &App) -> usize {
+        let query = self.settings_ui.settings_search_input.read(cx).value();
+        filter_settings_search(query.as_ref()).len()
+    }
+
+    pub(crate) fn visible_settings_nav_section_keys(&self, cx: &App) -> Vec<&'static str> {
+        let query = self.settings_ui.settings_search_input.read(cx).value();
+        let search_active = !query.trim().is_empty();
+        let mut visible = Vec::new();
+        for (_, sections) in settings_nav_groups() {
+            for &section in sections {
+                let is_essential = matches!(
+                    section,
+                    Section::General
+                        | Section::Appearance
+                        | Section::Providers
+                        | Section::Shortcuts
+                        | Section::Skills
+                );
+                let currently_active = self.settings_ui.settings_section == section;
+                if !self.preferences.settings_expert_mode
+                    && !search_active
+                    && !is_essential
+                    && !currently_active
+                {
+                    continue;
+                }
+                visible.push(section.key());
+            }
+        }
+        visible
+    }
+
     pub(super) fn jump_to_settings_search_entry(
         &mut self,
         entry: &'static SettingsSearchEntry,

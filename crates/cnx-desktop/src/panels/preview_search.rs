@@ -776,6 +776,35 @@ impl PiDesktopApp {
                                 this.toggle_browser_takeover_action(cx);
                             })),
                     )
+                    .when(
+                        !self.dev_preview.preview_console_errors.is_empty()
+                            || !self.dev_preview.preview_failed_requests.is_empty(),
+                        |row| {
+                            let err_total = self.dev_preview.preview_console_errors.len()
+                                + self.dev_preview.preview_failed_requests.len();
+                            row.child(
+                                Button::new("ds-preview-runtime-errors-pill")
+                                    .secondary()
+                                    .xsmall()
+                                    .tooltip(self.tr(
+                                        "一键将捕获的控制台异常与失败请求发给智能体修复",
+                                        "Send captured console & network errors to Agent in 1 click",
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_color(rgb(colors.workflow_error))
+                                            .child(if self.language == Language::Chinese {
+                                                format!("! {err_total} 处运行报错 · 排障")
+                                            } else {
+                                                format!("! {err_total} Runtime Errors · Fix")
+                                            }),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_preview_errors_to_ai(window, cx);
+                                    })),
+                            )
+                        },
+                    )
                     .child(
                         Button::new("ds-preview-send-ai-btn")
                             .ghost()
