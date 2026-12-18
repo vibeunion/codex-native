@@ -8,6 +8,7 @@ use cnx_runtime::tools::image_utils::{
 };
 use cnx_runtime::ImageAttachment;
 
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub const MAX_ACCESSIBLE_WINDOW_TEXT_BYTES: usize = 8 * 1024;
 
 /// Captured application window screenshot paired with active app/window metadata
@@ -42,6 +43,7 @@ impl WindowAppshot {
 }
 
 /// Normalizes, deduplicates consecutive lines, and bounds extracted window accessibility text to 8 KiB.
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
 pub fn sanitize_accessible_window_text(raw: &str) -> Option<String> {
     let mut lines: Vec<&str> = Vec::new();
     for line in raw.lines() {

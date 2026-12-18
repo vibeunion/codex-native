@@ -1017,6 +1017,7 @@ pub fn build_sandboxed_direct_command_with_proxy(
     }
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub(crate) fn inject_local_proxy_env(cmd: &mut Command, proxy_port: Option<u16>) {
     if let Some(port) = proxy_port {
         let proxy_url = format!("http://127.0.0.1:{port}");
