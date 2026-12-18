@@ -373,7 +373,10 @@ mod tests {
             AuthProvider::parse("deepseek"),
             Some(AuthProvider::DeepSeek)
         );
-        assert_eq!(AuthProvider::parse("provider"), Some(AuthProvider::Provider));
+        assert_eq!(
+            AuthProvider::parse("provider"),
+            Some(AuthProvider::Provider)
+        );
         assert_eq!(AuthProvider::parse("pi"), Some(AuthProvider::Pi));
     }
 

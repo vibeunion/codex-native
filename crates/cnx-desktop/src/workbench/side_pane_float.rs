@@ -5,9 +5,10 @@ pub(crate) fn select_latest_floating_answer_preview(
     dismissed_id: Option<&str>,
     is_executing: bool,
 ) -> Option<(String, String)> {
-    let msg = messages.iter().rev().find(|m| {
-        m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty()
-    })?;
+    let msg = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())?;
     if !is_executing && dismissed_id == Some(msg.id.as_str()) {
         return None;
     }
@@ -45,7 +46,7 @@ impl PiDesktopApp {
                         .rounded_full()
                         .border_1()
                         .border_color(if self.is_executing {
-                            rgb(colors.workspace_admission_unread).into()
+                            rgb(colors.workspace_admission_unread)
                         } else {
                             rgba(colors.card_border)
                         })
@@ -59,15 +60,13 @@ impl PiDesktopApp {
                             this.overlay_ui.side_pane_float_minimized = false;
                             cx.notify();
                         }))
-                        .child(
-                            Icon::new(Glyph::MessageSquare)
-                                .size(px(16.))
-                                .text_color(if self.is_executing {
-                                    rgb(colors.workspace_admission_unread)
-                                } else {
-                                    rgb(colors.text_primary)
-                                }),
-                        ),
+                        .child(Icon::new(Glyph::MessageSquare).size(px(16.)).text_color(
+                            if self.is_executing {
+                                rgb(colors.workspace_admission_unread)
+                            } else {
+                                rgb(colors.text_primary)
+                            },
+                        )),
                 );
         }
 
@@ -137,8 +136,7 @@ impl PiDesktopApp {
                                         .justify_center()
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.overlay_ui
-                                                .side_pane_float_answer_dismissed_id =
+                                            this.overlay_ui.side_pane_float_answer_dismissed_id =
                                                 Some(ans_id.clone());
                                             cx.notify();
                                         }))
@@ -163,7 +161,13 @@ impl PiDesktopApp {
                             .py(px(8.))
                             .v_flex()
                             .gap(px(6.))
-                            .child(div().w_full().child(gpui_kit::component::input::Textarea::new(&self.input_state)))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .child(gpui_kit::component::input::Textarea::new(
+                                        &self.input_state,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .w_full()
@@ -192,9 +196,11 @@ impl PiDesktopApp {
                                                     div()
                                                         .text_size(px(11.))
                                                         .text_color(rgb(
-                                                            colors.workspace_admission_unread,
+                                                            colors.workspace_admission_unread
                                                         ))
-                                                        .child(self.tr("Agent 执行中…", "Running…")),
+                                                        .child(
+                                                            self.tr("Agent 执行中…", "Running…"),
+                                                        ),
                                                 )
                                             }),
                                     )
@@ -244,14 +250,12 @@ impl PiDesktopApp {
                                                     .rounded(px(8.))
                                                     .disabled(draft_empty)
                                                     .child(self.tr("发送", "Send"))
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.overlay_ui
-                                                                .side_pane_float_answer_dismissed_id =
-                                                                None;
-                                                            this.trigger_send(window, cx);
-                                                        },
-                                                    ))
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.overlay_ui
+                                                            .side_pane_float_answer_dismissed_id =
+                                                            None;
+                                                        this.trigger_send(window, cx);
+                                                    }))
                                                     .into_any_element()
                                             }),
                                     ),

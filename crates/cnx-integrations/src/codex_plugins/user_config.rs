@@ -192,13 +192,8 @@ pub fn apply_plugin_user_config_to_mcp(
     for arg in &mut srv.args {
         *arg = expand_plugin_template_vars(arg, plugin_root, plugin_data_dir, schema, user_values);
     }
-    srv.url = expand_plugin_template_vars(
-        &srv.url,
-        plugin_root,
-        plugin_data_dir,
-        schema,
-        user_values,
-    );
+    srv.url =
+        expand_plugin_template_vars(&srv.url, plugin_root, plugin_data_dir, schema, user_values);
     for val in srv.env.values_mut() {
         *val = expand_plugin_template_vars(val, plugin_root, plugin_data_dir, schema, user_values);
     }

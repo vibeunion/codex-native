@@ -17,13 +17,7 @@ fn wrap_composer_suggestion_overlay(id: &'static str, panel: gpui::Stateful<Div>
                 .anchor(Anchor::BottomLeft)
                 .snap_to_window_with_margin(px(12.))
                 .offset(point(px(0.), px(-6.)))
-                .child(
-                    panel
-                        .id(id)
-                        .w(px(468.))
-                        .max_h(px(268.))
-                        .overflow_y_scroll(),
-                ),
+                .child(panel.id(id).w(px(468.)).max_h(px(268.)).overflow_y_scroll()),
         )
         .with_priority(4),
     )

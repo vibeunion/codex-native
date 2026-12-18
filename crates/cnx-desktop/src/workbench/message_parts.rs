@@ -122,7 +122,8 @@ impl PiDesktopApp {
         let mut bubble_card = user_message_bubble_frame(bubble_width, c);
 
         let inline_mentions = extract_inline_prompt_mentions(body);
-        if !attached_skills.is_empty() || !attached_files.is_empty() || !inline_mentions.is_empty() {
+        if !attached_skills.is_empty() || !attached_files.is_empty() || !inline_mentions.is_empty()
+        {
             let inspect_hint = self.tr("点击查看说明", "Click to view instructions");
             let file_hint = self.tr("点击查看文件变更", "Click to open in review");
             let skill_pills = attached_skills.iter().map(|skill_id| {
@@ -233,7 +234,9 @@ impl PiDesktopApp {
                             .enumerate()
                             .map(|(midx, chip)| {
                                 let (chip_bg, chip_fg, prefix) = match chip.kind {
-                                    "command" => (rgba(c.command_node_bg), rgb(c.command_node_fg), ""),
+                                    "command" => {
+                                        (rgba(c.command_node_bg), rgb(c.command_node_fg), "")
+                                    }
                                     "skill" => (rgba(c.skill_node_bg), rgb(c.skill_node_fg), "$"),
                                     _ => (rgba(c.file_node_bg), rgb(c.file_node_fg), "@"),
                                 };

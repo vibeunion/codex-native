@@ -152,24 +152,25 @@ impl PiDesktopApp {
                 })),
             )
             .when(!is_detached, |row| {
-                row.child(self.side_pane_full_view_toggle_btn(cx)).child(
-                    icon_button(
-                        "detach-side-pane-window",
-                        self.tr(
-                            "撕离为独立检视窗口",
-                            "Tear off Side Pane to separate window",
-                        ),
-                        Glyph::ExternalLink,
+                row.child(self.side_pane_full_view_toggle_btn(cx))
+                    .child(
+                        icon_button(
+                            "detach-side-pane-window",
+                            self.tr(
+                                "撕离为独立检视窗口",
+                                "Tear off Side Pane to separate window",
+                            ),
+                            Glyph::ExternalLink,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.detach_side_pane_to_window(cx);
+                        })),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.detach_side_pane_to_window(cx);
-                    })),
-                )
-                .child(
-                    icon_button("close-review", self.tr("关闭", "Close"), Glyph::X).on_click(
-                        cx.listener(|this, _, window, cx| this.toggle_review(window, cx)),
-                    ),
-                )
+                    .child(
+                        icon_button("close-review", self.tr("关闭", "Close"), Glyph::X).on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_review(window, cx)),
+                        ),
+                    )
             })
             .when_some(
                 window.filter(|_| show_docked_caption_controls),

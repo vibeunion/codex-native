@@ -37,6 +37,7 @@ mod parity_v12_views;
 mod presentation;
 mod recovery;
 pub(crate) mod run_notice;
+mod side_pane_float;
 mod sidebar;
 mod sidebar_projects;
 mod sidebar_search;
@@ -45,7 +46,6 @@ pub(crate) mod slash_commands;
 pub(crate) mod specialized_tool_cards;
 mod splitters;
 mod thread_outline;
-mod side_pane_float;
 mod toast_overlay;
 mod views;
 mod vim_slash;
@@ -1853,9 +1853,10 @@ impl Render for PiDesktopApp {
                         .py(inset)
                         .pr(inset)
                         .when(!sidebar, |frame| frame.pl(inset))
-                        .when(!(side_pane_docked && self.overlay_ui.side_pane_full_view), |frame| {
-                            frame.child(left_column)
-                        })
+                        .when(
+                            !(side_pane_docked && self.overlay_ui.side_pane_full_view),
+                            |frame| frame.child(left_column),
+                        )
                         .when(side_pane_docked, |frame| {
                             let full_view = self.overlay_ui.side_pane_full_view;
                             let right_w = crate::ui_primitives::effective_right_panel_width(
