@@ -37,7 +37,7 @@ impl CliLaunchPayload {
 
 fn scoped_ipc_base_dir() -> PathBuf {
     if let Some(home) = cnx_runtime::workspace_context::user_home_dir() {
-        return home.join(".codex-native");
+        return home.join(format!(".{}", cnx_runtime::AppIdentity::compiled_slug()));
     }
     let dir = std::env::temp_dir().join(format!("codex-native-ipc-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -488,24 +488,28 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn forwards_bare_launch_to_running_instance() {
+    #[tokio::test]
+    async fn forwards_bare_launch_to_running_instance() {
+        use tokio::time::{sleep, timeout, Duration};
+
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("bare.sock");
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         start_ipc_listener(sock.clone(), tx);
-        for _ in 0..20 {
-            if sock.exists() {
-                break;
+        let bare = CliLaunchPayload::default();
+        timeout(Duration::from_secs(2), async {
+            while !try_forward_to_running_instance(&sock, &bare) {
+                sleep(Duration::from_millis(15)).await;
             }
-            std::thread::sleep(std::time::Duration::from_millis(15));
-        }
-        assert!(try_forward_to_running_instance(
-            &sock,
-            &CliLaunchPayload::default()
-        ));
-        let received = rx.blocking_recv().unwrap();
-        assert!(received.is_empty());
+        })
+        .await
+        .expect("IPC listener did not accept a bare launch");
+        let received = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("IPC listener did not deliver the launch");
+        assert_eq!(received, Some(bare));
+        let separate = parse_cli_launch_args(["--new-window".to_string()]);
+        assert!(!try_forward_to_running_instance(&sock, &separate));
     }
 
     #[test]
