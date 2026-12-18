@@ -226,6 +226,7 @@ pub fn reduce_workflow_journal(
                         waiting_on: waiting_on.clone(),
                         artifacts: Vec::new(),
                         task_specs: task_specs.clone(),
+                        ..Default::default()
                     }),
                 });
             }
@@ -693,6 +694,8 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     model_tier: "strong".into(),
                     verify_cmd: None,
                     resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                 },
                 SavedWorkflowTaskSpec {
                     label: "架构边界与安全审计".into(),
@@ -701,6 +704,8 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     model_tier: "fast".into(),
                     verify_cmd: None,
                     resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                 },
             ],
         },
@@ -718,6 +723,8 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     model_tier: "strong".into(),
                     verify_cmd: Some("cargo test --offline".into()),
                     resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                 },
                 SavedWorkflowTaskSpec {
                     label: "调用方适配与静态检查".into(),
@@ -726,6 +733,8 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     model_tier: "inherit".into(),
                     verify_cmd: Some("cargo check --offline".into()),
                     resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                 },
             ],
         },
@@ -743,6 +752,8 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     model_tier: "strong".into(),
                     verify_cmd: None,
                     resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                 },
                 SavedWorkflowTaskSpec {
                     label: "近期变更与配置比对".into(),
@@ -751,6 +762,8 @@ pub fn builtin_saved_workflows() -> Vec<SavedWorkflowSpec> {
                     model_tier: "fast".into(),
                     verify_cmd: None,
                     resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                 },
             ],
         },
@@ -838,6 +851,8 @@ pub fn snapshot_to_saved_workflow(snapshot: &WorkflowSnapshot) -> SavedWorkflowS
                             model_tier: "inherit".into(),
                             verify_cmd: None,
                             resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                         })
                         .collect()
                 })
@@ -1028,6 +1043,8 @@ mod tests {
                     model_tier: "strong".into(),
                     verify_cmd: Some("cargo test -p cnx-mcp".into()),
                     resume_worker_id: None,
+                    stage_index: None,
+                    stage_label: None,
                 }],
             })
             .unwrap();

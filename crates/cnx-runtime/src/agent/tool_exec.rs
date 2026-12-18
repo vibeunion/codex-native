@@ -434,45 +434,28 @@ impl PiAgent {
             .next()
             .unwrap_or("command")
             .to_ascii_lowercase();
-        let approval_key = format!("sandbox_escalate:{cmd_head}");
-
-        let approved = if state.session_approved_keys.contains("*")
-            || state.session_approved_keys.contains(&approval_key)
+        // Unsandboxed retries outside the OS sandbox NEVER inherit prior sandboxed
+        // session approvals (`"*"`, `tool:bash`, or command-head rules): each retry
+        // outside the sandbox boundary requires a separate, fresh user approval.
+        let approval_key = format!("unsandboxed_retry:{cmd_head}:{}", tc.id);
+        let (decision_tx, decision_rx) = oneshot::channel();
+        let reason = format!(
+            "[非沙箱重试 / Unsandboxed Retry] 命令 `{cmd_str}` 因系统沙箱限制失败，需单独审批后方可在沙箱外重试一次（不继承此前的沙箱放行授权） / Command `{cmd_str}` hit an OS sandbox boundary; separate fresh approval is required to retry once outside the sandbox."
+        );
+        if approvals_tx
+            .send(ToolApprovalRequest {
+                call: tc.clone(),
+                reason,
+                approval_key,
+                decision: decision_tx,
+            })
+            .await
+            .is_err()
         {
-            true
-        } else {
-            let (decision_tx, decision_rx) = oneshot::channel();
-            let reason = "命令因 OS 沙箱边界限制执行失败，是否临时提权在沙箱外重试一次？ / Command hit OS sandbox restriction; retry once outside sandbox?".to_string();
-            if approvals_tx
-                .send(ToolApprovalRequest {
-                    call: tc.clone(),
-                    reason,
-                    approval_key: approval_key.clone(),
-                    decision: decision_tx,
-                })
-                .await
-                .is_err()
-            {
-                return None;
-            }
-            match decision_rx.await.ok()? {
-                ToolApprovalDecision::AllowOnce => true,
-                ToolApprovalDecision::AllowForSession => {
-                    state.session_approved_keys.insert(approval_key);
-                    true
-                }
-                ToolApprovalDecision::AllowAllForSession => {
-                    state.session_approved_keys.insert("*".to_string());
-                    state.session_approved_keys.insert(approval_key);
-                    true
-                }
-                ToolApprovalDecision::AllowWithRule { .. } => {
-                    state.session_approved_keys.insert(approval_key);
-                    true
-                }
-                ToolApprovalDecision::Deny { .. } => false,
-            }
-        };
+            return None;
+        }
+        let approved = !matches!(decision_rx.await.ok()?, ToolApprovalDecision::Deny { .. });
+        let _ = &mut state.session_approved_keys;
         if !approved {
             return None;
         }
@@ -896,5 +879,53 @@ mod tests {
         let persisted_args = &history[0].tool_calls.as_ref().unwrap()[0].arguments;
         assert!(persisted_args.to_string().len() <= MAX_MCP_HISTORY_ARGS_BYTES + 256);
         assert_eq!(persisted_args["_mcp_arguments_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn unsandboxed_retry_never_inherits_prior_session_wildcard_approval() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut agent = PiAgent::new(tmp.path(), ModelConfig::default());
+        agent.sandbox_config.mode = SandboxMode::WorkspaceWrite;
+
+        let (approvals_tx, mut approvals_rx) = mpsc::channel(4);
+        agent.tool_approvals = Some(approvals_tx);
+
+        let (event_tx, _event_rx) = mpsc::channel(16);
+        let mut state = TurnState::new(0);
+        state.session_approved_keys.insert("*".into());
+        state
+            .session_approved_keys
+            .insert("sandbox_escalate:printf".into());
+
+        let responder = tokio::spawn(async move {
+            let req = approvals_rx
+                .recv()
+                .await
+                .expect("unsandboxed retry must still emit a fresh approval prompt");
+            assert!(req.approval_key.starts_with("unsandboxed_retry:printf:tc-1"));
+            assert!(req.reason.contains("Unsandboxed Retry"));
+            let _ = req.decision.send(ToolApprovalDecision::Deny {
+                reason: Some("denied unsandboxed retry".into()),
+            });
+        });
+
+        let tc = ToolCall {
+            id: "tc-1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "printf ok"}),
+        };
+        let res = agent
+            .maybe_retry_bash_outside_sandbox(
+                &tc,
+                "Error: Operation not permitted\n[process exited with code 1]",
+                &mut state,
+                &event_tx,
+            )
+            .await;
+        assert!(
+            res.is_none(),
+            "denied fresh approval must block unsandboxed retry even when '*' was set"
+        );
+        responder.await.unwrap();
     }
 }

@@ -8,6 +8,48 @@ pub(crate) enum WorkSubClusterKind {
     Desktop,
 }
 
+impl WorkSubClusterKind {
+    pub(crate) const fn bit(self) -> u8 {
+        match self {
+            Self::Explore => 1 << 0,
+            Self::Changes => 1 << 1,
+            Self::Terminal => 1 << 2,
+            Self::Desktop => 1 << 3,
+        }
+    }
+
+    pub(crate) const fn slug(self) -> &'static str {
+        match self {
+            Self::Explore => "explore",
+            Self::Changes => "changes",
+            Self::Terminal => "terminal",
+            Self::Desktop => "desktop",
+        }
+    }
+}
+
+pub(crate) fn work_group_bucket_key(group_key: &str, kind: WorkSubClusterKind) -> String {
+    format!("{group_key}:bucket:{}", kind.slug())
+}
+
+pub(crate) fn message_bucket_mask(msg: &cnx_runtime::Message) -> u8 {
+    let mut mask = 0u8;
+    if let Some(tr) = msg.tool_result.as_ref() {
+        let (b, _) = classify_tool_call_semantic(&tr.name, &serde_json::Value::Null);
+        mask |= b.bit();
+    }
+    if let Some(calls) = msg.tool_calls.as_ref() {
+        for call in calls {
+            let (b, _) = classify_tool_call_semantic(&call.name, &call.arguments);
+            mask |= b.bit();
+        }
+    }
+    if mask == 0 && msg.reasoning.as_ref().is_some_and(|r| !r.trim().is_empty()) {
+        mask |= WorkSubClusterKind::Explore.bit();
+    }
+    mask
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WorkGroupCluster {
     pub group_key: String,
@@ -57,10 +99,14 @@ pub(crate) fn classify_tool_call_semantic(
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WorkGroupMembership {
-    Head(WorkGroupCluster),
+    Head {
+        cluster: WorkGroupCluster,
+        bucket_mask: u8,
+    },
     Member {
         head_window_idx: usize,
         group_key: String,
+        bucket_mask: u8,
     },
 }
 
@@ -218,28 +264,34 @@ pub(crate) fn compute_work_groups(
         let end_window_idx = vis_end - window_start;
         let group_key = work_group_key(session_id, &all_visible[g_start].id);
 
+        let head_mask = message_bucket_mask(all_visible[window_start + head_window_idx]);
         out.insert(
             head_window_idx,
-            WorkGroupMembership::Head(WorkGroupCluster {
-                group_key: group_key.clone(),
-                head_window_idx,
-                end_window_idx,
-                step_count: step_count.max(1),
-                tool_count,
-                duration_ms,
-                explore_count,
-                change_count,
-                terminal_count,
-                desktop_count,
-                first_changed_file,
-            }),
+            WorkGroupMembership::Head {
+                cluster: WorkGroupCluster {
+                    group_key: group_key.clone(),
+                    head_window_idx,
+                    end_window_idx,
+                    step_count: step_count.max(1),
+                    tool_count,
+                    duration_ms,
+                    explore_count,
+                    change_count,
+                    terminal_count,
+                    desktop_count,
+                    first_changed_file,
+                },
+                bucket_mask: head_mask,
+            },
         );
         for w_idx in (head_window_idx + 1)..=end_window_idx {
+            let m_mask = message_bucket_mask(all_visible[window_start + w_idx]);
             out.insert(
                 w_idx,
                 WorkGroupMembership::Member {
                     head_window_idx,
                     group_key: group_key.clone(),
+                    bucket_mask: m_mask,
                 },
             );
         }
@@ -278,19 +330,12 @@ impl PiDesktopApp {
         let subtle = rgba(c.foreground_subtle);
         let first_changed = cluster.first_changed_file.clone();
 
-        let render_static_pill = |txt: String, border: gpui::Rgba, fg: gpui::Rgba| {
-            div()
-                .flex_shrink_0()
-                .px(px(6.))
-                .py(px(1.))
-                .rounded(px(999.))
-                .border_1()
-                .border_color(border)
-                .bg(rgba(c.card_user_bg))
-                .text_size(self.ui_text(11.))
-                .text_color(fg)
-                .child(txt)
-        };
+        let explore_bkey = work_group_bucket_key(&cluster.group_key, WorkSubClusterKind::Explore);
+        let terminal_bkey = work_group_bucket_key(&cluster.group_key, WorkSubClusterKind::Terminal);
+        let desktop_bkey = work_group_bucket_key(&cluster.group_key, WorkSubClusterKind::Desktop);
+        let explore_active = self.transcript_ui.expanded_tools.contains(&explore_bkey);
+        let terminal_active = self.transcript_ui.expanded_tools.contains(&terminal_bkey);
+        let desktop_active = self.transcript_ui.expanded_tools.contains(&desktop_bkey);
 
         div()
             .w_full()
@@ -343,7 +388,27 @@ impl PiDesktopApp {
                 } else {
                     format!("Explore {}", cluster.explore_count)
                 };
-                row.child(render_static_pill(txt, rgba(c.card_border), subtle))
+                let bkey = explore_bkey.clone();
+                let tip = if is_zh {
+                    "点击仅展开检索步骤（无需拆散整组）"
+                } else {
+                    "Expand only Explore steps in place without ungrouping"
+                };
+                row.child(
+                    Button::new(format!("wg-bucket-explore-{}", cluster.group_key))
+                        .ghost()
+                        .xsmall()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .selected(explore_active)
+                        .tooltip(tip)
+                        .child(div().text_size(self.ui_text(11.)).text_color(subtle).child(txt))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_tool_expansion(&bkey);
+                            this.notify_transcript(cx);
+                        })),
+                )
             })
             .when(cluster.change_count > 0, |row| {
                 let txt = if is_zh {
@@ -388,7 +453,27 @@ impl PiDesktopApp {
                 } else {
                     format!("Terminal {}", cluster.terminal_count)
                 };
-                row.child(render_static_pill(txt, rgba(c.card_border), subtle))
+                let bkey = terminal_bkey.clone();
+                let tip = if is_zh {
+                    "点击仅展开终端命令步骤（无需拆散整组）"
+                } else {
+                    "Expand only Terminal command steps in place without ungrouping"
+                };
+                row.child(
+                    Button::new(format!("wg-bucket-term-{}", cluster.group_key))
+                        .ghost()
+                        .xsmall()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .selected(terminal_active)
+                        .tooltip(tip)
+                        .child(div().text_size(self.ui_text(11.)).text_color(subtle).child(txt))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_tool_expansion(&bkey);
+                            this.notify_transcript(cx);
+                        })),
+                )
             })
             .when(cluster.desktop_count > 0, |row| {
                 let txt = if is_zh {
@@ -396,7 +481,32 @@ impl PiDesktopApp {
                 } else {
                     format!("Desktop {}", cluster.desktop_count)
                 };
-                row.child(render_static_pill(txt, rgba(c.card_border), rgb(c.link)))
+                let bkey = desktop_bkey.clone();
+                let tip = if is_zh {
+                    "点击仅展开桌面操作步骤（无需拆散整组）"
+                } else {
+                    "Expand only Desktop action steps in place without ungrouping"
+                };
+                row.child(
+                    Button::new(format!("wg-bucket-desk-{}", cluster.group_key))
+                        .ghost()
+                        .xsmall()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(c.card_border))
+                        .selected(desktop_active)
+                        .tooltip(tip)
+                        .child(
+                            div()
+                                .text_size(self.ui_text(11.))
+                                .text_color(rgb(c.link))
+                                .child(txt),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_tool_expansion(&bkey);
+                            this.notify_transcript(cx);
+                        })),
+                )
             })
             .into_any_element()
     }
@@ -467,7 +577,11 @@ mod tests {
         let map = compute_work_groups("sess-1", &all, 0, all.len(), &completed, false);
         assert_eq!(map.len(), 5);
         match map.get(&1) {
-            Some(WorkGroupMembership::Head(cluster)) => {
+            Some(WorkGroupMembership::Head {
+                cluster,
+                bucket_mask,
+            }) => {
+                assert_ne!(bucket_mask & super::WorkSubClusterKind::Explore.bit(), 0);
                 assert_eq!(cluster.head_window_idx, 1);
                 assert_eq!(cluster.end_window_idx, 5);
                 assert_eq!(cluster.step_count, 4); // 1 reasoning + 3 tool calls

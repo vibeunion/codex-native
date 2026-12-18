@@ -411,6 +411,12 @@ impl PiDesktopApp {
                     this.codex_eco.ide_context = ide_context;
                 }
                 this.codex_eco.codex_plugins = codex_plugins;
+                this.rebuild_manifest_extension_slots();
+                if !this.session.widget_states.is_empty() {
+                    this.aux_ui
+                        .widget_states
+                        .import_session_json(&this.session.id, &this.session.widget_states);
+                }
                 if this.preferences.codex_rules_enabled && this.preferences.codex_auto_sync_enabled
                 {
                     this.policy_hooks.codex_approval_rules = codex_approval_rules;

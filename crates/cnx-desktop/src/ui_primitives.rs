@@ -13,6 +13,7 @@ gpui_kit::actions!(
         Settings,
         Dismiss,
         FocusComposer,
+        ToggleConversationOnly,
         ToggleReview,
         ToggleBrowserPreview,
         ToggleTerminal,
@@ -89,6 +90,8 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(primary_key!("n"), NewTask, Some("Desktop")),
         KeyBinding::new(primary_key!("b"), ToggleSidebar, Some("Desktop")),
+        KeyBinding::new(primary_key!("shift-o"), ToggleConversationOnly, Some("Desktop")),
+        KeyBinding::new("ctrl-x o", ToggleConversationOnly, Some("Desktop")),
         KeyBinding::new(primary_key!("k"), ToggleSearch, Some("Desktop")),
         KeyBinding::new(primary_key!(","), Settings, Some("Desktop")),
         KeyBinding::new(primary_key!("l"), FocusComposer, Some("Desktop")),
@@ -217,6 +220,11 @@ pub(crate) fn apply_custom_keybindings(
             "toggle_sidebar" => bindings.push(KeyBinding::new(
                 static_combo,
                 ToggleSidebar,
+                Some("Desktop"),
+            )),
+            "toggle_conversation_only" => bindings.push(KeyBinding::new(
+                static_combo,
+                ToggleConversationOnly,
                 Some("Desktop"),
             )),
             "toggle_search" => {
@@ -451,6 +459,7 @@ pub(crate) fn session_change_sig(s: &Session) -> u64 {
     s.model.hash(&mut h);
     s.model_provider.hash(&mut h);
     s.codex_project_id.hash(&mut h);
+    s.widget_states.len().hash(&mut h);
     for idx in [
         0usize,
         s.messages.len() / 2,

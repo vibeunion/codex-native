@@ -397,12 +397,56 @@ impl PiDesktopApp {
                 .into_iter()
                 .map(|hunk| {
                     let rows = if split_view {
-                        let split_rows = review::build_split_rows(&hunk);
-                        let built = split_rows
+                        let mut indexed_pairs: Vec<(
+                            Option<(usize, review::DiffLine)>,
+                            Option<(usize, review::DiffLine)>,
+                        )> = Vec::new();
+                        let mut l_cursor = 0usize;
+                        let hlines = &hunk.lines;
+                        while l_cursor < hlines.len() {
+                            match hlines[l_cursor].kind {
+                                review::DiffLineKind::Context => {
+                                    let entry = (l_cursor, hlines[l_cursor].clone());
+                                    indexed_pairs.push((Some(entry.clone()), Some(entry)));
+                                    l_cursor += 1;
+                                }
+                                review::DiffLineKind::Removed => {
+                                    let mut removed = Vec::new();
+                                    while l_cursor < hlines.len()
+                                        && hlines[l_cursor].kind == review::DiffLineKind::Removed
+                                    {
+                                        removed.push((l_cursor, hlines[l_cursor].clone()));
+                                        l_cursor += 1;
+                                    }
+                                    let mut added = Vec::new();
+                                    while l_cursor < hlines.len()
+                                        && hlines[l_cursor].kind == review::DiffLineKind::Added
+                                    {
+                                        added.push((l_cursor, hlines[l_cursor].clone()));
+                                        l_cursor += 1;
+                                    }
+                                    let pair_len = removed.len().max(added.len());
+                                    for p in 0..pair_len {
+                                        indexed_pairs.push((
+                                            removed.get(p).cloned(),
+                                            added.get(p).cloned(),
+                                        ));
+                                    }
+                                }
+                                review::DiffLineKind::Added => {
+                                    indexed_pairs.push((
+                                        None,
+                                        Some((l_cursor, hlines[l_cursor].clone())),
+                                    ));
+                                    l_cursor += 1;
+                                }
+                            }
+                        }
+                        let built = indexed_pairs
                             .into_iter()
-                            .map(|srow| {
-                                let (word_left, word_right) = match (&srow.left, &srow.right) {
-                                    (Some(l), Some(r))
+                            .map(|(left_pair, right_pair)| {
+                                let (word_left, word_right) = match (&left_pair, &right_pair) {
+                                    (Some((_, l)), Some((_, r)))
                                         if l.kind == review::DiffLineKind::Removed
                                             && r.kind == review::DiffLineKind::Added =>
                                     {
@@ -410,46 +454,46 @@ impl PiDesktopApp {
                                     }
                                     _ => (None, None),
                                 };
-                                let build_half = |line_opt: Option<review::DiffLine>,
+                                let build_half = |pair_opt: Option<(usize, review::DiffLine)>,
                                                   word_opt: Option<std::ops::Range<usize>>| {
-                                    line_opt.map(|line| {
+                                    pair_opt.map(|(hunk_line_idx, line)| {
                                         let line_num =
                                             line.new_line.or(line.old_line).unwrap_or(0);
-                                        let (bg_rgba, word_bg_rgba, prefix) = match line.kind {
-                                            review::DiffLineKind::Added => {
-                                                (0x16a34a20, 0x16a34a48, "+")
-                                            }
-                                            review::DiffLineKind::Removed => {
-                                                (0xe0313120, 0xe0313148, "-")
-                                            }
-                                            review::DiffLineKind::Context => {
-                                                (0x00000000, 0x00000000, " ")
-                                            }
-                                        };
-                                        let content = if word_opt.is_some() {
-                                            word_range_to_styled(
-                                                line.text,
-                                                word_opt,
-                                                word_bg_rgba,
-                                            )
-                                        } else {
-                                            syntax_line_to_styled(
-                                                &selected_file,
-                                                line.text,
-                                                dark,
-                                            )
-                                        };
+                                        let (bg_rgba, word_bg_rgba, prefix, prefix_color) =
+                                            match line.kind {
+                                                review::DiffLineKind::Added => {
+                                                    (0x16a34a20, 0x16a34a48, "+", colors.accent_green)
+                                                }
+                                                review::DiffLineKind::Removed => (
+                                                    0xe0313120,
+                                                    0xe0313148,
+                                                    "-",
+                                                    colors.workflow_error,
+                                                ),
+                                                review::DiffLineKind::Context => {
+                                                    (0x00000000, 0x00000000, " ", colors.text_primary)
+                                                }
+                                            };
+                                        let content = syntax_and_word_line_to_styled(
+                                            &selected_file,
+                                            line.text,
+                                            dark,
+                                            word_opt,
+                                            word_bg_rgba,
+                                        );
                                         CachedSplitHalf {
                                             line_num,
+                                            hunk_line_idx,
                                             bg_rgba,
                                             prefix,
+                                            prefix_color,
                                             content,
                                         }
                                     })
                                 };
                                 CachedSplitRow {
-                                    left: build_half(srow.left, word_left),
-                                    right: build_half(srow.right, word_right),
+                                    left: build_half(left_pair, word_left),
+                                    right: build_half(right_pair, word_right),
                                 }
                             })
                             .collect();
@@ -489,11 +533,13 @@ impl PiDesktopApp {
                                         (0x00000000, 0x00000000, " ", colors.text_primary)
                                     }
                                 };
-                                let content = if word_opt.is_some() {
-                                    word_range_to_styled(line.text, word_opt, word_bg_rgba)
-                                } else {
-                                    syntax_line_to_styled(&selected_file, line.text, dark)
-                                };
+                                let content = syntax_and_word_line_to_styled(
+                                    &selected_file,
+                                    line.text,
+                                    dark,
+                                    word_opt,
+                                    word_bg_rgba,
+                                );
                                 CachedUnifiedLine {
                                     line_num,
                                     bg_rgba,
@@ -601,8 +647,39 @@ impl PiDesktopApp {
                 built_rows.push(FlatReviewRow::HunkHeader { hunk_idx });
                 match &hunk.rows {
                     CachedHunkRows::Split(split_rows) => {
-                        for row_idx in 0..split_rows.len() {
+                        for (row_idx, srow) in split_rows.iter().enumerate() {
                             built_rows.push(FlatReviewRow::SplitRow { hunk_idx, row_idx });
+                            let mut row_lines = Vec::new();
+                            let mut anchor_line_idx = 0usize;
+                            if let Some(ref r) = srow.right {
+                                if r.line_num > 0 {
+                                    row_lines.push(r.line_num);
+                                    anchor_line_idx = r.hunk_line_idx;
+                                }
+                            }
+                            if let Some(ref l) = srow.left {
+                                if l.line_num > 0 && !row_lines.contains(&l.line_num) {
+                                    row_lines.push(l.line_num);
+                                    if row_lines.len() == 1 {
+                                        anchor_line_idx = l.hunk_line_idx;
+                                    }
+                                }
+                            }
+                            for lnum in row_lines {
+                                if let Some(line_comments) = comments_by_line.get(&lnum) {
+                                    for comment in line_comments {
+                                        built_rows.push(FlatReviewRow::Comment {
+                                            comment: (*comment).clone(),
+                                        });
+                                    }
+                                }
+                                if target_line == Some(lnum) {
+                                    built_rows.push(FlatReviewRow::CommentComposer {
+                                        hunk_idx,
+                                        line_idx: anchor_line_idx,
+                                    });
+                                }
+                            }
                         }
                     }
                     CachedHunkRows::Unified(lines) => {
@@ -641,9 +718,7 @@ impl PiDesktopApp {
         };
         if self.scroll_ui.review_diff_list_sig.get() != list_sig {
             self.scroll_ui.review_diff_list_sig.set(list_sig);
-            self.scroll_ui
-                .review_diff_list
-                .reset_with_uniform_height(flat_rows.len(), px(20.));
+            self.scroll_ui.review_diff_list.reset(flat_rows.len());
         }
 
         let app_entity = cx.entity();
@@ -839,9 +914,26 @@ impl PiDesktopApp {
                                     .bg(rgba(0x00000008))
                                     .into_any_element();
                             };
+                            let line_num = half.line_num;
+                            let lidx = half.hunk_line_idx;
+                            let comment_file = selected_file_clone.clone();
+                            let is_changed_half = half.prefix == "+" || half.prefix == "-";
+                            let half_can_stage = is_changed_half
+                                && !is_untracked
+                                && matches!(
+                                    mode,
+                                    review::ReviewMode::Unstaged | review::ReviewMode::LastTurn
+                                );
+                            let half_can_unstage = is_changed_half
+                                && !is_untracked
+                                && mode == review::ReviewMode::Staged;
+                            let app_comment = app_entity.clone();
+                            let app_half_stage = app_entity.clone();
+                            let app_half_discard = app_entity.clone();
                             div()
                                 .id(format!("split-{hidx}-{ridx}-{side_id}"))
                                 .h_flex()
+                                .items_start()
                                 .flex_1()
                                 .min_w_0()
                                 .px(px(4.))
@@ -851,13 +943,103 @@ impl PiDesktopApp {
                                 .text_size(diff_code_px)
                                 .line_height(split_line_h)
                                 .child(
-                                    div()
-                                        .w(px(28.))
+                                    Button::new(format!("split-comment-{hidx}-{ridx}-{side_id}"))
+                                        .ghost()
+                                        .small()
+                                        .w(px(30.))
+                                        .h(px(18.))
+                                        .p_0()
                                         .flex_shrink_0()
-                                        .text_color(rgba(colors_copy.foreground_subtlest))
-                                        .child(format!("{:>3}", half.line_num)),
+                                        .tooltip(add_comment_tip.clone())
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(rgba(colors_copy.foreground_subtlest))
+                                                .child(format!("{line_num:>3}")),
+                                        )
+                                        .on_click(move |_, window, cx| {
+                                            app_comment.update(cx, |this, cx| {
+                                                this.open_review_comment_composer(
+                                                    comment_file.clone(),
+                                                    line_num,
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        }),
                                 )
-                                .child(div().w(px(10.)).flex_shrink_0().child(half.prefix))
+                                .when(half_can_stage, |row| {
+                                    let app_s = app_half_stage.clone();
+                                    let app_d = app_half_discard.clone();
+                                    row.child(
+                                        Button::new(format!("split-stage-{hidx}-{ridx}-{side_id}"))
+                                            .ghost()
+                                            .xsmall()
+                                            .w(px(15.))
+                                            .h(px(18.))
+                                            .p_0()
+                                            .disabled(busy)
+                                            .tooltip("Stage line")
+                                            .child("+")
+                                            .on_click(move |_, _, cx| {
+                                                app_s.update(cx, |this, cx| {
+                                                    this.apply_review_diff_line(
+                                                        hidx, lidx, true, false, cx,
+                                                    );
+                                                });
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(format!(
+                                            "split-discard-{hidx}-{ridx}-{side_id}"
+                                        ))
+                                        .ghost()
+                                        .xsmall()
+                                        .w(px(15.))
+                                        .h(px(18.))
+                                        .p_0()
+                                        .disabled(busy)
+                                        .tooltip("Discard line")
+                                        .child("↩")
+                                        .on_click(move |_, _, cx| {
+                                            app_d.update(cx, |this, cx| {
+                                                this.apply_review_diff_line(
+                                                    hidx, lidx, false, true, cx,
+                                                );
+                                            });
+                                        }),
+                                    )
+                                })
+                                .when(half_can_unstage, |row| {
+                                    let app_u = app_half_stage.clone();
+                                    row.child(
+                                        Button::new(format!(
+                                            "split-unstage-{hidx}-{ridx}-{side_id}"
+                                        ))
+                                        .ghost()
+                                        .xsmall()
+                                        .w(px(15.))
+                                        .h(px(18.))
+                                        .p_0()
+                                        .disabled(busy)
+                                        .tooltip("Unstage line")
+                                        .child("-")
+                                        .on_click(move |_, _, cx| {
+                                            app_u.update(cx, |this, cx| {
+                                                this.apply_review_diff_line(
+                                                    hidx, lidx, true, true, cx,
+                                                );
+                                            });
+                                        }),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .w(px(11.))
+                                        .flex_shrink_0()
+                                        .text_color(rgb(half.prefix_color))
+                                        .child(half.prefix),
+                                )
                                 .child(render_cached_styled_line(
                                     &half.content,
                                     colors_copy.text_primary,
@@ -1177,7 +1359,7 @@ impl PiDesktopApp {
         }
         self.review_ui.review_action_busy = true;
         self.review_ui.review_action_notice.clear();
-        let workspace = self.active_workspace_dir();
+        let workspace = self.active_scoped_review_repo_dir();
         let worker = self.runtime.spawn(async move {
             review::create_pull_request(&workspace, &title, &body_note).await
         });

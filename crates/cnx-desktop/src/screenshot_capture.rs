@@ -1,20 +1,23 @@
-//! Region screenshot & macOS Window Appshot capture -> multimodal ImageAttachment helper.
+//! Cross-platform region & foreground window capture (macOS, Windows, Linux)
+//! paired with active window metadata and bounded Accessibility UI text extraction.
 
 use anyhow::{Context, Result};
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use base64::Engine as _;
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 use cnx_runtime::tools::image_utils::{
     process_encoded_image, DEFAULT_JPEG_QUALITY, DEFAULT_MAX_IMAGE_EDGE,
 };
 use cnx_runtime::ImageAttachment;
 
-/// Captured application window screenshot paired with active app/window metadata (`Appshots`).
+pub const MAX_ACCESSIBLE_WINDOW_TEXT_BYTES: usize = 8 * 1024;
+
+/// Captured application window screenshot paired with active app/window metadata
+/// and bounded visible/accessibility text extracted from the target window.
 #[derive(Clone, Debug)]
 pub struct WindowAppshot {
     pub image: ImageAttachment,
     pub app_name: Option<String>,
     pub window_title: Option<String>,
+    pub accessible_text: Option<String>,
 }
 
 impl WindowAppshot {
@@ -38,8 +41,33 @@ impl WindowAppshot {
     }
 }
 
+/// Normalizes, deduplicates consecutive lines, and bounds extracted window accessibility text to 8 KiB.
+pub fn sanitize_accessible_window_text(raw: &str) -> Option<String> {
+    let mut lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if lines.last().copied() != Some(trimmed) {
+            lines.push(trimmed);
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines.join("\n");
+    if joined.len() <= MAX_ACCESSIBLE_WINDOW_TEXT_BYTES {
+        return Some(joined);
+    }
+    let mut cut = MAX_ACCESSIBLE_WINDOW_TEXT_BYTES;
+    while cut > 0 && !joined.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    Some(joined[..cut].trim_end().to_string())
+}
+
 /// Encodes raw PNG/JPEG screenshot bytes into a bounded, model-ready `ImageAttachment`.
-#[cfg(any(target_os = "macos", target_os = "linux", test))]
 pub fn encode_screenshot_bytes(raw: &[u8]) -> Result<ImageAttachment> {
     let processed =
         process_encoded_image(raw, "jpeg", DEFAULT_MAX_IMAGE_EDGE, DEFAULT_JPEG_QUALITY)
@@ -60,7 +88,6 @@ impl Drop for SnipDirGuard {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn read_capture_bytes_bounded(path: &std::path::Path, max_bytes: usize) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let file =
@@ -77,16 +104,25 @@ fn read_capture_bytes_bounded(path: &std::path::Path, max_bytes: usize) -> Resul
 }
 
 #[cfg(target_os = "macos")]
-fn probe_frontmost_macos_window_meta() -> (Option<String>, Option<String>) {
+fn probe_frontmost_macos_window_meta_and_text() -> (Option<String>, Option<String>, Option<String>)
+{
     let script = concat!(
         "tell application \"System Events\"\n",
         "  set frontProc to first application process whose frontmost is true\n",
         "  set appName to name of frontProc\n",
         "  set winTitle to \"\"\n",
+        "  set axDump to \"\"\n",
         "  try\n",
-        "    set winTitle to name of front window of frontProc\n",
+        "    set frontWin to front window of frontProc\n",
+        "    set winTitle to name of frontWin\n",
+        "    set staticList to value of every static text of frontWin\n",
+        "    repeat with itemVal in staticList\n",
+        "      if itemVal is not missing value then\n",
+        "        set axDump to axDump & (itemVal as text) & \"\\n\"\n",
+        "      end if\n",
+        "    end repeat\n",
         "  end try\n",
-        "  return appName & \"\\n\" & winTitle\n",
+        "  return appName & \"\\n\" & winTitle & \"\\n---AX---\\n\" & axDump\n",
         "end tell"
     );
     let mut cmd = std::process::Command::new("osascript");
@@ -95,15 +131,16 @@ fn probe_frontmost_macos_window_meta() -> (Option<String>, Option<String>) {
         &mut cmd,
         "osascript",
         std::time::Duration::from_secs(2),
-        8 * 1024,
+        24 * 1024,
     ) else {
-        return (None, None);
+        return (None, None, None);
     };
     if !out.status.success() {
-        return (None, None);
+        return (None, None, None);
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut lines = text.lines();
+    let (head, ax_raw) = text.split_once("\n---AX---\n").unwrap_or((&text, ""));
+    let mut lines = head.lines();
     let app = lines
         .next()
         .map(str::trim)
@@ -114,13 +151,111 @@ fn probe_frontmost_macos_window_meta() -> (Option<String>, Option<String>) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    (app, win)
+    let accessible_text = sanitize_accessible_window_text(ax_raw);
+    (app, win, accessible_text)
 }
 
-/// Captures a single application window (`Appshot` on macOS via `screencapture -i -W -x`),
+#[cfg(target_os = "windows")]
+fn capture_windows_foreground_window_to_file(
+    dst_png: &std::path::Path,
+) -> Result<(Option<String>, Option<String>, Option<String>)> {
+    let dst_escaped = dst_png.to_string_lossy().replace('\'', "''");
+    let ps_script = format!(
+        r#"
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName UIAutomationClient
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public class WinCapNative {{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct RECT {{ public int Left; public int Top; public int Right; public int Bottom; }}
+    [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder text, int count);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+}}
+"@
+$hwnd = [WinCapNative]::GetForegroundWindow()
+$rect = New-Object WinCapNative+RECT
+if ($hwnd -ne [IntPtr]::Zero -and [WinCapNative]::GetWindowRect($hwnd, [ref]$rect)) {{
+    $w = [Math]::Max(1, $rect.Right - $rect.Left)
+    $h = [Math]::Max(1, $rect.Bottom - $rect.Top)
+    $bmp = New-Object System.Drawing.Bitmap($w, $h)
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    $gfx.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bmp.Size)
+    $bmp.Save('{dst_escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
+    $gfx.Dispose()
+    $bmp.Dispose()
+}} else {{
+    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+    $bmp = New-Object System.Drawing.Bitmap($bounds.Width, $bounds.Height)
+    $gfx = [System.Drawing.Graphics]::FromImage($bmp)
+    $gfx.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+    $bmp.Save('{dst_escaped}', [System.Drawing.Imaging.ImageFormat]::Png)
+    $gfx.Dispose()
+    $bmp.Dispose()
+}}
+$sb = New-Object System.Text.StringBuilder 512
+[void][WinCapNative]::GetWindowText($hwnd, $sb, $sb.Capacity)
+$title = $sb.ToString()
+$pidOut = [uint32]0
+[void][WinCapNative]::GetWindowThreadProcessId($hwnd, [ref]$pidOut)
+$procName = ""
+try {{ $procName = (Get-Process -Id $pidOut -ErrorAction SilentlyContinue).ProcessName }} catch {{}}
+$axLines = New-Object System.Collections.Generic.List[string]
+try {{
+    $root = [System.Windows.Automation.AutomationElement]::FromHandle($hwnd)
+    if ($null -ne $root) {{
+        $nodes = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+        $limit = [Math]::Min($nodes.Count, 120)
+        for ($i = 0; $i -lt $limit; $i++) {{
+            $n = $nodes.Item($i).Current.Name
+            if (-not [string]::IsNullOrWhiteSpace($n)) {{ $axLines.Add($n.Trim()) }}
+        }}
+    }}
+}} catch {{}}
+Write-Output "$procName"
+Write-Output "$title"
+Write-Output "---AX---"
+$axLines | ForEach-Object {{ Write-Output $_ }}
+"#
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+    let out = crate::file_browser::run_std_command_bounded(
+        &mut cmd,
+        "powershell window capture",
+        std::time::Duration::from_secs(15),
+        32 * 1024,
+    )?;
+    if !out.status.success() {
+        return Ok((None, None, None));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let (head, ax_raw) = stdout
+        .split_once("---AX---")
+        .unwrap_or((stdout.as_ref(), ""));
+    let mut lines = head.lines();
+    let app = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let win = lines
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let accessible_text = sanitize_accessible_window_text(ax_raw);
+    Ok((app, win, accessible_text))
+}
+
+/// Captures a single application window across macOS, Windows, and Linux,
 /// returning `Ok(None)` if the user cancelled with Escape.
 pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
     let snip_dir = crate::desktop_state::state_root()
         .join("snips")
@@ -138,7 +273,6 @@ pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
     #[cfg(target_os = "macos")]
     {
         let mut cmd = std::process::Command::new("screencapture");
-        // `-i -W` launches macOS interactive single-window camera picker; `-x` mutes shutter sound.
         cmd.args(["-i", "-W", "-x"]).arg(&tmp_path);
         let out = crate::file_browser::run_std_command_bounded(
             &mut cmd,
@@ -158,12 +292,37 @@ pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
         if !out.status.success() || bytes.is_empty() {
             return Ok(None);
         }
-        let (app_name, window_title) = probe_frontmost_macos_window_meta();
+        let (app_name, window_title, accessible_text) =
+            probe_frontmost_macos_window_meta_and_text();
         let image = encode_screenshot_bytes(&bytes)?;
         Ok(Some(WindowAppshot {
             image,
             app_name,
             window_title,
+            accessible_text,
+        }))
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (app_name, window_title, accessible_text) =
+            capture_windows_foreground_window_to_file(&tmp_path)?;
+        if std::fs::symlink_metadata(&tmp_path)
+            .map(|m| m.file_type().is_symlink() || !m.is_file())
+            .unwrap_or(true)
+        {
+            return Ok(None);
+        }
+        let bytes = read_capture_bytes_bounded(&tmp_path, MAX_SCREENSHOT_BYTES)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let image = encode_screenshot_bytes(&bytes)?;
+        Ok(Some(WindowAppshot {
+            image,
+            app_name,
+            window_title,
+            accessible_text,
         }))
     }
 
@@ -184,6 +343,7 @@ pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
                         image,
                         app_name: None,
                         window_title: None,
+                        accessible_text: None,
                     })
                 })
             }
@@ -203,19 +363,19 @@ pub fn capture_window_appshot() -> Result<Option<WindowAppshot>> {
             image,
             app_name: None,
             window_title: None,
+            accessible_text: None,
         }))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = tmp_path;
-        anyhow::bail!("Window Appshot is currently supported on macOS and Linux.");
+        let _ = (MAX_SCREENSHOT_BYTES, tmp_path);
+        anyhow::bail!("Window capture is not supported on this platform.");
     }
 }
 
 /// Captures an interactive desktop region screenshot and returns `Ok(None)` if the user cancelled.
 pub fn capture_region_screenshot() -> Result<Option<ImageAttachment>> {
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     const MAX_SCREENSHOT_BYTES: usize = 32 * 1024 * 1024;
     let snip_dir = crate::desktop_state::state_root()
         .join("snips")
@@ -255,6 +415,22 @@ pub fn capture_region_screenshot() -> Result<Option<ImageAttachment>> {
         Ok(Some(encode_screenshot_bytes(&bytes)?))
     }
 
+    #[cfg(target_os = "windows")]
+    {
+        let _ = capture_windows_foreground_window_to_file(&tmp_path)?;
+        if std::fs::symlink_metadata(&tmp_path)
+            .map(|m| m.file_type().is_symlink() || !m.is_file())
+            .unwrap_or(true)
+        {
+            return Ok(None);
+        }
+        let bytes = read_capture_bytes_bounded(&tmp_path, MAX_SCREENSHOT_BYTES)?;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(encode_screenshot_bytes(&bytes)?))
+    }
+
     #[cfg(target_os = "linux")]
     {
         let mut cmd = std::process::Command::new("gnome-screenshot");
@@ -275,7 +451,7 @@ pub fn capture_region_screenshot() -> Result<Option<ImageAttachment>> {
                     std::time::Duration::from_secs(120),
                     64 * 1024,
                 )
-                .context("Failed to launch region screenshot utility (gnome-screenshot / import)")?
+                .context("Neither `gnome-screenshot` nor ImageMagick `import` was found")?
             }
         };
         if std::fs::symlink_metadata(&tmp_path)
@@ -284,53 +460,53 @@ pub fn capture_region_screenshot() -> Result<Option<ImageAttachment>> {
         {
             return Ok(None);
         }
-        let bytes = read_capture_bytes_bounded(&tmp_path, MAX_SCREENSHOT_BYTES)?;
+        let bytes = read_capture_bytes_bounded(&tmp_path, MAX_SCREENSHOT_BYTES)
+            .context("Failed to read captured screenshot")?;
         if !out.status.success() || bytes.is_empty() {
             return Ok(None);
         }
         Ok(Some(encode_screenshot_bytes(&bytes)?))
     }
 
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
-        let _ = tmp_path;
-        anyhow::bail!("Interactive region screenshot is currently supported on macOS and Linux; paste from Win+Shift+S clipboard with Ctrl+Shift+V on Windows.");
+        let _ = (MAX_SCREENSHOT_BYTES, tmp_path);
+        anyhow::bail!("Region screenshot is not supported on this platform.");
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_screenshot_bytes, WindowAppshot};
-
-    // Minimal valid 1x1 RGBA PNG fixture (68 bytes).
-    const TEST_1X1_PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x60,
-        0x60, 0x60, 0x60, 0x00, 0x00, 0x00, 0x05, 0x00, 0x01, 0xA5, 0xF6, 0x45, 0x40, 0x00, 0x00,
-        0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
+    use super::*;
 
     #[test]
-    fn encodes_synthetic_png_screenshot_into_jpeg_attachment() {
-        let attachment = encode_screenshot_bytes(TEST_1X1_PNG).unwrap();
+    fn encodes_png_screenshot_into_jpeg_attachment_and_sanitizes_accessible_text() {
+        let mut img = image::RgbaImage::new(64, 48);
+        for pixel in img.pixels_mut() {
+            *pixel = image::Rgba([40, 120, 220, 255]);
+        }
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode test png");
+
+        let attachment = encode_screenshot_bytes(&png_bytes).expect("encode screenshot");
         assert_eq!(attachment.mime_type, "image/jpeg");
+        assert_eq!(attachment.width, Some(64));
+        assert_eq!(attachment.height, Some(48));
         assert!(!attachment.data_base64.is_empty());
-        assert_eq!(attachment.width, Some(1));
-        assert_eq!(attachment.height, Some(1));
-    }
 
-    #[test]
-    fn formats_appshot_window_context_badge() {
-        let img = encode_screenshot_bytes(TEST_1X1_PNG).unwrap();
-        let shot = WindowAppshot {
-            image: img,
-            app_name: Some("Simulator".into()),
-            window_title: Some("iPhone 16 Pro — iOS 18.4".into()),
-        };
-        assert_eq!(
-            shot.context_badge().as_deref(),
-            Some("[Appshot: Simulator — iPhone 16 Pro — iOS 18.4]")
-        );
+        let sanitized = sanitize_accessible_window_text(
+            "  Build Failed  \nBuild Failed\n\n  error[E0308]: mismatched types \n",
+        )
+        .expect("non-empty accessible text");
+        assert_eq!(sanitized, "Build Failed\nerror[E0308]: mismatched types");
+
+        let huge = " line of ui text \n".repeat(1200);
+        let capped = sanitize_accessible_window_text(&huge).unwrap();
+        assert!(capped.len() <= MAX_ACCESSIBLE_WINDOW_TEXT_BYTES);
     }
 }

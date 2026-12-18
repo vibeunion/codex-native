@@ -2482,6 +2482,7 @@ impl PiDesktopApp {
                                     });
                                 }
                                 this.codex_eco.codex_plugins = Some(snap);
+                this.rebuild_manifest_extension_slots();
                                 this.rebuild_skill_registry();
                                 this.persist_active_session();
                                 this.sync_remote.marketplace_notice =

@@ -1734,16 +1734,22 @@ impl QuickAskView {
                     match res {
                         Ok(Ok(Some(shot))) => {
                             let badge = shot.context_badge();
+                            let ax_preview = shot.accessible_text.as_deref().map(|t| {
+                                let head: String = t.chars().take(480).collect();
+                                format!("\n<window-text>\n{head}\n</window-text>")
+                            });
                             if this.attached_images.len() < 6 {
                                 this.attached_images.push(shot.image);
                             }
-                            if let Some(tag) = badge {
+                            if badge.is_some() || ax_preview.is_some() {
+                                let tag = badge.unwrap_or_else(|| "[Appshot]".into());
+                                let suffix = ax_preview.unwrap_or_default();
                                 let cur = this.input.read(cx).value().to_string();
                                 if !cur.contains(&tag) {
                                     let next = if cur.trim().is_empty() {
-                                        format!("{tag} ")
+                                        format!("{tag}{suffix} ")
                                     } else {
-                                        format!("{tag} {cur}")
+                                        format!("{tag}{suffix}\n{cur}")
                                     };
                                     this.input.update(cx, |s, cx| {
                                         s.set_value(next, window, cx);

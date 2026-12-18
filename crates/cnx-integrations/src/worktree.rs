@@ -371,6 +371,7 @@ pub fn hydrate_worktree_environment(repo_dir: &Path, worktree_dir: &Path) -> Wor
         ".env.local".into(),
         ".env.development".into(),
         ".env.test".into(),
+        "AGENTS.override.md".into(),
     ];
     for item in custom.copy_files {
         let t = item.trim().to_string();
@@ -586,10 +587,19 @@ pub(crate) fn run_cmd_bounded(
 pub fn run_worktree_setup_script(repo_dir: &Path, worktree_dir: &Path) -> Result<Option<String>> {
     let Some(script) = find_worktree_setup_script(repo_dir) else {
         if let Some(inline_setup) = read_environment_toml_setup_command(repo_dir) {
-            let mut cmd = Command::new("sh");
-            cmd.arg("-c")
-                .arg(&inline_setup)
-                .current_dir(worktree_dir)
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(&inline_setup);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = Command::new("sh");
+                c.arg("-c").arg(&inline_setup);
+                c
+            };
+            cmd.current_dir(worktree_dir)
                 .env("CODEX_REPO_ROOT", repo_dir)
                 .env("CODEX_WORKTREE_DIR", worktree_dir);
             let output = run_cmd_bounded(
@@ -1658,6 +1668,12 @@ struct RawEnvironmentToml {
     #[serde(default)]
     setup: Option<String>,
     #[serde(default)]
+    setup_macos: Option<String>,
+    #[serde(default)]
+    setup_linux: Option<String>,
+    #[serde(default)]
+    setup_windows: Option<String>,
+    #[serde(default)]
     actions: Vec<RawEnvironmentAction>,
 }
 
@@ -1671,15 +1687,34 @@ struct RawEnvironmentAction {
     icon: Option<String>,
 }
 
-/// Reads optional `setup = "..."` command from `.codex/environment.toml` when present.
+/// Resolves the effective setup script from `.codex/environment.toml`, preferring
+/// OS-specific overrides (`setup_macos`, `setup_linux`, `setup_windows`) over `setup`.
+pub fn resolve_environment_setup_for_os(raw_toml: &str, target_os: &str) -> Option<String> {
+    let parsed: RawEnvironmentToml = toml::from_str(raw_toml).ok()?;
+    let os_override = match target_os {
+        "macos" => parsed.setup_macos,
+        "linux" => parsed.setup_linux,
+        "windows" => parsed.setup_windows,
+        _ => None,
+    };
+    os_override
+        .and_then(|s| {
+            let trimmed = s.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        })
+        .or_else(|| {
+            parsed
+                .setup
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Reads optional per-OS or default `setup` command from `.codex/environment.toml` when present.
 pub fn read_environment_toml_setup_command(repo_dir: &Path) -> Option<String> {
     let path = repo_dir.join(".codex").join("environment.toml");
     let raw = std::fs::read_to_string(path).ok()?;
-    let parsed: RawEnvironmentToml = toml::from_str(&raw).ok()?;
-    parsed
-        .setup
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    resolve_environment_setup_for_os(&raw, std::env::consts::OS)
 }
 
 /// Loads top-bar actions (`Run`, `Test`, etc.) from `.codex/environment.toml` (or `.codex/environment.json`),
@@ -2442,5 +2477,41 @@ mod tests {
             "fresh\n"
         );
         assert!(!info.path.exists());
+    }
+
+    #[test]
+    fn hydrate_copies_local_agents_override_and_resolves_per_os_environment_setup() {
+        let repo = init_temp_repo();
+        fs::write(
+            repo.path().join("AGENTS.override.md"),
+            "# Local developer overrides\n- Prefer minimal diffs\n",
+        )
+        .unwrap();
+
+        let wt_root = tempdir().unwrap();
+        let info =
+            create_thread_worktree_in(repo.path(), "wt-agents-override", wt_root.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(info.path.join("AGENTS.override.md")).unwrap(),
+            "# Local developer overrides\n- Prefer minimal diffs\n"
+        );
+
+        let env_toml = r#"
+setup = "npm ci"
+setup_macos = "pnpm install --frozen-lockfile"
+setup_windows = "pnpm.cmd install --frozen-lockfile"
+"#;
+        assert_eq!(
+            resolve_environment_setup_for_os(env_toml, "macos").as_deref(),
+            Some("pnpm install --frozen-lockfile")
+        );
+        assert_eq!(
+            resolve_environment_setup_for_os(env_toml, "windows").as_deref(),
+            Some("pnpm.cmd install --frozen-lockfile")
+        );
+        assert_eq!(
+            resolve_environment_setup_for_os(env_toml, "linux").as_deref(),
+            Some("npm ci")
+        );
     }
 }

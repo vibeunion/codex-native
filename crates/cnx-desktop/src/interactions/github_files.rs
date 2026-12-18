@@ -775,6 +775,83 @@ impl PiDesktopApp {
         cx.notify();
     }
 
+    /// Fetches failing CI check logs + open review feedback for `pr` and stages a structured
+    /// repair draft in the Composer WITHOUT auto-sending (`Fix in Checks`).
+    pub fn prepare_pr_fix_in_checks_draft(
+        &mut self,
+        pr: github::GhPrSummary,
+        cx: &mut Context<Self>,
+    ) {
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        self.gh.gh_loading = true;
+        let pr_num = pr.number;
+        let branch = pr.head_ref.clone();
+        let worker = self.runtime.spawn_blocking(move || {
+            let ci_logs = github::fetch_failed_ci_logs(&ws, &branch, &proxy).unwrap_or_default();
+            let comments =
+                github::fetch_pr_review_comments(&ws, pr_num, &proxy).unwrap_or_default();
+            (ci_logs, comments)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.gh.gh_loading = false;
+                if let Ok((ci_logs, comments)) = res {
+                    let mut draft = format!(
+                        "Diagnose and fix failing CI checks on PR #{} ({}) [branch `{}` · {}]:\n",
+                        pr.number, pr.title, pr.head_ref, pr.checks_summary
+                    );
+                    if !ci_logs.trim().is_empty() {
+                        this.attach_quote_chip(
+                            crate::widget_state_model::QuoteSourceKind::CodeBlock,
+                            format!("PR #{} CI Logs", pr.number),
+                            pr.url.clone(),
+                            None,
+                            ci_logs,
+                            None,
+                            cx,
+                        );
+                    }
+                    if !comments.is_empty() {
+                        let summary = comments
+                            .iter()
+                            .take(12)
+                            .map(|c| {
+                                let loc = match c.line {
+                                    Some(ln) => format!("{}:L{ln}", c.path),
+                                    None => c.path.clone(),
+                                };
+                                format!("- `{loc}` (@{}): {}", c.author, c.body)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        draft.push_str("\nReview notes:\n");
+                        draft.push_str(&summary);
+                        draft.push('\n');
+                    }
+                    this.draft_state
+                        .drafts
+                        .insert(this.session.id.clone(), draft.clone());
+                    this.input_state.update(cx, |inp, cx| {
+                        inp.set_value(draft, window, cx);
+                        inp.focus(window, cx);
+                    });
+                    this.aux_ui.last_thread_interaction_at = Some(std::time::Instant::now());
+                    this.status_message = if this.language == Language::Chinese {
+                        format!("已将 PR #{} 的 CI 失败日志填入草稿（确认后按回车发送）", pr.number)
+                    } else {
+                        format!("Prepared PR #{} CI failure draft in composer (review before sending)", pr.number)
+                    };
+                    this.notify_composer(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub fn publish_review_comments_to_pr(&mut self, pr_number: u64, cx: &mut Context<Self>) {
         if self.review.comments.is_empty() {
             return;
@@ -1791,27 +1868,27 @@ impl PiDesktopApp {
             return;
         };
         let lo = self.ws_ops.preview_line_start.unwrap_or(1);
-        let hi = self.ws_ops.preview_line_end.unwrap_or(lo);
+        let hi = self.ws_ops.preview_line_end.unwrap_or(lo).max(lo);
         let snippet = file_browser::format_line_range_snippet(
             &rel_path,
             &self.ws_ops.preview_file_content,
             lo,
             hi,
         );
-        let cur = self.input_state.read(cx).value().to_string();
-        let next = if cur.trim().is_empty() {
-            format!("{snippet}\n")
-        } else {
-            format!("{}\n\n{snippet}\n", cur.trim_end())
-        };
-        self.input_state.update(cx, |i, cx| {
-            i.set_value(next.clone(), window, cx);
-            i.focus(window, cx);
-        });
-        self.draft_state
-            .drafts
-            .insert(self.session.id.clone(), next);
-        cx.notify();
+        let short_name = rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_path.as_str())
+            .to_string();
+        self.attach_quote_chip(
+            crate::widget_state_model::QuoteSourceKind::FileLines,
+            short_name,
+            rel_path,
+            Some((lo, hi)),
+            snippet,
+            Some(window),
+            cx,
+        );
     }
 
     pub fn preview_checkpoint_file(

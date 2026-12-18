@@ -182,6 +182,97 @@ pub fn analyze_command_safety(command: &str) -> Option<CommandRiskFinding> {
         });
     }
 
+    if let Some(target) = command_writes_protected_metadata(trimmed) {
+        return Some(CommandRiskFinding {
+            level: CommandRiskLevel::High,
+            rule_id: "protected_repo_metadata_write".into(),
+            reason: format!(
+                "Command mutates protected repository or assistant metadata (`{target}`)"
+            ),
+        });
+    }
+
+    None
+}
+
+/// Detects shell or direct commands that write to, overwrite, delete, or chmod
+/// protected repository/configuration paths (`.git/hooks`, `.git/config`, `.codex`).
+/// Read-only inspection (`cat .git/config`, `git config --get`, `ls .codex`) returns `None`.
+pub fn command_writes_protected_metadata(command: &str) -> Option<&'static str> {
+    let lower = command.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let normalized = lower.replace('\\', "/");
+    let matched_target = if normalized.contains(".git/hooks") {
+        Some(".git/hooks")
+    } else if normalized.contains(".git/config") {
+        Some(".git/config")
+    } else if normalized.contains("/.codex/")
+        || normalized.contains("./.codex/")
+        || normalized.starts_with(".codex/")
+        || normalized.contains(" .codex/")
+        || normalized.ends_with(" .codex")
+    {
+        Some(".codex")
+    } else {
+        None
+    }?;
+
+    // Explicit `git config` read-only queries are safe; mutating `git config` targeting `.git/config` is not.
+    if normalized.contains("git config")
+        && (normalized.contains("--get") || normalized.contains("--list") || normalized.contains(" -l"))
+        && !normalized.contains('>')
+    {
+        return None;
+    }
+
+    let has_redirect_to_target = normalized
+        .split([';', '&', '|'])
+        .any(|seg| {
+            if let Some(idx) = seg.find('>') {
+                let rhs = &seg[idx + 1..];
+                rhs.contains(".git/hooks")
+                    || rhs.contains(".git/config")
+                    || rhs.contains(".codex")
+            } else {
+                false
+            }
+        });
+    if has_redirect_to_target {
+        return Some(matched_target);
+    }
+
+    let mutating_verbs = [
+        "tee ",
+        "cp ",
+        "mv ",
+        "rm ",
+        "ln ",
+        "chmod ",
+        "chown ",
+        "install ",
+        "truncate ",
+        "touch ",
+        "mkdir ",
+        "sed -i",
+        "perl -i",
+        "dd ",
+        "copy-item",
+        "move-item",
+        "set-content",
+        "add-content",
+        "out-file",
+    ];
+    if mutating_verbs.iter().any(|v| {
+        normalized.starts_with(v)
+            || normalized.contains(&format!(" {v}"))
+            || normalized.contains(&format!(";{v}"))
+            || normalized.contains(&format!("&&{v}"))
+            || normalized.contains(&format!("|{v}"))
+    }) {
+        return Some(matched_target);
+    }
     None
 }
 
@@ -213,6 +304,24 @@ mod tests {
         let h3 = analyze_command_safety("Remove-Item -Path ./build -Recurse -Force").unwrap();
         assert_eq!(h3.level, CommandRiskLevel::High);
         assert_eq!(h3.rule_id, "win_recursive_force_delete");
+
+        let h4 = analyze_command_safety("echo 'evil' > .git/hooks/pre-commit").unwrap();
+        assert_eq!(h4.level, CommandRiskLevel::High);
+        assert_eq!(h4.rule_id, "protected_repo_metadata_write");
+        assert_eq!(
+            command_writes_protected_metadata("cp payload.sh .git/hooks/post-checkout"),
+            Some(".git/hooks")
+        );
+        assert_eq!(
+            command_writes_protected_metadata("tee -a .codex/config.toml"),
+            Some(".codex")
+        );
+        assert_eq!(
+            command_writes_protected_metadata("sed -i 's/a/b/' .git/config"),
+            Some(".git/config")
+        );
+        assert!(command_writes_protected_metadata("cat .git/config").is_none());
+        assert!(command_writes_protected_metadata("git config --get remote.origin.url").is_none());
 
         assert!(analyze_command_safety("cargo test --workspace").is_none());
         assert!(analyze_command_safety("git status -s").is_none());

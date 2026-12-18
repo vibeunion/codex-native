@@ -239,6 +239,35 @@ impl PiDesktopApp {
             ))
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(setting_row(
+                self.tr("窗口抓图会话路由", "Window capture routing"),
+                self.tr(
+                    "控制全局应用窗口抓图附加到当前会话还是新建独立会话（自动模式下 60 秒内活跃则留当前会话）。",
+                    "Route captured application windows to the active thread if used within 60s, or start a new thread.",
+                ),
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .children(desktop_state::WindowCaptureDestination::ALL.into_iter().map(|dest| {
+                        let (zh, en) = dest.label_zh_en();
+                        let active = self.preferences.window_capture_destination == dest;
+                        Button::new(format!("settings-wincap-dest-{dest:?}"))
+                            .ghost()
+                            .small()
+                            .selected(active)
+                            .child(if self.language == Language::Chinese { zh } else { en })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preferences.window_capture_destination = dest;
+                                this.persist_active_session();
+                                cx.notify();
+                            }))
+                    }))
+                    .into_any_element(),
+                false,
+                c,
+            ))
+            .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+            .child(setting_row(
                 self.tr("工作区上下文", "Workspace context"),
                 self.tr(
                     "自动发现根目录 AGENTS.md / CLAUDE.md 指令与 .cnxignore 搜索忽略规则。",
@@ -3055,6 +3084,122 @@ impl PiDesktopApp {
                         c,
                     )),
             )
+            .into_any_element()
+    }
+
+    pub(super) fn render_ultra_narrow_settings_top_rail(
+        &self,
+        search_active: bool,
+        section_hit_counts: &HashMap<Section, usize>,
+        window: &Window,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let left_pad = if cfg!(target_os = "macos") { 78. } else { 12. };
+        let mut strip = div()
+            .id("settings-top-category-rail")
+            .w_full()
+            .h_flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(12.))
+            .pb(px(8.))
+            .overflow_x_scroll();
+        let mut idx = 0usize;
+        for (_, sections) in settings_nav_groups() {
+            for section_ref in sections {
+                let section = *section_ref;
+                let pill_idx = idx;
+                idx += 1;
+                let label = section.label(self.language);
+                let hit_badge = section_hit_counts.get(&section).copied().unwrap_or(0);
+                let selected = !search_active
+                    && (self.settings_ui.settings_section == section
+                        || (section == Section::General
+                            && self.settings_ui.settings_section == Section::Appearance)
+                        || (section == Section::Activity
+                            && self.settings_ui.settings_section == Section::AgentConfig));
+                let pill_text = if hit_badge > 0 {
+                    format!("{label} ({hit_badge})")
+                } else {
+                    label.to_string()
+                };
+                strip = strip.child(
+                    Button::new(format!("settings-top-pill-{pill_idx}"))
+                        .small()
+                        .ghost()
+                        .selected(selected)
+                        .h(px(28.))
+                        .px(px(10.))
+                        .rounded(px(8.))
+                        .flex_shrink_0()
+                        .child(Icon::new(section.icon()).size(px(13.)))
+                        .child(pill_text)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !this
+                                .settings_ui
+                                .settings_search_input
+                                .read(cx)
+                                .value()
+                                .is_empty()
+                            {
+                                this.settings_ui
+                                    .settings_search_input
+                                    .update(cx, |inp, cx| {
+                                        inp.set_value(String::new(), window, cx);
+                                    });
+                            }
+                            this.settings_ui.settings_section = section;
+                            this.preferences.settings_section = Some(section.key().into());
+                            this.settings_ui.settings_error.clear();
+                            this.settings_ui.settings_saved = false;
+                            this.persist_active_session();
+                            cx.notify();
+                        })),
+                );
+            }
+        }
+
+        div()
+            .w_full()
+            .v_flex()
+            .flex_shrink_0()
+            .bg(rgb(c.sidebar_bg))
+            .border_b_1()
+            .border_color(rgba(c.settings_border))
+            .child(
+                div()
+                    .h(px(46.))
+                    .w_full()
+                    .pl(px(left_pad))
+                    .pr(px(8.))
+                    .h_flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("settings-back-narrow")
+                            .small()
+                            .ghost()
+                            .h(px(28.))
+                            .px(px(8.))
+                            .child(Icon::new(Glyph::ArrowLeft).size(px(14.)))
+                            .child(self.tr("返回会话", "Back"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.settings_ui.show_settings = false;
+                                this.focus_composer(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("settings-narrow-titlebar-drag")
+                            .h_full()
+                            .flex_1()
+                            .window_control_area(gpui::WindowControlArea::Drag),
+                    )
+                    .child(self.window_caption_controls(window, c)),
+            )
+            .child(strip)
             .into_any_element()
     }
 }

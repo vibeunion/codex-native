@@ -105,11 +105,20 @@ impl PiDesktopApp {
                                     && !modifiers.control
                                     && !modifiers.platform
                                     && !modifiers.alt
-                                    && (this.try_complete_slash_on_tab(window, cx)
-                                        || this.accept_composer_prediction(window, cx))
                                 {
-                                    cx.stop_propagation();
-                                    return;
+                                    if this.try_complete_slash_on_tab(window, cx)
+                                        || this.accept_composer_prediction(window, cx)
+                                    {
+                                        cx.stop_propagation();
+                                        return;
+                                    }
+                                    if this.is_executing
+                                        && !this.input_state.read(cx).value().trim().is_empty()
+                                    {
+                                        this.steer_active_run(window, cx);
+                                        cx.stop_propagation();
+                                        return;
+                                    }
                                 }
                                 if this.handle_vim_composer_key_down(event, window, cx) {
                                     cx.stop_propagation();
@@ -1772,6 +1781,7 @@ impl PiDesktopApp {
                                                                 ),
                                                         )
                                                     })
+                                                    .child(self.render_composer_extension_status_slot(c, cx))
                                                     .when(show_context_usage, |row| {
                                                         let pct = ctx_usage.usage_pct;
                                                         let warn = pct >= 75;
@@ -1858,8 +1868,8 @@ impl PiDesktopApp {
                                                                 .flex_shrink_0()
                                                                 .disabled(input_empty)
                                                                 .tooltip(self.tr(
-                                                                    "中途纠偏 (⌘↵ / Alt+↵)：立即注入当前运行循环",
-                                                                    "Steer (Cmd+Enter / Alt+Enter): inject into current turn",
+                                                                    "中途纠偏 (Tab / ⌘↵ / Alt+↵)：立即注入当前运行循环",
+                                                                    "Steer (Tab / Cmd+Enter / Alt+Enter): inject into current turn",
                                                                 ))
                                                                 .child(
                                                                     div()
@@ -1886,7 +1896,8 @@ impl PiDesktopApp {
                                                             .disabled(
                                                                 input_empty
                                                                     && attached_images.is_empty()
-                                                                    && attached_pasted.is_empty(),
+                                                                    && attached_pasted.is_empty()
+                                                                    && self.active_draft_quote_chips().is_empty(),
                                                             )
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
@@ -1933,7 +1944,8 @@ impl PiDesktopApp {
                                                                     .trim()
                                                                     .is_empty()
                                                                     && attached_images.is_empty()
-                                                                    && attached_pasted.is_empty(),
+                                                                    && attached_pasted.is_empty()
+                                                                    && self.active_draft_quote_chips().is_empty(),
                                                             )
                                                             .on_click(cx.listener(
                                                                 |this, _, window, cx| {
@@ -1944,5 +1956,121 @@ impl PiDesktopApp {
                                             ),
                                     ),
                             )
+    }
+
+    pub(super) fn extension_slot_glyph(icon_name: &str) -> Glyph {
+        match crate::extension_slots::sanitize_extension_icon(icon_name) {
+            "bell" => Glyph::Bell,
+            "bot" | "sparkles" => Glyph::Sparkles,
+            "clock" | "timer" => Glyph::Clock,
+            "eye" => Glyph::Eye,
+            "file-text" => Glyph::File,
+            "git-branch" | "git-merge" | "git-pull-request" => Glyph::GitBranch,
+            "globe" => Glyph::Globe,
+            "info" => Glyph::Info,
+            "terminal" | "cpu" => Glyph::Terminal,
+            _ => Glyph::WandSparkles,
+        }
+    }
+
+    fn render_composer_extension_status_slot(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let slots = self.effective_extension_slots(
+            crate::extension_slots::ExtensionSlotSurface::ComposerStatus,
+        );
+        if slots.is_empty() {
+            return div().into_any_element();
+        }
+        let collapsed = self.aux_ui.composer_ext_status_collapsed;
+        let stopped_slot = slots
+            .iter()
+            .find(|s| s.needs_reload_action())
+            .cloned();
+        if let Some(stopped) = stopped_slot {
+            let reload_id = stopped.extension_id.clone();
+            let lbl = if self.language == Language::Chinese {
+                format!("{} 已停止 · 重载", stopped.title)
+            } else {
+                format!("{} stopped · Reload", stopped.title)
+            };
+            return Button::new("composer-ext-slot-reload")
+                .ghost()
+                .xsmall()
+                .h(px(24.))
+                .px(px(7.))
+                .rounded_full()
+                .child(
+                    div()
+                        .h_flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(self.ui_text(11.))
+                        .text_color(rgb(c.workflow_active))
+                        .child(Icon::new(Glyph::RotateCcw).size(px(11.)))
+                        .child(lbl),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.reload_extension_slot(reload_id.clone(), cx);
+                }))
+                .into_any_element();
+        }
+        let primary = &slots[0];
+        let glyph = Self::extension_slot_glyph(primary.resolved_icon());
+        let badge_txt = primary.badge.format_label();
+        let pill_label = if collapsed {
+            format!("{}", slots.len())
+        } else {
+            let head = primary
+                .status_pill_text
+                .as_deref()
+                .unwrap_or(primary.title.as_str());
+            if slots.len() > 1 {
+                format!("{head} +{}", slots.len() - 1)
+            } else {
+                head.to_string()
+            }
+        };
+        let tip = if self.language == Language::Chinese {
+            "扩展状态槽（点击折叠/展开紧凑胶囊）"
+        } else {
+            "Extension status slot (click to collapse or expand)"
+        };
+        Button::new("composer-ext-status-pill")
+            .ghost()
+            .xsmall()
+            .h(px(24.))
+            .px(px(6.))
+            .rounded_full()
+            .tooltip(tip)
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .text_size(self.ui_text(11.))
+                    .text_color(rgba(c.foreground_subtle))
+                    .child(Icon::new(glyph).size(px(12.)))
+                    .child(pill_label)
+                    .when_some(badge_txt, |d, b| {
+                        d.child(
+                            div()
+                                .px(px(4.))
+                                .rounded_full()
+                                .bg(rgba(c.progress_surface))
+                                .text_size(px(9.5))
+                                .text_color(rgb(c.progress_foreground))
+                                .child(b),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.aux_ui.composer_ext_status_collapsed =
+                    !this.aux_ui.composer_ext_status_collapsed;
+                this.notify_composer(cx);
+            }))
+            .into_any_element()
     }
 }

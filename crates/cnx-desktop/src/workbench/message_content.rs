@@ -405,6 +405,34 @@ impl PiDesktopApp {
                                                                 )),
                                                             )
                                                         })
+                                                        .child({
+                                                            let quote_code = code.clone();
+                                                            let quote_lbl = header_label.clone();
+                                                            let quote_origin = format!("{message_id}:code:{part_idx}");
+                                                            Button::new(format!(
+                                                                "code-quote-{message_id}-{idx}-{part_idx}"
+                                                            ))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .tooltip(self.tr(
+                                                                "作为结构化引用芯片附加到输入框（不自动发送）",
+                                                                "Attach as a removable quote chip to composer without sending",
+                                                            ))
+                                                            .child(self.tr("引用", "Quote"))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.attach_quote_chip(
+                                                                        crate::widget_state_model::QuoteSourceKind::CodeBlock,
+                                                                        quote_lbl.to_string(),
+                                                                        quote_origin.clone(),
+                                                                        None,
+                                                                        quote_code.to_string(),
+                                                                        Some(window),
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                        })
                                                         .child(
                                                             Button::new(format!(
                                                                 "code-copy-{message_id}-{idx}-{part_idx}"
@@ -447,11 +475,45 @@ impl PiDesktopApp {
                     }
                 }
                 CachedAssistantSegment::GenerativeUi(node) => {
+                    let quote_summary = crate::generative_ui::summarize_ui_node_for_quote(node.as_ref());
+                    let msg_origin = format!("{message_id}:ui:{idx}");
                     elements.push(
                         div()
                             .my_2()
-                            .child(crate::generative_ui::render_ui_node(
+                            .v_flex()
+                            .gap(px(4.))
+                            .when_some(quote_summary, |wrap, (q_kind, q_label, q_body)| {
+                                wrap.child(
+                                    div()
+                                        .w_full()
+                                        .h_flex()
+                                        .justify_end()
+                                        .child(
+                                            Button::new(format!("genui-quote-{message_id}-{idx}"))
+                                                .ghost()
+                                                .xsmall()
+                                                .tooltip(self.tr(
+                                                    "引用该组件当前内容到对话输入框（不自动发送）",
+                                                    "Quote widget content to composer without auto-sending",
+                                                ))
+                                                .child(self.tr("引用到对话", "Quote"))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.attach_quote_chip(
+                                                        q_kind,
+                                                        q_label.clone(),
+                                                        msg_origin.clone(),
+                                                        None,
+                                                        q_body.clone(),
+                                                        Some(window),
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
+                                )
+                            })
+                            .child(crate::generative_ui::render_ui_node_with_state(
                                 node.as_ref(),
+                                Some((&self.session.id, &self.aux_ui.widget_states)),
                                 c,
                                 font_size,
                                 is_dark,

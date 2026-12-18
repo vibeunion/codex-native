@@ -128,6 +128,7 @@ impl PiDesktopApp {
                 this.codex_eco.codex_ecosystem_refreshing = false;
                 this.codex_eco.has_external_codex_dir = has_external_codex_dir;
                 this.codex_eco.codex_plugins = codex_plugins;
+                this.rebuild_manifest_extension_slots();
                 this.policy_hooks.codex_approval_rules = codex_approval_rules;
                 this.skill_prompt.custom_prompts = custom_prompts;
                 this.codex_eco.codex_shell_env_policy = codex_shell_env_policy;
@@ -1898,7 +1899,57 @@ impl PiDesktopApp {
         .detach();
     }
 
+    pub(crate) fn spawn_fresh_thread_headless(
+        &mut self,
+        custom_title: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.save_active_session_draft(cx);
+        self.sync_current_thread_note_from_input(cx);
+        self.persistence.session_switch_generation =
+            self.persistence.session_switch_generation.wrapping_add(1);
+        self.capture_task_state();
+        self.remember_scroll();
+        let title = custom_title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or_else(|| self.t().new_conversation.to_string());
+        let mut fresh = Session::new(desktop_state::new_id(), title);
+        fresh.set_engine(self.preferences.engine);
+        fresh.cwd = Some(self.active_workspace_dir().display().to_string());
+        let prev = std::mem::replace(&mut self.session, fresh);
+        self.session_summaries.insert(
+            prev.id.clone(),
+            desktop_state::SessionSummary::from_session(&prev),
+        );
+        self.session_history.insert(prev.id.clone(), prev);
+        self.session_summaries.insert(
+            self.session.id.clone(),
+            desktop_state::SessionSummary::from_session(&self.session),
+        );
+        self.touch_session_lru(&self.session.id.clone());
+        self.evict_cold_sessions();
+        self.scroll_ui.transcript_list = self.new_transcript_list(cx);
+        self.scroll_ui.scroll_pinned = true;
+        self.clear_session_ephemeral_ui_caches();
+        for entry in &mut self.conversations {
+            entry.is_active = false;
+        }
+        self.conversations.insert(
+            0,
+            ConversationItem {
+                id: self.session.id.clone(),
+                title: self.session.title.clone(),
+                is_active: true,
+            },
+        );
+        self.restore_task_state();
+    }
+
     pub(crate) fn capture_window_appshot_to_composer(&mut self, cx: &mut Context<Self>) {
+        let elapsed_secs = self
+            .aux_ui
+            .last_thread_interaction_at
+            .map(|t| t.elapsed().as_secs());
         self.status_message = self
             .tr(
                 "请点击要抓取的目标应用窗口 (Appshot)...",
@@ -1914,7 +1965,28 @@ impl PiDesktopApp {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(Ok(Some(shot))) => {
+                        let should_open_new = !this.session.messages.is_empty()
+                            && !this.is_executing
+                            && this
+                                .preferences
+                                .window_capture_destination
+                                .resolve_to_new_thread(elapsed_secs);
+                        if should_open_new {
+                            let win_title = shot
+                                .window_title
+                                .clone()
+                                .or_else(|| shot.app_name.clone())
+                                .map(|s| format!("Window: {s}"));
+                            this.spawn_fresh_thread_headless(win_title, cx);
+                        }
                         let badge = shot.context_badge();
+                        let ax_label = shot
+                            .window_title
+                            .clone()
+                            .or_else(|| shot.app_name.clone())
+                            .unwrap_or_else(|| "Window".into());
+                        let ax_origin = badge.clone().unwrap_or_else(|| ax_label.clone());
+                        let accessible_text = shot.accessible_text.clone();
                         let list = this
                             .draft_state
                             .draft_images
@@ -1930,31 +2002,27 @@ impl PiDesktopApp {
                             );
                         } else {
                             list.push(shot.image);
-                            if let Some(ref ctx_tag) = badge {
-                                let cur = this
-                                    .draft_state
-                                    .drafts
-                                    .get(&this.session.id)
-                                    .cloned()
-                                    .unwrap_or_default();
-                                if !cur.contains(ctx_tag) {
-                                    let next = if cur.trim().is_empty() {
-                                        format!("{ctx_tag} ")
-                                    } else {
-                                        format!("{ctx_tag}\n{cur}")
-                                    };
-                                    this.draft_state
-                                        .drafts
-                                        .insert(this.session.id.clone(), next);
-                                }
+                            if let Some(ax_body) = accessible_text {
+                                this.attach_quote_chip(
+                                    crate::widget_state_model::QuoteSourceKind::WindowAccessibility,
+                                    ax_label,
+                                    ax_origin,
+                                    None,
+                                    ax_body,
+                                    None,
+                                    cx,
+                                );
                             }
+                            this.aux_ui.last_thread_interaction_at =
+                                Some(std::time::Instant::now());
                             this.persist_active_session();
+                            this.notify_composer(cx);
                             this.status_message = match badge {
                                 Some(b) => {
                                     if this.language == Language::Chinese {
-                                        format!("已附加窗口截图 {b}")
+                                        format!("已附加窗口截图与无障碍上下文 {b}")
                                     } else {
-                                        format!("Attached window Appshot {b}")
+                                        format!("Attached window capture {b}")
                                     }
                                 }
                                 None => this
@@ -2208,29 +2276,77 @@ impl PiDesktopApp {
         if self.is_executing {
             return;
         }
-        let ws = self.active_workspace_dir();
-        let diff = match crate::review::collect_git_diff_for_review(&ws, None, false) {
-            Ok(d) if !d.trim().is_empty() => d,
-            Ok(_) => {
-                self.review_ui.ai_review_notice = self
+        let primary_ws = self.active_workspace_dir();
+        let mut candidate_repos: Vec<PathBuf> = Vec::new();
+        if let Some(ref single_repo) = self.aux_ui.review_repo_scope_filter {
+            candidate_repos.push(PathBuf::from(single_repo));
+        } else {
+            candidate_repos.push(primary_ws.clone());
+            for extra in &self.project_overrides.additional_workspaces {
+                let p = PathBuf::from(extra);
+                if p.exists() && !candidate_repos.contains(&p) {
+                    candidate_repos.push(p);
+                }
+            }
+        }
+        let mut combined_diffs: Vec<String> = Vec::new();
+        let mut last_err: Option<anyhow::Error> = None;
+        for repo_path in &candidate_repos {
+            match crate::review::collect_git_diff_for_review(repo_path, None, false) {
+                Ok(d) if !d.trim().is_empty() => {
+                    if candidate_repos.len() > 1 {
+                        let name = repo_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("repo");
+                        combined_diffs.push(format!("# Repository: {name}\n{d}"));
+                    } else {
+                        combined_diffs.push(d);
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => last_err = Some(err),
+            }
+        }
+        if combined_diffs.is_empty() {
+            self.review_ui.ai_review_notice = match last_err {
+                Some(err) => format!("AI review diff error: {err:#}"),
+                None => self
                     .tr(
                         "当前工作区与暂存区没有检测到代码变更。",
                         "No unstaged or staged diff found in workspace.",
                     )
-                    .into();
-                self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
-                self.review_ui.review_visible = true;
-                cx.notify();
-                return;
-            }
-            Err(err) => {
-                self.review_ui.ai_review_notice = format!("AI review diff error: {err:#}");
-                self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
-                self.review_ui.review_visible = true;
-                cx.notify();
-                return;
-            }
-        };
+                    .into(),
+            };
+            self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
+            self.review_ui.review_visible = true;
+            cx.notify();
+            return;
+        }
+        let diff = combined_diffs.join("\n\n");
+        if self.preferences.review_delivery_detached && !self.session.messages.is_empty() {
+            let ws_label = primary_ws
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("workspace");
+            let rev_title = if self.language == Language::Chinese {
+                format!("[审查] {ws_label}")
+            } else {
+                format!("[Review] {ws_label}")
+            };
+            self.spawn_fresh_thread_headless(Some(rev_title), cx);
+        }
+        let review_model = self
+            .preferences
+            .model_routing
+            .review_model
+            .trim()
+            .to_string();
+        let prev_session_model = self.session.model.clone();
+        let detached = self.preferences.review_delivery_detached;
+        if !review_model.is_empty() {
+            self.session.model = Some(review_model);
+        }
         self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
         self.review_ui.review_visible = true;
         self.review_ui.ai_review_findings.clear();
@@ -2243,6 +2359,9 @@ impl PiDesktopApp {
             .into();
         let prompt = crate::review::build_structured_review_prompt(&diff);
         self.submit_prompt(prompt, cx);
+        if !detached && prev_session_model != self.session.model {
+            self.session.model = prev_session_model;
+        }
     }
 
     pub fn jump_to_ai_review_finding(&mut self, index: usize, cx: &mut Context<Self>) {

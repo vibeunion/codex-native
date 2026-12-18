@@ -1236,31 +1236,57 @@ impl PiDesktopApp {
                                 st.workflows.iter().any(|w| w.parent_message_id == message.id)
                             });
                         let wg_entry = cw.work_groups.get(&msg_index);
-                        let wg_expanded = match wg_entry {
-                            Some(work_group::WorkGroupMembership::Head(cluster)) => {
-                                this.transcript_ui.expanded_tools.contains(&cluster.group_key)
+                        let bucket_matches_expanded = |gkey: &str, mask: u8| -> bool {
+                            [
+                                work_group::WorkSubClusterKind::Explore,
+                                work_group::WorkSubClusterKind::Changes,
+                                work_group::WorkSubClusterKind::Terminal,
+                                work_group::WorkSubClusterKind::Desktop,
+                            ]
+                            .into_iter()
+                            .any(|kind| {
+                                (mask & kind.bit()) != 0
+                                    && this.transcript_ui.expanded_tools.contains(
+                                        &work_group::work_group_bucket_key(gkey, kind),
+                                    )
+                            })
+                        };
+                        let (wg_full_expanded, wg_item_expanded) = match wg_entry {
+                            Some(work_group::WorkGroupMembership::Head {
+                                cluster,
+                                bucket_mask,
+                            }) => {
+                                let full = this
+                                    .transcript_ui
+                                    .expanded_tools
+                                    .contains(&cluster.group_key)
                                     || this.aux_ui.tool_errors_only_filter
-                                    || is_find_hit
+                                    || is_find_hit;
+                                let item = full
+                                    || bucket_matches_expanded(&cluster.group_key, *bucket_mask);
+                                (full, item)
                             }
-                            Some(work_group::WorkGroupMembership::Member { group_key, .. }) => {
-                                this.transcript_ui.expanded_tools.contains(group_key)
+                            Some(work_group::WorkGroupMembership::Member {
+                                group_key,
+                                bucket_mask,
+                                ..
+                            }) => {
+                                let full = this.transcript_ui.expanded_tools.contains(group_key)
                                     || this.aux_ui.tool_errors_only_filter
-                                    || is_find_hit
+                                    || is_find_hit;
+                                let item = full || bucket_matches_expanded(group_key, *bucket_mask);
+                                (full, item)
                             }
-                            None => true,
+                            None => (true, true),
                         };
                         if matches!(wg_entry, Some(work_group::WorkGroupMembership::Member { .. }))
-                            && !wg_expanded
+                            && !wg_item_expanded
                             && !has_workflows
                             && turn_summary.is_none()
                         {
                             return div().into_any_element();
                         }
-                        let show_msg_body = match wg_entry {
-                            Some(work_group::WorkGroupMembership::Head(_)) => wg_expanded,
-                            Some(work_group::WorkGroupMembership::Member { .. }) => wg_expanded,
-                            None => true,
-                        };
+                        let show_msg_body = wg_item_expanded;
                         let mut row = div()
                             .w_full()
                             .max_w(conv_max_w)
@@ -1285,10 +1311,12 @@ impl PiDesktopApp {
                                     .border_color(rgb(colors_copy.link))
                                     .bg(rgba(colors_copy.selected))
                             });
-                        if let Some(work_group::WorkGroupMembership::Head(cluster)) = wg_entry {
+                        if let Some(work_group::WorkGroupMembership::Head { cluster, .. }) =
+                            wg_entry
+                        {
                             row = row.child(this.work_group_summary_bar(
                                 cluster,
-                                wg_expanded,
+                                wg_full_expanded,
                                 &colors_copy,
                                 window,
                                 cx,

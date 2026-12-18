@@ -684,6 +684,18 @@ fn provider_field(
         .child(control)
 }
 
+pub(super) fn settings_uses_stacked_top_rail(viewport_width: Pixels) -> bool {
+    viewport_width < px(560.)
+}
+
+pub(super) const fn settings_compact_rail_width(is_macos: bool) -> f32 {
+    if is_macos {
+        80.
+    } else {
+        68.
+    }
+}
+
 impl PiDesktopApp {
     pub(super) fn settings_view(
         &self,
@@ -691,8 +703,10 @@ impl PiDesktopApp {
         c: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let compact = window.viewport_size().width < px(1024.);
-        let narrow = window.viewport_size().width < px(640.);
+        let viewport_w = window.viewport_size().width;
+        let compact = viewport_w < px(1024.);
+        let narrow = viewport_w < px(640.);
+        let stacked_top_rail = settings_uses_stacked_top_rail(viewport_w);
         let search_query = self
             .settings_ui
             .settings_search_input
@@ -710,9 +724,10 @@ impl PiDesktopApp {
         } else {
             HashMap::new()
         };
+        let compact_rail_w = settings_compact_rail_width(cfg!(target_os = "macos"));
         let mut navigation = div()
             .v_flex()
-            .w(px(if compact { 68. } else { 268. }))
+            .w(px(if compact { compact_rail_w } else { 268. }))
             .h_full()
             .flex_shrink_0()
             .bg(rgb(c.sidebar_bg))
@@ -884,42 +899,63 @@ impl PiDesktopApp {
                 Section::Activity => self.activity_settings(c, cx),
             }
         };
+        let effective_inset = if stacked_top_rail { 0. } else { content_inset };
+        let body_px = if stacked_top_rail {
+            12.
+        } else if compact {
+            16.
+        } else {
+            32.
+        };
+        let top_header = if stacked_top_rail {
+            self.render_ultra_narrow_settings_top_rail(
+                search_active,
+                &section_hit_counts,
+                window,
+                c,
+                cx,
+            )
+        } else {
+            div()
+                .h(px(48.))
+                .w_full()
+                .flex_shrink_0()
+                .h_flex()
+                .items_center()
+                .child(
+                    div()
+                        .id("settings-content-titlebar-drag")
+                        .h_full()
+                        .flex_1()
+                        .window_control_area(gpui::WindowControlArea::Drag),
+                )
+                .child(self.window_caption_controls(window, c))
+                .into_any_element()
+        };
         let root = settings_frame(self.ui_text(14.), c)
-            .child(navigation)
+            .when(!stacked_top_rail, |frame| frame.child(navigation))
             .child(
                 div()
                     .v_flex()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .pr(px(content_inset))
-                    .pb(px(content_inset))
-                    .pt(px(content_inset))
+                    .pr(px(effective_inset))
+                    .pb(px(effective_inset))
+                    .pt(px(effective_inset))
                     .child(
                         div()
                             .v_flex()
                             .size_full()
                             .min_h_0()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(rgba(c.settings_border))
+                            .when(!stacked_top_rail, |panel| {
+                                panel
+                                    .rounded(px(12.))
+                                    .border_1()
+                                    .border_color(rgba(c.settings_border))
+                            })
                             .bg(rgb(c.root_bg))
-                            .child(
-                                div()
-                                    .h(px(48.))
-                                    .w_full()
-                                    .flex_shrink_0()
-                                    .h_flex()
-                                    .items_center()
-                                    .child(
-                                        div()
-                                            .id("settings-content-titlebar-drag")
-                                            .h_full()
-                                            .flex_1()
-                                            .window_control_area(gpui::WindowControlArea::Drag),
-                                    )
-                                    .child(self.window_caption_controls(window, c)),
-                            )
+                            .child(top_header)
                             .child(
                                 div()
                                     .id("settings-scroll")
@@ -933,7 +969,7 @@ impl PiDesktopApp {
                                             .mx_auto()
                                             .w_full()
                                             .max_w(px(896.))
-                                            .px(px(if compact { 16. } else { 32. }))
+                                            .px(px(body_px))
                                             .pb(px(if compact { 32. } else { 40. }))
                                             .gap(px(28.))
                                             .when(compact, |col| {
@@ -1840,5 +1876,14 @@ mod tests {
             suggest_approval_prefix_from_audit(&make("read", "src/main.rs")),
             None
         );
+    }
+
+    #[test]
+    fn settings_responsive_rail_clamps_down_to_480x600_and_clears_macos_traffic_lights() {
+        assert!(settings_uses_stacked_top_rail(px(480.)));
+        assert!(settings_uses_stacked_top_rail(px(559.)));
+        assert!(!settings_uses_stacked_top_rail(px(560.)));
+        assert!(settings_compact_rail_width(true) >= 78.0);
+        assert_eq!(settings_compact_rail_width(false), 68.0);
     }
 }

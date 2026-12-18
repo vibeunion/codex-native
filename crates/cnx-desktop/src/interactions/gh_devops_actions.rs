@@ -500,6 +500,66 @@ impl PiDesktopApp {
             .unwrap_or(&[])
     }
 
+    pub(crate) fn active_draft_quote_chips(
+        &self,
+    ) -> &[crate::widget_state_model::ComposerQuoteChip] {
+        self.aux_ui
+            .draft_quote_chips
+            .get(&self.session.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub(crate) fn attach_quote_chip(
+        &mut self,
+        kind: crate::widget_state_model::QuoteSourceKind,
+        label: impl Into<String>,
+        origin: impl Into<String>,
+        line_range: Option<(usize, usize)>,
+        body: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
+        if body.trim().is_empty() {
+            return;
+        }
+        self.aux_ui.quote_chip_seq = self.aux_ui.quote_chip_seq.saturating_add(1);
+        let chip = crate::widget_state_model::ComposerQuoteChip {
+            id: format!("quote-{}", self.aux_ui.quote_chip_seq),
+            kind,
+            label: label.into(),
+            origin: origin.into(),
+            line_range,
+            body,
+        };
+        let list = self
+            .aux_ui
+            .draft_quote_chips
+            .entry(self.session.id.clone())
+            .or_default();
+        if list.len() >= 12 {
+            list.remove(0);
+        }
+        list.push(chip);
+        self.aux_ui.last_thread_interaction_at = Some(std::time::Instant::now());
+        self.notify_composer(cx);
+        if let Some(win) = window {
+            self.focus_composer(win, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn remove_quote_chip(&mut self, chip_id: &str, cx: &mut Context<Self>) {
+        if let Some(list) = self.aux_ui.draft_quote_chips.get_mut(&self.session.id) {
+            list.retain(|c| c.id != chip_id);
+            if list.is_empty() {
+                self.aux_ui.draft_quote_chips.remove(&self.session.id);
+            }
+        }
+        self.notify_composer(cx);
+        cx.notify();
+    }
+
     pub(crate) fn append_context_chip(
         &mut self,
         title: impl Into<String>,

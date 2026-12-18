@@ -776,6 +776,7 @@ async fn handle_decrypted_client_rpc(
                         "token": raw_token,
                         "device_id": device.device_id,
                         "device_name": device.device_name,
+                        "seq": gateway.latest_seq(),
                         "snapshot": gateway.latest_snapshot(),
                     }))
                 }
@@ -807,11 +808,24 @@ async fn handle_decrypted_client_rpc(
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(client_id, device_id);
+            let replayed_events: Vec<Value> = req
+                .get("last_ack_seq")
+                .and_then(|v| v.as_u64())
+                .map(|ack| {
+                    gateway
+                        .replay_since(ack)
+                        .into_iter()
+                        .filter_map(|f| serde_json::from_str::<Value>(&f.payload_json).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
             Some(json!({
                 "type": "rpc_res",
                 "req_id": req_id,
                 "ok": true,
+                "seq": gateway.latest_seq(),
                 "snapshot": gateway.latest_snapshot(),
+                "replayed_events": replayed_events,
             }))
         }
         "command" => {
@@ -842,13 +856,23 @@ async fn handle_decrypted_client_rpc(
                     "error": "Missing command payload",
                 }));
             };
+            let client_cmd_id = cmd_val
+                .get("client_cmd_id")
+                .and_then(Value::as_str)
+                .or_else(|| req.get("client_cmd_id").and_then(Value::as_str))
+                .map(str::to_string);
             match serde_json::from_value::<RemoteInboundCommand>(cmd_val) {
                 Ok(cmd) => {
-                    gateway.enqueue_inbound_command(&device_id, cmd);
+                    let accepted = gateway.enqueue_inbound_command_idempotent(
+                        &device_id,
+                        client_cmd_id.as_deref(),
+                        cmd,
+                    );
                     Some(json!({
                         "type": "rpc_res",
                         "req_id": req_id,
                         "ok": true,
+                        "deduplicated": !accepted,
                     }))
                 }
                 Err(err) => Some(json!({

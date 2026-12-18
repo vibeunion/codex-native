@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub enum AutomationTriggerKind {
     #[default]
     Schedule,
+    IdleQueue,
     FileWatch,
     GitCommit,
     GitHubIssues,
@@ -13,8 +14,9 @@ pub enum AutomationTriggerKind {
 }
 
 impl AutomationTriggerKind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Schedule,
+        Self::IdleQueue,
         Self::FileWatch,
         Self::GitCommit,
         Self::GitHubIssues,
@@ -22,9 +24,14 @@ impl AutomationTriggerKind {
         Self::GitHubCiFailed,
     ];
 
+    pub const fn is_idle_queue(self) -> bool {
+        matches!(self, Self::IdleQueue)
+    }
+
     pub const fn label_zh(self) -> &'static str {
         match self {
             Self::Schedule => "定时调度",
+            Self::IdleQueue => "空闲队列",
             Self::FileWatch => "文件变更监听",
             Self::GitCommit => "Git 提交触发",
             Self::GitHubIssues => "GitHub 新 Issue",
@@ -36,6 +43,7 @@ impl AutomationTriggerKind {
     pub const fn label_en(self) -> &'static str {
         match self {
             Self::Schedule => "Schedule",
+            Self::IdleQueue => "Idle Queue",
             Self::FileWatch => "File Watch",
             Self::GitCommit => "Git Commit",
             Self::GitHubIssues => "GitHub Issue",

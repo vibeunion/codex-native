@@ -165,6 +165,18 @@ pub struct CodexPluginInterface {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+pub struct PluginExtensionSlotContribution {
+    pub slot: String,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub icon: Option<String>,
+    pub status_text: Option<String>,
+    pub mention_trigger: Option<String>,
+    pub badge_count: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CodexPluginManifest {
     pub name: String,
     pub version: String,
@@ -177,6 +189,7 @@ pub struct CodexPluginManifest {
     pub apps_rel: Option<String>,
     pub interface: Option<CodexPluginInterface>,
     pub user_config: Vec<PluginUserConfigField>,
+    pub extension_slots: Vec<PluginExtensionSlotContribution>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

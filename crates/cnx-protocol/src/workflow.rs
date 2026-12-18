@@ -66,7 +66,7 @@ pub struct WorkflowArtifact {
     pub producer_node_id: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedWorkflowTaskSpec {
     pub label: String,
     pub prompt: String,
@@ -78,6 +78,10 @@ pub struct SavedWorkflowTaskSpec {
     pub verify_cmd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_worker_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_label: Option<String>,
 }
 
 fn default_inherit_tier() -> String {
@@ -116,6 +120,12 @@ pub struct WorkflowRunMeta {
     pub artifacts: Vec<WorkflowArtifact>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub task_specs: Vec<SavedWorkflowTaskSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrency: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_tier_override: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub changes_undone: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -7,10 +7,26 @@ use tokio::sync::{mpsc, watch};
 
 type NodeControlEntry = (watch::Sender<bool>, mpsc::UnboundedSender<String>);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowRuntimeAmendment {
+    pub max_concurrency: usize,
+    pub model_tier_override: Option<String>,
+}
+
+impl Default for WorkflowRuntimeAmendment {
+    fn default() -> Self {
+        Self {
+            max_concurrency: 5,
+            model_tier_override: None,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct WorkflowControls {
     workflows: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     nodes: Arc<Mutex<HashMap<(String, String), NodeControlEntry>>>,
+    amendments: Arc<Mutex<HashMap<String, watch::Sender<WorkflowRuntimeAmendment>>>>,
 }
 
 impl WorkflowControls {
@@ -100,12 +116,39 @@ impl WorkflowControls {
         steer_tx.send(trimmed.to_string()).is_ok()
     }
 
+    pub fn amendment(&self, id: &str) -> Option<WorkflowRuntimeAmendment> {
+        self.amendments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .map(|tx| tx.borrow().clone())
+    }
+
+    pub fn amend(&self, id: &str, mut amendment: WorkflowRuntimeAmendment) -> bool {
+        amendment.max_concurrency = amendment.max_concurrency.clamp(1, 5);
+        amendment.model_tier_override = amendment
+            .model_tier_override
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "fast" | "strong"));
+        let amendments = self.amendments.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tx) = amendments.get(id) else {
+            return false;
+        };
+        let _ = tx.send(amendment);
+        true
+    }
+
     pub(crate) fn register(&self, id: String) -> (Registration, watch::Receiver<bool>) {
         let (sender, receiver) = watch::channel(false);
+        let (amend_tx, _amend_rx) = watch::channel(WorkflowRuntimeAmendment::default());
         self.workflows
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id.clone(), sender);
+        self.amendments
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id.clone(), amend_tx);
         (
             Registration {
                 id,
@@ -150,6 +193,11 @@ impl Drop for Registration {
     fn drop(&mut self) {
         self.controls
             .workflows
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.id);
+        self.controls
+            .amendments
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.id);
@@ -198,5 +246,31 @@ mod tests {
         assert!(*cancel_rx.borrow());
         drop(reg);
         assert!(!controls.stop_node("wf1", "agent-0"));
+    }
+
+    #[test]
+    fn workflow_runtime_amendments_roundtrip_and_cleanup_on_drop() {
+        let controls = WorkflowControls::default();
+        let (reg, _rx) = controls.register("wf-amend".into());
+        assert_eq!(
+            controls.amendment("wf-amend"),
+            Some(WorkflowRuntimeAmendment::default())
+        );
+        assert!(controls.amend(
+            "wf-amend",
+            WorkflowRuntimeAmendment {
+                max_concurrency: 2,
+                model_tier_override: Some("strong".into()),
+            }
+        ));
+        assert_eq!(
+            controls.amendment("wf-amend"),
+            Some(WorkflowRuntimeAmendment {
+                max_concurrency: 2,
+                model_tier_override: Some("strong".into()),
+            })
+        );
+        drop(reg);
+        assert_eq!(controls.amendment("wf-amend"), None);
     }
 }

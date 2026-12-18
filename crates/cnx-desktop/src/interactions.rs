@@ -119,6 +119,11 @@ impl PiDesktopApp {
             session.set_engine(cnx_runtime::EngineKind::default());
         }
         cnx_app::task_state::reconcile_interrupted_tools(&mut session.messages);
+        if !session.widget_states.is_empty() {
+            self.aux_ui
+                .widget_states
+                .import_session_json(id, &session.widget_states);
+        }
         self.persistence
             .last_saved_session_sigs
             .insert(id.to_string(), session_change_sig(&session));

@@ -302,6 +302,7 @@ impl PiDesktopApp {
             }
         }
 
+        self.record_codex_thread_rollback_before_cut(user_anchor);
         let _ = self.session.fork_branch_at(user_anchor, Vec::new());
         self.clear_session_ephemeral_ui_caches();
         if !recovered_prompt.trim().is_empty() {
@@ -322,5 +323,28 @@ impl PiDesktopApp {
             self.refresh_review(cx);
         }
         cx.notify();
+    }
+
+    pub(crate) fn record_codex_thread_rollback_before_cut(&mut self, cut_idx: usize) {
+        if cut_idx == 0 {
+            self.session.codex_thread_id = None;
+            self.aux_ui.pending_codex_rollbacks.remove(&self.session.id);
+            return;
+        }
+        if self.session.codex_thread_id.is_none() || cut_idx >= self.session.messages.len() {
+            return;
+        }
+        let dropped_turns = self.session.messages[cut_idx..]
+            .iter()
+            .filter(|m| m.role == cnx_runtime::Role::User)
+            .count() as u32;
+        if dropped_turns > 0 {
+            let entry = self
+                .aux_ui
+                .pending_codex_rollbacks
+                .entry(self.session.id.clone())
+                .or_insert(0);
+            *entry = entry.saturating_add(dropped_turns);
+        }
     }
 }

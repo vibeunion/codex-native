@@ -27,6 +27,7 @@ pub use preferences::{
     PersistedSplitAxis, PersistedTerminalSplitLayout, PersistedTerminalWorkspaceLayout,
     PersistedWorkspaceWorkbenchLayout, Preferences, ProjectOverrides, PromptPresetSlot,
     RecentReviewedPr, SavedTerminalAction, SideChatThread, SidebarSortMode,
+    WindowCaptureDestination,
 };
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};

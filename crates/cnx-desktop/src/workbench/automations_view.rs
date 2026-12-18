@@ -1096,7 +1096,29 @@ impl PiDesktopApp {
                             )
                             .when(
                                 self.auto_state.automation_trigger_kind
-                                    != desktop_state::AutomationTriggerKind::Schedule,
+                                    == desktop_state::AutomationTriggerKind::IdleQueue,
+                                |f| {
+                                    f.child(
+                                        div()
+                                            .px_3()
+                                            .py_2()
+                                            .rounded(px(8.))
+                                            .bg(rgba(c.idle_task_surface))
+                                            .text_size(px(11.5))
+                                            .text_color(rgb(c.idle_task_fg))
+                                            .child(self.tr(
+                                                "空闲队列模式：当无活跃运行任务且工作台空闲满 3 分钟时自动按队列派发执行。",
+                                                "Idle Queue mode: automatically dispatches queued maintenance tasks when no runs are active and the desktop has been idle for 3+ minutes.",
+                                            )),
+                                    )
+                                },
+                            )
+                            .when(
+                                !matches!(
+                                    self.auto_state.automation_trigger_kind,
+                                    desktop_state::AutomationTriggerKind::Schedule
+                                        | desktop_state::AutomationTriggerKind::IdleQueue
+                                ),
                                 |f| {
                                     f.when_some(
                                         self.auto_state.inputs.as_ref(),
@@ -1263,19 +1285,26 @@ impl PiDesktopApp {
                                     "Export GitHub Actions YAML",
                                 );
                                 let delete_label = self.tr("删除", "Delete");
-                                let sched_text = match job.schedule_kind {
-                                    desktop_state::AutomationScheduleKind::Interval => {
-                                        automation_schedule_label(job.minutes, is_zh)
+                                let is_idle_job =
+                                    job.trigger_kind == desktop_state::AutomationTriggerKind::IdleQueue;
+                                let sched_text: String = if is_idle_job {
+                                    self.tr("空闲队列 (空闲 ≥ 3m)", "Idle Queue (idle >= 3m)")
+                                        .into()
+                                } else {
+                                    match job.schedule_kind {
+                                        desktop_state::AutomationScheduleKind::Interval => {
+                                            automation_schedule_label(job.minutes, is_zh)
+                                        }
+                                        desktop_state::AutomationScheduleKind::Cron => {
+                                            format!("cron: {}", job.cron_expr)
+                                        }
+                                        other => if is_zh {
+                                            other.label_zh()
+                                        } else {
+                                            other.label_en()
+                                        }
+                                        .into(),
                                     }
-                                    desktop_state::AutomationScheduleKind::Cron => {
-                                        format!("cron: {}", job.cron_expr)
-                                    }
-                                    other => if is_zh {
-                                        other.label_zh()
-                                    } else {
-                                        other.label_en()
-                                    }
-                                    .into(),
                                 };
                                 let proj_badge = job
                                     .workspace_dir
@@ -1344,7 +1373,11 @@ impl PiDesktopApp {
                                                             .gap(px(5.))
                                                             .min_w_0()
                                                             .text_size(px(12.))
-                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .text_color(if is_idle_job {
+                                                                gpui::Hsla::from(rgb(c.idle_task_fg))
+                                                            } else {
+                                                                gpui::Hsla::from(rgba(c.foreground_subtle))
+                                                            })
                                                             .child(
                                                                 Icon::new(Glyph::Clock)
                                                                     .size(px(14.)),
@@ -1354,6 +1387,12 @@ impl PiDesktopApp {
                                                                     .flex_1()
                                                                     .min_w_0()
                                                                     .truncate()
+                                                                    .when(is_idle_job, |d| {
+                                                                        d.px(px(5.))
+                                                                            .py(px(1.))
+                                                                            .rounded(px(4.))
+                                                                            .bg(rgba(c.idle_task_surface))
+                                                                    })
                                                                     .child(sched_text),
                                                             )
                                                             .when_some(proj_badge, |r, pn| {

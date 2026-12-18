@@ -83,7 +83,9 @@ pub fn schema() -> Value {
                             "profile": {"type": "string", "description": "Optional discovered subagent profile name"},
                             "model_tier": {"type": "string", "enum": ["inherit", "fast", "strong"], "description": "Optional model tier routing: fast (lightweight/cheap), strong, or inherit (default)"},
                             "resume_worker_id": {"type": "string", "description": "Optional previous worker_id returned by an earlier delegate_agents call to resume conversation and worktree"},
-                            "verify_cmd": {"type": "string", "description": "Optional shell verification command to run inside the worker worktree after completion (worktree_write mode only)"}
+                            "verify_cmd": {"type": "string", "description": "Optional shell verification command to run inside the worker worktree after completion (worktree_write mode only)"},
+                            "stage": {"type": "integer", "minimum": 1, "maximum": 5, "description": "Optional sequential pipeline stage (1..=5, default 1). Tasks in stage N run in parallel and pass synthesized findings into stage N+1."},
+                            "stage_label": {"type": "string", "description": "Optional column heading for this pipeline stage"}
                         }, "required": ["label", "prompt"]}
                     }
                 },
@@ -101,6 +103,133 @@ struct TaskSpec {
     model_tier: String,
     resume_worker_id: Option<String>,
     verify_cmd: Option<String>,
+    stage: u32,
+    stage_label: Option<String>,
+}
+
+fn snapshot_agent_node_mut(
+    snapshot: &mut WorkflowSnapshot,
+    global_index: usize,
+) -> Option<(usize, String, &mut Node)> {
+    let target_id = format!("agent-{global_index}");
+    for (stage_idx, stage) in snapshot.stages.iter_mut().enumerate() {
+        let stage_id = stage.id.clone();
+        if let Some(pos) = stage.nodes.iter().position(|n| n.id == target_id) {
+            return Some((stage_idx, stage_id, &mut stage.nodes[pos]));
+        }
+    }
+    None
+}
+
+fn sync_snapshot_amendment_meta(parent: &PiAgent, snapshot: &mut WorkflowSnapshot) {
+    if let Some(amendment) = parent.workflow_controls.amendment(&snapshot.id) {
+        let meta = snapshot.meta.get_or_insert_with(WorkflowRunMeta::default);
+        meta.max_concurrency = Some(amendment.max_concurrency);
+        meta.model_tier_override = amendment.model_tier_override;
+    }
+}
+
+fn build_initial_workflow_stages(
+    parent: &PiAgent,
+    workflow_id: &str,
+    default_title: &str,
+    task_data: &[TaskSpec],
+) -> (Vec<Stage>, std::collections::BTreeMap<String, Vec<String>>) {
+    let mut distinct_stages: Vec<u32> = task_data.iter().map(|t| t.stage).collect();
+    distinct_stages.sort_unstable();
+    distinct_stages.dedup();
+
+    let make_node = |index: usize, spec: &TaskSpec, status: Status| Node {
+        id: format!("agent-{index}"),
+        label: spec.label.clone(),
+        kind: NodeKind::Agent,
+        avatar_index: Some(index as i32),
+        status,
+        detail: String::new(),
+        worktree_path: None,
+        branch_name: None,
+        diff_stat: None,
+        patch_preview: None,
+        test_summary: None,
+        model_id: Some(match spec.model_tier.as_str() {
+            "fast" => parent
+                .fast_model_config
+                .as_ref()
+                .map(|m| m.model.clone())
+                .unwrap_or_else(|| parent.model_config.model.clone()),
+            "strong" => parent
+                .strong_model_config
+                .as_ref()
+                .map(|m| m.model.clone())
+                .unwrap_or_else(|| parent.model_config.model.clone()),
+            _ => parent.model_config.model.clone(),
+        }),
+        worker_id: Some(
+            spec.resume_worker_id
+                .clone()
+                .unwrap_or_else(|| format!("{workflow_id}-w{index}")),
+        ),
+    };
+
+    let mut waiting_on = std::collections::BTreeMap::new();
+    if distinct_stages.len() <= 1 {
+        let single_label = task_data
+            .iter()
+            .find_map(|t| t.stage_label.clone())
+            .unwrap_or_else(|| default_title.to_string());
+        let stage = Stage {
+            id: "analysis".into(),
+            label: single_label,
+            status: Status::Running,
+            progress: Some(StageProgress {
+                settled: 0,
+                observed: task_data.len() as u64,
+            }),
+            nodes: task_data
+                .iter()
+                .enumerate()
+                .map(|(idx, spec)| make_node(idx, spec, Status::Running))
+                .collect(),
+        };
+        return (vec![stage], waiting_on);
+    }
+
+    let mut stages = Vec::with_capacity(distinct_stages.len());
+    let mut prev_labels: Vec<String> = Vec::new();
+    for (stage_pos, &stage_num) in distinct_stages.iter().enumerate() {
+        let stage_id = format!("stage-{stage_num}");
+        let stage_tasks: Vec<(usize, &TaskSpec)> = task_data
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.stage == stage_num)
+            .collect();
+        let stage_label = stage_tasks
+            .iter()
+            .find_map(|(_, t)| t.stage_label.clone())
+            .unwrap_or_else(|| format!("Stage {stage_num}"));
+        let initial_status = if stage_pos == 0 {
+            Status::Running
+        } else {
+            waiting_on.insert(stage_id.clone(), prev_labels.clone());
+            Status::Waiting
+        };
+        let nodes: Vec<Node> = stage_tasks
+            .iter()
+            .map(|(idx, spec)| make_node(*idx, spec, initial_status))
+            .collect();
+        prev_labels = stage_tasks.iter().map(|(_, t)| t.label.clone()).collect();
+        stages.push(Stage {
+            id: stage_id,
+            label: stage_label,
+            status: initial_status,
+            progress: Some(StageProgress {
+                settled: 0,
+                observed: nodes.len() as u64,
+            }),
+            nodes,
+        });
+    }
+    (stages, waiting_on)
 }
 
 struct ReviewSpec {
@@ -328,6 +457,14 @@ async fn run_worker_wave(
     let mut children: FuturesUnordered<
         std::pin::Pin<Box<dyn std::future::Future<Output = WorkerFutureOut> + Send>>,
     > = FuturesUnordered::new();
+    sync_snapshot_amendment_meta(parent, snapshot);
+    let initial_amendment = parent
+        .workflow_controls
+        .amendment(workflow_id)
+        .unwrap_or_default();
+    let concurrency_sem = Arc::new(tokio::sync::Semaphore::new(
+        initial_amendment.max_concurrency.clamp(1, 5),
+    ));
     let (updates_tx, mut updates_rx) = mpsc::channel(64);
     for (index, spec) in task_data.iter().enumerate() {
         if rework_only && !prompt_overrides.contains_key(&index) {
@@ -342,7 +479,11 @@ async fn run_worker_wave(
         let mut child = parent.clone();
         child.tool_checkpoints = None;
         child.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-        child.model_config = match spec.model_tier.as_str() {
+        let effective_tier = initial_amendment
+            .model_tier_override
+            .as_deref()
+            .unwrap_or(spec.model_tier.as_str());
+        child.model_config = match effective_tier {
             "fast" => parent
                 .fast_model_config
                 .clone()
@@ -367,8 +508,10 @@ async fn run_worker_wave(
             None => None,
         };
         let child_model_name = child.model_config.model.clone();
-        snapshot.stages[0].nodes[index].model_id = Some(child_model_name.clone());
-        snapshot.stages[0].nodes[index].worker_id = Some(worker_id.clone());
+        if let Some((_, _, node)) = snapshot_agent_node_mut(snapshot, index) {
+            node.model_id = Some(child_model_name.clone());
+            node.worker_id = Some(worker_id.clone());
+        }
         let parent_cap = if parent.max_iterations == 0 {
             usize::MAX
         } else {
@@ -426,9 +569,11 @@ async fn run_worker_wave(
                 {
                     Ok(info) => info,
                     Err(err) => {
-                        snapshot.stages[0].nodes[index].status = Status::Failed;
-                        snapshot.stages[0].nodes[index].detail =
-                            preview(&format!("Failed to create worker worktree: {err:#}"));
+                        if let Some((_, _, node)) = snapshot_agent_node_mut(snapshot, index) {
+                            node.status = Status::Failed;
+                            node.detail =
+                                preview(&format!("Failed to create worker worktree: {err:#}"));
+                        }
                         snapshot.revision += 1;
                         emit(event_tx, snapshot).await;
                         let fut = async move {
@@ -452,9 +597,10 @@ async fn run_worker_wave(
                     armed: true,
                 });
             }
-            snapshot.stages[0].nodes[index].worktree_path =
-                Some(info.path.to_string_lossy().to_string());
-            snapshot.stages[0].nodes[index].branch_name = Some(info.branch.clone());
+            if let Some((_, _, node)) = snapshot_agent_node_mut(snapshot, index) {
+                node.worktree_path = Some(info.path.to_string_lossy().to_string());
+                node.branch_name = Some(info.branch.clone());
+            }
             child.workspace_dir = info.path.clone();
             child.tools = writable_tools_for_worktree(&info.path, parent, profile);
             wt_info = Some(info);
@@ -526,9 +672,37 @@ async fn run_worker_wave(
         let worker_profile_clone = profile.map(|p| p.name.clone());
         let parent_sess_id_clone = parent.audit_session_id.clone();
         let child_model_tag = child_model_name.clone();
+        let sem_for_worker = Arc::clone(&concurrency_sem);
+        let wf_controls_for_worker = parent.workflow_controls.clone();
+        let wf_id_for_worker = workflow_id.to_string();
+        let parent_fast_cfg = parent.fast_model_config.clone();
+        let parent_strong_cfg = parent.strong_model_config.clone();
+        let has_explicit_profile_model = profile.and_then(|p| p.model.as_deref()).is_some();
         let worker_fut = async move {
             let _node_reg = node_reg;
             let mut wt_cleanup_guard = wt_cleanup_guard;
+            let _worker_permit = tokio::select! {
+                biased;
+                _ = node_cancel.changed() => None,
+                permit = sem_for_worker.acquire_owned() => permit.ok(),
+            };
+            if !has_explicit_profile_model {
+                if let Some(override_tier) = wf_controls_for_worker
+                    .amendment(&wf_id_for_worker)
+                    .and_then(|a| a.model_tier_override)
+                {
+                    if override_tier == "fast" {
+                        if let Some(cfg) = parent_fast_cfg {
+                            child.model_config = cfg;
+                        }
+                    } else if override_tier == "strong" {
+                        if let Some(cfg) = parent_strong_cfg {
+                            child.model_config = cfg;
+                        }
+                    }
+                }
+            }
+            let child_model_tag = child.model_config.model.clone();
             let mut child_messages = match resumed_history {
                 Some(mut prev) if !prev.is_empty() => {
                     prev.push(Message::user(prompt));
@@ -772,9 +946,20 @@ async fn run_worker_wave(
                 // directly in `delegate_agents` tool output for parent synthesis.
                 children.clear();
                 snapshot.interrupt();
-                for (index, node) in snapshot.stages[0].nodes.iter().enumerate() {
-                    if node.status == Status::Interrupted {
-                        reports[index] = "Stopped by user; no final result was produced.".into();
+                for stage in &snapshot.stages {
+                    for node in &stage.nodes {
+                        if node.status == Status::Interrupted {
+                            if let Some(idx) = node
+                                .id
+                                .strip_prefix("agent-")
+                                .and_then(|s| s.parse::<usize>().ok())
+                            {
+                                if idx < reports.len() {
+                                    reports[idx] =
+                                        "Stopped by user; no final result was produced.".into();
+                                }
+                            }
+                        }
                     }
                 }
                 interrupted = true;
@@ -782,6 +967,7 @@ async fn run_worker_wave(
             }
             Some(update) = children.next() => update,
             _ = tokio::time::sleep(SNAPSHOT_DELTA_THROTTLE), if snapshot_dirty => {
+                sync_snapshot_amendment_meta(parent, snapshot);
                 snapshot.revision += 1;
                 emit(event_tx, snapshot).await;
                 last_delta_emit = std::time::Instant::now();
@@ -789,7 +975,10 @@ async fn run_worker_wave(
                 continue;
             }
             Some((index, event)) = updates_rx.recv() => {
-                let node = &mut snapshot.stages[0].nodes[index];
+                let Some((_, stage_id_for_node, node)) = snapshot_agent_node_mut(snapshot, index)
+                else {
+                    continue;
+                };
                 if node.status == Status::Running {
                     let is_text_delta = matches!(event, AgentEvent::TextDelta(_));
                     match event {
@@ -830,7 +1019,7 @@ async fn run_worker_wave(
                             if let Some(j) = journal.as_mut() {
                                 let _ = j.append(WorkflowJournalPayload::ToolCallRecorded {
                                     trace: WorkflowToolTrace {
-                                        stage_id: "analysis".into(),
+                                        stage_id: stage_id_for_node.clone(),
                                         node_id: node.id.clone(),
                                         call_id: id,
                                         tool_name: name,
@@ -849,6 +1038,7 @@ async fn run_worker_wave(
                         _ => {}
                     }
                     if !is_text_delta || last_delta_emit.elapsed() >= SNAPSHOT_DELTA_THROTTLE {
+                        sync_snapshot_amendment_meta(parent, snapshot);
                         snapshot.revision += 1;
                         emit(event_tx, snapshot).await;
                         last_delta_emit = std::time::Instant::now();
@@ -860,41 +1050,65 @@ async fn run_worker_wave(
                 continue;
             }
         };
+        let mut settled_stage_idx = 0usize;
+        let mut settled_stage_id = String::from("analysis");
+        let mut settled_node_clone: Option<Node> = None;
         match result {
             Ok(outcome) => {
                 abort_guard.completed[index] = Some(outcome.report.clone());
                 reports[index] = outcome.report.clone();
-                let node = &mut snapshot.stages[0].nodes[index];
-                node.status = Status::Completed;
-                node.detail = preview(&outcome.report);
-                if outcome.worktree_path.is_some() {
-                    node.worktree_path = outcome.worktree_path;
-                    node.branch_name = outcome.branch_name;
+                if let Some((s_idx, s_id, node)) = snapshot_agent_node_mut(snapshot, index) {
+                    settled_stage_idx = s_idx;
+                    settled_stage_id = s_id;
+                    node.status = Status::Completed;
+                    node.detail = preview(&outcome.report);
+                    if outcome.worktree_path.is_some() {
+                        node.worktree_path = outcome.worktree_path;
+                        node.branch_name = outcome.branch_name;
+                    }
+                    node.diff_stat = outcome.diff_stat;
+                    node.patch_preview = outcome.patch_preview;
+                    node.test_summary = outcome.test_summary;
+                    settled_node_clone = Some(node.clone());
                 }
-                node.diff_stat = outcome.diff_stat;
-                node.patch_preview = outcome.patch_preview;
-                node.test_summary = outcome.test_summary;
                 snapshot.changes.extend(outcome.changes);
             }
             Err(_) if node_interrupted => {
                 reports[index] = "Stopped by user; no final result was produced.".into();
-                snapshot.stages[0].nodes[index].status = Status::Interrupted;
-                snapshot.stages[0].nodes[index].detail = reports[index].clone();
+                if let Some((s_idx, s_id, node)) = snapshot_agent_node_mut(snapshot, index) {
+                    settled_stage_idx = s_idx;
+                    settled_stage_id = s_id;
+                    node.status = Status::Interrupted;
+                    node.detail = reports[index].clone();
+                    settled_node_clone = Some(node.clone());
+                }
             }
             Err(error) => {
                 failed = true;
                 reports[index] = format!("Worker failed: {error:#}");
-                snapshot.stages[0].nodes[index].status = Status::Failed;
-                snapshot.stages[0].nodes[index].detail = preview(&reports[index]);
+                if let Some((s_idx, s_id, node)) = snapshot_agent_node_mut(snapshot, index) {
+                    settled_stage_idx = s_idx;
+                    settled_stage_id = s_id;
+                    node.status = Status::Failed;
+                    node.detail = preview(&reports[index]);
+                    settled_node_clone = Some(node.clone());
+                }
             }
         }
-        if let Some(j) = journal.as_mut() {
+        if let (Some(j), Some(node_snapshot)) = (journal.as_mut(), settled_node_clone) {
             let _ = j.append(WorkflowJournalPayload::NodeUpdated {
-                stage_id: "analysis".into(),
-                node: Box::new(snapshot.stages[0].nodes[index].clone()),
+                stage_id: settled_stage_id,
+                node: Box::new(node_snapshot),
             });
         }
-        snapshot.stages[0].progress.as_mut().unwrap().settled += 1;
+        if let Some(progress) = snapshot
+            .stages
+            .get_mut(settled_stage_idx)
+            .and_then(|s| s.progress.as_mut())
+        {
+            progress.settled += 1;
+        }
+        sync_snapshot_amendment_meta(parent, snapshot);
         snapshot.revision += 1;
         emit(event_tx, snapshot).await;
         last_delta_emit = std::time::Instant::now();
@@ -921,7 +1135,8 @@ async fn run_review(
     event_tx: &mpsc::Sender<AgentEvent>,
     round: u32,
 ) -> (String, bool) {
-    let review_node_index = snapshot.stages[0].nodes.len();
+    let review_stage_idx = snapshot.stages.len().saturating_sub(1);
+    let review_node_index = snapshot.stages[review_stage_idx].nodes.len();
     let reviewer_model = match spec.model_tier.as_str() {
         "fast" => parent
             .fast_model_config
@@ -933,7 +1148,7 @@ async fn run_review(
             .clone()
             .unwrap_or_else(|| parent.model_config.clone()),
     };
-    snapshot.stages[0].nodes.push(Node {
+    snapshot.stages[review_stage_idx].nodes.push(Node {
         id: format!("reviewer-{round}"),
         label: if round == 0 {
             "Review".into()
@@ -1011,7 +1226,7 @@ async fn run_review(
             _ = &mut deadline => break,
             Some(event) = reviewer_rx.recv() => {
                 if let AgentEvent::TextDelta(text) = event {
-                    let node = &mut snapshot.stages[0].nodes[review_node_index];
+                    let node = &mut snapshot.stages[review_stage_idx].nodes[review_node_index];
                     node.detail.push_str(&text);
                     node.detail = preview(&node.detail);
                     snapshot.revision += 1;
@@ -1024,7 +1239,7 @@ async fn run_review(
         // Timed out: stop polling the reviewer and drop its in-flight work.
         review_task.abort();
     }
-    let node = &mut snapshot.stages[0].nodes[review_node_index];
+    let node = &mut snapshot.stages[review_stage_idx].nodes[review_node_index];
     let (verdict_out, needs_rework) = match review_result {
         Some((Ok(()), msgs)) => {
             let verdict = msgs
@@ -1129,6 +1344,17 @@ pub async fn execute(
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
+            let stage = task
+                .get("stage")
+                .and_then(Value::as_u64)
+                .map(|n| (n as u32).clamp(1, 5))
+                .unwrap_or(1);
+            let stage_label = task
+                .get("stage_label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string);
             Ok(TaskSpec {
                 label,
                 prompt,
@@ -1136,6 +1362,8 @@ pub async fn execute(
                 model_tier,
                 resume_worker_id,
                 verify_cmd,
+                stage,
+                stage_label,
             })
         })
         .collect::<Result<_>>()?;
@@ -1179,6 +1407,10 @@ pub async fn execute(
                 .find_map(|t| t.resume_worker_id.as_deref())
                 .and_then(|wid| wid.rsplit_once("-w").map(|(prefix, _)| prefix.to_string()))
         });
+    let has_multi_stage = {
+        let first = task_data.first().map(|t| t.stage).unwrap_or(1);
+        task_data.iter().any(|t| t.stage != first)
+    };
     let saved_task_specs: Vec<SavedWorkflowTaskSpec> = task_data
         .iter()
         .map(|t| SavedWorkflowTaskSpec {
@@ -1188,9 +1420,12 @@ pub async fn execute(
             model_tier: t.model_tier.clone(),
             verify_cmd: t.verify_cmd.clone(),
             resume_worker_id: t.resume_worker_id.clone(),
+            stage_index: if has_multi_stage { Some(t.stage) } else { None },
+            stage_label: t.stage_label.clone(),
         })
         .collect();
-    let mut waiting_on = std::collections::BTreeMap::new();
+    let (initial_stages, mut waiting_on) =
+        build_initial_workflow_stages(parent, &workflow_id, default_title, &task_data);
     if review_spec.is_some() {
         waiting_on.insert(
             "reviewer-0".to_string(),
@@ -1204,50 +1439,7 @@ pub async fn execute(
         title,
         model: parent.model_config.model.clone(),
         status: Status::Running,
-        stages: vec![Stage {
-            id: "analysis".into(),
-            label: default_title.into(),
-            status: Status::Running,
-            progress: Some(StageProgress {
-                settled: 0,
-                observed: task_data.len() as u64,
-            }),
-            nodes: task_data
-                .iter()
-                .enumerate()
-                .map(|(index, spec)| Node {
-                    id: format!("agent-{index}"),
-                    label: spec.label.clone(),
-                    kind: NodeKind::Agent,
-                    avatar_index: Some(index as i32),
-                    status: Status::Running,
-                    detail: String::new(),
-                    worktree_path: None,
-                    branch_name: None,
-                    diff_stat: None,
-                    patch_preview: None,
-                    test_summary: None,
-                    model_id: Some(match spec.model_tier.as_str() {
-                        "fast" => parent
-                            .fast_model_config
-                            .as_ref()
-                            .map(|m| m.model.clone())
-                            .unwrap_or_else(|| parent.model_config.model.clone()),
-                        "strong" => parent
-                            .strong_model_config
-                            .as_ref()
-                            .map(|m| m.model.clone())
-                            .unwrap_or_else(|| parent.model_config.model.clone()),
-                        _ => parent.model_config.model.clone(),
-                    }),
-                    worker_id: Some(
-                        spec.resume_worker_id
-                            .clone()
-                            .unwrap_or_else(|| format!("{workflow_id}-w{index}")),
-                    ),
-                })
-                .collect(),
-        }],
+        stages: initial_stages,
         delivery: String::new(),
         changes: Vec::new(),
         meta: Some(WorkflowRunMeta {
@@ -1257,6 +1449,7 @@ pub async fn execute(
             waiting_on: waiting_on.clone(),
             artifacts: Vec::new(),
             task_specs: saved_task_specs.clone(),
+            ..Default::default()
         }),
     };
     let mut journal = WorkflowRunJournal::open_default(&workflow_id);
@@ -1288,22 +1481,153 @@ pub async fn execute(
     .await
     .context("discover_subagent_profiles join error")?;
 
-    let wave = run_worker_wave(
-        parent,
-        mode,
-        &workflow_id,
-        &task_data,
-        Vec::new(),
-        &mut snapshot,
-        &mut journal,
-        &mut cancellation,
-        &discovered_profiles,
-        event_tx,
-    )
-    .await;
-    let mut reports = wave.reports;
-    let mut failed = wave.failed;
-    let interrupted = wave.interrupted;
+    let mut reports = vec![String::new(); task_data.len()];
+    let mut failed = false;
+    let mut interrupted = false;
+
+    if snapshot.stages.len() <= 1 {
+        let wave = run_worker_wave(
+            parent,
+            mode,
+            &workflow_id,
+            &task_data,
+            Vec::new(),
+            &mut snapshot,
+            &mut journal,
+            &mut cancellation,
+            &discovered_profiles,
+            event_tx,
+        )
+        .await;
+        reports = wave.reports;
+        failed = wave.failed;
+        interrupted = wave.interrupted;
+        snapshot.stages[0].status = if interrupted {
+            Status::Interrupted
+        } else if failed {
+            Status::Failed
+        } else {
+            Status::Completed
+        };
+    } else {
+        let mut distinct_stages: Vec<u32> = task_data.iter().map(|t| t.stage).collect();
+        distinct_stages.sort_unstable();
+        distinct_stages.dedup();
+        let mut upstream_sections: Vec<String> = Vec::new();
+
+        for (stage_idx, &stage_num) in distinct_stages.iter().enumerate() {
+            if stage_idx > 0 {
+                snapshot.stages[stage_idx].status = Status::Running;
+                for node in &mut snapshot.stages[stage_idx].nodes {
+                    node.status = Status::Running;
+                }
+                let stage_id = snapshot.stages[stage_idx].id.clone();
+                let progress = snapshot.stages[stage_idx].progress;
+                if let Some(j) = journal.as_mut() {
+                    let _ = j.append(WorkflowJournalPayload::StageStatusChanged {
+                        stage_id,
+                        status: Status::Running,
+                        progress,
+                    });
+                }
+                snapshot.revision += 1;
+                emit(event_tx, &snapshot).await;
+            }
+
+            let upstream_block = if upstream_sections.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "
+
+## Upstream Stage Findings
+{}",
+                    upstream_sections.join("
+
+")
+                )
+            };
+            let stage_specs: Vec<(usize, TaskSpec, String)> = task_data
+                .iter()
+                .enumerate()
+                .filter(|(_, spec)| spec.stage == stage_num)
+                .map(|(idx, spec)| {
+                    let prompt = if upstream_block.is_empty() {
+                        spec.prompt.clone()
+                    } else {
+                        format!("{}{upstream_block}", spec.prompt)
+                    };
+                    (idx, spec.clone(), prompt)
+                })
+                .collect();
+
+            let wave = run_worker_wave(
+                parent,
+                mode,
+                &workflow_id,
+                &task_data,
+                stage_specs,
+                &mut snapshot,
+                &mut journal,
+                &mut cancellation,
+                &discovered_profiles,
+                event_tx,
+            )
+            .await;
+
+            for (idx, spec) in task_data.iter().enumerate() {
+                if spec.stage == stage_num {
+                    reports[idx] = wave.reports[idx].clone();
+                    if !reports[idx].trim().is_empty() {
+                        upstream_sections.push(format!("### {}
+{}", spec.label, reports[idx]));
+                    }
+                }
+            }
+            failed = failed || wave.failed;
+            interrupted = wave.interrupted;
+
+            let stage_final_status = if wave.interrupted {
+                Status::Interrupted
+            } else if wave.failed {
+                Status::Failed
+            } else {
+                Status::Completed
+            };
+            snapshot.stages[stage_idx].status = stage_final_status;
+            if let Some(j) = journal.as_mut() {
+                let _ = j.append(WorkflowJournalPayload::StageStatusChanged {
+                    stage_id: snapshot.stages[stage_idx].id.clone(),
+                    status: stage_final_status,
+                    progress: snapshot.stages[stage_idx].progress,
+                });
+            }
+
+            if interrupted || wave.failed {
+                for rem_stage in snapshot.stages.iter_mut().skip(stage_idx + 1) {
+                    rem_stage.status = Status::Interrupted;
+                    for node in &mut rem_stage.nodes {
+                        node.status = Status::Interrupted;
+                        if let Some(idx) = node
+                            .id
+                            .strip_prefix("agent-")
+                            .and_then(|s| s.parse::<usize>().ok())
+                        {
+                            if idx < reports.len() && reports[idx].is_empty() {
+                                reports[idx] = if interrupted {
+                                    "Skipped after workflow stop.".into()
+                                } else {
+                                    "Skipped due to upstream stage failure.".into()
+                                };
+                                node.detail = reports[idx].clone();
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+        }
+    }
 
     snapshot.status = if interrupted {
         Status::Interrupted
@@ -1312,7 +1636,6 @@ pub async fn execute(
     } else {
         Status::Completed
     };
-    snapshot.stages[0].status = snapshot.status;
     snapshot.revision += 1;
     let mut report = task_data
         .iter()
@@ -1380,13 +1703,20 @@ pub async fn execute(
 
             // Reset node status for reworked workers so the wave can re-run them.
             for (index, _, _) in &rework_specs {
-                let node = &mut snapshot.stages[0].nodes[*index];
-                node.status = Status::Running;
-                node.detail.push_str(&format!(
-                    "\n[Rework round {round}: addressing review findings]\n"
-                ));
+                if let Some((s_idx, _, node)) = snapshot_agent_node_mut(&mut snapshot, *index) {
+                    node.status = Status::Running;
+                    node.detail.push_str(&format!(
+                        "\n[Rework round {round}: addressing review findings]\n"
+                    ));
+                    if let Some(progress) = snapshot
+                        .stages
+                        .get_mut(s_idx)
+                        .and_then(|s| s.progress.as_mut())
+                    {
+                        progress.settled = progress.settled.saturating_sub(1);
+                    }
+                }
             }
-            snapshot.stages[0].progress.as_mut().unwrap().settled -= rework_specs.len() as u64;
             snapshot.revision += 1;
             emit(event_tx, &snapshot).await;
 
@@ -1888,6 +2218,112 @@ pub async fn apply_swarm_worktree_patch(
     ))
 }
 
+pub async fn reverse_patch_bytes_in_workspace(
+    main_workspace: &Path,
+    patch_bytes: &[u8],
+) -> Result<String> {
+    if patch_bytes.is_empty() {
+        return Ok("No patch hunks to reverse.".into());
+    }
+    let payload = patch_bytes.to_vec();
+    let total_bytes = payload.len();
+    let mut child = Command::new("git")
+        .args(["apply", "-R", "--3way", "--whitespace=nowarn", "-"])
+        .current_dir(main_workspace)
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn git apply -R in main workspace")?;
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let io_and_wait = async move {
+        let write_fut = async move {
+            if let Some(mut pipe) = child_stdin {
+                let _ = pipe.write_all(&payload).await;
+                let _ = pipe.shutdown().await;
+            }
+        };
+        let out_fut = async move {
+            match child_stdout {
+                Some(p) => read_async_pipe_bounded(p, 64 * 1024).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let err_fut = async move {
+            match child_stderr {
+                Some(p) => read_async_pipe_bounded(p, 128 * 1024).await,
+                None => Ok((Vec::new(), false)),
+            }
+        };
+        let ((), out_res, err_res, wait_res) =
+            tokio::join!(write_fut, out_fut, err_fut, child.wait());
+        let status = wait_res?;
+        let _ = out_res?;
+        let (stderr_b, _) = err_res?;
+        Ok::<_, std::io::Error>((status, stderr_b))
+    };
+    let (status, stderr_b) = tokio::time::timeout(std::time::Duration::from_secs(30), io_and_wait)
+        .await
+        .context("git apply -R timed out after 30s")?
+        .context("git apply -R execution failed")?;
+    if !status.success() {
+        bail!(
+            "Failed to reverse worker patch: {}",
+            String::from_utf8_lossy(&stderr_b).trim()
+        );
+    }
+    Ok(format!(
+        "Reversed {total_bytes} bytes of worker patch cleanly from main workspace."
+    ))
+}
+
+pub async fn reverse_swarm_worktree_patch(
+    main_workspace: &Path,
+    worker_worktree: &Path,
+) -> Result<String> {
+    let mut add_cmd = Command::new("git");
+    add_cmd
+        .args(["add", "-N", "."])
+        .current_dir(worker_worktree);
+    let _ = run_tokio_command_bounded(
+        &mut add_cmd,
+        "git add -N",
+        std::time::Duration::from_secs(10),
+        64 * 1024,
+    )
+    .await;
+
+    let mut diff_cmd = Command::new("git");
+    diff_cmd
+        .args(["diff", "--binary", "HEAD"])
+        .current_dir(worker_worktree);
+    let (diff_status, diff_stdout, diff_stderr, diff_trunc) = run_tokio_command_bounded(
+        &mut diff_cmd,
+        "git diff --binary",
+        std::time::Duration::from_secs(15),
+        16 * 1024 * 1024,
+    )
+    .await
+    .context("Failed to extract worker worktree diff for undo")?;
+    if !diff_status.success() {
+        bail!(
+            "git diff in worker worktree failed: {}",
+            String::from_utf8_lossy(&diff_stderr).trim()
+        );
+    }
+    anyhow::ensure!(
+        !diff_trunc,
+        "Worker worktree patch exceeded 16 MiB limit; cannot auto-reverse"
+    );
+    if diff_stdout.is_empty() {
+        return Ok("No uncommitted changes in worker worktree to reverse.".into());
+    }
+    reverse_patch_bytes_in_workspace(main_workspace, &diff_stdout).await
+}
+
 pub async fn cleanup_swarm_worktree(
     main_workspace: &Path,
     worker_worktree: &Path,
@@ -2266,5 +2702,106 @@ mod tests {
         assert_eq!(top.len(), 4);
         assert_eq!(top[0].updated_at, 1023);
         assert_eq!(top[3].updated_at, 1020);
+    }
+
+    #[test]
+    fn build_initial_workflow_stages_creates_ordered_pipeline_with_waiting_dependencies() {
+        let dir = tempfile::tempdir().unwrap();
+        let agent = crate::agent::AgentBuilder::new(
+            crate::provider::ModelConfig::new("http://127.0.0.1:9", "k", "test-model"),
+            dir.path().to_path_buf(),
+        )
+        .build();
+        let tasks = vec![
+            TaskSpec {
+                label: "Audit schema".into(),
+                prompt: "Inspect schema".into(),
+                profile: None,
+                model_tier: "fast".into(),
+                resume_worker_id: None,
+                verify_cmd: None,
+                stage: 1,
+                stage_label: Some("Discovery".into()),
+            },
+            TaskSpec {
+                label: "Patch handler".into(),
+                prompt: "Implement fix".into(),
+                profile: None,
+                model_tier: "strong".into(),
+                resume_worker_id: None,
+                verify_cmd: None,
+                stage: 2,
+                stage_label: Some("Implementation".into()),
+            },
+        ];
+        let (stages, waiting_on) =
+            build_initial_workflow_stages(&agent, "wf-multi", "Parallel analysis", &tasks);
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].id, "stage-1");
+        assert_eq!(stages[0].label, "Discovery");
+        assert_eq!(stages[0].status, Status::Running);
+        assert_eq!(stages[1].id, "stage-2");
+        assert_eq!(stages[1].label, "Implementation");
+        assert_eq!(stages[1].status, Status::Waiting);
+        assert_eq!(stages[1].nodes[0].status, Status::Waiting);
+        assert_eq!(
+            waiting_on.get("stage-2"),
+            Some(&vec!["Audit schema".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_and_reverse_swarm_worktree_patch_restores_workspace_bytes() {
+        let main_dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["init"][..],
+            &["config", "user.email", "test@example.com"][..],
+            &["config", "user.name", "Test"][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(main_dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+        let target = main_dir.path().join("lib.rs");
+        std::fs::write(&target, "pub fn value() -> i32 { 1 }
+").unwrap();
+        assert!(std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(main_dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(std::process::Command::new("git")
+            .args(["commit", "-m", "init"])
+            .current_dir(main_dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let wt = crate::worktree::create_thread_worktree(main_dir.path(), "undo-roundtrip").unwrap();
+        std::fs::write(wt.path.join("lib.rs"), "pub fn value() -> i32 { 42 }
+").unwrap();
+
+        apply_swarm_worktree_patch(main_dir.path(), &wt.path)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "pub fn value() -> i32 { 42 }
+"
+        );
+
+        reverse_swarm_worktree_patch(main_dir.path(), &wt.path)
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "pub fn value() -> i32 { 1 }
+"
+        );
+        let _ = cleanup_swarm_worktree(main_dir.path(), &wt.path, Some(&wt.branch)).await;
     }
 }

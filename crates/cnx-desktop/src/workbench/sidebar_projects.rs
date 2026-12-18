@@ -490,6 +490,83 @@ impl PiDesktopApp {
 
         let mut root = div().v_flex().flex_1().min_h_0();
 
+        let nav_ext_slots = self.effective_extension_slots(
+            crate::extension_slots::ExtensionSlotSurface::NavPrimary,
+        );
+        if !nav_ext_slots.is_empty() {
+            root = root.child(
+                div()
+                    .flex_shrink_0()
+                    .px_3()
+                    .pt(px(4.))
+                    .pb(px(2.))
+                    .v_flex()
+                    .gap(px(2.))
+                    .children(nav_ext_slots.into_iter().take(4).enumerate().map(|(sidx, slot)| {
+                        let glyph = Self::extension_slot_glyph(&slot.icon_name);
+                        let badge_lbl = slot.badge.format_label();
+                        let stopped = slot.needs_reload_action();
+                        let ext_id = slot.extension_id.clone();
+                        let title = slot.title.clone();
+                        div()
+                            .id(format!("sb-nav-ext-slot-{sidx}"))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(6.))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .hover(|s| s.bg(rgba(c.hover)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        Icon::new(glyph)
+                                            .size(px(13.))
+                                            .text_color(rgba(c.foreground_subtle)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(self.ui_text(12.5))
+                                            .text_color(rgb(c.text_primary))
+                                            .child(title),
+                                    ),
+                            )
+                            .when_some(badge_lbl, |row, b| {
+                                row.child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded_full()
+                                        .bg(rgba(c.progress_surface))
+                                        .text_size(px(10.))
+                                        .font_medium()
+                                        .text_color(rgb(c.progress_foreground))
+                                        .child(b),
+                                )
+                            })
+                            .when(stopped, |row| {
+                                row.child(
+                                    Button::new(format!("sb-ext-reload-{sidx}"))
+                                        .ghost()
+                                        .xsmall()
+                                        .child(self.tr("重载", "Reload"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.reload_extension_slot(ext_id.clone(), cx);
+                                        })),
+                                )
+                            })
+                    })),
+            );
+        }
+
         // Contextual single-line status bar ONLY when a filter or batch selection is active.
         if let Some(summary_text) = filter_summary {
             root = root.child(

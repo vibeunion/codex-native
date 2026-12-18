@@ -11,7 +11,7 @@ use cnx_tools::skills::{Skill, SkillCategory};
 use super::{
     load_managed_plugins_state, CodexMarketplaceConfig, CodexMarketplaceSourceType,
     CodexPluginCompatibility, CodexPluginInterface, CodexPluginManifest, CodexPluginSnapshot,
-    CodexPluginSource, DiscoveredCodexPlugin,
+    CodexPluginSource, DiscoveredCodexPlugin, PluginExtensionSlotContribution,
 };
 
 pub fn discover_default_codex_plugins() -> Option<CodexPluginSnapshot> {
@@ -272,10 +272,57 @@ pub(super) fn parse_manifest(root_dir: &Path) -> Option<(CodexPluginManifest, Va
             apps_rel: val.get("apps").and_then(Value::as_str).map(str::to_string),
             interface: iface,
             user_config: super::parse_plugin_user_config(&val),
+            extension_slots: parse_plugin_extension_slots(&val),
         };
         return Some((manifest, val));
     }
     None
+}
+
+fn parse_plugin_extension_slots(val: &Value) -> Vec<PluginExtensionSlotContribution> {
+    let Some(arr) = val
+        .get("extension_slots")
+        .or_else(|| val.get("extensionSlots"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr.iter().take(12) {
+        let Some(obj) = item.as_object() else {
+            continue;
+        };
+        let slot = obj
+            .get("slot")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if slot.is_empty() {
+            continue;
+        }
+        let str_field = |k1: &str, k2: &str| {
+            obj.get(k1)
+                .or_else(|| obj.get(k2))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        out.push(PluginExtensionSlotContribution {
+            slot: slot.to_string(),
+            title: str_field("title", "label"),
+            subtitle: str_field("subtitle", "description"),
+            icon: str_field("icon", "icon_name"),
+            status_text: str_field("status_text", "statusText"),
+            mention_trigger: str_field("mention_trigger", "mentionTrigger"),
+            badge_count: obj
+                .get("badge_count")
+                .or_else(|| obj.get("badgeCount"))
+                .and_then(Value::as_u64)
+                .map(|n| n.min(999) as u32),
+        });
+    }
+    out
 }
 
 fn load_plugin_skills(

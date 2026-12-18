@@ -101,12 +101,14 @@ pub struct CodexAppServerTurnSpec {
     pub policy_profile: PolicyProfile,
     pub plan_mode: bool,
     pub existing_codex_thread_id: Option<String>,
+    pub rollback_turns: u32,
     pub preapproved_keys: HashSet<String>,
     pub steer_queue: Arc<Mutex<VecDeque<String>>>,
     pub interrupt_flag: Arc<std::sync::atomic::AtomicBool>,
     pub personality: Option<cnx_protocol::types::AgentPersonality>,
     pub tool_approvals: Option<mpsc::Sender<ToolApprovalRequest>>,
     pub question_handler: Option<mpsc::UnboundedSender<UserQuestionRequest>>,
+    pub mcp_elicitations: Option<mpsc::Sender<cnx_mcp::McpElicitationRequest>>,
 }
 
 #[derive(Debug, Clone)]
@@ -284,6 +286,13 @@ fn map_item_to_tool_call(item: &Value) -> Option<(String, String, Value)> {
                 .unwrap_or_default();
             Some((id, "web_search".into(), json!({ "query": query })))
         }
+        "imageView" => {
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            Some((id, "view_image".into(), json!({ "path": path })))
+        }
         _ => None,
     }
 }
@@ -385,8 +394,180 @@ fn extract_completed_tool_output(item: &Value) -> (String, bool) {
                 .unwrap_or_default();
             (format!("Searched web for: {query}"), is_error)
         }
+        "imageView" => {
+            let path = item
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("image");
+            (format!("Viewed image: {path}"), is_error)
+        }
         _ => (String::new(), is_error),
     }
+}
+
+fn extract_completed_tool_images(item: &Value) -> Vec<ImageAttachment> {
+    let mut images = Vec::new();
+    let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
+    if item_type == "mcpToolCall" {
+        if let Some(content) = item
+            .pointer("/result/content")
+            .and_then(Value::as_array)
+        {
+            for entry in content {
+                if entry.get("type").and_then(Value::as_str) == Some("image") {
+                    if let Some(raw_data) = entry
+                        .get("data")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let mime_type = entry
+                            .get("mimeType")
+                            .or_else(|| entry.get("mime_type"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("image/png")
+                            .to_string();
+                        images.push(ImageAttachment {
+                            mime_type,
+                            data_base64: raw_data.to_string(),
+                            width: None,
+                            height: None,
+                        });
+                    }
+                }
+            }
+        }
+    } else if item_type == "imageView" {
+        if let Some(path_str) = item.get("path").and_then(Value::as_str).map(str::trim) {
+            let p = Path::new(path_str);
+            if p.is_file() {
+                if let Ok(meta) = std::fs::metadata(p) {
+                    if meta.len() <= 10 * 1024 * 1024 {
+                        if let Ok(bytes) = std::fs::read(p) {
+                            let ext = p
+                                .extension()
+                                .and_then(|e| e.to_str())
+                                .unwrap_or("png")
+                                .to_ascii_lowercase();
+                            let mime_type = match ext.as_str() {
+                                "jpg" | "jpeg" => "image/jpeg",
+                                "webp" => "image/webp",
+                                "gif" => "image/gif",
+                                _ => "image/png",
+                            }
+                            .to_string();
+                            images.push(ImageAttachment {
+                                mime_type,
+                                data_base64: base64::engine::general_purpose::STANDARD
+                                    .encode(&bytes),
+                                width: None,
+                                height: None,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    images
+}
+
+/// Returns `true` when an app-server reverse approval request carries unsandboxed,
+/// network-escalated, or out-of-workspace root permissions that must NEVER inherit
+/// wildcard (`*`) or sandboxed prefix session approvals.
+pub fn request_requires_fresh_unsandboxed_approval(params: &Value) -> bool {
+    if params
+        .get("unsandboxed")
+        .or_else(|| params.get("dangerouslyDisableSandbox"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if let Some(sp) = params
+        .get("sandboxPermissions")
+        .or_else(|| params.get("sandbox_permissions"))
+        .and_then(Value::as_str)
+    {
+        let norm = sp.trim().to_ascii_lowercase();
+        if matches!(
+            norm.as_str(),
+            "require_escalated"
+                | "requireescalated"
+                | "with_additional_permissions"
+                | "withadditionalpermissions"
+                | "danger_full_access"
+                | "danger-full-access"
+                | "unsandboxed"
+        ) {
+            return true;
+        }
+    }
+    if let Some(add) = params
+        .get("additionalPermissions")
+        .or_else(|| params.get("additional_permissions"))
+    {
+        match add {
+            Value::Object(map) if !map.is_empty() => return true,
+            Value::Array(arr) if !arr.is_empty() => return true,
+            Value::Bool(true) => return true,
+            _ => {}
+        }
+    }
+    if params
+        .get("networkApprovalContext")
+        .or_else(|| params.get("network_approval_context"))
+        .is_some_and(|v| !v.is_null())
+    {
+        return true;
+    }
+    if params
+        .get("grantRoot")
+        .or_else(|| params.get("grant_root"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        return true;
+    }
+    false
+}
+
+fn resolve_refreshed_auth_tokens(spec: &CodexAppServerTurnSpec) -> Result<Value> {
+    let store = CredentialStore::new(CredentialStore::default_path());
+    if let Ok(accounts) = store.load_account_tokens() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(cred) = accounts
+            .values()
+            .find(|c| !c.access_token.trim().is_empty() && !c.is_expired(now))
+            .or_else(|| accounts.values().find(|c| !c.access_token.trim().is_empty()))
+        {
+            let acct_id = cred
+                .account_id
+                .clone()
+                .or_else(|| crate::auth::extract_jwt_profile(&cred.access_token).account_id);
+            return Ok(json!({
+                "accessToken": cred.access_token,
+                "accountId": acct_id,
+            }));
+        }
+    }
+    if let Some(tok) = spec
+        .model_config
+        .api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let acct_id = crate::auth::extract_jwt_profile(tok).account_id;
+        return Ok(json!({
+            "accessToken": tok,
+            "accountId": acct_id,
+        }));
+    }
+    bail!("No active OAuth token available to refresh app-server session")
 }
 
 async fn handle_server_reverse_request(
@@ -407,23 +588,33 @@ async fn handle_server_reverse_request(
                 .get("command")
                 .map(extract_command_string)
                 .unwrap_or_default();
-            let reason = params
+            let raw_reason = params
                 .get("reason")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("执行终端命令 / Execute shell command")
-                .to_string();
+                .unwrap_or("执行终端命令 / Execute shell command");
+            let requires_fresh_escalation = request_requires_fresh_unsandboxed_approval(params);
+            let reason = if requires_fresh_escalation {
+                format!("[提权/非沙箱执行审批 · Fresh Escalation] {raw_reason}")
+            } else {
+                raw_reason.to_string()
+            };
             let amendment = params.get("proposedExecpolicyAmendment").cloned();
             let cmd_head = cmd
                 .split_whitespace()
                 .next()
                 .filter(|s| !s.is_empty())
                 .unwrap_or("command");
-            let approval_key = format!("bash:{cmd_head}");
+            let approval_key = if requires_fresh_escalation {
+                format!("unsandboxed:bash:{item_id}")
+            } else {
+                format!("bash:{cmd_head}")
+            };
 
-            if spec.policy_profile == PolicyProfile::PiUnrestricted
-                || approved_keys.contains("*")
-                || approved_keys.contains(&approval_key)
+            if !requires_fresh_escalation
+                && (spec.policy_profile == PolicyProfile::PiUnrestricted
+                    || approved_keys.contains("*")
+                    || approved_keys.contains(&approval_key))
             {
                 return Ok(json!({ "decision": "accept" }));
             }
@@ -433,7 +624,10 @@ async fn handle_server_reverse_request(
             let call = ToolCall {
                 id: item_id,
                 name: "bash".into(),
-                arguments: json!({ "command": cmd }),
+                arguments: json!({
+                    "command": cmd,
+                    "unsandboxed": requires_fresh_escalation,
+                }),
             };
             let (tx, rx) = oneshot::channel();
             if approvals_tx
@@ -454,30 +648,43 @@ async fn handle_server_reverse_request(
             {
                 ToolApprovalDecision::AllowOnce => Ok(json!({ "decision": "accept" })),
                 ToolApprovalDecision::AllowForSession => {
-                    approved_keys.insert(approval_key);
-                    Ok(json!({ "decision": "acceptForSession" }))
+                    if requires_fresh_escalation {
+                        Ok(json!({ "decision": "accept" }))
+                    } else {
+                        approved_keys.insert(approval_key);
+                        Ok(json!({ "decision": "acceptForSession" }))
+                    }
                 }
                 ToolApprovalDecision::AllowAllForSession => {
-                    approved_keys.insert("*".into());
-                    approved_keys.insert(approval_key);
-                    Ok(json!({ "decision": "acceptForSession" }))
+                    if requires_fresh_escalation {
+                        Ok(json!({ "decision": "accept" }))
+                    } else {
+                        approved_keys.insert("*".into());
+                        approved_keys.insert(approval_key);
+                        Ok(json!({ "decision": "acceptForSession" }))
+                    }
                 }
                 ToolApprovalDecision::AllowWithRule {
                     pattern,
                     scope: ApprovalRuleScope::Global | ApprovalRuleScope::Project,
                 } => {
-                    approved_keys.insert(approval_key);
-                    if let Some(amend) = amendment.filter(|a| a.is_array()) {
-                        Ok(json!({
-                            "decision": {
-                                "acceptWithExecpolicyAmendment": {
-                                    "execpolicy_amendment": amend
-                                }
-                            }
-                        }))
-                    } else {
+                    if requires_fresh_escalation {
                         let _ = pattern;
-                        Ok(json!({ "decision": "acceptForSession" }))
+                        Ok(json!({ "decision": "accept" }))
+                    } else {
+                        approved_keys.insert(approval_key);
+                        if let Some(amend) = amendment.filter(|a| a.is_array()) {
+                            Ok(json!({
+                                "decision": {
+                                    "acceptWithExecpolicyAmendment": {
+                                        "execpolicy_amendment": amend
+                                    }
+                                }
+                            }))
+                        } else {
+                            let _ = pattern;
+                            Ok(json!({ "decision": "acceptForSession" }))
+                        }
                     }
                 }
                 ToolApprovalDecision::Deny { .. } => Ok(json!({ "decision": "decline" })),
@@ -490,17 +697,27 @@ async fn handle_server_reverse_request(
                 .and_then(Value::as_str)
                 .unwrap_or("patch-approval")
                 .to_string();
-            let reason = params
+            let requires_fresh_escalation = request_requires_fresh_unsandboxed_approval(params);
+            let raw_reason = params
                 .get("reason")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .unwrap_or("修改工作区文件 / Modify workspace file")
-                .to_string();
-            let approval_key = "tool:apply_patch".to_string();
+                .unwrap_or("修改工作区文件 / Modify workspace file");
+            let reason = if requires_fresh_escalation {
+                format!("[工作区外路径授权 · External Root Grant] {raw_reason}")
+            } else {
+                raw_reason.to_string()
+            };
+            let approval_key = if requires_fresh_escalation {
+                format!("unsandboxed:apply_patch:{item_id}")
+            } else {
+                "tool:apply_patch".to_string()
+            };
 
-            if spec.policy_profile == PolicyProfile::PiUnrestricted
-                || approved_keys.contains("*")
-                || approved_keys.contains(&approval_key)
+            if !requires_fresh_escalation
+                && (spec.policy_profile == PolicyProfile::PiUnrestricted
+                    || approved_keys.contains("*")
+                    || approved_keys.contains(&approval_key))
             {
                 return Ok(json!({ "decision": "accept" }));
             }
@@ -532,13 +749,21 @@ async fn handle_server_reverse_request(
                 ToolApprovalDecision::AllowOnce => Ok(json!({ "decision": "accept" })),
                 ToolApprovalDecision::AllowForSession
                 | ToolApprovalDecision::AllowWithRule { .. } => {
-                    approved_keys.insert(approval_key);
-                    Ok(json!({ "decision": "acceptForSession" }))
+                    if requires_fresh_escalation {
+                        Ok(json!({ "decision": "accept" }))
+                    } else {
+                        approved_keys.insert(approval_key);
+                        Ok(json!({ "decision": "acceptForSession" }))
+                    }
                 }
                 ToolApprovalDecision::AllowAllForSession => {
-                    approved_keys.insert("*".into());
-                    approved_keys.insert(approval_key);
-                    Ok(json!({ "decision": "acceptForSession" }))
+                    if requires_fresh_escalation {
+                        Ok(json!({ "decision": "accept" }))
+                    } else {
+                        approved_keys.insert("*".into());
+                        approved_keys.insert(approval_key);
+                        Ok(json!({ "decision": "acceptForSession" }))
+                    }
                 }
                 ToolApprovalDecision::Deny { .. } => Ok(json!({ "decision": "decline" })),
             }
@@ -593,11 +818,17 @@ async fn handle_server_reverse_request(
                             .collect()
                     })
                     .unwrap_or_default();
+                let multi_select = q
+                    .get("multiSelect")
+                    .or_else(|| q.get("allowMultiple"))
+                    .or_else(|| q.get("multi_select"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 q_ids.push(qid);
                 items.push(UserQuestionItem {
                     question,
                     options,
-                    multi_select: false,
+                    multi_select,
                 });
             }
             let (ans_tx, ans_rx) = oneshot::channel();
@@ -628,6 +859,59 @@ async fn handle_server_reverse_request(
                 }
             }
             Ok(json!({ "answers": answers_map }))
+        }
+        "mcpServer/elicitation/request" => {
+            let Some(ref elicit_tx) = spec.mcp_elicitations else {
+                return Ok(json!({ "action": "decline" }));
+            };
+            let server_id = params
+                .get("serverName")
+                .or_else(|| params.get("serverId"))
+                .or_else(|| params.get("server"))
+                .and_then(Value::as_str)
+                .unwrap_or("mcp")
+                .to_string();
+            let message = params
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP server requested structured input")
+                .to_string();
+            let requested_schema = params
+                .get("requestedSchema")
+                .or_else(|| params.get("requested_schema"))
+                .cloned()
+                .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+            let req_id_val = params
+                .get("requestId")
+                .or_else(|| params.get("id"))
+                .cloned()
+                .unwrap_or_else(|| json!("mcp-elicit"));
+            let (tx, rx) = oneshot::channel();
+            if elicit_tx
+                .send(cnx_mcp::McpElicitationRequest {
+                    id: req_id_val,
+                    server_id,
+                    message,
+                    requested_schema,
+                    responder: tx,
+                })
+                .await
+                .is_err()
+            {
+                return Ok(json!({ "action": "cancel" }));
+            }
+            let resp = rx
+                .await
+                .unwrap_or_else(|_| cnx_mcp::McpElicitationResponse::cancel());
+            let mut out = serde_json::Map::new();
+            out.insert("action".into(), json!(resp.action));
+            if let Some(content) = resp.content {
+                out.insert("content".into(), content);
+            }
+            Ok(Value::Object(out))
+        }
+        m if m.ends_with("AuthTokens/refresh") || m == "auth/refreshTokens" => {
+            resolve_refreshed_auth_tokens(spec)
         }
         other => bail!("Unsupported reverse request method from codex app-server: {other}"),
     }
@@ -826,8 +1110,35 @@ where
                 .or_else(|| res.get("threadId"))
                 .and_then(Value::as_str)
             {
-                resolved_thread_id = Some(tid.to_string());
-                resumed_existing = true;
+                if spec.rollback_turns > 0 {
+                    let rb_id = *next_req_id;
+                    *next_req_id += 1;
+                    write_json_line(
+                        &mut writer,
+                        &json!({
+                            "id": rb_id,
+                            "method": "thread/rollback",
+                            "params": {
+                                "threadId": tid,
+                                "numTurns": spec.rollback_turns,
+                            }
+                        }),
+                    )
+                    .await?;
+                    if tokio::time::timeout(
+                        Duration::from_secs(10),
+                        read_response_for_id(lines, &mut writer, rb_id, spec, &mut approved_keys),
+                    )
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                    {
+                        resolved_thread_id = Some(tid.to_string());
+                        resumed_existing = true;
+                    }
+                } else {
+                    resolved_thread_id = Some(tid.to_string());
+                    resumed_existing = true;
+                }
             }
         }
     }
@@ -1211,7 +1522,11 @@ where
                                     })
                                     .await;
                             }
-                            "commandExecution" | "fileChange" | "mcpToolCall" | "webSearch" => {
+                            "commandExecution"
+                            | "fileChange"
+                            | "mcpToolCall"
+                            | "webSearch"
+                            | "imageView" => {
                                 emitted_side_effects = true;
                                 if !active_tool_names.contains_key(&item_id) {
                                     if let Some((cid, tname, targs)) = map_item_to_tool_call(item) {
@@ -1239,10 +1554,12 @@ where
                                     .remove(&item_id)
                                     .unwrap_or_else(|| "bash".into());
                                 let (output, is_error) = extract_completed_tool_output(item);
-                                messages.push(Message::tool_result(
+                                let images = extract_completed_tool_images(item);
+                                messages.push(Message::tool_result_with_images(
                                     item_id.clone(),
                                     tool_name.clone(),
                                     output.clone(),
+                                    images.clone(),
                                     is_error,
                                 ));
                                 let _ = event_tx
@@ -1251,7 +1568,7 @@ where
                                         name: tool_name,
                                         output,
                                         is_error,
-                                        images: Vec::new(),
+                                        images,
                                     })
                                     .await;
                             }
@@ -1532,12 +1849,73 @@ fn minimal_rpc_turn_spec(
         policy_profile: PolicyProfile::PiBalanced,
         plan_mode: false,
         existing_codex_thread_id: None,
+        rollback_turns: 0,
         preapproved_keys: HashSet::new(),
         steer_queue: Arc::default(),
         interrupt_flag: Arc::default(),
         personality: None,
         tool_approvals: None,
         question_handler: None,
+        mcp_elicitations: None,
+    }
+}
+
+/// Rolls back the trailing `num_turns` user turns on an active `codex app-server` thread (`thread/rollback`).
+pub async fn rollback_codex_thread_via_app_server(
+    binary_path: &std::path::Path,
+    workspace_dir: &std::path::Path,
+    thread_id: &str,
+    num_turns: u32,
+) -> Result<()> {
+    let tid = thread_id.trim();
+    if tid.is_empty() || num_turns == 0 {
+        return Ok(());
+    }
+    let spec = minimal_rpc_turn_spec(binary_path, workspace_dir);
+    let mut daemon = checkout_or_spawn_warm_daemon(&spec).await?;
+    let req_id = daemon.next_req_id;
+    daemon.next_req_id += 1;
+    let mut approved = HashSet::new();
+    if let Err(err) = write_json_line(
+        &mut daemon.stdin,
+        &json!({
+            "id": req_id,
+            "method": "thread/rollback",
+            "params": {
+                "threadId": tid,
+                "numTurns": num_turns,
+            }
+        }),
+    )
+    .await
+    {
+        let _ = daemon.child.kill().await;
+        return Err(err);
+    }
+    let rpc_res = tokio::time::timeout(
+        Duration::from_secs(10),
+        read_response_for_id(
+            &mut daemon.lines,
+            &mut daemon.stdin,
+            req_id,
+            &spec,
+            &mut approved,
+        ),
+    )
+    .await;
+    match rpc_res {
+        Ok(Ok(_)) => {
+            checkin_warm_daemon(daemon).await;
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            checkin_warm_daemon(daemon).await;
+            Err(err)
+        }
+        Err(_) => {
+            let _ = daemon.child.kill().await;
+            bail!("Timed out waiting for codex app-server thread/rollback")
+        }
     }
 }
 
@@ -2101,12 +2479,14 @@ mod tests {
             policy_profile: PolicyProfile::CodexStrict,
             plan_mode: false,
             existing_codex_thread_id: Some("thr_stale_old".into()),
+            rollback_turns: 0,
             preapproved_keys: HashSet::new(),
             steer_queue,
             interrupt_flag: Arc::default(),
             personality: None,
             tool_approvals: Some(approval_tx),
             question_handler: None,
+            mcp_elicitations: None,
         };
 
         let mut messages = vec![Message::user("run tests")];
@@ -2315,5 +2695,200 @@ mod tests {
         assert_eq!(out2.codex_thread_id, "thr_warm_1");
         assert!(out2.emitted_side_effects);
         assert_eq!(mock_server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn escalated_approval_bypasses_wildcard_and_bridges_mcp_elicitation_rollback_and_images() {
+        assert!(!request_requires_fresh_unsandboxed_approval(&json!({
+            "command": "cargo test"
+        })));
+        assert!(request_requires_fresh_unsandboxed_approval(&json!({
+            "command": "cargo test",
+            "sandboxPermissions": "require_escalated"
+        })));
+        assert!(request_requires_fresh_unsandboxed_approval(&json!({
+            "command": "curl https://example.com",
+            "networkApprovalContext": { "host": "example.com" }
+        })));
+        assert!(request_requires_fresh_unsandboxed_approval(&json!({
+            "grantRoot": "/etc"
+        })));
+
+        let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
+        let (client_r, mut client_w) = tokio::io::split(client_stream);
+        let (server_r, mut server_w) = tokio::io::split(server_stream);
+
+        let mock_server = tokio::spawn(async move {
+            let mut lines = BufReader::new(server_r).lines();
+            let init_msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": init_msg["id"], "result": { "userAgent": "app-server/2" } }),
+            )
+            .await
+            .unwrap();
+            let _inited = lines.next_line().await.unwrap().unwrap();
+
+            let resume_msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(resume_msg["method"], "thread/resume");
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": resume_msg["id"], "result": { "thread": { "id": "thr_rb_1" } } }),
+            )
+            .await
+            .unwrap();
+
+            let rb_msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(rb_msg["method"], "thread/rollback");
+            assert_eq!(rb_msg["params"]["numTurns"], 2);
+            write_json_line(&mut server_w, &json!({ "id": rb_msg["id"], "result": {} }))
+                .await
+                .unwrap();
+
+            let turn_msg: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(turn_msg["method"], "turn/start");
+            write_json_line(
+                &mut server_w,
+                &json!({ "id": turn_msg["id"], "result": { "turn": { "id": "t_esc", "status": "inProgress" } } }),
+            )
+            .await
+            .unwrap();
+
+            write_json_line(
+                &mut server_w,
+                &json!({
+                    "id": 901,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {
+                        "itemId": "cmd_esc",
+                        "command": "python3 deploy.py",
+                        "sandboxPermissions": "require_escalated",
+                        "reason": "Needs host network"
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            let apr_resp: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(apr_resp["id"], 901);
+            assert_eq!(apr_resp["result"]["decision"], "accept");
+
+            write_json_line(
+                &mut server_w,
+                &json!({
+                    "id": 902,
+                    "method": "mcpServer/elicitation/request",
+                    "params": {
+                        "serverName": "playwright",
+                        "message": "Enter environment tag",
+                        "requestedSchema": { "type": "object" }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            let elicit_resp: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(elicit_resp["id"], 902);
+            assert_eq!(elicit_resp["result"]["action"], "accept");
+            assert_eq!(elicit_resp["result"]["content"]["env"], "staging");
+
+            write_json_line(
+                &mut server_w,
+                &json!({
+                    "method": "item/completed",
+                    "params": {
+                        "item": {
+                            "id": "mcp_img_1",
+                            "type": "mcpToolCall",
+                            "server": "playwright",
+                            "tool": "screenshot",
+                            "status": "completed",
+                            "result": {
+                                "content": [
+                                    { "type": "text", "text": "Captured page" },
+                                    { "type": "image", "data": "aGVsbG8=", "mimeType": "image/png" }
+                                ]
+                            }
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+            write_json_line(
+                &mut server_w,
+                &json!({ "method": "turn/completed", "params": { "turn": { "id": "t_esc", "status": "completed" } } }),
+            )
+            .await
+            .unwrap();
+        });
+
+        let (approval_tx, mut approval_rx) = mpsc::channel::<ToolApprovalRequest>(4);
+        let approval_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&approval_hits);
+        tokio::spawn(async move {
+            if let Some(req) = approval_rx.recv().await {
+                hits_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert!(req.approval_key.starts_with("unsandboxed:bash:"));
+                let _ = req.decision.send(ToolApprovalDecision::AllowAllForSession);
+            }
+        });
+
+        let (elicit_tx, mut elicit_rx) = mpsc::channel::<cnx_mcp::McpElicitationRequest>(4);
+        tokio::spawn(async move {
+            if let Some(req) = elicit_rx.recv().await {
+                assert_eq!(req.server_id, "playwright");
+                let _ = req
+                    .responder
+                    .send(cnx_mcp::McpElicitationResponse::accept(json!({ "env": "staging" })));
+            }
+        });
+
+        let mut lines = BufReader::new(client_r).lines();
+        let mut next_req_id = 1;
+        let mut spec = minimal_rpc_turn_spec(Path::new("codex"), &std::env::temp_dir());
+        spec.policy_profile = PolicyProfile::PiUnrestricted;
+        spec.preapproved_keys.insert("*".into());
+        spec.preapproved_keys.insert("bash:python3".into());
+        spec.existing_codex_thread_id = Some("thr_rb_1".into());
+        spec.rollback_turns = 2;
+        spec.tool_approvals = Some(approval_tx);
+        spec.mcp_elicitations = Some(elicit_tx);
+
+        initialize_codex_app_server_io(&mut lines, &mut client_w, &mut next_req_id, &spec)
+            .await
+            .unwrap();
+        let (event_tx, mut event_rx) = mpsc::channel(32);
+        let mut messages = vec![Message::user("deploy after edit")];
+        let out = drive_warm_codex_app_server_turn_io(
+            &mut lines,
+            &mut client_w,
+            &mut next_req_id,
+            &spec,
+            &mut messages,
+            &event_tx,
+        )
+        .await
+        .unwrap();
+        drop(event_tx);
+        mock_server.await.unwrap();
+        assert_eq!(out.codex_thread_id, "thr_rb_1");
+        assert_eq!(approval_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let mut saw_img = false;
+        while let Some(ev) = event_rx.recv().await {
+            if let AgentEvent::ToolCallFinished { images, .. } = ev {
+                if images.len() == 1 && images[0].data_base64 == "aGVsbG8=" {
+                    saw_img = true;
+                }
+            }
+        }
+        assert!(saw_img, "MCP tool image must propagate through ToolCallFinished");
     }
 }

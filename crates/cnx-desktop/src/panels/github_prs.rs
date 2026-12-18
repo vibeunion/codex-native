@@ -330,6 +330,24 @@ impl PiDesktopApp {
                                         this.load_pr_comments_panel(pr_num, cx);
                                     })),
                             )
+                            .child({
+                                let pr_checks_draft = pr.clone();
+                                Button::new(format!("gh-fix-in-checks-draft-{pr_num}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(self.gh.gh_loading)
+                                    .tooltip(self.tr(
+                                        "拉取失败的 CI 日志并预填修复草稿到输入框（不自动发送）",
+                                        "Fetch failing CI logs into composer draft without auto-sending",
+                                    ))
+                                    .child(self.tr("准备修 CI 草稿", "Fix in Checks"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.prepare_pr_fix_in_checks_draft(
+                                            pr_checks_draft.clone(),
+                                            cx,
+                                        );
+                                    }))
+                            })
                             .child(
                                 Button::new(format!("gh-fix-ci-{pr_num}"))
                                     .secondary()

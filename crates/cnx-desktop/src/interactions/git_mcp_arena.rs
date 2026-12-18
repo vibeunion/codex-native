@@ -323,6 +323,7 @@ impl PiDesktopApp {
         let subagent_model = ph.route_subagent_input.read(cx).value().trim().to_string();
         let compact_model = ph.route_compact_input.read(cx).value().trim().to_string();
         let summary_model = ph.route_summary_input.read(cx).value().trim().to_string();
+        let review_model = ph.route_review_input.read(cx).value().trim().to_string();
         self.preferences.budget.daily_usd_limit = parse_limit(daily_raw);
         self.preferences.budget.session_usd_limit = parse_limit(session_raw);
         self.preferences.budget.automation_usd_limit = parse_limit(auto_raw);
@@ -330,6 +331,7 @@ impl PiDesktopApp {
             subagent_model,
             compact_model,
             summary_model,
+            review_model,
             fallback_models,
         };
         self.persist_active_session();

@@ -68,6 +68,25 @@ pub(crate) fn record_approval_receipt(tc: &ToolCall, decision: &str) {
         store.issue_approval_receipt(draft, signer.as_ref(), crate::deployment::policy_now_ms());
 }
 
+pub fn tool_requests_unsandboxed_bypass(name: &str, args: &serde_json::Value) -> bool {
+    if !matches!(name, "bash" | "exec_command" | "execute" | "shell") {
+        return false;
+    }
+    args.get("sandbox").and_then(|v| v.as_bool()) == Some(false)
+        || args.get("bypass_sandbox").and_then(|v| v.as_bool()) == Some(true)
+        || args
+            .get("dangerously_disable_sandbox")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+        || args
+            .get("sandbox_permissions")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("require_escalated"))
+        || args
+            .get("with_additional_permissions")
+            .is_some_and(|v| !v.is_null() && v.as_object().is_none_or(|m| !m.is_empty()))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn authorize_tool_call_with(
     tc: &ToolCall,
@@ -163,6 +182,22 @@ pub(crate) async fn authorize_tool_call_with(
     }
 
     let mut dangerous_finding = false;
+    let mut unsandboxed_bypass = false;
+    if sandbox_mode != SandboxMode::FullAccess
+        && tool_requests_unsandboxed_bypass(&tc.name, &tc.arguments)
+        && !matches!(verdict, ToolPolicyVerdict::Deny { .. })
+    {
+        unsandboxed_bypass = true;
+        let preview = crate::extract_command_display_string(&tc.arguments)
+            .unwrap_or_else(|| tc.name.clone());
+        verdict = ToolPolicyVerdict::RequireApproval {
+            reason: format!(
+                "[非沙箱执行 / Unsandboxed] 命令请求脱离沙箱边界运行，需单独重新审批：`{preview}` / Command requested unsandboxed execution and requires separate fresh approval: `{preview}`"
+            ),
+            approval_key: format!("unsandboxed:{}:{}", tc.name, tc.id),
+        };
+    }
+
     if matches!(
         tc.name.as_str(),
         "bash" | "exec_command" | "execute" | "shell"
@@ -191,6 +226,8 @@ pub(crate) async fn authorize_tool_call_with(
         }
     }
 
+    let requires_fresh_explicit_approval = dangerous_finding || unsandboxed_bypass;
+
     let Some(approvals_tx) = tool_approvals else {
         if let ToolPolicyVerdict::Deny { reason } = verdict {
             return Err(anyhow::anyhow!(reason));
@@ -200,10 +237,11 @@ pub(crate) async fn authorize_tool_call_with(
             ref approval_key,
         } = verdict
         {
-            let preapproved = session_approved_keys.contains(approval_key)
-                || (!dangerous_finding && session_approved_keys.contains("*"));
+            let preapproved = !unsandboxed_bypass
+                && (session_approved_keys.contains(approval_key)
+                    || (!requires_fresh_explicit_approval && session_approved_keys.contains("*")));
             if !preapproved {
-                if dangerous_finding {
+                if requires_fresh_explicit_approval {
                     return Err(anyhow::anyhow!(reason.clone()));
                 }
                 if policy_profile == PolicyProfile::CodexStrict {
@@ -224,8 +262,9 @@ pub(crate) async fn authorize_tool_call_with(
             reason,
             approval_key,
         } => {
-            if session_approved_keys.contains(&approval_key)
-                || (!dangerous_finding && session_approved_keys.contains("*"))
+            if !unsandboxed_bypass
+                && (session_approved_keys.contains(&approval_key)
+                    || (!requires_fresh_explicit_approval && session_approved_keys.contains("*")))
             {
                 return Ok(());
             }
@@ -246,36 +285,42 @@ pub(crate) async fn authorize_tool_call_with(
                 }
                 Ok(ToolApprovalDecision::AllowForSession) => {
                     record_approval_receipt(tc, "allow_for_session");
-                    session_approved_keys.insert(approval_key);
+                    if !unsandboxed_bypass {
+                        session_approved_keys.insert(approval_key);
+                    }
                     Ok(())
                 }
                 Ok(ToolApprovalDecision::AllowAllForSession) => {
                     record_approval_receipt(tc, "allow_all_for_session");
-                    session_approved_keys.insert("*".to_string());
-                    session_approved_keys.insert(approval_key);
+                    if !unsandboxed_bypass {
+                        session_approved_keys.insert("*".to_string());
+                        session_approved_keys.insert(approval_key);
+                    }
                     Ok(())
                 }
                 Ok(ToolApprovalDecision::AllowWithRule { pattern, scope }) => {
-                    let new_rule = ApprovalRule {
-                        id: format!(
-                            "rule-{:x}",
-                            std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_nanos()
-                        ),
-                        tool: tc.name.clone(),
-                        pattern,
-                        action: ApprovalRuleAction::Allow,
-                        scope,
-                        enabled: true,
-                        source: ApprovalRuleSource::Local,
-                    };
-                    if let Ok(mut guard) = approval_rules.lock() {
-                        guard.push(new_rule);
+                    if !unsandboxed_bypass {
+                        let new_rule = ApprovalRule {
+                            id: format!(
+                                "rule-{:x}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_nanos()
+                            ),
+                            tool: tc.name.clone(),
+                            pattern,
+                            action: ApprovalRuleAction::Allow,
+                            scope,
+                            enabled: true,
+                            source: ApprovalRuleSource::Local,
+                        };
+                        if let Ok(mut guard) = approval_rules.lock() {
+                            guard.push(new_rule);
+                        }
+                        session_approved_keys.insert(approval_key);
                     }
                     record_approval_receipt(tc, "allow_with_rule");
-                    session_approved_keys.insert(approval_key);
                     Ok(())
                 }
                 Ok(ToolApprovalDecision::Deny { reason }) => {
@@ -393,5 +438,75 @@ mod tests {
         )
         .await
         .expect("preapproved key should allow write_file");
+    }
+
+    #[tokio::test]
+    async fn unsandboxed_bypass_requires_fresh_approval_despite_prior_session_wildcard_or_rules() {
+        let mut approved = HashSet::from(["*".to_string(), "tool:bash".to_string()]);
+        let rules = Arc::new(Mutex::new(vec![ApprovalRule {
+            id: "r-allow-cargo".into(),
+            tool: "bash".into(),
+            pattern: "cargo*".into(),
+            action: ApprovalRuleAction::Allow,
+            scope: crate::runtime::ApprovalRuleScope::Global,
+            enabled: true,
+            source: ApprovalRuleSource::Local,
+        }]));
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let responder = tokio::spawn(async move {
+            let first = rx.recv().await.expect("first unsandboxed approval request");
+            assert!(first.reason.contains("Unsandboxed"));
+            assert!(first.approval_key.starts_with("unsandboxed:bash:tc-u1"));
+            let _ = first.decision.send(ToolApprovalDecision::AllowAllForSession);
+
+            let second = rx.recv().await.expect("second unsandboxed call must still prompt");
+            assert!(second.approval_key.starts_with("unsandboxed:bash:tc-u2"));
+            let _ = second.decision.send(ToolApprovalDecision::Deny {
+                reason: Some("keep inside sandbox".into()),
+            });
+        });
+
+        let tc1 = ToolCall {
+            id: "tc-u1".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "cargo test", "sandbox": false}),
+        };
+        authorize_tool_call_with(
+            &tc1,
+            &mut approved,
+            false,
+            SandboxMode::WorkspaceWrite,
+            PolicyProfile::PiUnrestricted,
+            true,
+            true,
+            &rules,
+            None,
+            Some(&tx),
+        )
+        .await
+        .expect("first unsandboxed call approved explicitly");
+
+        let tc2 = ToolCall {
+            id: "tc-u2".into(),
+            name: "bash".into(),
+            arguments: json!({"command": "cargo test", "bypass_sandbox": true}),
+        };
+        let err = authorize_tool_call_with(
+            &tc2,
+            &mut approved,
+            false,
+            SandboxMode::WorkspaceWrite,
+            PolicyProfile::PiUnrestricted,
+            true,
+            true,
+            &rules,
+            None,
+            Some(&tx),
+        )
+        .await
+        .expect_err("second unsandboxed call must ask afresh and respect denial");
+        assert!(err.to_string().contains("keep inside sandbox"));
+        responder.await.unwrap();
     }
 }

@@ -215,6 +215,35 @@ let relayReconnectSuspended = false;
 
 let ws = null;
 let state = null;
+let lastAckSeq = 0;
+let clientCmdSeq = 1;
+
+function nextClientCmdId() {
+  return "mcmd_" + Date.now().toString(36) + "_" + (clientCmdSeq++);
+}
+
+function applyIncomingSnapshotEnvelope(msg) {
+  if (!msg) return false;
+  if (Array.isArray(msg.replayed_events)) {
+    for (let i = 0; i < msg.replayed_events.length; i++) {
+      applyIncomingSnapshotEnvelope(msg.replayed_events[i]);
+    }
+  }
+  const hasSeq = typeof msg.seq === "number" && msg.seq > 0;
+  if (hasSeq) {
+    if (msg.seq <= lastAckSeq && msg.type === "snapshot") {
+      return false;
+    }
+    if (msg.seq > lastAckSeq) {
+      lastAckSeq = msg.seq;
+    }
+  }
+  if (msg.snapshot) {
+    state = msg.snapshot;
+    return true;
+  }
+  return false;
+}
 let selectedSessionId = null;
 let isNewThreadDraft = false;
 let pendingNewThreadPrevIds = null;
@@ -362,6 +391,21 @@ async function init() {
   document.getElementById("pair-name").value = defaultDeviceName();
   const promptEl = document.getElementById("prompt-in");
   promptEl.addEventListener("paste", onComposerPaste);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && token) {
+      if (isRelayMode()) {
+        connectRelayWs(true).catch(() => {});
+      } else {
+        if (!ws || ws.readyState !== WebSocket.OPEN) connectDirectWs();
+        else fetchSnapshot();
+      }
+    }
+  });
+  window.addEventListener("online", () => {
+    if (!token) return;
+    if (isRelayMode()) connectRelayWs(true).catch(() => {});
+    else connectDirectWs();
+  });
 
   const hashParams = parseHashFragment(location.hash || "");
   if (hashParams.mode === "direct") {
@@ -467,10 +511,11 @@ async function connectRelayWs(authenticateAfterOpen) {
         return;
       }
       if (msg && msg.type === "snapshot" && msg.snapshot) {
-        state = msg.snapshot;
-        document.getElementById("pair-screen").classList.add("hidden");
-        document.getElementById("app-shell").classList.remove("hidden");
-        render();
+        if (applyIncomingSnapshotEnvelope(msg)) {
+          document.getElementById("pair-screen").classList.add("hidden");
+          document.getElementById("app-shell").classList.remove("hidden");
+          render();
+        }
       } else if (msg && msg.type === "revoked") {
         localStorage.removeItem(TOKEN_KEY);
         token = "";
@@ -554,7 +599,8 @@ async function sendRelayRpc(op, payload, timeoutMs) {
 }
 
 async function authenticateRelaySession() {
-  const res = await sendRelayRpc("auth", { token }, 15000);
+  const authPayload = lastAckSeq > 0 ? { token, last_ack_seq: lastAckSeq } : { token };
+  const res = await sendRelayRpc("auth", authPayload, 15000);
   if (!res.ok) {
     if (res.status === 401) {
       localStorage.removeItem(TOKEN_KEY);
@@ -564,8 +610,8 @@ async function authenticateRelaySession() {
     }
     throw new Error(res.error || "认证失败");
   }
-  if (res.snapshot) {
-    state = res.snapshot;
+  if (applyIncomingSnapshotEnvelope(res) || res.snapshot) {
+    if (res.snapshot && !state) state = res.snapshot;
     document.getElementById("pair-screen").classList.add("hidden");
     document.getElementById("app-shell").classList.remove("hidden");
     render();
@@ -587,7 +633,8 @@ async function submitPair() {
       }
       token = res.token;
       localStorage.setItem(TOKEN_KEY, token);
-      if (res.snapshot) state = res.snapshot;
+      lastAckSeq = 0;
+      applyIncomingSnapshotEnvelope(res);
       document.getElementById("pair-screen").classList.add("hidden");
       document.getElementById("app-shell").classList.remove("hidden");
       render();
@@ -620,9 +667,17 @@ async function submitPair() {
 }
 
 async function apiPost(cmd) {
+  if (cmd && typeof cmd === "object" && !cmd.client_cmd_id) {
+    cmd = Object.assign({ client_cmd_id: nextClientCmdId() }, cmd);
+  }
   if (isRelayMode()) {
     try {
-      const res = await sendRelayRpc("command", { token, command: cmd }, 45000);
+      let res;
+      try {
+        res = await sendRelayRpc("command", { token, command: cmd, client_cmd_id: cmd.client_cmd_id }, 45000);
+      } catch (_firstErr) {
+        res = await sendRelayRpc("command", { token, command: cmd, client_cmd_id: cmd.client_cmd_id }, 45000);
+      }
       if (res.status === 401) {
         localStorage.removeItem(TOKEN_KEY);
         token = "";
@@ -645,11 +700,20 @@ async function apiPost(cmd) {
     ws.send(payload);
     return true;
   }
-  const r = await fetch("/api/command", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
-    body: payload
-  });
+  let r;
+  try {
+    r = await fetch("/api/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+      body: payload
+    });
+  } catch (_netErr) {
+    r = await fetch("/api/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + token },
+      body: payload
+    });
+  }
   if (r.status === 401) {
     localStorage.removeItem(TOKEN_KEY); token = "";
     showPairScreen("设备授权已被宿主吊销，请重新配对");
@@ -689,7 +753,8 @@ function connectDirectWs() {
   if (!token || isRelayMode()) return;
   if (ws) { try { ws.close(); } catch (_) {} }
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  ws = new WebSocket(proto + "//" + location.host + "/ws?token=" + encodeURIComponent(token));
+  const ackParam = lastAckSeq > 0 ? "&last_ack_seq=" + encodeURIComponent(String(lastAckSeq)) : "";
+  ws = new WebSocket(proto + "//" + location.host + "/ws?token=" + encodeURIComponent(token) + ackParam);
   ws.onopen = () => document.getElementById("ws-dot").classList.add("ok");
   ws.onclose = (ev) => {
     document.getElementById("ws-dot").classList.remove("ok");
@@ -704,8 +769,11 @@ function connectDirectWs() {
     try {
       const msg = JSON.parse(ev.data);
       if (msg.type === "snapshot" && msg.snapshot) {
-        state = msg.snapshot;
-        render();
+        if (applyIncomingSnapshotEnvelope(msg)) {
+          document.getElementById("pair-screen").classList.add("hidden");
+          document.getElementById("app-shell").classList.remove("hidden");
+          render();
+        }
       }
     } catch (_) {}
   };

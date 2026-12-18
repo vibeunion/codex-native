@@ -1361,6 +1361,12 @@ impl PiDesktopApp {
                 window,
                 cx,
             ),
+            route_review_input: new_prefilled_input(
+                "留空跟随主模型 / Leave blank for active model",
+                non_empty(&preferences.model_routing.review_model),
+                window,
+                cx,
+            ),
             route_fallback_input: new_prefilled_input(
                 "gpt-5,claude-sonnet-4-5,deepseek-chat",
                 fallback_val,
@@ -1816,5 +1822,16 @@ pub(super) fn init_aux_ui_state(
         armed_goal_sessions: HashSet::new(),
         persistent_goal_sessions: HashSet::new(),
         model_picker_try_in_thread: false,
+        widget_states: crate::widget_state_model::SessionWidgetStateStore::default(),
+        draft_quote_chips: HashMap::new(),
+        quote_chip_seq: 0,
+        last_thread_interaction_at: Some(std::time::Instant::now()),
+        review_repo_scope_filter: None,
+        conversation_only_saved_chrome: None,
+        budget_toast_alerted_level: HashMap::new(),
+        extension_slots: Vec::new(),
+        composer_ext_status_collapsed: false,
+        stopped_extension_ids: HashSet::new(),
+        pending_codex_rollbacks: HashMap::new(),
     }
 }

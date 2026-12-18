@@ -880,6 +880,7 @@ impl PiDesktopApp {
         let attached_files = self.active_draft_files();
         let attached_images = self.active_draft_images();
         let attached_pasted = self.active_draft_pasted_snippets();
+        let attached_quotes = self.active_draft_quote_chips();
         let inline_draft_tokens = specialized_tool_cards::extract_inline_composer_tokens(
             &self.input_state.read(cx).value(),
         );
@@ -990,7 +991,8 @@ impl PiDesktopApp {
                                     || !attached_skills.is_empty()
                                     || !attached_files.is_empty()
                                     || !attached_images.is_empty()
-                                    || !attached_pasted.is_empty(),
+                                    || !attached_pasted.is_empty()
+                                    || !attached_quotes.is_empty(),
                                 |surface| {
                                 surface.child(
                                     div()
@@ -1392,6 +1394,78 @@ impl PiDesktopApp {
                                                             )),
                                                         ),
                                                 )
+                                            },
+                                        ))
+                                        .children(attached_quotes.iter().enumerate().map(
+                                            |(qidx, qchip)| {
+                                                let qid_rm = qchip.id.clone();
+                                                let is_zh = self.language == Language::Chinese;
+                                                let title_lbl = qchip.display_chip_title(is_zh);
+                                                let preview_tip: String = qchip
+                                                    .body
+                                                    .chars()
+                                                    .take(220)
+                                                    .collect();
+                                                let rm_tip = self.tr("移除引用片段", "Remove quoted selection");
+                                                div()
+                                                    .id(format!("composer-quote-chip-{qidx}"))
+                                                    .h(px(24.))
+                                                    .max_w(px(280.))
+                                                    .min_w_0()
+                                                    .h_flex()
+                                                    .items_center()
+                                                    .gap(px(4.))
+                                                    .pl(px(8.))
+                                                    .pr(px(3.))
+                                                    .rounded_full()
+                                                    .border_1()
+                                                    .border_color(rgba(c.dock_border_active))
+                                                    .bg(rgba(c.selected))
+                                                    .tooltip(move |window, cx| {
+                                                        gpui_kit::component::tooltip::Tooltip::new(
+                                                            preview_tip.clone(),
+                                                        )
+                                                        .build(window, cx)
+                                                    })
+                                                    .child(
+                                                        Icon::new(Glyph::Sparkles)
+                                                            .size(px(11.))
+                                                            .flex_shrink_0()
+                                                            .text_color(rgb(c.link)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(self.ui_text(11.5))
+                                                            .font_medium()
+                                                            .text_color(rgb(c.text_primary))
+                                                            .child(title_lbl),
+                                                    )
+                                                    .child(
+                                                        Button::new(format!(
+                                                            "composer-quote-rm-{qidx}"
+                                                        ))
+                                                        .ghost()
+                                                        .small()
+                                                        .h(px(17.))
+                                                        .w(px(17.))
+                                                        .p_0()
+                                                        .rounded_full()
+                                                        .flex_shrink_0()
+                                                        .tooltip(rm_tip)
+                                                        .disabled(composer_busy)
+                                                        .child(
+                                                            Icon::new(Glyph::X)
+                                                                .size(px(11.))
+                                                                .text_color(rgba(c.foreground_subtle)),
+                                                        )
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.remove_quote_chip(&qid_rm, cx);
+                                                            },
+                                                        )),
+                                                    )
                                             },
                                         ))
                                         .children(attached_pasted.iter().enumerate().map(
@@ -1821,7 +1895,7 @@ impl PiDesktopApp {
                             .collect();
                 }
                 Some(mentions::ActiveMention::File { token_start, query }) => {
-                    let dyn_hits = mentions::build_dynamic_at_suggestions(
+                    let mut dyn_hits = mentions::build_dynamic_at_suggestions(
                         mentions::DynamicAtSuggestionInputs {
                             query,
                             is_zh,
@@ -1832,6 +1906,28 @@ impl PiDesktopApp {
                             codex_plugins: self.codex_eco.codex_plugins.as_ref(),
                         },
                     );
+                    let q_trim = query.trim();
+                    for slot in self.effective_extension_slots(
+                        crate::extension_slots::ExtensionSlotSurface::ComposerMention,
+                    ) {
+                        let trig = slot
+                            .mention_trigger
+                            .as_deref()
+                            .unwrap_or(slot.extension_id.as_str());
+                        let tok = format!("@ext:{trig}");
+                        if q_trim.is_empty()
+                            || contains_ignore_case(&tok, q_trim)
+                            || contains_ignore_case(&slot.title, q_trim)
+                        {
+                            let desc = match slot.subtitle.as_deref() {
+                                Some(sub) if !sub.is_empty() => format!("{} · {sub}", slot.title),
+                                _ => slot.title.clone(),
+                            };
+                            if !dyn_hits.iter().any(|(k, _)| k == &tok) {
+                                dyn_hits.push((tok, desc));
+                            }
+                        }
+                    }
                     data.file_mention_token = Some(token_start);
                     data.virtual_mention_suggestions = mentions::filter_virtual_mentions(query);
                     data.dynamic_at_suggestions = dyn_hits;

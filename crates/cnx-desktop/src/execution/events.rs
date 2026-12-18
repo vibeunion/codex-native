@@ -895,6 +895,24 @@ impl PiDesktopApp {
                 self.preferences.session_budget_usd,
                 self.language == Language::Chinese,
             ) {
+                let level: u8 = if warn_msg.contains("85%") { 85 } else { 70 };
+                let prev_level = self
+                    .aux_ui
+                    .budget_toast_alerted_level
+                    .get(session_id)
+                    .copied()
+                    .unwrap_or(0);
+                if level > prev_level {
+                    self.aux_ui
+                        .budget_toast_alerted_level
+                        .insert(session_id.to_string(), level);
+                    self.push_toast(
+                        crate::toast_stack::ToastKind::Warning,
+                        warn_msg.clone(),
+                        None,
+                        cx,
+                    );
+                }
                 self.policy_hooks.budget_notice = warn_msg;
             }
         }

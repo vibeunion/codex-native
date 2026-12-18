@@ -468,6 +468,73 @@ pub struct QueuedRemoteCommand {
     pub command: RemoteInboundCommand,
 }
 
+pub const OUTBOUND_REPLAY_BUFFER_CAP: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboundReplayFrame {
+    pub seq: u64,
+    pub updated_at: u64,
+    pub payload_json: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_stream_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OutboundReplayBuffer {
+    next_seq: u64,
+    frames: VecDeque<OutboundReplayFrame>,
+}
+
+impl OutboundReplayBuffer {
+    pub fn record(
+        &mut self,
+        snapshot: &RemoteHostSnapshot,
+        partial_stream_key: Option<String>,
+    ) -> (u64, String) {
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+        if let Some(ref key) = partial_stream_key {
+            self.frames
+                .retain(|f| f.partial_stream_key.as_deref() != Some(key.as_str()));
+        } else if let Some(ref sid) = snapshot.active_session_id {
+            let prefix = format!("stream:{sid}:");
+            self.frames.retain(|f| {
+                !f.partial_stream_key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with(&prefix))
+            });
+        }
+        let payload_json = serde_json::to_string(&json!({
+            "type": "snapshot",
+            "seq": seq,
+            "snapshot": snapshot,
+        }))
+        .unwrap_or_default();
+        if self.frames.len() >= OUTBOUND_REPLAY_BUFFER_CAP {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(OutboundReplayFrame {
+            seq,
+            updated_at: snapshot.updated_at,
+            payload_json: payload_json.clone(),
+            partial_stream_key,
+        });
+        (seq, payload_json)
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.next_seq
+    }
+
+    pub fn replay_since(&self, last_ack_seq: u64) -> Vec<OutboundReplayFrame> {
+        self.frames
+            .iter()
+            .filter(|f| f.seq > last_ack_seq)
+            .cloned()
+            .collect()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum GatewayBroadcastEvent {
     Snapshot(String),
@@ -483,6 +550,8 @@ struct GatewayInner {
     active_challenge: Option<PendingPairingChallenge>,
     failed_attempts: HashMap<String, Vec<u64>>,
     snapshot: RemoteHostSnapshot,
+    replay_buffer: OutboundReplayBuffer,
+    recent_cmd_ids: VecDeque<String>,
     inbound_queue: VecDeque<QueuedRemoteCommand>,
     audio_transcriber: Option<RemoteAudioTranscriber>,
     listening_addr: Option<SocketAddr>,
@@ -601,6 +670,8 @@ impl RemoteControlGateway {
                 active_challenge: None,
                 failed_attempts: HashMap::new(),
                 snapshot: RemoteHostSnapshot::default(),
+                replay_buffer: OutboundReplayBuffer::default(),
+                recent_cmd_ids: VecDeque::new(),
                 inbound_queue: VecDeque::new(),
                 audio_transcriber: None,
                 listening_addr: None,
@@ -1009,22 +1080,59 @@ impl RemoteControlGateway {
         removed
     }
 
-    pub fn publish_snapshot(&self, mut snapshot: RemoteHostSnapshot) {
+    pub fn publish_snapshot(&self, snapshot: RemoteHostSnapshot) {
+        let auto_stream_key = snapshot.active_session_id.as_deref().and_then(|sid| {
+            let running = snapshot
+                .threads
+                .iter()
+                .any(|t| t.id == sid && t.running);
+            if !running {
+                return None;
+            }
+            let msg_count = snapshot
+                .transcripts
+                .get(sid)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            Some(format!("stream:{sid}:{msg_count}"))
+        });
+        self.publish_streaming_snapshot(snapshot, auto_stream_key);
+    }
+
+    pub fn publish_streaming_snapshot(
+        &self,
+        mut snapshot: RemoteHostSnapshot,
+        partial_stream_key: Option<String>,
+    ) -> u64 {
         snapshot.updated_at = unix_now_secs();
-        let serialized = serde_json::to_string(&json!({
-            "type": "snapshot",
-            "snapshot": &snapshot,
-        }))
-        .ok();
-        {
+        let (seq, json_str) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let (seq, payload) = guard.replay_buffer.record(&snapshot, partial_stream_key);
             guard.snapshot = snapshot;
-        }
-        if let Some(json_str) = serialized {
+            (seq, payload)
+        };
+        if !json_str.is_empty() {
             let _ = self
                 .broadcast_tx
                 .send(GatewayBroadcastEvent::Snapshot(json_str));
         }
+        seq
+    }
+
+    pub fn latest_seq(&self) -> u64 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay_buffer
+            .latest_seq()
+    }
+
+    pub fn replay_since(&self, last_ack_seq: u64) -> Vec<OutboundReplayFrame> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replay_buffer
+            .replay_since(last_ack_seq)
     }
 
     pub fn latest_snapshot(&self) -> RemoteHostSnapshot {
@@ -1036,7 +1144,29 @@ impl RemoteControlGateway {
     }
 
     pub fn enqueue_inbound_command(&self, device_id: &str, command: RemoteInboundCommand) {
+        let _ = self.enqueue_inbound_command_idempotent(device_id, None, command);
+    }
+
+    pub fn enqueue_inbound_command_idempotent(
+        &self,
+        device_id: &str,
+        client_cmd_id: Option<&str>,
+        command: RemoteInboundCommand,
+    ) -> bool {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cid) = client_cmd_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+        {
+            let dedup_key = format!("{device_id}:{cid}");
+            if guard.recent_cmd_ids.iter().any(|k| k == &dedup_key) {
+                return false;
+            }
+            if guard.recent_cmd_ids.len() >= 64 {
+                guard.recent_cmd_ids.pop_front();
+            }
+            guard.recent_cmd_ids.push_back(dedup_key);
+        }
         if guard.inbound_queue.len() >= 128 {
             guard.inbound_queue.pop_front();
         }
@@ -1044,6 +1174,7 @@ impl RemoteControlGateway {
             device_id: device_id.to_string(),
             command,
         });
+        true
     }
 
     pub fn drain_inbound_commands(&self) -> Vec<QueuedRemoteCommand> {
@@ -1527,5 +1658,43 @@ mod tests {
                 fake_audio.len()
             )
         );
+    }
+
+    #[test]
+    fn outbound_replay_buffer_deduplicates_superseded_partials_and_replays_missed_seqs() {
+        let dir = tempfile::tempdir().unwrap();
+        let gw = RemoteControlGateway::new(dir.path().join("devices.json"));
+
+        let mut s1 = RemoteHostSnapshot {
+            host_name: "Host".into(),
+            workspace_name: "repo".into(),
+            active_session_id: Some("sess-1".into()),
+            ..Default::default()
+        };
+        let seq1 = gw.publish_streaming_snapshot(s1.clone(), None);
+        assert_eq!(seq1, 1);
+
+        // Two intermediate partial streaming deltas for the same step: seq 2 must be superseded by seq 3
+        s1.latest_diff = "partial-1".into();
+        let seq2 = gw.publish_streaming_snapshot(s1.clone(), Some("stream:sess-1:2".into()));
+        assert_eq!(seq2, 2);
+
+        s1.latest_diff = "partial-2".into();
+        let seq3 = gw.publish_streaming_snapshot(s1.clone(), Some("stream:sess-1:2".into()));
+        assert_eq!(seq3, 3);
+
+        let missed_while_streaming = gw.replay_since(1);
+        assert_eq!(missed_while_streaming.len(), 1);
+        assert_eq!(missed_while_streaming[0].seq, 3);
+        assert!(missed_while_streaming[0].payload_json.contains("partial-2"));
+
+        // Finalized turn clears superseded partial frames for sess-1
+        s1.latest_diff = "final-turn".into();
+        let seq4 = gw.publish_streaming_snapshot(s1.clone(), None);
+        assert_eq!(seq4, 4);
+        let missed_after_final = gw.replay_since(1);
+        assert_eq!(missed_after_final.len(), 1);
+        assert_eq!(missed_after_final[0].seq, 4);
+        assert_eq!(gw.latest_seq(), 4);
     }
 }

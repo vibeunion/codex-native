@@ -592,6 +592,157 @@ impl PiDesktopApp {
             })
     }
 
+    pub(super) fn workflow_configure_bar(
+        &self,
+        scope: WorkflowScope<'_>,
+        workflow: &WorkflowSnapshot,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let live_amendment = if scope.session == self.session.id {
+            self.workflow_controls.amendment(&workflow.id)
+        } else {
+            None
+        };
+        let current_concurrency = live_amendment
+            .as_ref()
+            .map(|a| a.max_concurrency)
+            .or_else(|| workflow.meta.as_ref().and_then(|m| m.max_concurrency))
+            .unwrap_or(5)
+            .clamp(1, 5);
+        let current_tier = live_amendment
+            .as_ref()
+            .and_then(|a| a.model_tier_override.clone())
+            .or_else(|| {
+                workflow
+                    .meta
+                    .as_ref()
+                    .and_then(|m| m.model_tier_override.clone())
+            });
+        let session_id = scope.session.to_string();
+        let wf_id = workflow.id.clone();
+
+        let concurrency_row =
+            [1usize, 2, 3, 5]
+                .into_iter()
+                .fold(div().h_flex().items_center().gap_1(), |row, cap| {
+                    let sid = session_id.clone();
+                    let wid = wf_id.clone();
+                    let tier = current_tier.clone();
+                    row.child(
+                        Button::new(format!("wf-cfg-cap-{}-{cap}", workflow.id))
+                            .small()
+                            .ghost()
+                            .selected(current_concurrency == cap)
+                            .child(format!("{cap}x"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.apply_workflow_amendment_action(
+                                    &sid,
+                                    &wid,
+                                    cap,
+                                    tier.clone(),
+                                    cx,
+                                );
+                            })),
+                    )
+                });
+
+        let tier_specs: [(&str, Option<&str>, (&str, &str)); 3] = [
+            ("inherit", None, ("继承", "Inherit")),
+            ("fast", Some("fast"), ("轻量", "Fast")),
+            ("strong", Some("strong"), ("高阶", "Strong")),
+        ];
+        let tier_row = tier_specs.into_iter().fold(
+            div().h_flex().items_center().gap_1(),
+            |row, (slug, val, (zh, en))| {
+                let sid = session_id.clone();
+                let wid = wf_id.clone();
+                let active = current_tier.as_deref() == val;
+                let next_tier = val.map(str::to_string);
+                row.child(
+                    Button::new(format!("wf-cfg-tier-{}-{slug}", workflow.id))
+                        .small()
+                        .ghost()
+                        .selected(active)
+                        .child(self.tr(zh, en))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_workflow_amendment_action(
+                                &sid,
+                                &wid,
+                                current_concurrency,
+                                next_tier.clone(),
+                                cx,
+                            );
+                        })),
+                )
+            },
+        );
+
+        let sid_resume = session_id.clone();
+        let wid_resume = wf_id.clone();
+        div()
+            .w_full()
+            .min_w_0()
+            .h_flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(c.settings_border))
+            .bg(rgba(c.workflow_node_bg))
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(self.tr("并发上限", "Concurrency")),
+                    )
+                    .child(concurrency_row),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgba(c.foreground_subtle))
+                            .child(self.tr("模型层级", "Model tier")),
+                    )
+                    .child(tier_row),
+            )
+            .child(div().flex_1())
+            .when(
+                workflow.status != Status::Running && session_id == self.session.id,
+                |bar| {
+                    bar.child(
+                        Button::new(format!("wf-cfg-amend-resume-{}", workflow.id))
+                            .small()
+                            .ghost()
+                            .child(Icon::new(Glyph::RotateCcw).size(px(12.)))
+                            .child(self.tr("断点修订续跑", "Amend & Resume"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.amend_and_resume_workflow_action(
+                                    &sid_resume,
+                                    &wid_resume,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                },
+            )
+            .into_any_element()
+    }
+
     pub(super) fn workflow_changes(
         &self,
         scope: WorkflowScope<'_>,
@@ -667,19 +818,58 @@ impl PiDesktopApp {
                         )
                     })
                     .child(div().flex_1())
-                    .child(
-                        Button::new(format!("workflow-undo-{}", workflow.id))
-                            .ghost()
-                            .small()
-                            .disabled(true)
-                            .child(Icon::new(Glyph::Undo2).size(px(12.)))
-                            .child(self.tr("撤销", "Undo"))
-                            .tooltip(self.tr(
-                                "尚未接入此工作流的变更撤销",
-                                "Workflow-scoped undo is not connected",
-                            ))
-                            .accessibility_label(self.tr("撤销（暂不可用）", "Undo (unavailable)")),
-                    ),
+                    .map(|row| {
+                        let already_undone = workflow
+                            .meta
+                            .as_ref()
+                            .is_some_and(|m| m.changes_undone);
+                        let has_reversible_patch = workflow.stages.iter().any(|st| {
+                            st.nodes.iter().any(|n| {
+                                n.worktree_path
+                                    .as_deref()
+                                    .is_some_and(|p| !p.trim().is_empty())
+                                    || n.patch_preview
+                                        .as_deref()
+                                        .is_some_and(|p| !p.trim().is_empty())
+                            })
+                        });
+                        let can_undo = workflow.status != Status::Running
+                            && !already_undone
+                            && has_reversible_patch;
+                        let undo_sid = scope.session.to_string();
+                        let undo_wid = workflow.id.clone();
+                        let btn_text = if already_undone {
+                            self.tr("已撤销", "Undone")
+                        } else {
+                            self.tr("撤销", "Undo")
+                        };
+                        let tooltip_text = if already_undone {
+                            self.tr("该工作流的补丁变更已撤销", "Workflow changes already undone")
+                        } else if can_undo {
+                            self.tr(
+                                "在主工作区逆向回滚此工作流应用的补丁",
+                                "Reverse patches from this workflow in the main workspace",
+                            )
+                        } else {
+                            self.tr(
+                                "工作流运行中或无独立 Worktree 补丁可回滚",
+                                "Workflow still running or no reversible worktree patch recorded",
+                            )
+                        };
+                        row.child(
+                            Button::new(format!("workflow-undo-{}", workflow.id))
+                                .ghost()
+                                .small()
+                                .disabled(!can_undo)
+                                .child(Icon::new(Glyph::Undo2).size(px(12.)))
+                                .child(btn_text)
+                                .tooltip(tooltip_text)
+                                .accessibility_label(btn_text)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.undo_workflow_changes_action(&undo_sid, &undo_wid, cx);
+                                })),
+                        )
+                    }),
             )
             .when(expanded, |view| {
                 view.child(div().v_flex().px_3().pb_3().gap_2().children(

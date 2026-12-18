@@ -46,8 +46,10 @@ struct CachedStyledLine {
 #[derive(Clone, Debug)]
 struct CachedSplitHalf {
     line_num: usize,
+    hunk_line_idx: usize,
     bg_rgba: u32,
     prefix: &'static str,
+    prefix_color: u32,
     content: CachedStyledLine,
 }
 
@@ -211,21 +213,82 @@ fn syntax_line_to_styled(file_path: &str, line: String, dark: bool) -> CachedSty
     }
 }
 
-fn word_range_to_styled(
+fn merge_syntax_and_word_ranges(
+    line_len: usize,
+    syntax_ranges: &[(std::ops::Range<usize>, u32)],
+    changed_range: Option<std::ops::Range<usize>>,
+    word_bg_rgba: u32,
+) -> Vec<(std::ops::Range<usize>, gpui::HighlightStyle)> {
+    let w_opt = changed_range.filter(|r| r.end > r.start && r.end <= line_len);
+    let Some(w) = w_opt else {
+        return syntax_ranges
+            .iter()
+            .filter(|(r, _)| r.end > r.start && r.end <= line_len)
+            .map(|(r, col)| {
+                (
+                    r.clone(),
+                    gpui::HighlightStyle {
+                        color: Some(rgb(*col).into()),
+                        ..gpui::HighlightStyle::default()
+                    },
+                )
+            })
+            .collect();
+    };
+    let mut cuts = vec![0usize, w.start, w.end, line_len];
+    for (r, _) in syntax_ranges {
+        if r.end > r.start && r.end <= line_len {
+            cuts.push(r.start);
+            cuts.push(r.end);
+        }
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let mut out = Vec::new();
+    for pair in cuts.windows(2) {
+        let (s, e) = (pair[0], pair[1]);
+        if s >= e {
+            continue;
+        }
+        let fg = syntax_ranges
+            .iter()
+            .find(|(r, _)| r.start <= s && e <= r.end)
+            .map(|(_, c)| *c);
+        let in_word = w.start <= s && e <= w.end;
+        if fg.is_none() && !in_word {
+            continue;
+        }
+        out.push((
+            s..e,
+            gpui::HighlightStyle {
+                color: fg.map(|c| rgb(c).into()),
+                background_color: in_word.then(|| rgba(word_bg_rgba).into()),
+                ..gpui::HighlightStyle::default()
+            },
+        ));
+    }
+    out
+}
+
+fn syntax_and_word_line_to_styled(
+    file_path: &str,
     line: String,
+    dark: bool,
     changed_range: Option<std::ops::Range<usize>>,
     word_bg_rgba: u32,
 ) -> CachedStyledLine {
-    let highlights = match changed_range {
-        Some(range) if range.end > range.start => vec![(
-            range,
-            gpui::HighlightStyle {
-                background_color: Some(rgba(word_bg_rgba).into()),
-                ..gpui::HighlightStyle::default()
-            },
-        )],
-        _ => Vec::new(),
-    };
+    let valid_word = changed_range.filter(|r| {
+        r.end > r.start
+            && r.end <= line.len()
+            && line.is_char_boundary(r.start)
+            && line.is_char_boundary(r.end)
+    });
+    if valid_word.is_none() {
+        return syntax_line_to_styled(file_path, line, dark);
+    }
+    let syntax_ranges = crate::syntax::highlight_code_line_ranges(file_path, &line, dark);
+    let highlights =
+        merge_syntax_and_word_ranges(line.len(), &syntax_ranges, valid_word, word_bg_rgba);
     CachedStyledLine {
         text: line.into(),
         highlights,
@@ -446,13 +509,7 @@ impl PiDesktopApp {
         self.review_ui.review_visible = true;
         self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
         self.scroll_ui.root_focus.focus(window, cx);
-        let ws = self.active_workspace_dir();
-        let extra_roots: Vec<PathBuf> = self
-            .project_overrides
-            .additional_workspaces
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let (ws, extra_roots) = self.resolve_scoped_review_roots();
         let Some(relative) = review::multi_repo_relative_path(&ws, &extra_roots, &file) else {
             self.review.generation += 1;
             self.review.loading = false;
@@ -560,13 +617,7 @@ impl PiDesktopApp {
                 }
             }
         }
-        let workspace = self.active_workspace_dir();
-        let extra_roots: Vec<PathBuf> = self
-            .project_overrides
-            .additional_workspaces
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let (workspace, extra_roots) = self.resolve_scoped_review_roots();
         let mode = self.review.mode;
         let review_turn_id = self.review_ui.review_turn_id.clone();
         let last_turn_paths = (mode == review::ReviewMode::LastTurn).then(|| {
@@ -742,136 +793,10 @@ impl PiDesktopApp {
         self.notify_review(cx);
     }
 
-    pub(crate) fn generate_ai_commit_and_pr(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.review_ui.ai_commit_busy {
-            return;
-        }
-        let Some((cfg, headers)) = self.resolve_basic_model_config() else {
-            self.review_ui.review_action_notice = self
-                .tr(
-                    "请先在设置中配置模型与凭据。",
-                    "Configure a model credential in Settings first.",
-                )
-                .into();
-            self.notify_review(cx);
-            return;
-        };
-        self.review_ui.ai_commit_busy = true;
-        self.review_ui.review_action_notice = self
-            .tr(
-                "AI 正在分析变更并生成 Commit/PR...",
-                "Generating commit & PR title...",
-            )
-            .into();
-        let workspace = self.active_workspace_dir();
-        let worker = self.runtime.spawn(async move {
-            let diff = review::diff_for_ai_summary(&workspace).await?;
-            if diff.trim().is_empty() {
-                anyhow::bail!("No staged or unstaged changes to summarize");
-            }
-            let prompt = review::build_commit_message_prompt(&diff);
-            let client = cnx_runtime::LlmClient::new().with_extra_headers(headers);
-            let (tx, _rx) = tokio::sync::mpsc::channel(16);
-            let reply = client
-                .stream_chat(&cfg, &[Message::user(prompt)], None, tx)
-                .await?;
-            Ok::<String, anyhow::Error>(reply.content)
-        });
-        let win_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let res = worker.await;
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.review_ui.ai_commit_busy = false;
-                    match res {
-                        Ok(Ok(raw)) => {
-                            let cleaned = raw
-                                .trim()
-                                .trim_start_matches("```json")
-                                .trim_start_matches("```")
-                                .trim_end_matches("```")
-                                .trim();
-                            if let Ok(json) = serde_json::from_str::<serde_json::Value>(cleaned) {
-                                if let Some(cm) = json.get("commit").and_then(|v| v.as_str()) {
-                                    this.review_ui
-                                        .review_commit_input
-                                        .update(cx, |i, cx| i.set_value(cm.trim(), window, cx));
-                                }
-                                if let Some(pt) = json.get("pr_title").and_then(|v| v.as_str()) {
-                                    this.review_ui
-                                        .review_pr_title_input
-                                        .update(cx, |i, cx| i.set_value(pt.trim(), window, cx));
-                                }
-                            } else if let Some(first_line) = cleaned.lines().next() {
-                                this.review_ui
-                                    .review_commit_input
-                                    .update(cx, |i, cx| i.set_value(first_line.trim(), window, cx));
-                            }
-                            this.review_ui.review_action_notice = this
-                                .tr(
-                                    "已由 AI 生成 Commit 与 PR 标题",
-                                    "Generated commit & PR title",
-                                )
-                                .into();
-                        }
-                        Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
-                        Err(err) => this.review_ui.review_action_notice = err.to_string(),
-                    }
-                    this.notify_review(cx);
-                });
-            });
-        })
-        .detach();
-        self.notify_review(cx);
-    }
 
-    pub(crate) fn switch_review_branch(&mut self, branch: String, cx: &mut Context<Self>) {
-        if self.review_ui.review_action_busy {
-            return;
-        }
-        self.review_ui.review_action_busy = true;
-        self.review_ui.review_action_notice.clear();
-        let workspace = self.active_workspace_dir();
-        let branch_label = branch.clone();
-        let worker = self
-            .runtime
-            .spawn(async move { review::switch_branch(&workspace, branch).await });
-        cx.spawn(async move |this, cx| {
-            let res = worker.await;
-            let _ = this.update(cx, |this, cx| {
-                this.review_ui.review_action_busy = false;
-                match res {
-                    Ok(Ok(())) => {
-                        this.review_ui.review_comment_target = None;
-                        this.review_ui.review_action_notice = if this.language == Language::Chinese
-                        {
-                            format!("已切换到分支 {branch_label}")
-                        } else {
-                            format!("Switched to branch {branch_label}")
-                        };
-                        this.refresh_review(cx);
-                    }
-                    Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
-                    Err(err) => this.review_ui.review_action_notice = err.to_string(),
-                }
-                this.notify_review(cx);
-            });
-        })
-        .detach();
-        self.notify_review(cx);
-    }
 
     pub(crate) fn stage_review_file(&mut self, path: String, cx: &mut Context<Self>) {
-        let extras: Vec<PathBuf> = self
-            .project_overrides
-            .additional_workspaces
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let (_, extras) = self.resolve_scoped_review_roots();
         self.run_review_git_op(
             move |ws| async move {
                 let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &path);
@@ -882,12 +807,7 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn unstage_review_file(&mut self, path: String, cx: &mut Context<Self>) {
-        let extras: Vec<PathBuf> = self
-            .project_overrides
-            .additional_workspaces
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let (_, extras) = self.resolve_scoped_review_roots();
         self.run_review_git_op(
             move |ws| async move {
                 let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &path);
@@ -926,12 +846,7 @@ impl PiDesktopApp {
             }
             crate::interactions::parity_v12_actions::CheckoutConfirmGuardOutcome::ConfirmedSameCheckout => {}
         }
-        let extras: Vec<PathBuf> = self
-            .project_overrides
-            .additional_workspaces
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let (_, extras) = self.resolve_scoped_review_roots();
         self.run_review_git_op(
             move |ws| async move {
                 let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &path);
@@ -955,12 +870,7 @@ impl PiDesktopApp {
         let Some(hunk) = hunks.get(hunk_idx).cloned() else {
             return;
         };
-        let extras: Vec<PathBuf> = self
-            .project_overrides
-            .additional_workspaces
-            .iter()
-            .map(PathBuf::from)
-            .collect();
+        let (_, extras) = self.resolve_scoped_review_roots();
         self.run_review_git_op(
             move |ws| async move {
                 let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &file_path);
@@ -981,7 +891,7 @@ impl PiDesktopApp {
         }
         self.review_ui.review_action_busy = true;
         self.review_ui.review_action_notice.clear();
-        let workspace = self.active_workspace_dir();
+        let workspace = self.active_scoped_review_repo_dir();
         let worker = self.runtime.spawn(op(workspace));
         cx.spawn(async move |this, cx| {
             let res = worker.await;
@@ -1063,119 +973,7 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub(crate) fn commit_review_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let message = self
-            .review_ui
-            .review_commit_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_string();
-        if message.is_empty() || self.review_ui.review_action_busy {
-            return;
-        }
-        if self.remote_sandbox_plugin_enabled() {
-            if let Some(sid) = self.session.remote_sandbox_id.clone() {
-                if let Ok(client) = self.current_remote_sandbox_client(cx) {
-                    self.review_ui.review_action_busy = true;
-                    self.review_ui.review_action_notice.clear();
-                    let worker = self
-                        .runtime
-                        .spawn(async move { client.git_commit(&sid, &message, true).await });
-                    let win_handle = window.window_handle();
-                    cx.spawn(async move |this, cx| {
-                        let res = worker.await;
-                        let _ = cx.update_window(win_handle, |_, window, cx| {
-                            let _ = this.update(cx, |this, cx| {
-                                this.review_ui.review_action_busy = false;
-                                match res {
-                                    Ok(Ok(out)) => {
-                                        this.review_ui
-                                            .review_commit_input
-                                            .update(cx, |input, cx| input.clean(window, cx));
-                                        this.review_ui.review_action_notice =
-                                            format!("Remote commit: {out}");
-                                        this.refresh_review(cx);
-                                    }
-                                    Ok(Err(err)) => {
-                                        this.review_ui.review_action_notice = err.to_string()
-                                    }
-                                    Err(err) => {
-                                        this.review_ui.review_action_notice = err.to_string()
-                                    }
-                                }
-                                cx.notify();
-                            });
-                        });
-                    })
-                    .detach();
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-        self.review_ui.review_action_busy = true;
-        self.review_ui.review_action_notice.clear();
-        let workspace = self.active_workspace_dir();
-        let worker = self
-            .runtime
-            .spawn(async move { review::commit_staged(&workspace, &message).await });
-        let win_handle = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let res = worker.await;
-            let _ = cx.update_window(win_handle, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    this.review_ui.review_action_busy = false;
-                    match res {
-                        Ok(Ok(_)) => {
-                            this.review_ui
-                                .review_commit_input
-                                .update(cx, |input, cx| input.clean(window, cx));
-                            this.review_ui.review_action_notice = this
-                                .tr("已提交已暂存更改", "Committed staged changes")
-                                .into();
-                            this.refresh_review(cx);
-                        }
-                        Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
-                        Err(err) => this.review_ui.review_action_notice = err.to_string(),
-                    }
-                    this.notify_review(cx);
-                });
-            });
-        })
-        .detach();
-        self.notify_review(cx);
-    }
 
-    pub(crate) fn push_review_changes(&mut self, cx: &mut Context<Self>) {
-        if self.review_ui.review_action_busy {
-            return;
-        }
-        self.review_ui.review_action_busy = true;
-        self.review_ui.review_action_notice.clear();
-        let workspace = self.active_workspace_dir();
-        let worker = self
-            .runtime
-            .spawn(async move { review::push_current_branch(&workspace).await });
-        cx.spawn(async move |this, cx| {
-            let res = worker.await;
-            let _ = this.update(cx, |this, cx| {
-                this.review_ui.review_action_busy = false;
-                match res {
-                    Ok(Ok(_)) => {
-                        this.review_ui.review_action_notice = this
-                            .tr("已推送到远程分支", "Pushed branch to remote")
-                            .into();
-                    }
-                    Ok(Err(err)) => this.review_ui.review_action_notice = err.to_string(),
-                    Err(err) => this.review_ui.review_action_notice = err.to_string(),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
 
     pub fn resume_queue(&mut self, cx: &mut Context<Self>) {
         if self.is_executing {
@@ -1286,5 +1084,21 @@ mod layout_tests {
             base,
             compute_flat_review_rows_sig(42, "src/lib.rs", &comments[1..], None)
         );
+    }
+
+    #[test]
+    fn merge_syntax_and_word_ranges_preserves_both_fg_and_bg_without_overlap() {
+        let syn = vec![(0..3, 0xff0000), (4..10, 0x00ff00)];
+        let merged = super::merge_syntax_and_word_ranges(12, &syn, Some(2..6), 0x16a34a48);
+        assert!(!merged.is_empty());
+        for pair in merged.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start, "overlapping ranges: {merged:?}");
+        }
+        let overlap_span = merged.iter().find(|(r, _)| *r == (2..3)).expect("2..3 overlap");
+        assert!(overlap_span.1.color.is_some());
+        assert!(overlap_span.1.background_color.is_some());
+        let bg_only = merged.iter().find(|(r, _)| *r == (3..4)).expect("3..4 bg only");
+        assert!(bg_only.1.color.is_none());
+        assert!(bg_only.1.background_color.is_some());
     }
 }

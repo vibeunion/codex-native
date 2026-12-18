@@ -45,6 +45,13 @@ impl McpManager {
             .unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }
 
+    pub fn elicitation_sender(&self) -> Option<tokio::sync::mpsc::Sender<McpElicitationRequest>> {
+        self.elicitation_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub fn set_sampling_sender(&self, tx: tokio::sync::mpsc::Sender<McpSamplingRequest>) {
         *self.sampling_tx.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
     }

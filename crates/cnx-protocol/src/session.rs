@@ -59,6 +59,9 @@ pub struct Session {
     /// True for read-only automation dry-run sessions (not derived from title).
     #[serde(default)]
     pub dry_run: bool,
+    /// Per-session interactive generative widget states (`widget_id -> WidgetStateEntry` JSON).
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub widget_states: HashMap<String, Value>,
 }
 
 impl Default for Session {
@@ -97,6 +100,7 @@ impl Session {
             codex_project_id: None,
             tags: Vec::new(),
             dry_run: false,
+            widget_states: HashMap::new(),
         }
     }
 

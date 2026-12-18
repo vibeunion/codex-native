@@ -29,7 +29,8 @@ pub use cnx_integrations::codex_engine::{
 pub use codex_app_server::{
     codex_approval_policy_wire_value, codex_sandbox_wire_value,
     compact_codex_thread_via_app_server, fork_codex_thread_via_app_server,
-    is_codex_app_server_compatible_model, run_turn_with_codex_primary_and_fallback,
+    is_codex_app_server_compatible_model, request_requires_fresh_unsandboxed_approval,
+    rollback_codex_thread_via_app_server, run_turn_with_codex_primary_and_fallback,
     should_route_turn_to_codex_app_server, CodexAppServerTurnOutcome, CodexAppServerTurnSpec,
 };
 
@@ -60,8 +61,10 @@ pub use cnx_tools::{
 
 pub use agent::delegation::{
     apply_swarm_worktree_patch, cleanup_swarm_worktree, list_persisted_subagent_runs,
-    load_persisted_subagent_run, PersistedSubagentRun,
+    load_persisted_subagent_run, reverse_patch_bytes_in_workspace, reverse_swarm_worktree_patch,
+    PersistedSubagentRun,
 };
+pub use workflow_control::WorkflowRuntimeAmendment;
 pub use agent::{
     AgentBuilder, AgentModelTiers, AgentPolicyOptions, AgentPromptOptions, MiddlewareFlow,
     MiddlewarePipeline, PiAgent, RolloutBudgetVerdict, RolloutTokenBudget, ToolApprovalRequest,

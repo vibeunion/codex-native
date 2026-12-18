@@ -150,11 +150,18 @@ pub struct ThemeColors {
     pub workflow_connector: u32,
     pub workflow_avatars: [u32; 9],
     pub workspace_admission_unread: u32,
-    #[allow(dead_code)]
     pub progress_surface: u32,
-    #[allow(dead_code)]
     pub progress_foreground: u32,
-    /// 7-state semantic Git file tree palette (`DESIGN.md` `--color-git-*`).
+    /// Distinct indigo/sky tokens for idle-queue automations (separate from green scheduled tasks).
+    pub idle_task_surface: u32,
+    pub idle_task_fg: u32,
+    /// Theme-stable dark telemetry palette for the Remote Continuity Takeover panel.
+    pub remote_continuity_bg: u32,
+    pub remote_continuity_surface: u32,
+    pub remote_continuity_border: u32,
+    pub remote_continuity_fg: u32,
+    pub remote_continuity_subtle: u32,
+    /// 7-state semantic Git file tree palette (`--color-git-*`).
     pub git_modified: u32,
     pub git_added: u32,
     pub git_deleted: u32,
@@ -229,8 +236,15 @@ impl ThemeColors {
                 0xea4045,
             ],
             workspace_admission_unread: 0x0ea5e9,
-            progress_surface: 0x0d0d0d14,
-            progress_foreground: 0x2563eb,
+            progress_surface: 0x2563eb1a,
+            progress_foreground: 0x1d4ed8,
+            idle_task_surface: 0x4f46e51a,
+            idle_task_fg: 0x4338ca,
+            remote_continuity_bg: 0x15171e,
+            remote_continuity_surface: 0x20232d,
+            remote_continuity_border: 0xffffff22,
+            remote_continuity_fg: 0xf8fafc,
+            remote_continuity_subtle: 0x94a3b8,
             git_modified: 0xc97a00,
             git_added: 0x1e8a3e,
             git_deleted: 0xe03131,
@@ -300,8 +314,15 @@ impl ThemeColors {
                 0xea4045,
             ],
             workspace_admission_unread: 0x38bdf8,
-            progress_surface: 0xffffff1a,
-            progress_foreground: 0x60a5fa,
+            progress_surface: 0x3b82f629,
+            progress_foreground: 0x93c5fd,
+            idle_task_surface: 0x818cf829,
+            idle_task_fg: 0xa5b4fc,
+            remote_continuity_bg: 0x15171e,
+            remote_continuity_surface: 0x20232d,
+            remote_continuity_border: 0xffffff22,
+            remote_continuity_fg: 0xf8fafc,
+            remote_continuity_subtle: 0x94a3b8,
             git_modified: 0xf59e0b,
             git_added: 0x46bf72,
             git_deleted: 0xff5c5c,
@@ -507,5 +528,16 @@ mod tests {
         assert_eq!(dark.workflow_error, 0xff5c5c);
         assert_eq!(dark.destructive_surface, 0xff5c5c29);
         assert_eq!(dark.destructive_border, 0xff5c5c4d);
+    }
+
+    #[test]
+    fn idle_task_and_remote_continuity_tokens_preserve_semantic_separation() {
+        let light = ThemeColors::light();
+        let dark = ThemeColors::dark();
+        assert_ne!(light.idle_task_fg, light.accent_green);
+        assert_ne!(dark.idle_task_fg, dark.accent_green);
+        assert_eq!(light.remote_continuity_bg, dark.remote_continuity_bg);
+        assert_eq!(light.remote_continuity_fg, dark.remote_continuity_fg);
+        assert!(luma(light.remote_continuity_bg) < 35.0);
     }
 }

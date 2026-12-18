@@ -665,6 +665,9 @@ pub fn build_sandboxed_shell_command_with_proxy(
         if config.mode == SandboxMode::WorkspaceWrite {
             cmd.env("TMPDIR", "/tmp");
         }
+        if config.allow_network {
+            inject_local_proxy_env(&mut cmd, proxy_port);
+        }
         return cmd;
     }
 
@@ -703,15 +706,19 @@ pub fn build_sandboxed_shell_command_with_proxy(
         }
         if !config.allow_network {
             cmd.arg("--unshare-net");
-        }
-        if let Some(port) = proxy_port {
-            let proxy_url = format!("http://127.0.0.1:{port}");
-            cmd.env("HTTP_PROXY", &proxy_url)
-                .env("HTTPS_PROXY", &proxy_url)
-                .env("ALL_PROXY", &proxy_url)
-                .env("http_proxy", &proxy_url)
-                .env("https_proxy", &proxy_url)
-                .env("all_proxy", &proxy_url);
+        } else {
+            inject_local_proxy_env(&mut cmd, proxy_port);
+            #[cfg(any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "loongarch64",
+                target_arch = "riscv64"
+            ))]
+            if proxy_port.is_some() && linux_kernel_supports_landlock() {
+                unsafe {
+                    cmd.pre_exec(move || apply_linux_landlock_net_only(true, proxy_port));
+                }
+            }
         }
         cmd.args(["--", "sh", "-c", command_str])
             .current_dir(workspace_dir);
@@ -722,8 +729,25 @@ pub fn build_sandboxed_shell_command_with_proxy(
     if linux_kernel_supports_landlock() {
         let ws = canonical_or_raw(workspace_dir);
         let writable = config.mode == SandboxMode::WorkspaceWrite;
+        if writable {
+            if let Some(protected) = crate::command_guard::command_writes_protected_metadata(command_str) {
+                let mut blocked = Command::new("sh");
+                blocked
+                    .arg("-c")
+                    .arg(format!(
+                        "printf 'Sandbox blocked write to protected metadata (%s)\n' '{}' >&2; exit 126",
+                        protected
+                    ))
+                    .current_dir(workspace_dir);
+                return blocked;
+            }
+        }
         let mut cmd = Command::new("sh");
         cmd.arg("-c").arg(command_str).current_dir(workspace_dir);
+        if config.allow_network {
+            inject_local_proxy_env(&mut cmd, proxy_port);
+        }
+        let allow_net = config.allow_network;
         #[cfg(any(
             target_arch = "x86_64",
             target_arch = "aarch64",
@@ -750,6 +774,8 @@ pub fn build_sandboxed_shell_command_with_proxy(
                     tmp_cstr.as_deref(),
                     &extra_cstrs,
                     writable,
+                    allow_net,
+                    proxy_port,
                 )
             });
         }
@@ -837,6 +863,9 @@ pub fn build_sandboxed_direct_command_with_proxy(
         if config.mode == SandboxMode::WorkspaceWrite {
             cmd.env("TMPDIR", "/tmp");
         }
+        if config.allow_network {
+            inject_local_proxy_env(&mut cmd, proxy_port);
+        }
         return cmd;
     }
 
@@ -875,15 +904,19 @@ pub fn build_sandboxed_direct_command_with_proxy(
         }
         if !config.allow_network {
             cmd.arg("--unshare-net");
-        }
-        if let Some(port) = proxy_port {
-            let proxy_url = format!("http://127.0.0.1:{port}");
-            cmd.env("HTTP_PROXY", &proxy_url)
-                .env("HTTPS_PROXY", &proxy_url)
-                .env("ALL_PROXY", &proxy_url)
-                .env("http_proxy", &proxy_url)
-                .env("https_proxy", &proxy_url)
-                .env("all_proxy", &proxy_url);
+        } else {
+            inject_local_proxy_env(&mut cmd, proxy_port);
+            #[cfg(any(
+                target_arch = "x86_64",
+                target_arch = "aarch64",
+                target_arch = "loongarch64",
+                target_arch = "riscv64"
+            ))]
+            if proxy_port.is_some() && linux_kernel_supports_landlock() {
+                unsafe {
+                    cmd.pre_exec(move || apply_linux_landlock_net_only(true, proxy_port));
+                }
+            }
         }
         cmd.arg("--")
             .arg(&direct.program)
@@ -896,8 +929,30 @@ pub fn build_sandboxed_direct_command_with_proxy(
     if linux_kernel_supports_landlock() {
         let ws = canonical_or_raw(workspace_dir);
         let writable = config.mode == SandboxMode::WorkspaceWrite;
+        if writable {
+            let synth = std::iter::once(direct.program.as_str())
+                .chain(direct.args.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(protected) = crate::command_guard::command_writes_protected_metadata(&synth)
+            {
+                let mut blocked = Command::new("sh");
+                blocked
+                    .arg("-c")
+                    .arg(format!(
+                        "printf 'Sandbox blocked write to protected metadata (%s)\n' '{}' >&2; exit 126",
+                        protected
+                    ))
+                    .current_dir(workspace_dir);
+                return blocked;
+            }
+        }
         let mut cmd = Command::new(&direct.program);
         cmd.args(&direct.args).current_dir(workspace_dir);
+        if config.allow_network {
+            inject_local_proxy_env(&mut cmd, proxy_port);
+        }
+        let allow_net = config.allow_network;
         #[cfg(any(
             target_arch = "x86_64",
             target_arch = "aarch64",
@@ -924,6 +979,8 @@ pub fn build_sandboxed_direct_command_with_proxy(
                     tmp_cstr.as_deref(),
                     &extra_cstrs,
                     writable,
+                    allow_net,
+                    proxy_port,
                 )
             });
         }
@@ -958,6 +1015,18 @@ pub fn build_sandboxed_direct_command_with_proxy(
     }
 }
 
+pub(crate) fn inject_local_proxy_env(cmd: &mut Command, proxy_port: Option<u16>) {
+    if let Some(port) = proxy_port {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        cmd.env("HTTP_PROXY", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("all_proxy", &proxy_url);
+    }
+}
+
 pub fn apply_env_policy_preserving_sandbox(
     cmd: &mut Command,
     policy: &cnx_providers::codex_config::CodexShellEnvPolicy,
@@ -965,18 +1034,18 @@ pub fn apply_env_policy_preserving_sandbox(
     if policy.is_default() {
         return;
     }
-    if policy.inherit.is_none() && policy.include_only.is_empty() && policy.exclude.is_empty() {
-        cmd.envs(&policy.set);
-        return;
-    }
     let preserved_sandbox_envs: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> = cmd
         .as_std()
         .get_envs()
         .map(|(k, v)| (k.to_os_string(), v.map(|val| val.to_os_string())))
         .collect();
-    let resolved = policy.resolve_env(std::env::vars());
-    cmd.env_clear();
-    cmd.envs(&resolved);
+    if policy.inherit.is_none() && policy.include_only.is_empty() && policy.exclude.is_empty() {
+        cmd.envs(&policy.set);
+    } else {
+        let resolved = policy.resolve_env(std::env::vars());
+        cmd.env_clear();
+        cmd.envs(&resolved);
+    }
     for (k, v_opt) in preserved_sandbox_envs {
         match v_opt {
             Some(v) => {
@@ -987,6 +1056,126 @@ pub fn apply_env_policy_preserving_sandbox(
             }
         }
     }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LandlockRulesetAttrV4 {
+    handled_access_fs: u64,
+    handled_access_net: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LandlockNetPortAttr {
+    allowed_access: u64,
+    port: u64,
+}
+
+const LANDLOCK_CREATE_RULESET_VERSION_FLAG: u32 = 1 << 0;
+const LANDLOCK_RULE_NET_PORT_KIND: u32 = 2;
+const LANDLOCK_ACCESS_NET_BIND_TCP_BIT: u64 = 1 << 0;
+const LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT: u64 = 1 << 1;
+
+fn compute_landlock_handled_net_access(
+    abi_version: i32,
+    allow_network: bool,
+    proxy_port: Option<u16>,
+) -> (u64, Option<u16>) {
+    if abi_version < 4 {
+        return (0, None);
+    }
+    if !allow_network {
+        return (
+            LANDLOCK_ACCESS_NET_BIND_TCP_BIT | LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT,
+            None,
+        );
+    }
+    if let Some(port) = proxy_port {
+        return (LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT, Some(port));
+    }
+    (0, None)
+}
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64"
+    )
+))]
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "loongarch64",
+        target_arch = "riscv64"
+    )
+))]
+unsafe fn apply_linux_landlock_net_only(
+    allow_network: bool,
+    proxy_port: Option<u16>,
+) -> std::io::Result<()> {
+    const SYS_LANDLOCK_CREATE_RULESET: libc::c_long = 444;
+    const SYS_LANDLOCK_ADD_RULE: libc::c_long = 445;
+    const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
+    let abi = libc::syscall(
+        SYS_LANDLOCK_CREATE_RULESET,
+        std::ptr::null::<libc::c_void>(),
+        0usize,
+        LANDLOCK_CREATE_RULESET_VERSION_FLAG,
+    ) as i32;
+    let (handled_net, allowed_connect_port) =
+        compute_landlock_handled_net_access(abi, allow_network, proxy_port);
+    if handled_net == 0 {
+        return Ok(());
+    }
+    let attr = LandlockRulesetAttrV4 {
+        handled_access_fs: 0,
+        handled_access_net: handled_net,
+    };
+    let ruleset_fd = libc::syscall(
+        SYS_LANDLOCK_CREATE_RULESET,
+        &attr as *const LandlockRulesetAttrV4,
+        std::mem::size_of::<LandlockRulesetAttrV4>(),
+        0u32,
+    ) as i32;
+    if ruleset_fd < 0 {
+        return Ok(());
+    }
+    if let Some(port) = allowed_connect_port {
+        let port_rule = LandlockNetPortAttr {
+            allowed_access: LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT,
+            port: u64::from(port),
+        };
+        let rc = libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_NET_PORT_KIND,
+            &port_rule as *const LandlockNetPortAttr,
+            0u32,
+        );
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(ruleset_fd);
+            return Err(err);
+        }
+    }
+    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+        let err = std::io::Error::last_os_error();
+        libc::close(ruleset_fd);
+        return Err(err);
+    }
+    if libc::syscall(SYS_LANDLOCK_RESTRICT_SELF, ruleset_fd, 0u32) != 0 {
+        let err = std::io::Error::last_os_error();
+        libc::close(ruleset_fd);
+        return Err(err);
+    }
+    libc::close(ruleset_fd);
+    Ok(())
 }
 
 #[cfg(all(
@@ -1004,9 +1193,11 @@ unsafe fn apply_linux_landlock(
     tmp: Option<&std::ffi::CStr>,
     extra_writable: &[std::ffi::CString],
     writable: bool,
+    allow_network: bool,
+    proxy_port: Option<u16>,
 ) -> std::io::Result<()> {
     #[repr(C)]
-    struct RulesetAttr {
+    struct RulesetAttrV1 {
         handled_access_fs: u64,
     }
     #[repr(C)]
@@ -1049,17 +1240,57 @@ unsafe fn apply_linux_landlock(
     const SYS_LANDLOCK_RESTRICT_SELF: libc::c_long = 446;
     const LANDLOCK_RULE_PATH_BENEATH: u32 = 1;
 
-    let attr = RulesetAttr {
-        handled_access_fs: READ_ACCESS | WRITE_ACCESS,
-    };
-    let ruleset_fd = libc::syscall(
+    let abi = libc::syscall(
         SYS_LANDLOCK_CREATE_RULESET,
-        &attr as *const RulesetAttr,
-        std::mem::size_of::<RulesetAttr>(),
-        0u32,
+        std::ptr::null::<libc::c_void>(),
+        0usize,
+        LANDLOCK_CREATE_RULESET_VERSION_FLAG,
     ) as i32;
+    let (handled_net, allowed_connect_port) =
+        compute_landlock_handled_net_access(abi, allow_network, proxy_port);
+
+    let ruleset_fd = if handled_net != 0 {
+        let attr_v4 = LandlockRulesetAttrV4 {
+            handled_access_fs: READ_ACCESS | WRITE_ACCESS,
+            handled_access_net: handled_net,
+        };
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr_v4 as *const LandlockRulesetAttrV4,
+            std::mem::size_of::<LandlockRulesetAttrV4>(),
+            0u32,
+        ) as i32
+    } else {
+        let attr_v1 = RulesetAttrV1 {
+            handled_access_fs: READ_ACCESS | WRITE_ACCESS,
+        };
+        libc::syscall(
+            SYS_LANDLOCK_CREATE_RULESET,
+            &attr_v1 as *const RulesetAttrV1,
+            std::mem::size_of::<RulesetAttrV1>(),
+            0u32,
+        ) as i32
+    };
     if ruleset_fd < 0 {
         return Err(std::io::Error::last_os_error());
+    }
+    if let Some(port) = allowed_connect_port {
+        let port_rule = LandlockNetPortAttr {
+            allowed_access: LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT,
+            port: u64::from(port),
+        };
+        let rc = libc::syscall(
+            SYS_LANDLOCK_ADD_RULE,
+            ruleset_fd,
+            LANDLOCK_RULE_NET_PORT_KIND,
+            &port_rule as *const LandlockNetPortAttr,
+            0u32,
+        );
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            libc::close(ruleset_fd);
+            return Err(err);
+        }
     }
 
     let add_path_rule = |path: Option<&std::ffi::CStr>, access: u64| -> std::io::Result<()> {
@@ -1519,5 +1750,78 @@ mod tests {
             assert!(brush_stdout.contains("3:pear"), "stdout: {brush_stdout}");
             assert!(brush_stdout.contains("items.txt"), "stdout: {brush_stdout}");
         }
+    }
+
+    #[test]
+    fn proxy_env_injection_and_env_policy_preserve_sandbox_proxy_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SandboxConfig {
+            mode: SandboxMode::WorkspaceWrite,
+            allow_network: true,
+            ..Default::default()
+        };
+        let mut cmd =
+            build_sandboxed_shell_command_with_proxy(dir.path(), "true", cfg.clone(), Some(43123));
+        inject_local_proxy_env(&mut cmd, Some(43123));
+
+        let mut policy = cnx_providers::codex_config::CodexShellEnvPolicy::default();
+        policy.set.insert("HTTP_PROXY".into(), "override-attempt".into());
+        policy.set.insert("CUSTOM_FLAG".into(), "1".into());
+        apply_env_policy_preserving_sandbox(&mut cmd, &policy);
+
+        let expected_proxy = format!("{}://127.0.0.1:{}", "http", 43123);
+        let envs: std::collections::HashMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().to_string(),
+                    v?.to_string_lossy().to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(envs.get("HTTP_PROXY"), Some(&expected_proxy));
+        assert_eq!(envs.get("HTTPS_PROXY"), Some(&expected_proxy));
+        assert_eq!(envs.get("ALL_PROXY"), Some(&expected_proxy));
+        assert_eq!(envs.get("CUSTOM_FLAG").map(String::as_str), Some("1"));
+
+        let direct = crate::brush_shell::DirectCommandSpec {
+            program: "echo".into(),
+            args: vec!["ok".into()],
+        };
+        let mut direct_cmd =
+            build_sandboxed_direct_command_with_proxy(dir.path(), &direct, cfg, Some(43124));
+        inject_local_proxy_env(&mut direct_cmd, Some(43124));
+        let expected_direct_proxy = format!("{}://127.0.0.1:{}", "http", 43124);
+        let direct_envs: std::collections::HashMap<String, String> = direct_cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().to_string(),
+                    v?.to_string_lossy().to_string(),
+                ))
+            })
+            .collect();
+        assert_eq!(direct_envs.get("HTTPS_PROXY"), Some(&expected_direct_proxy));
+    }
+
+    #[test]
+    fn landlock_v4_net_ruleset_selection_matches_uapi_abi_thresholds() {
+        assert_eq!(std::mem::size_of::<LandlockRulesetAttrV4>(), 16);
+        assert_eq!(std::mem::size_of::<LandlockNetPortAttr>(), 16);
+        assert_eq!(compute_landlock_handled_net_access(3, false, None), (0, None));
+        assert_eq!(
+            compute_landlock_handled_net_access(4, false, None),
+            (
+                LANDLOCK_ACCESS_NET_BIND_TCP_BIT | LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT,
+                None
+            )
+        );
+        assert_eq!(
+            compute_landlock_handled_net_access(4, true, Some(18080)),
+            (LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT, Some(18080))
+        );
+        assert_eq!(compute_landlock_handled_net_access(5, true, None), (0, None));
     }
 }

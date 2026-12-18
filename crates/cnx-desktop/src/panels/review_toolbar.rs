@@ -130,6 +130,71 @@ impl PiDesktopApp {
                         .child(hint),
                 )
             })
+            .when(!self.project_overrides.additional_workspaces.is_empty(), |col| {
+                let primary_path = self.active_workspace_dir().display().to_string();
+                let primary_name = self
+                    .active_workspace_dir()
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("primary")
+                    .to_string();
+                let active_filter = self.aux_ui.review_repo_scope_filter.clone();
+                let extras = self.project_overrides.additional_workspaces.clone();
+                col.child(
+                    div()
+                        .h_flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Button::new("review-repo-scope-all")
+                                .ghost()
+                                .xsmall()
+                                .selected(active_filter.is_none())
+                                .child(self.tr("全部仓库", "All repos"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.aux_ui.review_repo_scope_filter = None;
+                                    this.review.selected = None;
+                                    this.refresh_review(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child({
+                            let p_path = primary_path.clone();
+                            Button::new("review-repo-scope-primary")
+                                .ghost()
+                                .xsmall()
+                                .selected(active_filter.as_deref() == Some(primary_path.as_str()))
+                                .child(primary_name)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.aux_ui.review_repo_scope_filter = Some(p_path.clone());
+                                    this.review.selected = None;
+                                    this.refresh_review(cx);
+                                    cx.notify();
+                                }))
+                        })
+                        .children(extras.into_iter().enumerate().map(|(ridx, extra_path)| {
+                            let repo_lbl = std::path::Path::new(&extra_path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(extra_path.as_str())
+                                .to_string();
+                            let sel = active_filter.as_deref() == Some(extra_path.as_str());
+                            Button::new(format!("review-repo-scope-extra-{ridx}"))
+                                .ghost()
+                                .xsmall()
+                                .selected(sel)
+                                .child(repo_lbl)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.aux_ui.review_repo_scope_filter =
+                                        Some(extra_path.clone());
+                                    this.review.selected = None;
+                                    this.refresh_review(cx);
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
                 .child(
                     div()
                         .h_flex()

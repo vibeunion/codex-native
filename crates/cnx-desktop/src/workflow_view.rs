@@ -390,28 +390,49 @@ impl PiDesktopApp {
                                 )
                             })
                             .map(|actions| {
-                                actions.child(
-                                    Button::new(format!("workflow-expand-{}", workflow.id))
-                                        .ghost()
-                                        .small()
-                                        .w(px(28.))
-                                        .h(px(28.))
-                                        .tooltip(self.tr("展开工作流", "Expand workflow"))
-                                        .accessibility_label(
-                                            self.tr("展开工作流", "Expand workflow"),
-                                        )
-                                        .child(Icon::new(Glyph::Maximize2).size(px(14.)))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.open_workflow_pane(
-                                                &session_id,
-                                                &workflow_id,
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                            cx.stop_propagation();
-                                        })),
-                                )
+                                let cfg_key = scope.key(&["configure"]);
+                                let cfg_active = self.transcript_ui.expanded_tools.contains(&cfg_key);
+                                actions
+                                    .child(
+                                        Button::new(format!("workflow-configure-{}", workflow.id))
+                                            .ghost()
+                                            .small()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .selected(cfg_active)
+                                            .tooltip(self.tr("配置并发与模型策略", "Configure workflow"))
+                                            .accessibility_label(
+                                                self.tr("配置工作流", "Configure workflow"),
+                                            )
+                                            .child(Icon::new(Glyph::SlidersHorizontal).size(px(14.)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_tool_expansion(&cfg_key);
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("workflow-expand-{}", workflow.id))
+                                            .ghost()
+                                            .small()
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .tooltip(self.tr("展开工作流", "Expand workflow"))
+                                            .accessibility_label(
+                                                self.tr("展开工作流", "Expand workflow"),
+                                            )
+                                            .child(Icon::new(Glyph::Maximize2).size(px(14.)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_workflow_pane(
+                                                    &session_id,
+                                                    &workflow_id,
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                                cx.stop_propagation();
+                                            })),
+                                    )
                             }),
                     ),
             )
@@ -497,12 +518,19 @@ impl PiDesktopApp {
                     )
                 });
         }
+        let configure_open = self
+            .transcript_ui
+            .expanded_tools
+            .contains(&scope.key(&["configure"]));
         div()
             .w_full()
             .min_w_0()
             .v_flex()
-            .gap_5()
+            .gap_3()
             .child(card)
+            .when(configure_open, |column| {
+                column.child(self.workflow_configure_bar(scope, workflow, c, cx))
+            })
             .when(!workflow.changes.is_empty(), |column| {
                 column.child(self.workflow_changes(scope, workflow, c, cx))
             })

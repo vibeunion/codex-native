@@ -1270,14 +1270,19 @@ impl PiDesktopApp {
             return;
         };
         let hunks = review::parse_unified_diff(&self.review.diff);
-        let Some(hunk) = hunks.get(hunk_idx) else {
+        let Some(hunk) = hunks.get(hunk_idx).cloned() else {
             return;
         };
-        let Some(patch) = review::build_line_patch(&file_path, hunk, &[line_idx], reverse) else {
-            return;
-        };
+        let (_, extras) = self.resolve_scoped_review_roots();
         self.run_review_git_op(
-            move |ws| async move { review::apply_hunk_patch(&ws, &patch, cached, reverse).await },
+            move |ws| async move {
+                let (repo, rel) = review::resolve_multi_repo_target(&ws, &extras, &file_path);
+                let Some(patch) = review::build_line_patch(&rel, &hunk, &[line_idx], reverse)
+                else {
+                    return Ok(());
+                };
+                review::apply_hunk_patch(&repo, &patch, cached, reverse).await
+            },
             cx,
         );
     }
@@ -1290,7 +1295,7 @@ impl PiDesktopApp {
         if self.review_ui.review_action_busy {
             return;
         }
-        let ws = self.active_workspace_dir();
+        let ws = self.active_scoped_review_repo_dir();
         let mode = self.review.mode;
         let custom_base = self.review_ui.review_custom_base_ref.clone();
         self.review_ui.review_action_busy = true;
@@ -1755,17 +1760,22 @@ impl PiDesktopApp {
                         && this
                             .sync_remote.gist_sync_dirty_at
                             .is_some_and(|t| now.saturating_sub(t) >= 5);
+                    let user_idle_ready = idle_for_watch
+                        && this.native_ui.last_user_activity_at.elapsed()
+                            >= std::time::Duration::from_secs(180);
                     let scheduled_auto_due = allow_auto_triggers
                         && this.auto_state.automations.iter().any(|job| {
                             job.enabled
                                 && job.next_run <= now
-                                && matches!(
+                                && (matches!(
                                     job.trigger_kind,
                                     desktop_state::AutomationTriggerKind::Schedule
                                         | desktop_state::AutomationTriggerKind::GitHubIssues
                                         | desktop_state::AutomationTriggerKind::GitHubPrComments
                                         | desktop_state::AutomationTriggerKind::GitHubCiFailed
-                                )
+                                ) || (user_idle_ready
+                                    && job.trigger_kind
+                                        == desktop_state::AutomationTriggerKind::IdleQueue))
                         });
                     let skill_rec_active = this.native_ui.live_skill_recorder.is_recording();
                     let has_fast_work = !idle_for_watch
@@ -2152,19 +2162,28 @@ impl PiDesktopApp {
                                 }
                             }
                         }
+                        let idle_queue_ready = this.active_runs.is_empty()
+                            && this.native_ui.last_user_activity_at.elapsed()
+                                >= std::time::Duration::from_secs(180);
                         if let Some(index) = this.auto_state.automations.iter().position(|job| {
                             job.enabled
                                 && job.next_run <= now
-                                && matches!(
+                                && (matches!(
                                     job.trigger_kind,
                                     desktop_state::AutomationTriggerKind::Schedule
                                         | desktop_state::AutomationTriggerKind::GitHubIssues
                                         | desktop_state::AutomationTriggerKind::GitHubPrComments
                                         | desktop_state::AutomationTriggerKind::GitHubCiFailed
-                                )
+                                ) || (idle_queue_ready
+                                    && job.trigger_kind
+                                        == desktop_state::AutomationTriggerKind::IdleQueue))
                         }) {
                             let kind = this.auto_state.automations[index].trigger_kind;
-                            if kind == desktop_state::AutomationTriggerKind::Schedule {
+                            if matches!(
+                                kind,
+                                desktop_state::AutomationTriggerKind::Schedule
+                                    | desktop_state::AutomationTriggerKind::IdleQueue
+                            ) {
                                 this.trigger_automation_job(index, cx);
                             } else {
                                 this.auto_state.automations[index].next_run =

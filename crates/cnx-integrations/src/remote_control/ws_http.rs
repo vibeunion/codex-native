@@ -484,7 +484,23 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 )
                 .await;
             };
-            let cmd: RemoteInboundCommand = match serde_json::from_slice(&req.body) {
+            let raw_val: Value = match serde_json::from_slice(&req.body) {
+                Ok(v) => v,
+                Err(err) => {
+                    return write_http_json(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        json!({ "error": format!("Invalid command JSON: {err}") }),
+                    )
+                    .await;
+                }
+            };
+            let client_cmd_id = raw_val
+                .get("client_cmd_id")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let cmd: RemoteInboundCommand = match serde_json::from_value(raw_val) {
                 Ok(c) => c,
                 Err(err) => {
                     return write_http_json(
@@ -496,8 +512,18 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                     .await;
                 }
             };
-            gateway.enqueue_inbound_command(&device_id, cmd);
-            write_http_json(&mut stream, 200, "OK", json!({ "ok": true })).await
+            let accepted = gateway.enqueue_inbound_command_idempotent(
+                &device_id,
+                client_cmd_id.as_deref(),
+                cmd,
+            );
+            write_http_json(
+                &mut stream,
+                200,
+                "OK",
+                json!({ "ok": true, "deduplicated": !accepted }),
+            )
+            .await
         }
         ("POST", "/api/transcribe") => {
             let Some(tok) = extract_bearer_token(&req) else {
@@ -656,13 +682,17 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
                 return Ok(());
             };
 
+            let last_ack_seq = req
+                .query
+                .get("last_ack_seq")
+                .and_then(|s| s.trim().parse::<u64>().ok());
             let accept = compute_ws_accept_key(&ws_key);
             let handshake = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             stream.write_all(handshake.as_bytes()).await?;
             stream.flush().await?;
-            run_websocket_session(stream, device_id, gateway).await
+            run_websocket_session(stream, device_id, last_ack_seq, gateway).await
         }
         _ => {
             write_http_json(
@@ -679,19 +709,37 @@ pub async fn serve_connection<S: AsyncRead + AsyncWrite + Unpin>(
 async fn run_websocket_session<S: AsyncRead + AsyncWrite + Unpin>(
     mut stream: S,
     device_id: String,
+    last_ack_seq: Option<u64>,
     gateway: Arc<RemoteControlGateway>,
 ) -> Result<()> {
     let mut broadcast_rx = gateway.subscribe_events();
 
-    // Immediately push current snapshot upon connect.
-    let initial_msg = serde_json::to_vec(&json!({
-        "type": "snapshot",
-        "snapshot": gateway.latest_snapshot(),
-    }))?;
-    stream
-        .write_all(&encode_server_ws_frame(WsOpcode::Text, &initial_msg))
-        .await?;
-    stream.flush().await?;
+    // Replay missed monotonic frames when `last_ack_seq` is supplied, otherwise push latest snapshot.
+    let replayed = last_ack_seq
+        .map(|ack| gateway.replay_since(ack))
+        .unwrap_or_default();
+    if !replayed.is_empty() {
+        for frame in replayed {
+            stream
+                .write_all(&encode_server_ws_frame(
+                    WsOpcode::Text,
+                    frame.payload_json.as_bytes(),
+                ))
+                .await?;
+        }
+        stream.flush().await?;
+    } else if last_ack_seq.is_none_or(|ack| ack < gateway.latest_seq() || gateway.latest_seq() == 0)
+    {
+        let initial_msg = serde_json::to_vec(&json!({
+            "type": "snapshot",
+            "seq": gateway.latest_seq(),
+            "snapshot": gateway.latest_snapshot(),
+        }))?;
+        stream
+            .write_all(&encode_server_ws_frame(WsOpcode::Text, &initial_msg))
+            .await?;
+        stream.flush().await?;
+    }
 
     let mut frag_buf: Vec<u8> = Vec::new();
     let mut ping_interval = tokio::time::interval(Duration::from_secs(25));
@@ -729,6 +777,7 @@ async fn run_websocket_session<S: AsyncRead + AsyncWrite + Unpin>(
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         let snap_bytes = serde_json::to_vec(&json!({
                             "type": "snapshot",
+                            "seq": gateway.latest_seq(),
                             "snapshot": gateway.latest_snapshot(),
                         }))?;
                         if stream.write_all(&encode_server_ws_frame(WsOpcode::Text, &snap_bytes)).await.is_err() {
@@ -781,8 +830,18 @@ fn handle_ws_text_message(gateway: &RemoteControlGateway, device_id: &str, paylo
     if !gateway.is_device_active(device_id) {
         return;
     }
-    if let Ok(cmd) = serde_json::from_slice::<RemoteInboundCommand>(payload) {
-        gateway.enqueue_inbound_command(device_id, cmd);
+    if let Ok(raw_val) = serde_json::from_slice::<Value>(payload) {
+        let client_cmd_id = raw_val
+            .get("client_cmd_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Ok(cmd) = serde_json::from_value::<RemoteInboundCommand>(raw_val) {
+            let _ = gateway.enqueue_inbound_command_idempotent(
+                device_id,
+                client_cmd_id.as_deref(),
+                cmd,
+            );
+        }
     }
 }
 

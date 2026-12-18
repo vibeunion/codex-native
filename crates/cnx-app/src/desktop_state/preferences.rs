@@ -275,7 +275,60 @@ pub struct Preferences {
     #[serde(default)]
     pub statusline_mode: String,
     #[serde(default)]
+    pub window_capture_destination: WindowCaptureDestination,
+    #[serde(default)]
+    pub review_delivery_detached: bool,
+    #[serde(default)]
     pub workspace_workbench_layouts: HashMap<String, PersistedWorkspaceWorkbenchLayout>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowCaptureDestination {
+    #[default]
+    Automatic,
+    CurrentThread,
+    NewThread,
+}
+
+impl WindowCaptureDestination {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::CurrentThread, Self::NewThread];
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Automatic => Self::CurrentThread,
+            Self::CurrentThread => Self::NewThread,
+            Self::NewThread => Self::Automatic,
+        }
+    }
+
+    pub const fn label_zh_en(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Automatic => (
+                "自动路由（60 秒内活跃留当前会话，否则新建）",
+                "Automatic (current thread if active <= 60s, else new)",
+            ),
+            Self::CurrentThread => ("始终附加到当前会话", "Always Current Thread"),
+            Self::NewThread => ("始终新建独立会话", "Always New Thread"),
+        }
+    }
+
+    /// Resolves whether a global window capture should open a fresh thread.
+    /// Under `Automatic`, attaches to the active thread if the user interacted with it
+    /// within the past 60 seconds (`Some(secs) if secs <= 60`), otherwise starts a new thread.
+    pub const fn resolve_to_new_thread(
+        self,
+        elapsed_since_last_interaction_secs: Option<u64>,
+    ) -> bool {
+        match self {
+            Self::CurrentThread => false,
+            Self::NewThread => true,
+            Self::Automatic => match elapsed_since_last_interaction_secs {
+                Some(secs) => secs > 60,
+                None => true,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +585,7 @@ pub struct ModelRoutingConfig {
     pub subagent_model: String,
     pub compact_model: String,
     pub summary_model: String,
+    pub review_model: String,
     pub fallback_models: Vec<String>,
 }
 
@@ -858,6 +912,8 @@ impl Default for Preferences {
             voice_muted: false,
             max_conversation_width_px: 0,
             statusline_mode: String::new(),
+            window_capture_destination: WindowCaptureDestination::Automatic,
+            review_delivery_detached: false,
             workspace_workbench_layouts: HashMap::new(),
         }
     }
@@ -921,6 +977,10 @@ pub struct DesktopSettingsBundle {
     pub personality: cnx_runtime::AgentPersonality,
     pub custom_personality_note: String,
     pub max_agent_iterations: usize,
+    #[serde(default)]
+    pub window_capture_destination: Option<WindowCaptureDestination>,
+    #[serde(default)]
+    pub review_delivery_detached: Option<bool>,
     pub approval_rules: Vec<cnx_runtime::ApprovalRule>,
     pub automations: Vec<Automation>,
 }
@@ -952,6 +1012,8 @@ pub fn export_safe_settings_bundle_json(
         personality: prefs.personality,
         custom_personality_note: prefs.custom_personality_note.clone(),
         max_agent_iterations: prefs.max_agent_iterations,
+        window_capture_destination: Some(prefs.window_capture_destination),
+        review_delivery_detached: Some(prefs.review_delivery_detached),
         approval_rules: approval_rules.to_vec(),
         automations: automations.to_vec(),
     };
@@ -966,6 +1028,12 @@ pub fn apply_safe_settings_bundle_json(
 ) -> anyhow::Result<usize> {
     let bundle: DesktopSettingsBundle = serde_json::from_str(raw_json)
         .map_err(|err| anyhow::anyhow!("Invalid settings bundle JSON: {err}"))?;
+    if let Some(dest) = bundle.window_capture_destination {
+        prefs.window_capture_destination = dest;
+    }
+    if let Some(detached) = bundle.review_delivery_detached {
+        prefs.review_delivery_detached = detached;
+    }
     prefs.language = bundle.language;
     prefs.theme = bundle.theme;
     if bundle.ui_font_size_px > 0 {
@@ -1199,5 +1267,33 @@ mod tests {
             decoded.workspace_workbench_layouts.get("/repo"),
             Some(&layout)
         );
+    }
+
+    #[test]
+    fn window_capture_destination_sixty_second_rule_and_review_routing_roundtrip() {
+        assert!(!WindowCaptureDestination::Automatic.resolve_to_new_thread(Some(0)));
+        assert!(!WindowCaptureDestination::Automatic.resolve_to_new_thread(Some(60)));
+        assert!(WindowCaptureDestination::Automatic.resolve_to_new_thread(Some(61)));
+        assert!(WindowCaptureDestination::Automatic.resolve_to_new_thread(None));
+        assert!(!WindowCaptureDestination::CurrentThread.resolve_to_new_thread(Some(999)));
+        assert!(WindowCaptureDestination::NewThread.resolve_to_new_thread(Some(5)));
+
+        let mut prefs = Preferences {
+            window_capture_destination: WindowCaptureDestination::NewThread,
+            review_delivery_detached: true,
+            ..Preferences::default()
+        };
+        prefs.model_routing.review_model = "review-specialist-v1".into();
+        let bundle_json = export_safe_settings_bundle_json(&prefs, &[], &[]).unwrap();
+        let mut imported = Preferences::default();
+        apply_safe_settings_bundle_json(&bundle_json, &mut imported, &mut Vec::new(), &mut Vec::new())
+            .unwrap();
+        assert_eq!(imported.window_capture_destination, WindowCaptureDestination::NewThread);
+        assert!(imported.review_delivery_detached);
+
+        let encoded = serde_json::to_string(&prefs).unwrap();
+        let decoded: Preferences = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.model_routing.review_model, "review-specialist-v1");
+        assert!(decoded.review_delivery_detached);
     }
 }

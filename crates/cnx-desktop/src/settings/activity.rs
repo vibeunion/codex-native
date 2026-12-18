@@ -1565,7 +1565,44 @@ impl PiDesktopApp {
                                         .gap(px(4.))
                                         .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("摘要 / Commit 模型", "Summary Model")))
                                         .child(Input::new(&ph_inputs.route_summary_input).h(px(30.))),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(140.))
+                                        .v_flex()
+                                        .gap(px(4.))
+                                        .child(div().text_size(px(11.)).text_color(rgba(c.foreground_subtle)).child(self.tr("/review 审查模型", "/review Model")))
+                                        .child(Input::new(&ph_inputs.route_review_input).h(px(30.))),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .py(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgba(c.foreground_subtle))
+                                        .child(self.tr(
+                                            "独立审查会话交付（执行 /review 时新建专用 [审查] 线程，不污染当前编码线程）",
+                                            "Detached Review Delivery (open a dedicated [Review] thread on /review instead of inline)",
+                                        )),
+                                )
+                                .child(SettingsSwitch::new(
+                                    "review-delivery-detached-switch",
+                                    self.preferences.review_delivery_detached,
+                                    self.preferences.reduced_motion,
+                                    self.tr("独立审查会话", "Detached review thread").into(),
+                                    cx.listener(|this, checked: &bool, _, cx| {
+                                        this.preferences.review_delivery_detached = *checked;
+                                        this.persist_active_session();
+                                        cx.notify();
+                                    }),
+                                )),
                         )
                         .child(
                             div()

@@ -1055,6 +1055,20 @@ impl PiDesktopApp {
                         }
                     })
                     .child({
+                        let zen_active = !self.sidebar.sidebar_visible
+                            && !self.review_ui.review_visible
+                            && self.aux_ui.conversation_only_saved_chrome.is_some();
+                        let focus_tip = self.tr(
+                            "纯对话专注模式 (⌘⇧O / Ctrl+X O)：一键收起或恢复左右侧栏，保持输入草稿与光标不丢失",
+                            "Conversation-Only Focus (⌘⇧O / Ctrl+X O): hide/restore both sidebars while preserving composer draft",
+                        );
+                        icon_button("toggle-conversation-only", focus_tip, Glyph::Maximize)
+                            .selected(zen_active)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_conversation_only_mode(cx);
+                            }))
+                    })
+                    .child({
                         let is_zh = self.language == Language::Chinese;
                         let lang = self.language;
                         let app = cx.entity().downgrade();

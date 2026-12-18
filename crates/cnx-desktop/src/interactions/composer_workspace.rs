@@ -3133,6 +3133,9 @@ impl PiDesktopApp {
                     self.new_worktree_conversation(window, cx)
                 }
                 command_palette::PaletteAction::TogglePlanMode => self.toggle_plan_mode(cx),
+                command_palette::PaletteAction::ToggleConversationOnly => {
+                    self.toggle_conversation_only_mode(cx)
+                }
                 command_palette::PaletteAction::ToggleReview => self.toggle_review(window, cx),
                 command_palette::PaletteAction::ToggleTerminal => self.toggle_terminal(cx),
                 command_palette::PaletteAction::OpenSettings => {
@@ -3772,6 +3775,285 @@ impl PiDesktopApp {
             });
         })
         .detach();
+    }
+
+    pub fn toggle_conversation_only_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some((saved_left, saved_right)) = self.aux_ui.conversation_only_saved_chrome.take() {
+            if !self.sidebar.sidebar_visible && !self.review_ui.review_visible {
+                self.sidebar.sidebar_visible = saved_left;
+                self.review_ui.review_visible = saved_right;
+                self.status_message = self
+                    .tr("已退出纯对话专注模式，恢复侧栏布局", "Exited Conversation-Only Focus mode")
+                    .into();
+                cx.notify();
+                return;
+            }
+        }
+        let cur_left = self.sidebar.sidebar_visible;
+        let cur_right = self.review_ui.review_visible;
+        if cur_left || cur_right {
+            self.aux_ui.conversation_only_saved_chrome = Some((cur_left, cur_right));
+            self.sidebar.sidebar_visible = false;
+            self.review_ui.review_visible = false;
+            self.status_message = self
+                .tr(
+                    "已进入纯对话专注模式 (⌘⇧O / Ctrl+X O 恢复)",
+                    "Entered Conversation-Only Focus mode (⌘⇧O / Ctrl+X O to restore)",
+                )
+                .into();
+        } else {
+            self.sidebar.sidebar_visible = true;
+            self.status_message = self
+                .tr("已恢复侧栏视图", "Restored sidebar chrome")
+                .into();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn rebuild_manifest_extension_slots(&mut self) {
+        use crate::extension_slots::{
+            sanitize_extension_icon, ExtensionHostLifecycle, ExtensionSlotDescriptor,
+            ExtensionSlotSurface, ExtensionUnreadBadge,
+        };
+        let mut built = Vec::new();
+        if let Some(ref snap) = self.codex_eco.codex_plugins {
+            for plug in &snap.plugins {
+                let effective_enabled = self
+                    .preferences
+                    .codex_plugin_overrides
+                    .get(&plug.id)
+                    .copied()
+                    .unwrap_or(plug.enabled_in_codex_config);
+                if !effective_enabled {
+                    continue;
+                }
+                let ext_id = format!("plugin:{}", plug.id);
+                let default_icon = match plug
+                    .manifest
+                    .interface
+                    .as_ref()
+                    .and_then(|i| i.category.as_deref())
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "git" | "scm" | "vcs" => "git-branch",
+                    "web" | "browser" | "search" => "globe",
+                    "data" | "database" | "sql" => "database",
+                    "terminal" | "shell" | "cli" => "terminal",
+                    "security" | "policy" => "shield",
+                    _ => "puzzle",
+                };
+                for contrib in &plug.manifest.extension_slots {
+                    let parsed_surface = match contrib.slot.trim().to_ascii_lowercase().as_str() {
+                        "composer.status" | "composer_status" | "status" => {
+                            Some(ExtensionSlotSurface::ComposerStatus)
+                        }
+                        "nav.primary" | "nav_primary" | "nav" | "sidebar" => {
+                            Some(ExtensionSlotSurface::NavPrimary)
+                        }
+                        "composer.mention" | "composer_mention" | "mention" => {
+                            Some(ExtensionSlotSurface::ComposerMention)
+                        }
+                        _ => None,
+                    };
+                    let Some(slot_surface) = parsed_surface else {
+                        continue;
+                    };
+                    let icon_raw = contrib.icon.as_deref().unwrap_or(default_icon);
+                    let icon_name = sanitize_extension_icon(icon_raw).to_string();
+                    let badge = match contrib.badge_count {
+                        Some(0) | None => ExtensionUnreadBadge::None,
+                        Some(n) => ExtensionUnreadBadge::Count(n),
+                    };
+                    let display_title = contrib
+                        .title
+                        .clone()
+                        .or_else(|| {
+                            plug.manifest
+                                .interface
+                                .as_ref()
+                                .and_then(|i| i.display_name.clone())
+                        })
+                        .unwrap_or_else(|| plug.name.clone());
+                    built.push(ExtensionSlotDescriptor {
+                        extension_id: ext_id.clone(),
+                        slot: slot_surface,
+                        title: display_title.clone(),
+                        subtitle: contrib
+                            .subtitle
+                            .clone()
+                            .or_else(|| Some(plug.version.clone())),
+                        icon_name,
+                        status_pill_text: Some(
+                            contrib.status_text.clone().unwrap_or(display_title),
+                        ),
+                        mention_trigger: Some(
+                            contrib
+                                .mention_trigger
+                                .clone()
+                                .unwrap_or_else(|| plug.id.clone()),
+                        ),
+                        badge,
+                        lifecycle: ExtensionHostLifecycle::Running,
+                    });
+                }
+            }
+        }
+        self.aux_ui.extension_slots = built;
+    }
+
+    pub(crate) fn effective_extension_slots(
+        &self,
+        surface: crate::extension_slots::ExtensionSlotSurface,
+    ) -> Vec<crate::extension_slots::ExtensionSlotDescriptor> {
+        use crate::extension_slots::{
+            ExtensionHostLifecycle, ExtensionSlotDescriptor, ExtensionSlotSurface,
+            ExtensionUnreadBadge,
+        };
+        let mut declared_plugin_ids: HashSet<String> = HashSet::new();
+        for s in &self.aux_ui.extension_slots {
+            declared_plugin_ids.insert(s.extension_id.clone());
+        }
+        let mut out: Vec<ExtensionSlotDescriptor> = self
+            .aux_ui
+            .extension_slots
+            .iter()
+            .filter(|s| s.slot == surface)
+            .map(|s| {
+                let mut cloned = s.clone();
+                if self
+                    .aux_ui
+                    .stopped_extension_ids
+                    .contains(&cloned.extension_id)
+                {
+                    cloned.lifecycle = ExtensionHostLifecycle::Stopped;
+                }
+                cloned
+            })
+            .collect();
+
+        for (srv_id, srv_name, tool_cnt, connected) in self.mcp_manager.server_summaries() {
+            let ext_id = format!("mcp:{srv_id}");
+            let lifecycle = if !connected || self.aux_ui.stopped_extension_ids.contains(&ext_id) {
+                ExtensionHostLifecycle::Stopped
+            } else {
+                ExtensionHostLifecycle::Running
+            };
+            if surface == ExtensionSlotSurface::ComposerStatus {
+                out.push(ExtensionSlotDescriptor {
+                    extension_id: ext_id,
+                    slot: surface,
+                    title: srv_name.clone(),
+                    subtitle: Some(format!("{tool_cnt} tools")),
+                    icon_name: "cpu".into(),
+                    status_pill_text: Some(format!("{srv_name} · {tool_cnt}")),
+                    mention_trigger: Some(srv_id),
+                    badge: if connected {
+                        ExtensionUnreadBadge::None
+                    } else {
+                        ExtensionUnreadBadge::Dot
+                    },
+                    lifecycle,
+                });
+            }
+        }
+
+        for plug in self
+            .preferences
+            .installed_plugins
+            .iter()
+            .filter(|p| p.enabled)
+            .take(6)
+        {
+            let ext_id = format!("plugin:{}", plug.id);
+            if declared_plugin_ids.contains(&ext_id) {
+                continue;
+            }
+            let lifecycle = if self.aux_ui.stopped_extension_ids.contains(&ext_id) {
+                ExtensionHostLifecycle::Stopped
+            } else {
+                ExtensionHostLifecycle::Running
+            };
+            if matches!(
+                surface,
+                ExtensionSlotSurface::ComposerStatus | ExtensionSlotSurface::ComposerMention
+            ) {
+                let plug_name = cnx_runtime::builtin_plugin_catalog()
+                    .into_iter()
+                    .find(|item| item.id == plug.id)
+                    .map(|item| {
+                        if self.language == Language::Chinese {
+                            item.name_zh
+                        } else {
+                            item.name
+                        }
+                    })
+                    .unwrap_or_else(|| plug.id.clone());
+                out.push(ExtensionSlotDescriptor {
+                    extension_id: ext_id,
+                    slot: surface,
+                    title: plug_name.clone(),
+                    subtitle: Some(plug.version.clone()),
+                    icon_name: "puzzle".into(),
+                    status_pill_text: Some(plug_name.clone()),
+                    mention_trigger: Some(plug.id.clone()),
+                    badge: ExtensionUnreadBadge::None,
+                    lifecycle,
+                });
+            }
+        }
+        out
+    }
+
+    pub(crate) fn reload_extension_slot(
+        &mut self,
+        extension_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.aux_ui.stopped_extension_ids.remove(&extension_id);
+        if let Some(mcp_id) = extension_id.strip_prefix("mcp:") {
+            self.restart_mcp_server(mcp_id, cx);
+        } else if extension_id.starts_with("plugin:") {
+            self.refresh_codex_ecosystem(cx);
+        }
+        let msg = if self.language == Language::Chinese {
+            format!("已重新加载扩展宿主 `{extension_id}`")
+        } else {
+            format!("Reloaded extension host `{extension_id}`")
+        };
+        self.push_toast(crate::toast_stack::ToastKind::Info, msg.clone(), None, cx);
+        self.status_message = msg;
+        cx.notify();
+    }
+
+    pub(crate) fn takeover_remote_continuity_session(
+        &mut self,
+        session_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        let _ = swap_active_session(
+            &mut self.session,
+            &mut self.session_history,
+            &mut self.session_summaries,
+            &session_id,
+        );
+        for item in &mut self.conversations {
+            item.is_active = item.id == self.session.id;
+        }
+        self.settings_ui.show_settings = false;
+        self.unread_completed_sessions.remove(&self.session.id);
+        self.scroll_ui.scroll_pinned = true;
+        self.scroll_ui.transcript_list.scroll_to_end();
+        let msg = if self.language == Language::Chinese {
+            format!("已从远程进度无缝接管会话「{}」", self.session.title)
+        } else {
+            format!("Took over active session \"{}\" from remote progress", self.session.title)
+        };
+        self.push_toast(crate::toast_stack::ToastKind::Success, msg.clone(), None, cx);
+        self.status_message = msg;
+        self.notify_transcript(cx);
+        cx.notify();
     }
 }
 

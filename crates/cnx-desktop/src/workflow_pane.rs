@@ -283,7 +283,160 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    fn amend_and_resume_workflow_action(
+    pub(crate) fn apply_workflow_amendment_action(
+        &mut self,
+        session_id: &str,
+        workflow_id: &str,
+        max_concurrency: usize,
+        model_tier_override: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clamped_cap = max_concurrency.clamp(1, 5);
+        let normalized_tier = model_tier_override
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "fast" | "strong"));
+        if session_id == self.session.id {
+            let _ = self.workflow_controls.amend(
+                workflow_id,
+                cnx_runtime::WorkflowRuntimeAmendment {
+                    max_concurrency: clamped_cap,
+                    model_tier_override: normalized_tier.clone(),
+                },
+            );
+        }
+        if let Some(state) = self.task_states.get_mut(session_id) {
+            if let Some(wf) = state.workflows.iter_mut().find(|w| w.id == workflow_id) {
+                let meta = wf
+                    .meta
+                    .get_or_insert_with(cnx_runtime::workflow::WorkflowRunMeta::default);
+                meta.max_concurrency = Some(clamped_cap);
+                meta.model_tier_override = normalized_tier.clone();
+                wf.revision = wf.revision.saturating_add(1);
+            }
+        }
+        let tier_desc = normalized_tier.as_deref().unwrap_or("inherit");
+        self.status_message = if self.language == Language::Chinese {
+            format!("工作流策略已更新：并发 {clamped_cap}x · 模型层级 {tier_desc}")
+        } else {
+            format!("Updated workflow policy: {clamped_cap}x concurrency · tier {tier_desc}")
+        };
+        self.persist_active_session();
+        cx.notify();
+    }
+
+    pub(crate) fn undo_workflow_changes_action(
+        &mut self,
+        session_id: &str,
+        workflow_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workflow) = self
+            .task_states
+            .get(session_id)
+            .and_then(|s| s.workflows.iter().find(|w| w.id == workflow_id))
+            .cloned()
+        else {
+            return;
+        };
+        if workflow.status == Status::Running
+            || workflow.meta.as_ref().is_some_and(|m| m.changes_undone)
+        {
+            return;
+        }
+        let mut sources: Vec<(Option<PathBuf>, Option<String>)> = Vec::new();
+        for stage in &workflow.stages {
+            for node in &stage.nodes {
+                let wt = node
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from);
+                let patch = node
+                    .patch_preview
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string);
+                if wt.is_some() || patch.is_some() {
+                    sources.push((wt, patch));
+                }
+            }
+        }
+        if sources.is_empty() {
+            return;
+        }
+        // Reverse patches in LIFO worker/stage order so multi-stage layers unwind cleanly.
+        sources.reverse();
+        let main_ws = self.active_workspace_dir();
+        let sid_owned = session_id.to_string();
+        let wid_owned = workflow_id.to_string();
+        self.run_error = None;
+        let task = self.runtime.spawn(async move {
+            let mut reversed_count = 0usize;
+            for (wt_opt, patch_opt) in sources {
+                let mut reversed_here = false;
+                if let Some(wt_path) = wt_opt {
+                    if wt_path.exists() {
+                        cnx_runtime::reverse_swarm_worktree_patch(&main_ws, &wt_path).await?;
+                        reversed_here = true;
+                    }
+                }
+                if !reversed_here {
+                    if let Some(patch_str) = patch_opt {
+                        cnx_runtime::reverse_patch_bytes_in_workspace(
+                            &main_ws,
+                            patch_str.as_bytes(),
+                        )
+                        .await?;
+                        reversed_here = true;
+                    }
+                }
+                if reversed_here {
+                    reversed_count += 1;
+                }
+            }
+            Ok::<usize, anyhow::Error>(reversed_count)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(Ok(count)) => {
+                        if let Some(state) = this.task_states.get_mut(&sid_owned) {
+                            if let Some(wf) =
+                                state.workflows.iter_mut().find(|w| w.id == wid_owned)
+                            {
+                                let meta = wf.meta.get_or_insert_with(
+                                    cnx_runtime::workflow::WorkflowRunMeta::default,
+                                );
+                                meta.changes_undone = true;
+                                wf.revision = wf.revision.saturating_add(1);
+                            }
+                        }
+                        this.status_message = if this.language == Language::Chinese {
+                            format!("已逆向撤销 {count} 个工作流切片补丁")
+                        } else {
+                            format!("Undid patches from {count} workflow worker(s)")
+                        };
+                        this.persist_active_session();
+                        if this.review_ui.review_visible {
+                            this.refresh_review(cx);
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        this.run_error = Some(err.to_string());
+                    }
+                    Err(err) => {
+                        this.run_error = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn amend_and_resume_workflow_action(
         &mut self,
         session_id: &str,
         workflow_id: &str,

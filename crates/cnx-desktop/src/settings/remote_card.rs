@@ -213,7 +213,228 @@ impl PiDesktopApp {
                     ),
             )
             .when(enabled, |col| {
+                let latest_seq = self.native_ui.remote_gateway.latest_seq();
+                let remote_snap = self.native_ui.remote_gateway.latest_snapshot();
+                let remote_msg_cnt = remote_snap
+                    .transcripts
+                    .get(&self.session.id)
+                    .map(|v| v.len())
+                    .unwrap_or(self.session.messages.len());
+                let remote_running = remote_snap
+                    .threads
+                    .iter()
+                    .any(|t| t.id == self.session.id && t.running)
+                    || self.is_executing;
+                let continuity_cmp = crate::extension_slots::build_continuity_comparison(
+                    &self.session.id,
+                    &self.session.title,
+                    self.session.messages.len(),
+                    remote_msg_cnt,
+                    remote_running,
+                    remote_snap.pending_approvals.len(),
+                    remote_snap.pending_questions.len(),
+                    latest_seq,
+                    paired_devices.len(),
+                );
+                let sem_health = if active_channel == RemoteQrChannel::RelayPro {
+                    match relay_snap.state {
+                        RelayConnectionState::Connected => {
+                            if remote_running {
+                                crate::extension_slots::SemanticConnectionHealth::SyncingProgress
+                            } else {
+                                crate::extension_slots::SemanticConnectionHealth::Connected
+                            }
+                        }
+                        RelayConnectionState::Connecting => {
+                            crate::extension_slots::SemanticConnectionHealth::Connecting
+                        }
+                        RelayConnectionState::QuotaExceeded
+                        | RelayConnectionState::LicenseExpired
+                        | RelayConnectionState::ConcurrencyExceeded
+                        | RelayConnectionState::AuthFailed => {
+                            crate::extension_slots::SemanticConnectionHealth::DegradedWarning
+                        }
+                        RelayConnectionState::Disabled | RelayConnectionState::Disconnected => {
+                            crate::extension_slots::SemanticConnectionHealth::Disconnected
+                        }
+                    }
+                } else if urls.direct_url_for_channel(active_channel).is_some() {
+                    if remote_running {
+                        crate::extension_slots::SemanticConnectionHealth::SyncingProgress
+                    } else {
+                        crate::extension_slots::SemanticConnectionHealth::Connected
+                    }
+                } else {
+                    crate::extension_slots::SemanticConnectionHealth::DegradedWarning
+                };
+                let (health_zh, health_en) = sem_health.label_zh_en();
+                let health_lbl = if is_zh { health_zh } else { health_en };
+                let (health_bg, health_fg) = match sem_health {
+                    crate::extension_slots::SemanticConnectionHealth::Connected => {
+                        (rgba(c.interaction_confirmation_surface), rgb(c.accent_green))
+                    }
+                    crate::extension_slots::SemanticConnectionHealth::Connecting
+                    | crate::extension_slots::SemanticConnectionHealth::SyncingProgress => {
+                        (rgba(c.progress_surface), rgb(c.progress_foreground))
+                    }
+                    crate::extension_slots::SemanticConnectionHealth::DegradedWarning => {
+                        (rgba(c.destructive_surface), rgb(c.workflow_active))
+                    }
+                    crate::extension_slots::SemanticConnectionHealth::Disconnected => {
+                        (rgba(c.card_user_bg), rgba(c.foreground_subtle))
+                    }
+                };
+                let transport_badge = match active_channel {
+                    RemoteQrChannel::Lan => "TRANSPORT: LAN",
+                    RemoteQrChannel::Tailscale => "TRANSPORT: TAILSCALE",
+                    RemoteQrChannel::RelayPro => "TRANSPORT: E2EE RELAY",
+                    RemoteQrChannel::Custom => "TRANSPORT: CUSTOM",
+                };
+
                 col.child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(
+                        div()
+                            .px(px(16.))
+                            .pt(px(10.))
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .px(px(7.))
+                                            .py(px(2.))
+                                            .rounded(px(5.))
+                                            .border_1()
+                                            .border_color(rgba(c.settings_border))
+                                            .bg(rgba(c.card_user_bg))
+                                            .text_size(px(10.5))
+                                            .font_medium()
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(transport_badge),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(8.))
+                                            .py(px(2.))
+                                            .rounded_full()
+                                            .bg(health_bg)
+                                            .text_size(px(11.))
+                                            .font_semibold()
+                                            .text_color(health_fg)
+                                            .child(format!("{health_lbl} · seq #{latest_seq}")),
+                                    ),
+                            ),
+                    )
+                    .when_some(continuity_cmp, |col, cmp| {
+                        let takeover_sid = cmp.session_id.clone();
+                        let run_tag = if cmp.remote_running {
+                            self.tr("运行中", "Running")
+                        } else {
+                            self.tr("待命", "Idle")
+                        };
+                        let status_line = if is_zh {
+                            format!(
+                                "本地 {} / 远程 {} 条 (+{}) · 帧 #{} · 设备 {} 台 · 待处理审批 {} / 提问 {}",
+                                cmp.local_message_count,
+                                cmp.remote_message_count,
+                                cmp.missed_messages_delta,
+                                cmp.latest_seq,
+                                cmp.paired_device_count,
+                                cmp.remote_pending_approvals,
+                                cmp.remote_pending_questions
+                            )
+                        } else {
+                            format!(
+                                "Local {} / Remote {} msgs (+{}) · seq #{} · {} device(s) · approvals {} / questions {}",
+                                cmp.local_message_count,
+                                cmp.remote_message_count,
+                                cmp.missed_messages_delta,
+                                cmp.latest_seq,
+                                cmp.paired_device_count,
+                                cmp.remote_pending_approvals,
+                                cmp.remote_pending_questions
+                            )
+                        };
+                        col.child(
+                            div()
+                                .mx(px(16.))
+                                .mt(px(8.))
+                                .p(px(12.))
+                                .rounded(px(10.))
+                                .bg(rgb(c.remote_continuity_bg))
+                                .border_1()
+                                .border_color(rgba(c.remote_continuity_border))
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .v_flex()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(6.))
+                                                .child(
+                                                    div()
+                                                        .text_size(self.ui_text(12.5))
+                                                        .font_semibold()
+                                                        .text_color(rgb(c.remote_continuity_fg))
+                                                        .child(if is_zh {
+                                                            format!(
+                                                                "远程会话续接面板 · {}",
+                                                                cmp.session_title
+                                                            )
+                                                        } else {
+                                                            format!(
+                                                                "Remote Continuity · {}",
+                                                                cmp.session_title
+                                                            )
+                                                        }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .px(px(6.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(rgb(c.remote_continuity_surface))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(c.remote_continuity_fg))
+                                                        .child(run_tag),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(11.))
+                                                .text_color(rgb(c.remote_continuity_subtle))
+                                                .child(status_line),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("remote-continuity-takeover-btn")
+                                        .secondary()
+                                        .small()
+                                        .child(self.tr("一键无缝接管", "Take Over Here"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.takeover_remote_continuity_session(
+                                                takeover_sid.clone(),
+                                                cx,
+                                            );
+                                        })),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .px(px(16.))

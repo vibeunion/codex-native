@@ -36,6 +36,85 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(widget_id) = action.id.strip_prefix("widget_tweak_reset:") {
+            let controls: Vec<crate::widget_state_model::TweakControlSpec> = action
+                .payload
+                .as_ref()
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            self.aux_ui.widget_states.reset_widget(
+                &self.session.id,
+                widget_id,
+                widget_id,
+                &controls,
+            );
+            self.session.widget_states = self
+                .aux_ui
+                .widget_states
+                .export_session_json(&self.session.id);
+            self.session.updated_at = desktop_state::now() as i64 * 1000;
+            self.persist_active_session();
+            self.aux_ui.last_thread_interaction_at = Some(std::time::Instant::now());
+            self.status_message = self
+                .tr(
+                    "已重置组件交互参数（将在下一轮发送时同步给模型）",
+                    "Reset widget parameters locally (will sync on next message)",
+                )
+                .into();
+            self.notify_transcript(cx);
+            cx.notify();
+            return;
+        }
+        if action.id.starts_with("widget_tweak_set:") {
+            if let Some(payload) = &action.payload {
+                let widget_id = payload
+                    .get("widget_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("widget");
+                let title = payload
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(widget_id);
+                let param_key = payload
+                    .get("param_key")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("value");
+                let next_val = payload
+                    .get("next_value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let controls: Vec<crate::widget_state_model::TweakControlSpec> = payload
+                    .get("controls")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                self.aux_ui.widget_states.apply_control_change(
+                    &self.session.id,
+                    widget_id,
+                    title,
+                    &controls,
+                    param_key,
+                    next_val.clone(),
+                );
+                self.session.widget_states = self
+                    .aux_ui
+                    .widget_states
+                    .export_session_json(&self.session.id);
+                self.session.updated_at = desktop_state::now() as i64 * 1000;
+                self.persist_active_session();
+                self.aux_ui.last_thread_interaction_at = Some(std::time::Instant::now());
+                self.status_message = if self.language == Language::Chinese {
+                    format!("已更新参数 {param_key} = {next_val}（本地暂存，不自动发送）")
+                } else {
+                    format!("Updated {param_key} = {next_val} locally (synced on next send)")
+                };
+                self.notify_transcript(cx);
+                cx.notify();
+            }
+            return;
+        }
+
         // 1. If copy_text is present, copy directly to system clipboard
         if let Some(text) = &action.copy_text {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.clone()));
@@ -375,12 +454,38 @@ impl PiDesktopApp {
         if prompt.trim().is_empty()
             && self.active_draft_images().is_empty()
             && self.active_draft_pasted_snippets().is_empty()
+            && self.active_draft_quote_chips().is_empty()
         {
             return;
         }
+        self.aux_ui.last_thread_interaction_at = Some(std::time::Instant::now());
         self.input_state
             .update(cx, |input, cx| input.clean(window, cx));
         self.draft_state.drafts.remove(&self.session.id);
+
+        let quote_chips = self
+            .aux_ui
+            .draft_quote_chips
+            .remove(&self.session.id)
+            .unwrap_or_default();
+        if let Some(quote_block) =
+            crate::widget_state_model::format_quote_chips_for_prompt(&quote_chips)
+        {
+            if prompt.trim().is_empty() {
+                prompt = quote_block;
+            } else {
+                prompt = format!("{quote_block}\n\n{}", prompt.trim_start());
+            }
+        }
+        if !prompt.trim_start().starts_with('/') {
+            if let Some(widget_ctx) = self
+                .aux_ui
+                .widget_states
+                .format_session_model_context(&self.session.id)
+            {
+                prompt = format!("{widget_ctx}\n\n{}", prompt.trim_start());
+            }
+        }
 
         let snippets = self
             .draft_state

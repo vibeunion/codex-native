@@ -475,6 +475,7 @@ impl PiDesktopApp {
                         self.rewind_turn_files(&editing_id, cx);
                         self.aux_ui.editing_rewind_files = false;
                     }
+                    self.record_codex_thread_rollback_before_cut(pos);
                     self.session.fork_branch_at(pos, Vec::new());
                 }
             }

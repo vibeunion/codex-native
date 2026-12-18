@@ -724,6 +724,14 @@ impl PiDesktopApp {
             .session_ref(&session_id)
             .and_then(|s| s.codex_thread_id.clone());
         #[cfg(feature = "codex-harness")]
+        let pending_codex_rollback_turns = self
+            .aux_ui
+            .pending_codex_rollbacks
+            .remove(&session_id)
+            .unwrap_or(0);
+        #[cfg(feature = "codex-harness")]
+        let codex_mcp_elicitations = self.mcp_manager.elicitation_sender();
+        #[cfg(feature = "codex-harness")]
         let requires_pi_exclusive = has_computer_mention
             || crate::workbench::mentions::prompt_requests_browser_focus(&last_user_prompt)
             || used_daemon_remote
@@ -758,6 +766,7 @@ impl PiDesktopApp {
                     policy_profile: profile,
                     plan_mode: codex_plan_mode,
                     existing_codex_thread_id,
+                    rollback_turns: pending_codex_rollback_turns,
                     preapproved_keys: codex_preapproved,
                     steer_queue: agent.steer_queue.clone(),
                     interrupt_flag: self
@@ -768,6 +777,7 @@ impl PiDesktopApp {
                     personality: Some(self.preferences.personality),
                     tool_approvals: Some(codex_approval_tx),
                     question_handler: Some(codex_question_tx),
+                    mcp_elicitations: codex_mcp_elicitations,
                 })
         } else {
             None
