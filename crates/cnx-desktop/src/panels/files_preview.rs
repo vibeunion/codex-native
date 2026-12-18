@@ -1660,6 +1660,8 @@ impl PiDesktopApp {
                     let subtlest = colors.foreground_subtlest;
                     let sel_bg = colors.card_user_bg;
                     let mono_font = cx.theme().mono_font_family.clone();
+                    let preview_code_px = self.code_text_px();
+                    let preview_row_h = px((f32::from(preview_code_px) * 1.48).round());
                     let lines_for_list = cached_lines.clone();
                     gpui::uniform_list("file-preview-lines", line_count, move |range, _window, _cx| {
                         range
@@ -1671,7 +1673,7 @@ impl PiDesktopApp {
                                 let app_row = app_entity.clone();
                                 div()
                                     .id(format!("fp-line-{ln}"))
-                                    .h(px(17.))
+                                    .h(preview_row_h)
                                     .h_flex()
                                     .items_center()
                                     .gap(px(6.))
@@ -1701,8 +1703,8 @@ impl PiDesktopApp {
                     .h_full()
                     .p_2()
                     .font_family(mono_font)
-                    .text_size(px(11.))
-                    .line_height(px(17.))
+                    .text_size(preview_code_px)
+                    .line_height(preview_row_h)
                     .track_scroll(&self.scroll_ui.file_preview_scroll)
                     .into_any_element()
                 })

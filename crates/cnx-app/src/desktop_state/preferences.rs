@@ -253,6 +253,8 @@ pub struct Preferences {
     pub trusted_hook_hashes: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub trusted_workspace_mcp_hashes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub plugin_user_configs: HashMap<String, HashMap<String, String>>,
     #[serde(default = "default_true")]
     pub enforce_hook_hash_trust: bool,
     #[serde(default = "default_prompt_presets")]
@@ -843,6 +845,7 @@ impl Default for Preferences {
             desktop_always_allowed_apps: Vec::new(),
             trusted_hook_hashes: std::collections::BTreeMap::new(),
             trusted_workspace_mcp_hashes: std::collections::BTreeMap::new(),
+            plugin_user_configs: HashMap::new(),
             enforce_hook_hash_trust: true,
             prompt_presets: default_prompt_presets(),
             rollout_token_budget: 0,

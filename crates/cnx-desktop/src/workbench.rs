@@ -45,6 +45,7 @@ pub(crate) mod slash_commands;
 pub(crate) mod specialized_tool_cards;
 mod splitters;
 mod thread_outline;
+mod side_pane_float;
 mod toast_overlay;
 mod views;
 mod vim_slash;
@@ -1852,8 +1853,11 @@ impl Render for PiDesktopApp {
                         .py(inset)
                         .pr(inset)
                         .when(!sidebar, |frame| frame.pl(inset))
-                        .child(left_column)
+                        .when(!(side_pane_docked && self.overlay_ui.side_pane_full_view), |frame| {
+                            frame.child(left_column)
+                        })
                         .when(side_pane_docked, |frame| {
+                            let full_view = self.overlay_ui.side_pane_full_view;
                             let right_w = crate::ui_primitives::effective_right_panel_width(
                                 viewport_width,
                                 self.preferences.right_panel_width_px,
@@ -1874,12 +1878,14 @@ impl Render for PiDesktopApp {
                                     self.review_view_with_window(Some(window), &colors, cx)
                                 });
                             frame
-                                .child(self.right_panel_resize_splitter(viewport_width, cx))
+                                .when(!full_view, |f| {
+                                    f.child(self.right_panel_resize_splitter(viewport_width, cx))
+                                })
                                 .child(
                                     div()
                                         .id("workspace-side-pane-island")
-                                        .w(right_w)
-                                        .flex_shrink_0()
+                                        .when(full_view, |d| d.flex_1().min_w_0().relative())
+                                        .when(!full_view, |d| d.w(right_w).flex_shrink_0())
                                         .h_full()
                                         .bg(rgb(colors.root_bg))
                                         .rounded(px(12.))
@@ -1887,7 +1893,12 @@ impl Render for PiDesktopApp {
                                         .border_color(side_island_border)
                                         .overflow_hidden()
                                         .shadow(crate::theme::stage_frame_shadows(is_dark))
-                                        .child(side_surface),
+                                        .child(side_surface)
+                                        .when(full_view, |d| {
+                                            d.child(self.side_pane_floating_composer_overlay(
+                                                &colors, is_dark, cx,
+                                            ))
+                                        }),
                                 )
                         })
                         .into_any_element()

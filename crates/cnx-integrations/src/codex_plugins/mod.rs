@@ -12,6 +12,7 @@ use cnx_tools::skills::Skill;
 mod discovery;
 mod migration;
 mod sync;
+mod user_config;
 
 pub(super) fn validate_plugin_segment(raw: &str, label: &str) -> anyhow::Result<String> {
     let trimmed = raw.trim();
@@ -93,6 +94,11 @@ pub use discovery::{
     discover_managed_and_external_codex_plugins, discover_managed_plugins,
 };
 pub use migration::{migrate_codex_plugins_to_managed, CodexPluginMigrationReport};
+pub use user_config::{
+    apply_plugin_user_config_to_hook, apply_plugin_user_config_to_mcp,
+    expand_plugin_template_vars, parse_plugin_user_config, resolve_plugin_data_dir,
+    PluginUserConfigField, PluginUserConfigFieldType,
+};
 pub use sync::{
     install_local_plugins_to_managed, install_marketplace_from_url,
     install_marketplace_from_url_to_managed, install_marketplace_plugin_subpath_to_managed,
@@ -170,6 +176,7 @@ pub struct CodexPluginManifest {
     pub mcp_servers_rel: Option<String>,
     pub apps_rel: Option<String>,
     pub interface: Option<CodexPluginInterface>,
+    pub user_config: Vec<PluginUserConfigField>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -187,6 +187,7 @@ fn compare_semver_like(a: &str, b: &str) -> std::cmp::Ordering {
 pub(super) fn parse_manifest(root_dir: &Path) -> Option<(CodexPluginManifest, Value)> {
     let candidates = [
         root_dir.join(".codex-plugin").join("plugin.json"),
+        root_dir.join(".cnx-plugin").join("plugin.json"),
         root_dir.join("plugin.json"),
     ];
     for path in candidates {
@@ -270,6 +271,7 @@ pub(super) fn parse_manifest(root_dir: &Path) -> Option<(CodexPluginManifest, Va
                 .map(str::to_string),
             apps_rel: val.get("apps").and_then(Value::as_str).map(str::to_string),
             interface: iface,
+            user_config: super::parse_plugin_user_config(&val),
         };
         return Some((manifest, val));
     }
@@ -429,8 +431,11 @@ fn parse_plugin_hooks(
     let root_str = root_dir.to_string_lossy();
     let manifest_path = {
         let dot_codex = root_dir.join(".codex-plugin").join("plugin.json");
+        let dot_plugin = root_dir.join(".cnx-plugin").join("plugin.json");
         if dot_codex.is_file() {
             dot_codex
+        } else if dot_plugin.is_file() {
+            dot_plugin
         } else {
             root_dir.join("plugin.json")
         }
@@ -451,10 +456,15 @@ fn parse_plugin_hooks(
         return (hooks, false);
     };
 
+    let plugin_data_dir = super::resolve_plugin_data_dir(plugin_id, root_dir);
+    let data_str = plugin_data_dir.to_string_lossy();
     let expand_roots = |raw: &str| -> String {
         raw.replace("${CLAUDE_PLUGIN_ROOT}", root_str.as_ref())
             .replace("${CODEX_PLUGIN_ROOT}", root_str.as_ref())
+            .replace("${CNX_PLUGIN_ROOT}", root_str.as_ref())
             .replace("${PLUGIN_ROOT}", root_str.as_ref())
+            .replace("${CODEX_PLUGIN_DATA}", data_str.as_ref())
+            .replace("${CNX_PLUGIN_DATA}", data_str.as_ref())
     };
 
     for (event_name, entries_val) in hooks_obj {
@@ -885,20 +895,60 @@ impl CodexPluginSnapshot {
     }
 
     pub fn active_mcp_servers(&self, overrides: &HashMap<String, bool>) -> Vec<McpServerConfig> {
+        self.active_mcp_servers_with_user_configs(overrides, &HashMap::new())
+    }
+
+    pub fn active_mcp_servers_with_user_configs(
+        &self,
+        overrides: &HashMap<String, bool>,
+        user_configs: &HashMap<String, HashMap<String, String>>,
+    ) -> Vec<McpServerConfig> {
         let mut out = Vec::new();
         for p in &self.plugins {
             if self.is_plugin_effectively_enabled(p, overrides) {
-                out.extend(p.mcp_servers.iter().cloned());
+                let data_dir = super::resolve_plugin_data_dir(&p.id, &p.root_dir);
+                let vals = user_configs.get(&p.id);
+                for srv in &p.mcp_servers {
+                    let mut cloned = srv.clone();
+                    super::apply_plugin_user_config_to_mcp(
+                        &mut cloned,
+                        &p.root_dir,
+                        &data_dir,
+                        &p.manifest.user_config,
+                        vals,
+                    );
+                    out.push(cloned);
+                }
             }
         }
         out
     }
 
     pub fn active_hooks(&self, overrides: &HashMap<String, bool>) -> Vec<HookConfig> {
+        self.active_hooks_with_user_configs(overrides, &HashMap::new())
+    }
+
+    pub fn active_hooks_with_user_configs(
+        &self,
+        overrides: &HashMap<String, bool>,
+        user_configs: &HashMap<String, HashMap<String, String>>,
+    ) -> Vec<HookConfig> {
         let mut out = Vec::new();
         for p in &self.plugins {
             if self.is_plugin_effectively_enabled(p, overrides) {
-                out.extend(p.hooks.iter().cloned());
+                let data_dir = super::resolve_plugin_data_dir(&p.id, &p.root_dir);
+                let vals = user_configs.get(&p.id);
+                for h in &p.hooks {
+                    let mut cloned = h.clone();
+                    super::apply_plugin_user_config_to_hook(
+                        &mut cloned,
+                        &p.root_dir,
+                        &data_dir,
+                        &p.manifest.user_config,
+                        vals,
+                    );
+                    out.push(cloned);
+                }
             }
         }
         out

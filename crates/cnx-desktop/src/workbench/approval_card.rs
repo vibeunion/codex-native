@@ -419,6 +419,19 @@ impl PiDesktopApp {
                                 )
                                 .child(
                                     div()
+                                        .px(px(7.))
+                                        .py(px(2.))
+                                        .rounded(px(6.))
+                                        .bg(rgba(c.interaction_confirmation_surface))
+                                        .border_b_1()
+                                        .border_color(rgba(c.interaction_ask_fill))
+                                        .font_medium()
+                                        .text_size(self.ui_text(10.5))
+                                        .text_color(rgb(c.interaction_confirmation_fg))
+                                        .child(self.tr("等待确认", "Awaiting confirmation")),
+                                )
+                                .child(
+                                    div()
                                         .px(px(6.))
                                         .py(px(2.))
                                         .rounded(px(6.))
@@ -467,7 +480,7 @@ impl PiDesktopApp {
                                 .py(px(8.))
                                 .bg(rgba(c.card_user_bg))
                                 .font_family(cx.theme().mono_font_family.clone())
-                                .text_size(self.ui_text(12.))
+                                .text_size(self.code_text_px())
                                 .line_height(relative(1.45))
                                 .text_color(rgb(c.text_primary))
                                 .when(has_diff_lines, |box_col| {

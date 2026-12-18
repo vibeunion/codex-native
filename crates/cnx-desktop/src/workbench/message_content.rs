@@ -430,7 +430,7 @@ impl PiDesktopApp {
                                         )
                                         .child(
                                             assistant_markdown(
-                                                font_size,
+                                                f32::from(self.code_text_px()),
                                                 format!(
                                                     "assistant-{message_id}-{idx}-code-{part_idx}"
                                                 ),

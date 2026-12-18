@@ -152,7 +152,7 @@ impl PiDesktopApp {
                 })),
             )
             .when(!is_detached, |row| {
-                row.child(
+                row.child(self.side_pane_full_view_toggle_btn(cx)).child(
                     icon_button(
                         "detach-side-pane-window",
                         self.tr(

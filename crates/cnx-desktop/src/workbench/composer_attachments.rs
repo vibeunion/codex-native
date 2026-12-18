@@ -10,6 +10,25 @@ fn format_attachment_size(bytes: usize) -> String {
     }
 }
 
+fn wrap_composer_suggestion_overlay(id: &'static str, panel: gpui::Stateful<Div>) -> Div {
+    div().w_full().h(px(0.)).relative().child(
+        gpui::deferred(
+            gpui::anchored()
+                .anchor(Anchor::BottomLeft)
+                .snap_to_window_with_margin(px(12.))
+                .offset(point(px(0.), px(-6.)))
+                .child(
+                    panel
+                        .id(id)
+                        .w(px(468.))
+                        .max_h(px(268.))
+                        .overflow_y_scroll(),
+                ),
+        )
+        .with_priority(4),
+    )
+}
+
 impl PiDesktopApp {
     pub(super) fn append_composer_suggestions_and_header(
         &self,
@@ -29,16 +48,15 @@ impl PiDesktopApp {
             |col| {
                 let popup = popup_data.as_ref().expect("checked");
                 let is_zh = self.language == Language::Chinese;
-                col.child(
+                col.child(wrap_composer_suggestion_overlay(
+                    "slash-command-suggestions",
                     div()
-                        .id("slash-command-suggestions")
-                        .w_full()
-                        .mb(px(6.))
+                        .id("slash-command-suggestions-inner")
                         .p(px(4.))
-                        .rounded(px(12.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(rgba(c.settings_border))
-                        .bg(rgb(c.card_bg))
+                        .bg(rgb(c.panel_bg))
                         .shadow_md()
                         .v_flex()
                         .gap(px(2.))
@@ -56,7 +74,7 @@ impl PiDesktopApp {
                                 .w_full()
                                 .px(px(8.))
                                 .py(px(6.))
-                                .rounded(px(8.))
+                                .rounded(px(6.))
                                 .justify_start()
                                 .child(
                                     div()
@@ -111,7 +129,7 @@ impl PiDesktopApp {
                                 .w_full()
                                 .px(px(8.))
                                 .py(px(6.))
-                                .rounded(px(8.))
+                                .rounded(px(6.))
                                 .justify_start()
                                 .child(
                                     div()
@@ -184,7 +202,7 @@ impl PiDesktopApp {
                                     .w_full()
                                     .px(px(8.))
                                     .py(px(6.))
-                                    .rounded(px(8.))
+                                    .rounded(px(6.))
                                     .justify_start()
                                     .child(
                                         div()
@@ -234,7 +252,7 @@ impl PiDesktopApp {
                                     }))
                             },
                         )),
-                )
+                ))
             },
         )
         .when(
@@ -246,16 +264,15 @@ impl PiDesktopApp {
                 let is_zh = self.language == Language::Chinese;
                 let token_start = popup.skill_mention_token.unwrap_or(0);
                 let cleaned_draft = mentions::strip_active_mention(draft_text, token_start);
-                col.child(
+                col.child(wrap_composer_suggestion_overlay(
+                    "skill-mention-suggestions",
                     div()
-                        .id("skill-mention-suggestions")
-                        .w_full()
-                        .mb(px(6.))
+                        .id("skill-mention-suggestions-inner")
                         .p(px(4.))
-                        .rounded(px(12.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(rgba(c.settings_border))
-                        .bg(rgb(c.card_bg))
+                        .bg(rgb(c.panel_bg))
                         .shadow_md()
                         .v_flex()
                         .gap(px(2.))
@@ -271,7 +288,7 @@ impl PiDesktopApp {
                                 .w_full()
                                 .px(px(8.))
                                 .py(px(6.))
-                                .rounded(px(8.))
+                                .rounded(px(6.))
                                 .justify_start()
                                 .child(
                                     div()
@@ -315,7 +332,7 @@ impl PiDesktopApp {
                                     this.attach_draft_skill_inline(skill_id.clone(), cx);
                                 }))
                         })),
-                )
+                ))
             },
         )
         .when(
@@ -330,16 +347,15 @@ impl PiDesktopApp {
                 let cleaned_draft = mentions::strip_active_mention(draft_text, token_start);
                 let is_zh = self.language == Language::Chinese;
                 let is_dark_popup = Theme::global(cx).is_dark();
-                col.child(
+                col.child(wrap_composer_suggestion_overlay(
+                    "file-mention-suggestions",
                     div()
-                        .id("file-mention-suggestions")
-                        .w_full()
-                        .mb(px(6.))
+                        .id("file-mention-suggestions-inner")
                         .p(px(4.))
-                        .rounded(px(12.))
+                        .rounded(px(6.))
                         .border_1()
                         .border_color(rgba(c.settings_border))
-                        .bg(rgb(c.card_bg))
+                        .bg(rgb(c.panel_bg))
                         .shadow_md()
                         .v_flex()
                         .gap(px(2.))
@@ -359,7 +375,7 @@ impl PiDesktopApp {
                                     .w_full()
                                     .px(px(8.))
                                     .py(px(6.))
-                                    .rounded(px(8.))
+                                    .rounded(px(6.))
                                     .justify_start()
                                     .child(
                                         div()
@@ -417,7 +433,7 @@ impl PiDesktopApp {
                                     .w_full()
                                     .px(px(8.))
                                     .py(px(6.))
-                                    .rounded(px(8.))
+                                    .rounded(px(6.))
                                     .justify_start()
                                     .child(
                                         div()
@@ -475,7 +491,7 @@ impl PiDesktopApp {
                                     .w_full()
                                     .px(px(8.))
                                     .py(px(6.))
-                                    .rounded(px(8.))
+                                    .rounded(px(6.))
                                     .justify_start()
                                     .child(
                                         div()
@@ -519,7 +535,7 @@ impl PiDesktopApp {
                                     }))
                             },
                         )),
-                )
+                ))
             },
         )
         .rounded(px(16.))

@@ -166,7 +166,7 @@ impl PiDesktopApp {
                     }
                 }
                 if let Some(ref snap) = this.codex_eco.codex_plugins {
-                    for srv in snap.active_mcp_servers(&this.preferences.codex_plugin_overrides) {
+                    for srv in snap.active_mcp_servers_with_user_configs(&this.preferences.codex_plugin_overrides, &this.preferences.plugin_user_configs) {
                         let is_managed_plugin_srv = srv
                             .source
                             .as_deref()

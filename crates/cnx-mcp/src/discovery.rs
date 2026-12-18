@@ -629,6 +629,8 @@ pub fn parse_mcp_json_for_os(
         let root_str = base.to_string_lossy();
         raw.replace("${CLAUDE_PLUGIN_ROOT}", root_str.as_ref())
             .replace("${CODEX_PLUGIN_ROOT}", root_str.as_ref())
+            .replace("${CNX_PLUGIN_ROOT}", root_str.as_ref())
+            .replace("${PLUGIN_ROOT}", root_str.as_ref())
     };
     let resolve_plugin_path = |raw: &str| -> String {
         let expanded = expand_plugin_root(raw);

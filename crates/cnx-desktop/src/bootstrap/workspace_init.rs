@@ -502,6 +502,11 @@ impl PiDesktopApp {
                 ext_logs_level_filter: 0,
                 ext_logs_auto_scroll: true,
                 ext_logs_cleared_at_ms: 0,
+                file_tree_create_open: false,
+                side_pane_full_view: false,
+                side_pane_float_minimized: false,
+                side_pane_float_answer_dismissed_id: None,
+                expanded_plugin_config_id: None,
             },
             transcript_ui: ui_state::TranscriptUiState {
                 expanded_tools: saved.expanded_tools,

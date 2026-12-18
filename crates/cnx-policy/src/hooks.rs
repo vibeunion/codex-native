@@ -135,6 +135,7 @@ pub enum HookEvent {
     PermissionRequest,
     #[default]
     PostToolUse,
+    PostToolUseFailure,
     Stop,
     WorktreeCreate,
     SessionStart,
@@ -148,10 +149,11 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::PreToolUse,
         Self::PermissionRequest,
         Self::PostToolUse,
+        Self::PostToolUseFailure,
         Self::Stop,
         Self::WorktreeCreate,
         Self::SessionStart,
@@ -169,6 +171,7 @@ impl HookEvent {
             Self::PreToolUse => "pre_tool_use",
             Self::PermissionRequest => "permission_request",
             Self::PostToolUse => "post_tool_use",
+            Self::PostToolUseFailure => "post_tool_use_failure",
             Self::Stop => "stop",
             Self::WorktreeCreate => "worktree_create",
             Self::SessionStart => "session_start",
@@ -187,6 +190,7 @@ impl HookEvent {
             Self::PreToolUse => "工具执行前 (PreToolUse)",
             Self::PermissionRequest => "审批请求前 (PermissionRequest)",
             Self::PostToolUse => "工具执行后 (PostToolUse)",
+            Self::PostToolUseFailure => "工具失败后 (PostToolUseFailure)",
             Self::Stop => "回合结束验证 (Stop)",
             Self::WorktreeCreate => "创建 Worktree 后 (WorktreeCreate)",
             Self::SessionStart => "会话开始 (SessionStart)",
@@ -205,6 +209,7 @@ impl HookEvent {
             Self::PreToolUse => "PreToolUse",
             Self::PermissionRequest => "PermissionRequest",
             Self::PostToolUse => "PostToolUse",
+            Self::PostToolUseFailure => "PostToolUseFailure",
             Self::Stop => "Stop",
             Self::WorktreeCreate => "WorktreeCreate",
             Self::SessionStart => "SessionStart",
@@ -223,6 +228,7 @@ impl HookEvent {
             "PreToolUse" | "pre_tool_use" => Some(Self::PreToolUse),
             "PermissionRequest" | "permission_request" => Some(Self::PermissionRequest),
             "PostToolUse" | "post_tool_use" => Some(Self::PostToolUse),
+            "PostToolUseFailure" | "post_tool_use_failure" => Some(Self::PostToolUseFailure),
             "Stop" | "stop" | "Interrupt" | "interrupt" => Some(Self::Stop),
             "WorktreeCreate" | "worktree_create" => Some(Self::WorktreeCreate),
             "SessionStart" | "session_start" => Some(Self::SessionStart),
@@ -321,6 +327,7 @@ pub struct HookRunOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct HookJsonDecision {
     pub blocked: Option<bool>,
+    pub continue_flag: Option<bool>,
     pub reason: Option<String>,
     pub additional_context: Option<String>,
     pub updated_input: Option<serde_json::Value>,
@@ -373,7 +380,8 @@ pub fn parse_hook_json_decision(stdout: &str) -> Option<HookJsonDecision> {
             _ => {}
         }
     }
-    if obj.get("continue").and_then(|v| v.as_bool()) == Some(false) {
+    let continue_flag = obj.get("continue").and_then(|v| v.as_bool());
+    if continue_flag == Some(false) {
         blocked = Some(true);
     }
 
@@ -427,6 +435,7 @@ pub fn parse_hook_json_decision(stdout: &str) -> Option<HookJsonDecision> {
     }
     Some(HookJsonDecision {
         blocked,
+        continue_flag,
         reason,
         additional_context,
         updated_input,
@@ -823,7 +832,10 @@ pub fn hook_matches_tool(hook: &HookConfig, tool_name: &str) -> bool {
     hook.enabled
         && matches!(
             hook.event,
-            HookEvent::PreToolUse | HookEvent::PermissionRequest | HookEvent::PostToolUse
+            HookEvent::PreToolUse
+                | HookEvent::PermissionRequest
+                | HookEvent::PostToolUse
+                | HookEvent::PostToolUseFailure
         )
         && matcher_matches(hook.tool_matcher.as_deref(), Some(tool_name))
 }
@@ -882,7 +894,15 @@ fn build_hook_outcome_from_captured(
 
     // Official Codex Hooks rule: exit code 2 explicitly blocks/denies with stderr reason.
     let explicit_exit_2_block = code == 2;
-    let blocked = if truncated_unparsed_json || explicit_exit_2_block {
+    let hook_stop_continue = event == HookEvent::Stop
+        && json_decision.as_ref().is_some_and(|d| {
+            d.blocked.is_none()
+                && d.continue_flag == Some(true)
+                && d.additional_context
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+        });
+    let blocked = if truncated_unparsed_json || explicit_exit_2_block || hook_stop_continue {
         true
     } else {
         json_decision
@@ -1926,5 +1946,49 @@ mod tests {
         .await;
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].stdout.trim(), "from-cmd-override");
+    }
+
+    #[test]
+    fn post_tool_use_failure_parses_and_stop_continue_with_context_triggers_continuation() {
+        assert_eq!(
+            HookEvent::from_name("PostToolUseFailure"),
+            Some(HookEvent::PostToolUseFailure)
+        );
+        assert_eq!(
+            HookEvent::from_name("post_tool_use_failure"),
+            Some(HookEvent::PostToolUseFailure)
+        );
+        let h = HookConfig {
+            id: "h-fail".into(),
+            name: "fail-recover".into(),
+            event: HookEvent::PostToolUseFailure,
+            tool_matcher: Some("bash|edit_file".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(hook_matches_tool(&h, "bash"));
+        assert!(!hook_matches_tool(&h, "read_file"));
+
+        let stop_hook = HookConfig {
+            id: "h-stop".into(),
+            name: "hook-stop".into(),
+            event: HookEvent::Stop,
+            enabled: true,
+            ..Default::default()
+        };
+        let out = build_hook_outcome_from_captured(
+            &stop_hook,
+            HookEvent::Stop,
+            "sess-1",
+            0,
+            r#"{"continue": true, "additionalContext": "Run cargo test before finishing."}"#,
+            false,
+            "",
+        );
+        assert!(out.blocked);
+        assert_eq!(
+            out.additional_context.as_deref(),
+            Some("Run cargo test before finishing.")
+        );
     }
 }

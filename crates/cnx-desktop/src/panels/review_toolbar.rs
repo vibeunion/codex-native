@@ -1091,4 +1091,30 @@ impl PiDesktopApp {
                 menu
             })
     }
+
+    pub(super) fn side_pane_full_view_toggle_btn(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let full = self.overlay_ui.side_pane_full_view;
+        icon_button(
+            "toggle-side-pane-full-view",
+            if full {
+                self.tr("退出全宽专注视图", "Exit Side Pane Full View")
+            } else {
+                self.tr("全宽专注视图 (底部悬浮对话)", "Side Pane Full View (floating composer)")
+            },
+            if full {
+                Glyph::Minimize2
+            } else {
+                Glyph::Maximize2
+            },
+        )
+        .selected(full)
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.overlay_ui.side_pane_full_view = !this.overlay_ui.side_pane_full_view;
+            if this.overlay_ui.side_pane_full_view {
+                this.overlay_ui.side_pane_float_minimized = false;
+            }
+            this.notify_review(cx);
+            cx.notify();
+        }))
+    }
 }

@@ -857,10 +857,56 @@ impl PiDesktopApp {
                                                                         }
                                                                     }),
                                                             )
-                                                            .child(
+                                                            .child(if voice_recording {
+                                                                div()
+                                                                    .id("composer-voice-recording-pill")
+                                                                    .h(px(28.))
+                                                                    .px(px(10.))
+                                                                    .rounded_full()
+                                                                    .bg(rgb(c.voice_input_surface))
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(6.))
+                                                                    .cursor_pointer()
+                                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                                        this.toggle_voice_input(window, cx)
+                                                                    }))
+                                                                    .child(
+                                                                        div()
+                                                                            .h_flex()
+                                                                            .items_center()
+                                                                            .gap(px(2.))
+                                                                            .children(
+                                                                                [6.0_f32, 12.0, 8.5, 14.0, 7.0]
+                                                                                    .into_iter()
+                                                                                    .map(|bh| {
+                                                                                        div()
+                                                                                            .w(px(2.5))
+                                                                                            .h(px(bh))
+                                                                                            .rounded_full()
+                                                                                            .bg(rgb(c.voice_input_wave))
+                                                                                    }),
+                                                                            ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                                                            .text_size(px(10.5))
+                                                                            .font_medium()
+                                                                            .text_color(rgb(c.voice_input_wave))
+                                                                            .child(self.tr("录音中", "REC")),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .w(px(8.))
+                                                                            .h(px(8.))
+                                                                            .rounded(px(2.))
+                                                                            .bg(rgb(c.voice_input_wave)),
+                                                                    )
+                                                                    .into_any_element()
+                                                            } else {
                                                                 composer_toolbar::icon_button("voice-input", voice_icon)
                                                                     .ghost()
-                                                                    .when(voice_recording, |button| button.secondary())
                                                                     .disabled(voice_transcribing || self.aux_ui.audio_transcribing)
                                                                     .tooltip(voice_label)
                                                                     .accessibility_label(voice_label)
@@ -868,8 +914,9 @@ impl PiDesktopApp {
                                                                         |this, _, window, cx| {
                                                                             this.toggle_voice_input(window, cx)
                                                                         },
-                                                                    )),
-                                                            )
+                                                                    ))
+                                                                    .into_any_element()
+                                                            })
                                                             .child({
                                                                 let yolo_net_restricted = self.preferences.policy_profile
                                                                     == cnx_runtime::PolicyProfile::PiUnrestricted

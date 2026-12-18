@@ -101,7 +101,9 @@ pub use codex_plugins::{
     migrate_codex_plugins_to_managed, set_managed_plugin_enabled, sync_git_marketplace,
     sync_git_marketplace_to_managed, CodexMarketplaceConfig, CodexMarketplaceSourceType,
     CodexPluginCompatibility, CodexPluginMigrationReport, CodexPluginSnapshot, CodexPluginSource,
-    DiscoveredCodexPlugin, MarketplaceSyncOutcome,
+    apply_plugin_user_config_to_hook, apply_plugin_user_config_to_mcp,
+    expand_plugin_template_vars, resolve_plugin_data_dir, DiscoveredCodexPlugin,
+    MarketplaceSyncOutcome, PluginUserConfigField, PluginUserConfigFieldType,
 };
 pub use codex_rules::{
     codex_rules_to_approval_rules, import_codex_approval_rules, load_codex_approval_rules,

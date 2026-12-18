@@ -306,7 +306,8 @@ impl PiDesktopApp {
             .clone();
         let wheel_scroll = scroll.clone();
         let target_path = preview.path.clone();
-        let code_font_size = self.ui_text(12.);
+        let code_font_size = self.code_text_px();
+        let code_line_h = px((f32::from(code_font_size) * 1.46).round());
 
         let add_bg = if is_dark { 0x46bf721c } else { 0x1e8a3e14 };
         let del_bg = if is_dark { 0xff5c5c1f } else { 0xe0313112 };
@@ -363,7 +364,7 @@ impl PiDesktopApp {
                 .gap(px(8.))
                 .font_family(mono_font.clone())
                 .text_size(code_font_size)
-                .line_height(px(19.))
+                .line_height(code_line_h)
                 .child(
                     div()
                         .w(px(28.))

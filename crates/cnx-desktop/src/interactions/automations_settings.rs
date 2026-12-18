@@ -1320,7 +1320,7 @@ impl PiDesktopApp {
         let ws = self.active_workspace_dir();
         let mut discovered = cnx_runtime::mcp::discover_all_mcp_servers(&ws, codex_home.as_deref());
         if let Some(ref snap) = self.codex_eco.codex_plugins {
-            for srv in snap.active_mcp_servers(&self.preferences.codex_plugin_overrides) {
+            for srv in snap.active_mcp_servers_with_user_configs(&self.preferences.codex_plugin_overrides, &self.preferences.plugin_user_configs) {
                 if !discovered
                     .servers
                     .iter()

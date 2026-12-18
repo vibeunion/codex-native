@@ -488,12 +488,29 @@ impl PiDesktopApp {
                                     self.tr("来自 ~/.codex（外部引用）", "External (~/.codex)")
                                 });
 
+                            let user_cfg_fields = plugin.manifest.user_config.clone();
+                            let pid_for_cfg = plugin.id.clone();
+                            let cfg_expanded = !user_cfg_fields.is_empty()
+                                && self.overlay_ui.expanded_plugin_config_id.as_deref()
+                                    == Some(pid_for_cfg.as_str());
+                            let saved_plugin_vals = self
+                                .preferences
+                                .plugin_user_configs
+                                .get(&pid_for_cfg)
+                                .cloned()
+                                .unwrap_or_default();
+
                             div()
                                 .p(px(8.))
                                 .rounded(px(8.))
                                 .border_1()
                                 .border_color(rgba(c.settings_border))
-                                .h_flex()
+                                .v_flex()
+                                .gap(px(8.))
+                                .child(
+                                div()
+                                    .w_full()
+                                    .h_flex()
                                 .items_center()
                                 .justify_between()
                                 .gap(px(8.))
@@ -557,9 +574,235 @@ impl PiDesktopApp {
                                                 })),
                                             )
                                         })
+                                        .when(!user_cfg_fields.is_empty(), |row| {
+                                            let pid_cfg_btn = pid_for_cfg.clone();
+                                            row.child(
+                                                Button::new(format!(
+                                                    "codex-plug-usercfg-toggle-{}",
+                                                    pid_cfg_btn
+                                                ))
+                                                .ghost()
+                                                .small()
+                                                .selected(cfg_expanded)
+                                                .child(if is_zh {
+                                                    format!("配置 ({})", user_cfg_fields.len())
+                                                } else {
+                                                    format!("Config ({})", user_cfg_fields.len())
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if this.overlay_ui.expanded_plugin_config_id.as_deref()
+                                                        == Some(pid_cfg_btn.as_str())
+                                                    {
+                                                        this.overlay_ui.expanded_plugin_config_id = None;
+                                                    } else {
+                                                        this.overlay_ui.expanded_plugin_config_id =
+                                                            Some(pid_cfg_btn.clone());
+                                                    }
+                                                    cx.notify();
+                                                })),
+                                            )
+                                        })
                                         .child(action_el),
                                 )
-                        }),
+
+                                )
+                                .when(cfg_expanded, |card_col| {
+                                    let pid_drawer = pid_for_cfg.clone();
+                                    card_col.child(
+                                        div()
+                                            .w_full()
+                                            .p(px(8.))
+                                            .rounded(px(6.))
+                                            .bg(rgba(c.card_user_bg))
+                                            .v_flex()
+                                            .gap(px(6.))
+                                            .children(user_cfg_fields.into_iter().map(|field| {
+                                                let fkey = field.key.clone();
+                                                let current_val = saved_plugin_vals
+                                                    .get(&fkey)
+                                                    .cloned()
+                                                    .or_else(|| field.default_value.clone())
+                                                    .unwrap_or_default();
+                                                let has_custom = saved_plugin_vals.contains_key(&fkey);
+                                                let display_val = if field.sensitive {
+                                                    if current_val.is_empty() {
+                                                        self.tr("未设置 (敏感凭据)", "Not set (sensitive)").to_string()
+                                                    } else {
+                                                        "••••••••••••".to_string()
+                                                    }
+                                                } else if current_val.is_empty() {
+                                                    self.tr("(空)", "(empty)").to_string()
+                                                } else {
+                                                    current_val.clone()
+                                                };
+                                                let is_bool = field.field_type
+                                                    == cnx_runtime::PluginUserConfigFieldType::Boolean;
+                                                let bool_on = current_val.eq_ignore_ascii_case("true")
+                                                    || current_val == "1";
+                                                let pid_set = pid_drawer.clone();
+                                                let pid_rst = pid_drawer.clone();
+                                                let fkey_set = fkey.clone();
+                                                let fkey_rst = fkey.clone();
+
+                                                div()
+                                                    .w_full()
+                                                    .h_flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.))
+                                                    .child(
+                                                        div()
+                                                            .min_w(px(160.))
+                                                            .flex_1()
+                                                            .v_flex()
+                                                            .gap(px(2.))
+                                                            .child(
+                                                                div()
+                                                                    .h_flex()
+                                                                    .items_center()
+                                                                    .gap(px(6.))
+                                                                    .child(
+                                                                        div()
+                                                                            .text_size(px(12.))
+                                                                            .font_medium()
+                                                                            .text_color(rgb(c.text_primary))
+                                                                            .child(field.title.clone()),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                                                            .text_size(px(10.5))
+                                                                            .text_color(rgba(c.foreground_subtlest))
+                                                                            .child(format!("${{user_config.{}}}", field.key)),
+                                                                    )
+                                                                    .when(field.required, |r| {
+                                                                        r.child(
+                                                                            div()
+                                                                                .px(px(4.))
+                                                                                .rounded(px(4.))
+                                                                                .bg(rgba(c.destructive_surface))
+                                                                                .text_size(px(10.))
+                                                                                .text_color(rgb(c.workflow_error))
+                                                                                .child(self.tr("必填", "Required")),
+                                                                        )
+                                                                    }),
+                                                            )
+                                                            .when(!field.description.is_empty(), |dcol| {
+                                                                dcol.child(
+                                                                    div()
+                                                                        .text_size(px(11.))
+                                                                        .text_color(rgba(c.foreground_subtle))
+                                                                        .child(field.description.clone()),
+                                                                )
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .h_flex()
+                                                            .items_center()
+                                                            .gap(px(6.))
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(180.))
+                                                                    .truncate()
+                                                                    .px(px(6.))
+                                                                    .py(px(2.))
+                                                                    .rounded(px(4.))
+                                                                    .bg(rgb(c.card_bg))
+                                                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                                                    .text_size(px(11.))
+                                                                    .text_color(rgb(c.text_primary))
+                                                                    .child(display_val),
+                                                            )
+                                                            .child(if is_bool {
+                                                                Button::new(format!(
+                                                                    "plug-ucfg-bool-{}-{}",
+                                                                    pid_set, fkey_set
+                                                                ))
+                                                                .secondary()
+                                                                .xsmall()
+                                                                .child(if bool_on { "true" } else { "false" })
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    let next = if bool_on { "false" } else { "true" };
+                                                                    this.preferences
+                                                                        .plugin_user_configs
+                                                                        .entry(pid_set.clone())
+                                                                        .or_default()
+                                                                        .insert(fkey_set.clone(), next.to_string());
+                                                                    this.schedule_save(cx);
+                                                                    this.push_toast(
+                                                                        crate::toast_stack::ToastKind::Success,
+                                                                        this.tr("已更新插件配置", "Plugin config updated"),
+                                                                        None,
+                                                                        cx,
+                                                                    );
+                                                                }))
+                                                                .into_any_element()
+                                                            } else {
+                                                                Button::new(format!(
+                                                                    "plug-ucfg-paste-{}-{}",
+                                                                    pid_set, fkey_set
+                                                                ))
+                                                                .secondary()
+                                                                .xsmall()
+                                                                .child(self.tr("从剪贴板填入", "Paste Value"))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    let clip = cx
+                                                                        .read_from_clipboard()
+                                                                        .and_then(|i| i.text())
+                                                                        .unwrap_or_default();
+                                                                    let trimmed = clip.trim().to_string();
+                                                                    if trimmed.is_empty() {
+                                                                        this.push_toast(
+                                                                            crate::toast_stack::ToastKind::Warning,
+                                                                            this.tr("剪贴板为空", "Clipboard is empty"),
+                                                                            None,
+                                                                            cx,
+                                                                        );
+                                                                        return;
+                                                                    }
+                                                                    this.preferences
+                                                                        .plugin_user_configs
+                                                                        .entry(pid_set.clone())
+                                                                        .or_default()
+                                                                        .insert(fkey_set.clone(), trimmed);
+                                                                    this.schedule_save(cx);
+                                                                    this.push_toast(
+                                                                        crate::toast_stack::ToastKind::Success,
+                                                                        this.tr("已保存插件配置项", "Saved plugin config value"),
+                                                                        None,
+                                                                        cx,
+                                                                    );
+                                                                }))
+                                                                .into_any_element()
+                                                            })
+                                                            .when(has_custom, |r| {
+                                                                r.child(
+                                                                    Button::new(format!(
+                                                                        "plug-ucfg-reset-{}-{}",
+                                                                        pid_rst, fkey_rst
+                                                                    ))
+                                                                    .ghost()
+                                                                    .xsmall()
+                                                                    .child(self.tr("重置", "Reset"))
+                                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                                        if let Some(m) = this
+                                                                            .preferences
+                                                                            .plugin_user_configs
+                                                                            .get_mut(&pid_rst)
+                                                                        {
+                                                                            m.remove(&fkey_rst);
+                                                                        }
+                                                                        this.schedule_save(cx);
+                                                                        cx.notify();
+                                                                    })),
+                                                                )
+                                                            }),
+                                                    )
+                                            })),
+                                    )
+                                })                        }),
                     ));
             }
 

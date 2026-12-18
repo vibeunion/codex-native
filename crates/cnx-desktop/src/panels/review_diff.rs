@@ -38,10 +38,13 @@ impl PiDesktopApp {
     ) -> AnyElement {
         let dark = Theme::global(cx).is_dark();
         let mono_font = cx.theme().mono_font_family.clone();
+        let code_px = self.code_text_px();
+        let code_row_h = px((f32::from(code_px) * 1.45).round());
         let sig = {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             dark.hash(&mut hasher);
+            self.preferences.code_font_size_px.hash(&mut hasher);
             files.len().hash(&mut hasher);
             for path in files {
                 path.hash(&mut hasher);
@@ -221,7 +224,8 @@ impl PiDesktopApp {
                                 .border_color(rgba(colors_copy.card_border))
                                 .bg(rgba(colors_copy.card_user_bg))
                                 .font_family(mono_font.clone())
-                                .text_size(px(11.))
+                                .text_size(code_px)
+                                .line_height(code_row_h)
                                 .text_color(rgba(colors_copy.foreground_subtle))
                                 .child(header.clone())
                                 .into_any_element(),
@@ -235,7 +239,8 @@ impl PiDesktopApp {
                                 .border_color(rgba(colors_copy.card_border))
                                 .bg(rgba(*bg_rgba))
                                 .font_family(mono_font.clone())
-                                .text_size(px(11.))
+                                .text_size(code_px)
+                                .line_height(code_row_h)
                                 .text_color(line_color)
                                 .child(format!("{prefix}{text}"))
                                 .into_any_element(),
@@ -537,8 +542,8 @@ impl PiDesktopApp {
                 .p_3()
                 .overflow_y_scroll()
                 .font_family(cx.theme().mono_font_family.clone())
-                .text_size(self.ui_text(13.))
-                .line_height(px(19.))
+                .text_size(self.code_text_px())
+                .line_height(px((f32::from(self.code_text_px()) * 1.46).round()))
                 .text_color(rgb(colors.text_primary))
                 .child(gpui_kit::base::SelectableText::new(
                     "review-text",
@@ -646,6 +651,9 @@ impl PiDesktopApp {
         let mode = self.review.mode;
         let busy = self.review_ui.review_action_busy;
         let mono_font = cx.theme().mono_font_family.clone();
+        let diff_code_px = self.code_text_px();
+        let split_line_h = px((f32::from(diff_code_px) * 1.42).round());
+        let unified_line_h = px((f32::from(diff_code_px) * 1.48).round());
         let highlight_line = self.review_ui.review_highlight_line.clone();
         let comment_input = self.review_ui.review_comment_input.clone();
         let stage_lbl: SharedString = self.tr("暂存块", "Stage").into();
@@ -840,8 +848,8 @@ impl PiDesktopApp {
                                 .py(px(1.))
                                 .bg(rgba(half.bg_rgba))
                                 .font_family(mono_font.clone())
-                                .text_size(px(11.))
-                                .line_height(px(17.))
+                                .text_size(diff_code_px)
+                                .line_height(split_line_h)
                                 .child(
                                     div()
                                         .w(px(28.))
@@ -910,8 +918,8 @@ impl PiDesktopApp {
                                 row.border_l_2().border_color(rgb(0xf59e0b))
                             })
                             .font_family(mono_font.clone())
-                            .text_size(px(12.))
-                            .line_height(px(18.))
+                            .text_size(diff_code_px)
+                            .line_height(unified_line_h)
                             .child(
                                 Button::new(format!("diff-comment-btn-{hidx}-{lidx}"))
                                     .ghost()

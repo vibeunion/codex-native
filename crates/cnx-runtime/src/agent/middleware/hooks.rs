@@ -326,6 +326,70 @@ impl TurnMiddleware for HooksMiddleware {
                 output.push_str(&format!("\n[Hook '{}': {}]", out.hook_name, combined));
             }
         }
+        if is_error {
+            let err_lower = output.to_ascii_lowercase();
+            let is_interrupt = err_lower.contains("interrupt") || err_lower.contains("cancel");
+            let fail_payload = serde_json::json!({
+                "event": "post_tool_use_failure",
+                "hook_event_name": "PostToolUseFailure",
+                "tool": tc.name,
+                "tool_name": tc.name,
+                "tool_use_id": tc.id,
+                "arguments": tc.arguments,
+                "tool_input": tc.arguments,
+                "error": *output,
+                "is_interrupt": is_interrupt,
+            })
+            .to_string();
+            let fail_outcomes = run_hooks_with_policy(
+                &ctx.config.effective_hooks,
+                HookEvent::PostToolUseFailure,
+                Some(&tc.name),
+                &fail_payload,
+                ctx.config.workspace_dir,
+                ctx.config.mcp_manager.map(|m| m.as_ref()),
+                &ctx.state.hook_policy,
+            )
+            .await;
+            for out in fail_outcomes {
+                if out.skipped_untrusted {
+                    let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
+                        event: "post_tool_use_failure".into(),
+                        name: out.hook_name,
+                        ok: false,
+                        output: out.stderr,
+                    });
+                    continue;
+                }
+                let ok = !out.blocked && out.exit_code == 0;
+                let recovery = out
+                    .additional_context
+                    .clone()
+                    .or_else(|| out.decision_reason.clone())
+                    .or_else(|| out.system_message.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if out.stderr.is_empty() {
+                            out.stdout.clone()
+                        } else {
+                            format!("{}\n{}", out.stdout, out.stderr).trim().to_string()
+                        }
+                    });
+                let _ = ctx.event_tx.try_send(AgentEvent::HookExecuted {
+                    event: "post_tool_use_failure".into(),
+                    name: out.hook_name.clone(),
+                    ok,
+                    output: recovery.clone(),
+                });
+                if !recovery.trim().is_empty() {
+                    output.push_str(&format!(
+                        "\n[PostToolUseFailure Hook '{}': {}]",
+                        out.hook_name,
+                        recovery.trim()
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 

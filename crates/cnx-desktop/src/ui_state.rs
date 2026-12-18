@@ -664,6 +664,11 @@ pub(crate) struct OverlayUiState {
     pub(crate) ext_logs_level_filter: u8,
     pub(crate) ext_logs_auto_scroll: bool,
     pub(crate) ext_logs_cleared_at_ms: i64,
+    pub(crate) file_tree_create_open: bool,
+    pub(crate) side_pane_full_view: bool,
+    pub(crate) side_pane_float_minimized: bool,
+    pub(crate) side_pane_float_answer_dismissed_id: Option<String>,
+    pub(crate) expanded_plugin_config_id: Option<String>,
 }
 
 pub(crate) struct TranscriptUiState {

@@ -42,6 +42,56 @@ fn detect_inspectable_tool_payload(
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InlinePromptMentionChip {
+    pub kind: &'static str, // "command" | "file" | "skill"
+    pub label: String,
+}
+
+pub(crate) fn extract_inline_prompt_mentions(body: &str) -> Vec<InlinePromptMentionChip> {
+    let mut chips = Vec::new();
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return chips;
+    }
+    for (idx, raw_tok) in trimmed.split_whitespace().enumerate() {
+        let tok = raw_tok.trim_matches(|ch: char| matches!(ch, ',' | ';' | ')' | '(' | '"' | '\''));
+        if idx == 0 && tok.starts_with('/') && tok.len() > 1 && !tok[1..].contains('/') {
+            chips.push(InlinePromptMentionChip {
+                kind: "command",
+                label: tok.to_string(),
+            });
+        } else if let Some(rest) = tok.strip_prefix('@') {
+            if !rest.is_empty()
+                && !rest.contains('@')
+                && (rest.contains('/') || rest.contains('.'))
+                && !chips.iter().any(|c| c.kind == "file" && c.label == rest)
+            {
+                chips.push(InlinePromptMentionChip {
+                    kind: "file",
+                    label: rest.to_string(),
+                });
+            }
+        } else if let Some(rest) = tok.strip_prefix('$') {
+            if !rest.is_empty()
+                && rest
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | ':'))
+                && !chips.iter().any(|c| c.kind == "skill" && c.label == rest)
+            {
+                chips.push(InlinePromptMentionChip {
+                    kind: "skill",
+                    label: rest.to_string(),
+                });
+            }
+        }
+        if chips.len() >= 8 {
+            break;
+        }
+    }
+    chips
+}
+
 impl PiDesktopApp {
     pub(super) fn render_user_message(
         &self,
@@ -71,7 +121,8 @@ impl PiDesktopApp {
 
         let mut bubble_card = user_message_bubble_frame(bubble_width, c);
 
-        if !attached_skills.is_empty() || !attached_files.is_empty() {
+        let inline_mentions = extract_inline_prompt_mentions(body);
+        if !attached_skills.is_empty() || !attached_files.is_empty() || !inline_mentions.is_empty() {
             let inspect_hint = self.tr("点击查看说明", "Click to view instructions");
             let file_hint = self.tr("点击查看文件变更", "Click to open in review");
             let skill_pills = attached_skills.iter().map(|skill_id| {
@@ -82,11 +133,9 @@ impl PiDesktopApp {
                     .ghost()
                     .small()
                     .h(px(22.))
-                    .px(px(8.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgba(c.skill_node_bg))
                     .tooltip(tooltip)
                     .accessibility_label(display_name.clone())
                     .child(
@@ -100,14 +149,15 @@ impl PiDesktopApp {
                                 Icon::new(Glyph::WandSparkles)
                                     .size(px(12.))
                                     .flex_shrink_0()
-                                    .text_color(rgba(c.foreground_subtle)),
+                                    .text_color(rgb(c.skill_node_fg)),
                             )
                             .child(
                                 div()
                                     .min_w_0()
                                     .truncate()
                                     .text_size(self.ui_text(12.))
-                                    .text_color(rgba(c.foreground_subtle))
+                                    .font_medium()
+                                    .text_color(rgb(c.skill_node_fg))
                                     .child(display_name),
                             ),
                     )
@@ -126,11 +176,9 @@ impl PiDesktopApp {
                     .ghost()
                     .small()
                     .h(px(22.))
-                    .px(px(8.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .px(px(7.))
+                    .rounded(px(6.))
+                    .bg(rgba(c.file_node_bg))
                     .tooltip(tooltip)
                     .accessibility_label(rel_path.clone())
                     .child(
@@ -151,7 +199,7 @@ impl PiDesktopApp {
                                     .truncate()
                                     .text_size(self.ui_text(12.))
                                     .font_medium()
-                                    .text_color(rgb(c.text_primary))
+                                    .text_color(rgb(c.file_node_fg))
                                     .child(short_name),
                             ),
                     )
@@ -173,7 +221,50 @@ impl PiDesktopApp {
                     .items_center()
                     .gap(px(6.))
                     .children(skill_pills)
-                    .children(file_pills),
+                    .children(file_pills)
+                    .children(
+                        inline_mentions
+                            .into_iter()
+                            .filter(|m| match m.kind {
+                                "file" => !attached_files.iter().any(|f| f == &m.label),
+                                "skill" => !attached_skills.iter().any(|s| s == &m.label),
+                                _ => true,
+                            })
+                            .enumerate()
+                            .map(|(midx, chip)| {
+                                let (chip_bg, chip_fg, prefix) = match chip.kind {
+                                    "command" => (rgba(c.command_node_bg), rgb(c.command_node_fg), ""),
+                                    "skill" => (rgba(c.skill_node_bg), rgb(c.skill_node_fg), "$"),
+                                    _ => (rgba(c.file_node_bg), rgb(c.file_node_fg), "@"),
+                                };
+                                let label_copy = chip.label.clone();
+                                let is_file_chip = chip.kind == "file";
+                                div()
+                                    .id(format!("msg-inline-chip-{}-{midx}", message.id))
+                                    .h(px(22.))
+                                    .px(px(7.))
+                                    .rounded(px(6.))
+                                    .bg(chip_bg)
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(is_file_chip, |el| {
+                                        el.cursor_pointer().on_click(cx.listener(
+                                            move |this, _, _, cx| {
+                                                this.open_file_preview(label_copy.clone(), cx);
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                            .text_size(self.ui_text(11.5))
+                                            .font_medium()
+                                            .text_color(chip_fg)
+                                            .child(format!("{prefix}{}", chip.label)),
+                                    )
+                            }),
+                    ),
             );
         }
 
@@ -1288,5 +1379,24 @@ impl PiDesktopApp {
                 view
             });
         view
+    }
+}
+
+#[cfg(test)]
+mod mention_chip_tests {
+    use super::extract_inline_prompt_mentions;
+
+    #[std::prelude::v1::test]
+    fn inline_prompt_mentions_extracts_command_file_and_skill_tokens() {
+        let chips = extract_inline_prompt_mentions(
+            "/review check @crates/cnx-desktop/src/main.rs with $ashare-strategy-reviewer and user@example.com",
+        );
+        assert_eq!(chips.len(), 3);
+        assert_eq!(chips[0].kind, "command");
+        assert_eq!(chips[0].label, "/review");
+        assert_eq!(chips[1].kind, "file");
+        assert_eq!(chips[1].label, "crates/cnx-desktop/src/main.rs");
+        assert_eq!(chips[2].kind, "skill");
+        assert_eq!(chips[2].label, "ashare-strategy-reviewer");
     }
 }
