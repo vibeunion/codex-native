@@ -86,9 +86,7 @@ impl AuthProvider {
             "gemini" | "google" | "gemini_oauth" => Some(Self::Gemini),
             "azure" | "azure_openai" | "azure-openai" => Some(Self::AzureOpenAi),
             "bedrock" | "aws_bedrock" | "aws-bedrock" => Some(Self::AwsBedrock),
-            "provider" | "provider_oauth" | "native" | "native_oauth" | "native" | "native" => {
-                Some(Self::Provider)
-            }
+            "provider" | "provider_oauth" => Some(Self::Provider),
             "pi" | "pi_oauth" => Some(Self::Pi),
             "custom" | "custom_oauth" => Some(Self::Custom),
             _ => None,
