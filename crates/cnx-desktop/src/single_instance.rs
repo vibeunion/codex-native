@@ -37,7 +37,7 @@ impl CliLaunchPayload {
 
 fn scoped_ipc_base_dir() -> PathBuf {
     if let Some(home) = cnx_runtime::workspace_context::user_home_dir() {
-        return home.join(".codex-native");
+        return home.join(format!(".{}", cnx_runtime::AppIdentity::compiled_slug()));
     }
     let dir = std::env::temp_dir().join(format!("codex-native-ipc-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
@@ -261,7 +261,7 @@ pub fn try_forward_to_running_instance(socket_path: &Path, payload: &CliLaunchPa
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
-    if is_single_instance_ipc_disabled() || payload.new_window || payload.is_empty() {
+    if is_single_instance_ipc_disabled() || payload.new_window {
         return false;
     }
     let Ok(mut stream) = UnixStream::connect(socket_path) else {
@@ -292,7 +292,7 @@ pub fn try_forward_to_running_instance(_socket_path: &Path, payload: &CliLaunchP
     use std::io::Write;
     use std::net::TcpStream;
 
-    if is_single_instance_ipc_disabled() || payload.new_window || payload.is_empty() {
+    if is_single_instance_ipc_disabled() || payload.new_window {
         return false;
     }
     let port_file = default_windows_ipc_port_path();
@@ -485,6 +485,31 @@ mod tests {
             let received = rx.blocking_recv().unwrap();
             assert_eq!(received.prompt.as_deref(), Some("Run cargo test"));
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn forwards_bare_launch_to_running_instance() {
+        use tokio::time::{sleep, timeout, Duration};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("bare.sock");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        start_ipc_listener(sock.clone(), tx);
+        let bare = CliLaunchPayload::default();
+        timeout(Duration::from_secs(2), async {
+            while !try_forward_to_running_instance(&sock, &bare) {
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("IPC listener did not accept a bare launch");
+        let received = timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("IPC listener did not deliver the launch");
+        assert_eq!(received, Some(bare));
+        let separate = parse_cli_launch_args(["--new-window".to_string()]);
+        assert!(!try_forward_to_running_instance(&sock, &separate));
     }
 
     #[test]
