@@ -48,9 +48,9 @@ impl PiDesktopApp {
                     PinnedInspectorTarget::Problems => Icon::new(Glyph::CircleAlert)
                         .size(px(11.5))
                         .into_any_element(),
-                    PinnedInspectorTarget::Logs => Icon::new(Glyph::FileText)
-                        .size(px(11.5))
-                        .into_any_element(),
+                    PinnedInspectorTarget::Logs => {
+                        Icon::new(Glyph::FileText).size(px(11.5)).into_any_element()
+                    }
                     PinnedInspectorTarget::Artifact { .. } => {
                         Icon::new(Glyph::FileText).size(px(11.5)).into_any_element()
                     }
@@ -368,7 +368,9 @@ impl PiDesktopApp {
                 let sid = self.session.id.clone();
                 crate::popout_window::open_popout_trajectory_live(weak, sid, role_filter, lang, cx);
             }
-            PinnedInspectorTarget::Problems | PinnedInspectorTarget::Logs | PinnedInspectorTarget::Artifact { .. } => {
+            PinnedInspectorTarget::Problems
+            | PinnedInspectorTarget::Logs
+            | PinnedInspectorTarget::Artifact { .. } => {
                 self.activate_pinned_inspector_tab(tab_id, cx);
                 self.detach_side_pane_to_window(cx);
             }

@@ -1,8 +1,8 @@
-/// Floating `rounded-2xl` (`16px`) Toast Stack state model.
-///
-/// Strict leaf module (`0` intra-crate imports) so any subsystem (`bootstrap`,
-/// `settings`, `workbench`, `panels`, `interactions`) can enqueue or prune
-/// non-shifting notifications without introducing module cycles.
+//! Floating `rounded-2xl` (`16px`) Toast Stack state model.
+//!
+//! Strict leaf module (`0` intra-crate imports) so any subsystem (`bootstrap`,
+//! `settings`, `workbench`, `panels`, `interactions`) can enqueue or prune
+//! non-shifting notifications without introducing module cycles.
 
 pub const DEFAULT_TOAST_DURATION_MS: i64 = 4_200;
 pub const MAX_VISIBLE_TOASTS: usize = 4;
@@ -11,6 +11,7 @@ pub const MAX_VISIBLE_TOASTS: usize = 4;
 pub enum ToastKind {
     Success,
     Info,
+    #[allow(dead_code)]
     Warning,
     #[allow(dead_code)]
     Error,

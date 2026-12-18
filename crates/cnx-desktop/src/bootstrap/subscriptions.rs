@@ -339,8 +339,7 @@ impl PiDesktopApp {
                     return;
                 }
                 let prev = this.preferences.terminal_font_size_px;
-                let next =
-                    desktop_state::commit_terminal_font_size(&input.read(cx).value(), prev);
+                let next = desktop_state::commit_terminal_font_size(&input.read(cx).value(), prev);
                 this.preferences.terminal_font_size_px = next;
                 this.settings_ui.settings_saved = true;
                 this.persist_active_session();

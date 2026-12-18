@@ -111,9 +111,7 @@ pub fn parse_git_porcelain_z(raw: &[u8]) -> HashMap<String, FileGitStatus> {
                 if parent.is_empty() {
                     break;
                 }
-                let parent_slot = map
-                    .entry(parent.to_string())
-                    .or_insert(FileGitStatus::None);
+                let parent_slot = map.entry(parent.to_string()).or_insert(FileGitStatus::None);
                 if priority(FileGitStatus::Descendant) > priority(*parent_slot) {
                     *parent_slot = FileGitStatus::Descendant;
                 }
@@ -223,7 +221,10 @@ pub fn scan_workspace_mcp_declarations(workspace: &Path) -> WorkspaceMcpScanRepo
         sorted_ids.sort();
 
         for server_id in sorted_ids {
-            let Some(cfg) = servers.get(server_id).and_then(serde_json::Value::as_object) else {
+            let Some(cfg) = servers
+                .get(server_id)
+                .and_then(serde_json::Value::as_object)
+            else {
                 continue;
             };
             if cfg
@@ -261,7 +262,10 @@ pub fn scan_workspace_mcp_declarations(workspace: &Path) -> WorkspaceMcpScanRepo
                     env_obj
                         .iter()
                         .map(|(k, v)| {
-                            let val_str = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                            let val_str = v
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| v.to_string());
                             (k.clone(), sha256_hex(val_str.as_bytes()))
                         })
                         .collect()
@@ -312,7 +316,12 @@ pub fn scan_workspace_mcp_declarations(workspace: &Path) -> WorkspaceMcpScanRepo
     } else {
         let joined: String = declarations
             .iter()
-            .map(|d| format!("{}:{}:{}\n", d.source_rel_path, d.server_id, d.sha256_digest))
+            .map(|d| {
+                format!(
+                    "{}:{}:{}\n",
+                    d.source_rel_path, d.server_id, d.sha256_digest
+                )
+            })
             .collect();
         sha256_hex(joined.as_bytes())
     };
@@ -321,6 +330,19 @@ pub fn scan_workspace_mcp_declarations(workspace: &Path) -> WorkspaceMcpScanRepo
         declarations,
         bundle_digest,
     }
+}
+
+pub(super) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
+    if a.is_ascii() && b.is_ascii() {
+        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
+            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        return a.len().cmp(&b.len());
+    }
+    a.to_lowercase().cmp(&b.to_lowercase())
 }
 
 #[cfg(test)]
@@ -424,17 +446,4 @@ mod tests {
         let report2 = scan_workspace_mcp_declarations(dir.path());
         assert_ne!(report1.bundle_digest, report2.bundle_digest);
     }
-}
-
-pub(super) fn cmp_ignore_case(a: &str, b: &str) -> std::cmp::Ordering {
-    if a.is_ascii() && b.is_ascii() {
-        for (&ab, &bb) in a.as_bytes().iter().zip(b.as_bytes().iter()) {
-            let ord = ab.to_ascii_lowercase().cmp(&bb.to_ascii_lowercase());
-            if ord != std::cmp::Ordering::Equal {
-                return ord;
-            }
-        }
-        return a.len().cmp(&b.len());
-    }
-    a.to_lowercase().cmp(&b.to_lowercase())
 }

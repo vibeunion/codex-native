@@ -165,10 +165,7 @@ impl PiDesktopApp {
             if !seen_session_ids.insert(id.clone()) {
                 continue;
             }
-            let explicit = self
-                .task_states
-                .get(id)
-                .map_or(0, |st| st.tokens as u64);
+            let explicit = self.task_states.get(id).map_or(0, |st| st.tokens as u64);
             let chars = estimate_session_chars(sess);
             if explicit > 0 || chars > 0 || !sess.messages.is_empty() {
                 let sample = UsageSessionSample {
@@ -188,10 +185,7 @@ impl PiDesktopApp {
             if !seen_session_ids.insert(id.clone()) {
                 continue;
             }
-            let explicit = self
-                .task_states
-                .get(id)
-                .map_or(0, |st| st.tokens as u64);
+            let explicit = self.task_states.get(id).map_or(0, |st| st.tokens as u64);
             // Conservative character fallback when an archived/externalized summary has messages
             // without loaded body (`~180 chars` per message -> `60 tokens` at divisor 3).
             let est_chars = if explicit == 0 {
@@ -903,11 +897,7 @@ impl PiDesktopApp {
                                     .items_center()
                                     .gap(px(5.))
                                     .child(
-                                        div()
-                                            .w(px(8.))
-                                            .h(px(8.))
-                                            .rounded_full()
-                                            .bg(rgb(col_hex)),
+                                        div().w(px(8.)).h(px(8.)).rounded_full().bg(rgb(col_hex)),
                                     )
                                     .child(
                                         div()
@@ -979,10 +969,8 @@ impl PiDesktopApp {
                                                 let mut gline = gpui::PathBuilder::fill();
                                                 gline.move_to(point(px(left), px(gy)));
                                                 gline.line_to(point(px(left + width), px(gy)));
-                                                gline.line_to(point(
-                                                    px(left + width),
-                                                    px(gy + 1.0),
-                                                ));
+                                                gline
+                                                    .line_to(point(px(left + width), px(gy + 1.0)));
                                                 gline.line_to(point(px(left), px(gy + 1.0)));
                                                 gline.close();
                                                 if let Ok(p) = gline.build() {
@@ -990,7 +978,8 @@ impl PiDesktopApp {
                                                 }
                                             }
 
-                                            let denom_x = (num_days.saturating_sub(1)).max(1) as f32;
+                                            let denom_x =
+                                                (num_days.saturating_sub(1)).max(1) as f32;
                                             let x_at = |i: usize| -> f32 {
                                                 if num_days <= 1 {
                                                     left + width * 0.5
@@ -1010,14 +999,10 @@ impl PiDesktopApp {
                                                 let mut vline = gpui::PathBuilder::fill();
                                                 vline.move_to(point(px(hx - 0.5), px(top)));
                                                 vline.line_to(point(px(hx + 0.5), px(top)));
-                                                vline.line_to(point(
-                                                    px(hx + 0.5),
-                                                    px(top + height),
-                                                ));
-                                                vline.line_to(point(
-                                                    px(hx - 0.5),
-                                                    px(top + height),
-                                                ));
+                                                vline
+                                                    .line_to(point(px(hx + 0.5), px(top + height)));
+                                                vline
+                                                    .line_to(point(px(hx - 0.5), px(top + height)));
                                                 vline.close();
                                                 if let Ok(p) = vline.build() {
                                                     window.paint_path(p, grid_line_col);
@@ -1039,8 +1024,7 @@ impl PiDesktopApp {
                                                         px(x_at(0)),
                                                         px(top + height),
                                                     ));
-                                                    for (i, &v) in
-                                                        s.daily_values.iter().enumerate()
+                                                    for (i, &v) in s.daily_values.iter().enumerate()
                                                     {
                                                         area.line_to(point(
                                                             px(x_at(i)),
@@ -1066,7 +1050,12 @@ impl PiDesktopApp {
                                                             px(x_at(i + 1)),
                                                             px(y_at(s.daily_values[i + 1])),
                                                         );
-                                                        push_thick_segment(&mut stroke, p0, p1, 1.1);
+                                                        push_thick_segment(
+                                                            &mut stroke,
+                                                            p0,
+                                                            p1,
+                                                            1.1,
+                                                        );
                                                     }
                                                     if let Ok(p) = stroke.build() {
                                                         window.paint_path(p, stroke_col);
@@ -1110,44 +1099,36 @@ impl PiDesktopApp {
                                     .size_full(),
                                 )
                                 // Invisible equal-flex hover columns for instant day scrubbing
-                                .child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .h_flex()
-                                        .children((0..num_days).map(|d_idx| {
-                                            div()
-                                                .id(SharedString::from(format!(
-                                                    "trend-hover-{d_idx}"
-                                                )))
-                                                .flex_1()
-                                                .h_full()
-                                                .on_hover(cx.listener(
-                                                    move |this, is_hov: &bool, _, cx| {
-                                                        if *is_hov {
-                                                            if this
-                                                                .settings_ui
-                                                                .usage_hovered_trend_day
-                                                                != Some(d_idx)
-                                                            {
-                                                                this.settings_ui
-                                                                    .usage_hovered_trend_day =
-                                                                    Some(d_idx);
-                                                                cx.notify();
-                                                            }
-                                                        } else if this
-                                                            .settings_ui
-                                                            .usage_hovered_trend_day
-                                                            == Some(d_idx)
+                                .child(div().absolute().inset_0().h_flex().children(
+                                    (0..num_days).map(|d_idx| {
+                                        div()
+                                            .id(SharedString::from(format!("trend-hover-{d_idx}")))
+                                            .flex_1()
+                                            .h_full()
+                                            .on_hover(cx.listener(
+                                                move |this, is_hov: &bool, _, cx| {
+                                                    if *is_hov {
+                                                        if this.settings_ui.usage_hovered_trend_day
+                                                            != Some(d_idx)
                                                         {
                                                             this.settings_ui
-                                                                .usage_hovered_trend_day = None;
+                                                                .usage_hovered_trend_day =
+                                                                Some(d_idx);
                                                             cx.notify();
                                                         }
-                                                    },
-                                                ))
-                                        })),
-                                ),
+                                                    } else if this
+                                                        .settings_ui
+                                                        .usage_hovered_trend_day
+                                                        == Some(d_idx)
+                                                    {
+                                                        this.settings_ui.usage_hovered_trend_day =
+                                                            None;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                    }),
+                                )),
                         ),
                 )
                 // Width-adaptive X-axis date ticks (always includes first and last dates)
@@ -1159,11 +1140,7 @@ impl PiDesktopApp {
                         .items_center()
                         .justify_between()
                         .children(x_ticks.into_iter().map(|tick_idx| {
-                            let lbl = chart
-                                .day_labels
-                                .get(tick_idx)
-                                .cloned()
-                                .unwrap_or_default();
+                            let lbl = chart.day_labels.get(tick_idx).cloned().unwrap_or_default();
                             div()
                                 .text_size(px(10.5))
                                 .font_family(crate::theme::MONO_FONT_FAMILY)
@@ -1184,8 +1161,7 @@ impl PiDesktopApp {
         let slices: Vec<UsageModelSlice> = snap.donut_slices.clone();
         let palette = c.usage_chart_palette;
         let empty_ring_col: Hsla = rgba(c.card_user_bg).into();
-        let (center_num, center_unit) =
-            format_compact_token_parts(snap.kpis.total_tokens, is_zh);
+        let (center_num, center_unit) = format_compact_token_parts(snap.kpis.total_tokens, is_zh);
         let slices_for_canvas = slices.clone();
 
         // centered beside the model breakdown legend (`<= 6` slices, tail merged into "Other").

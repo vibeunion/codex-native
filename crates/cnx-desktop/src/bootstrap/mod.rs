@@ -214,7 +214,9 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) {
         let now_ms = Self::now_unix_ms();
-        self.overlay_ui.toast_stack.push(kind, title, detail, now_ms);
+        self.overlay_ui
+            .toast_stack
+            .push(kind, title, detail, now_ms);
         self.schedule_toast_expiry_timer(cx);
         cx.notify();
     }
@@ -234,7 +236,9 @@ impl PiDesktopApp {
         };
         self.overlay_ui.toast_expiry_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
-                .timer(std::time::Duration::from_millis(delay_ms.saturating_add(25)))
+                .timer(std::time::Duration::from_millis(
+                    delay_ms.saturating_add(25),
+                ))
                 .await;
             let _ = this.update(cx, |this, cx| {
                 let now = Self::now_unix_ms();
@@ -373,7 +377,14 @@ impl PiDesktopApp {
                         match prev.as_ref() {
                             Some(c) if c.workspace == ws => {
                                 let diff = *c.map != *git_map;
-                                (diff, if diff { c.version.wrapping_add(1) } else { c.version })
+                                (
+                                    diff,
+                                    if diff {
+                                        c.version.wrapping_add(1)
+                                    } else {
+                                        c.version
+                                    },
+                                )
                             }
                             _ => (true, 1),
                         }

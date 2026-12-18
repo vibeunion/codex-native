@@ -53,8 +53,7 @@ impl UsageSessionSample {
         if self.explicit_tokens > 0 {
             self.explicit_tokens
         } else if self.fallback_chars > 0 {
-            ((self.fallback_chars + ESTIMATED_TOKEN_CHAR_DIVISOR - 1)
-                / ESTIMATED_TOKEN_CHAR_DIVISOR) as u64
+            self.fallback_chars.div_ceil(ESTIMATED_TOKEN_CHAR_DIVISOR) as u64
         } else {
             0
         }
@@ -253,7 +252,10 @@ pub fn format_compact_token_parts(tokens: u64, zh: bool) -> (String, &'static st
         }
     } else if tokens >= 1_000_000_000 {
         (
-            format!("{}B", trim_trailing_decimal(tokens as f64 / 1_000_000_000.0)),
+            format!(
+                "{}B",
+                trim_trailing_decimal(tokens as f64 / 1_000_000_000.0)
+            ),
             "tokens",
         )
     } else if tokens >= 1_000_000 {
@@ -284,7 +286,10 @@ pub fn format_compact_axis_number(tokens: u64, zh: bool) -> String {
             format_grouped_u64(tokens)
         }
     } else if tokens >= 1_000_000_000 {
-        format!("{}B", trim_trailing_decimal(tokens as f64 / 1_000_000_000.0))
+        format!(
+            "{}B",
+            trim_trailing_decimal(tokens as f64 / 1_000_000_000.0)
+        )
     } else if tokens >= 1_000_000 {
         format!("{}M", trim_trailing_decimal(tokens as f64 / 1_000_000.0))
     } else if tokens >= 1_000 {
@@ -416,8 +421,7 @@ pub fn build_usage_stats_snapshot(
 
         total_tokens = total_tokens.saturating_add(tokens);
         if tokens > longest_session_tokens
-            || (tokens == longest_session_tokens
-                && sample.message_count > longest_session_messages)
+            || (tokens == longest_session_tokens && sample.message_count > longest_session_messages)
         {
             longest_session_tokens = tokens;
             longest_session_messages = sample.message_count;
@@ -431,10 +435,8 @@ pub fn build_usage_stats_snapshot(
         *daily_by_model.entry((day, model)).or_insert(0) += tokens;
     }
 
-    let mut ranked_models: Vec<(String, u64)> = model_totals
-        .into_iter()
-        .filter(|(_, t)| *t > 0)
-        .collect();
+    let mut ranked_models: Vec<(String, u64)> =
+        model_totals.into_iter().filter(|(_, t)| *t > 0).collect();
     ranked_models.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
 
     let (top_model, top_model_tokens) = ranked_models

@@ -641,9 +641,12 @@ mod search_tests {
         assert_eq!(zh_heatmap[0].usage_tab, Some(0));
 
         let mcp_hits = filter_settings_search(".mcp.json");
-        assert!(mcp_hits
-            .iter()
-            .any(|e| e.target_section == Section::AgentCapabilities && e.extensions_tab == Some(0)));
+        assert!(
+            mcp_hits
+                .iter()
+                .any(|e| e.target_section == Section::AgentCapabilities
+                    && e.extensions_tab == Some(0))
+        );
         let counts = section_search_match_counts(&mcp_hits);
         assert_eq!(counts.get(&Section::AgentCapabilities).copied(), Some(1));
     }

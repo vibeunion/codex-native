@@ -70,7 +70,7 @@ impl PiDesktopApp {
             let app_tree = cx.entity();
             let rows_arc = rows.clone();
             let selected_preview = self.ws_ops.selected_preview_file.clone();
-            let colors_tree = colors.clone();
+            let colors_tree = *colors;
             div()
                 .id("file-browser-tree")
                 .w(px(195.))
@@ -382,31 +382,51 @@ impl PiDesktopApp {
             FileGitStatus::Modified => (
                 rgb(colors.git_modified),
                 false,
-                if is_dir { None } else { Some(("M", rgb(colors.git_modified))) },
+                if is_dir {
+                    None
+                } else {
+                    Some(("M", rgb(colors.git_modified)))
+                },
                 is_dir,
             ),
             FileGitStatus::Added => (
                 rgb(colors.git_added),
                 false,
-                if is_dir { None } else { Some(("A", rgb(colors.git_added))) },
+                if is_dir {
+                    None
+                } else {
+                    Some(("A", rgb(colors.git_added)))
+                },
                 is_dir,
             ),
             FileGitStatus::Deleted => (
                 rgb(colors.git_deleted),
                 true,
-                if is_dir { None } else { Some(("D", rgb(colors.git_deleted))) },
+                if is_dir {
+                    None
+                } else {
+                    Some(("D", rgb(colors.git_deleted)))
+                },
                 false,
             ),
             FileGitStatus::Renamed => (
                 rgb(colors.git_renamed),
                 false,
-                if is_dir { None } else { Some(("R", rgb(colors.git_renamed))) },
+                if is_dir {
+                    None
+                } else {
+                    Some(("R", rgb(colors.git_renamed)))
+                },
                 is_dir,
             ),
             FileGitStatus::Untracked => (
                 rgb(colors.git_untracked),
                 false,
-                if is_dir { None } else { Some(("U", rgb(colors.git_untracked))) },
+                if is_dir {
+                    None
+                } else {
+                    Some(("U", rgb(colors.git_untracked)))
+                },
                 is_dir,
             ),
             FileGitStatus::Ignored => (rgba(colors.git_ignored), false, None, false),

@@ -138,7 +138,14 @@ pub fn build_visible_file_tree_with_options(
     filter_query: &str,
     max_rows: usize,
 ) -> Vec<FileTreeRow> {
-    build_visible_file_tree_with_git(workspace, expanded_dirs, show_dotfiles, filter_query, &HashMap::new(), max_rows)
+    build_visible_file_tree_with_git(
+        workspace,
+        expanded_dirs,
+        show_dotfiles,
+        filter_query,
+        &HashMap::new(),
+        max_rows,
+    )
 }
 
 pub fn build_visible_file_tree_with_git(
@@ -151,7 +158,17 @@ pub fn build_visible_file_tree_with_git(
 ) -> Vec<FileTreeRow> {
     let mut rows = Vec::new();
     let needle = filter_query.trim().to_lowercase();
-    collect_dir(workspace, "", 0, expanded_dirs, show_dotfiles, &needle, git_status_map, max_rows, &mut rows);
+    collect_dir(
+        workspace,
+        "",
+        0,
+        expanded_dirs,
+        show_dotfiles,
+        &needle,
+        git_status_map,
+        max_rows,
+        &mut rows,
+    );
     rows
 }
 
@@ -159,9 +176,15 @@ use git_tree::cmp_ignore_case;
 
 #[allow(clippy::too_many_arguments)]
 fn collect_dir(
-    root: &Path, rel_dir: &str, depth: usize, expanded_dirs: &HashSet<String>,
-    show_dotfiles: bool, filter_lower: &str, git_status_map: &HashMap<String, FileGitStatus>,
-    max_rows: usize, out: &mut Vec<FileTreeRow>,
+    root: &Path,
+    rel_dir: &str,
+    depth: usize,
+    expanded_dirs: &HashSet<String>,
+    show_dotfiles: bool,
+    filter_lower: &str,
+    git_status_map: &HashMap<String, FileGitStatus>,
+    max_rows: usize,
+    out: &mut Vec<FileTreeRow>,
 ) {
     if out.len() >= max_rows || depth > 8 {
         return;

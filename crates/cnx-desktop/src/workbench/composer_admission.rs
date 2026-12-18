@@ -183,10 +183,7 @@ impl PiDesktopApp {
         let bundle = self.pending_workspace_admission(cx)?;
         let total = bundle.total_count();
         let scoped_key = bundle.scoped_digest_key.clone();
-        let is_unread = !self
-            .overlay_ui
-            .read_admission_digests
-            .contains(&scoped_key);
+        let is_unread = !self.overlay_ui.read_admission_digests.contains(&scoped_key);
         let popover_open = self.overlay_ui.admission_popover_open;
         let is_dark = Theme::global(cx).is_dark();
         let sky_unread = c.workspace_admission_unread;

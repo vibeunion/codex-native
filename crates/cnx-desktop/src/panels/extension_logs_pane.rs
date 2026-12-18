@@ -69,7 +69,10 @@ fn format_hms_label(timestamp_ms: i64) -> String {
 }
 
 impl PiDesktopApp {
-    fn collect_diagnostic_log_rows(&self, cx: &mut Context<Self>) -> (Vec<String>, Vec<DiagLogRow>) {
+    fn collect_diagnostic_log_rows(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (Vec<String>, Vec<DiagLogRow>) {
         let mut sources: Vec<String> = vec![
             "host-sandbox".to_string(),
             "lifecycle-hooks".to_string(),
@@ -131,17 +134,19 @@ impl PiDesktopApp {
                         DiagLogLevel::Error,
                         "blocked by managed-only policy".to_string(),
                     ),
-                    cnx_runtime::HookTrustStatus::ManagedTrusted => (
-                        DiagLogLevel::Info,
-                        "managed trusted".to_string(),
-                    ),
+                    cnx_runtime::HookTrustStatus::ManagedTrusted => {
+                        (DiagLogLevel::Info, "managed trusted".to_string())
+                    }
                     cnx_runtime::HookTrustStatus::Trusted { hash } => (
                         DiagLogLevel::Info,
                         format!("trusted [{}]", &hash[..hash.len().min(12)]),
                     ),
                     cnx_runtime::HookTrustStatus::NeedsReview { current_hash, .. } => (
                         DiagLogLevel::Warn,
-                        format!("pending admission [{}]", &current_hash[..current_hash.len().min(12)]),
+                        format!(
+                            "pending admission [{}]",
+                            &current_hash[..current_hash.len().min(12)]
+                        ),
                     ),
                 };
                 rows.push(DiagLogRow {
@@ -210,12 +215,11 @@ impl PiDesktopApp {
         let visible_rows =
             filter_diag_log_rows(&all_rows, &active_source, min_level, cleared_at_ms);
 
-        let source_btn_label: SharedString =
-            if active_source.is_empty() || active_source == "all" {
-                self.tr("all", "all").into()
-            } else {
-                active_source.clone().into()
-            };
+        let source_btn_label: SharedString = if active_source.is_empty() || active_source == "all" {
+            self.tr("all", "all").into()
+        } else {
+            active_source.clone().into()
+        };
         let level_btn_label: SharedString = match min_level {
             2 => self.tr("仅错误", "Errors").into(),
             1 => self.tr("警告+", "Warn+").into(),
@@ -277,14 +281,18 @@ impl PiDesktopApp {
                 let e1 = entity_lvl.clone();
                 let e2 = entity_lvl.clone();
                 menu.item(
-                    PopupMenuItem::new(if is_zh { "全部级别 (All)" } else { "All levels" })
-                        .checked(min_level == 0)
-                        .on_click(move |_, _, cx| {
-                            let _ = e0.update(cx, |this, cx| {
-                                this.overlay_ui.ext_logs_level_filter = 0;
-                                this.notify_review(cx);
-                            });
-                        }),
+                    PopupMenuItem::new(if is_zh {
+                        "全部级别 (All)"
+                    } else {
+                        "All levels"
+                    })
+                    .checked(min_level == 0)
+                    .on_click(move |_, _, cx| {
+                        let _ = e0.update(cx, |this, cx| {
+                            this.overlay_ui.ext_logs_level_filter = 0;
+                            this.notify_review(cx);
+                        });
+                    }),
                 )
                 .item(
                     PopupMenuItem::new(if is_zh {
@@ -301,14 +309,18 @@ impl PiDesktopApp {
                     }),
                 )
                 .item(
-                    PopupMenuItem::new(if is_zh { "仅错误 (Error)" } else { "Errors only" })
-                        .checked(min_level == 2)
-                        .on_click(move |_, _, cx| {
-                            let _ = e2.update(cx, |this, cx| {
-                                this.overlay_ui.ext_logs_level_filter = 2;
-                                this.notify_review(cx);
-                            });
-                        }),
+                    PopupMenuItem::new(if is_zh {
+                        "仅错误 (Error)"
+                    } else {
+                        "Errors only"
+                    })
+                    .checked(min_level == 2)
+                    .on_click(move |_, _, cx| {
+                        let _ = e2.update(cx, |this, cx| {
+                            this.overlay_ui.ext_logs_level_filter = 2;
+                            this.notify_review(cx);
+                        });
+                    }),
                 )
             });
 
@@ -518,7 +530,10 @@ mod tests {
             },
         ];
         assert_eq!(filter_diag_log_rows(&sample, "all", 1, 0).len(), 2);
-        assert_eq!(filter_diag_log_rows(&sample, "mcp:filesystem", 2, 0).len(), 1);
+        assert_eq!(
+            filter_diag_log_rows(&sample, "mcp:filesystem", 2, 0).len(),
+            1
+        );
         assert_eq!(filter_diag_log_rows(&sample, "all", 0, 250).len(), 1);
     }
 }

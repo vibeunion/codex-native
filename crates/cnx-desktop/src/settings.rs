@@ -826,36 +826,29 @@ impl PiDesktopApp {
                 } else {
                     settings_nav_content(label, section.icon(), compact, self.ui_text(14.))
                 };
-                let button = settings_section_button(
-                    id.clone(),
-                    label,
-                    compact,
-                    nav_inner,
-                    selected,
-                    c,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if !this
-                        .settings_ui
-                        .settings_search_input
-                        .read(cx)
-                        .value()
-                        .is_empty()
-                    {
-                        this.settings_ui
-                            .settings_search_input
-                            .update(cx, |inp, cx| {
-                                inp.set_value(String::new(), window, cx);
-                            });
-                    }
-                    this.settings_ui.settings_section = section;
-                    this.preferences.settings_section = Some(section.key().into());
-                    this.settings_ui.settings_error.clear();
-                    this.settings_ui.settings_saved = false;
-                    this.persist_active_session();
-                    cx.notify();
-                }));
+                let button =
+                    settings_section_button(id.clone(), label, compact, nav_inner, selected, c, cx)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !this
+                                .settings_ui
+                                .settings_search_input
+                                .read(cx)
+                                .value()
+                                .is_empty()
+                            {
+                                this.settings_ui
+                                    .settings_search_input
+                                    .update(cx, |inp, cx| {
+                                        inp.set_value(String::new(), window, cx);
+                                    });
+                            }
+                            this.settings_ui.settings_section = section;
+                            this.preferences.settings_section = Some(section.key().into());
+                            this.settings_ui.settings_error.clear();
+                            this.settings_ui.settings_saved = false;
+                            this.persist_active_session();
+                            cx.notify();
+                        }));
                 group_view = group_view.child(SettingsCommand::new(
                     id,
                     button,
@@ -956,7 +949,10 @@ impl PiDesktopApp {
                                                     )
                                                     .w_full()
                                                     .aria_label(
-                                                        self.tr("搜索所有设置项", "Search settings"),
+                                                        self.tr(
+                                                            "搜索所有设置项",
+                                                            "Search settings",
+                                                        ),
                                                     ),
                                                     c,
                                                     self.preferences.reduced_motion,
