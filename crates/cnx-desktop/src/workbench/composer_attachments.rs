@@ -890,6 +890,7 @@ impl PiDesktopApp {
         let composer_remove_image_label = self.tr("移除图片", "Remove image");
         let composer_remove_token_label = self.tr("移除内联标记", "Remove inline token");
         let composer_busy = self.is_executing;
+        let pinned_context = self.project_overrides.pinned_files.clone();
         let show_vision_guard =
             !attached_images.is_empty() && self.active_model_capabilities().vision.is_unsupported();
         let active_model_for_guard = self.effective_model_id();
@@ -1650,6 +1651,83 @@ impl PiDesktopApp {
                                     )
                                 },
                             )
+                            .when(!pinned_context.is_empty(), |surface| {
+                                let pinned_total = pinned_context.len();
+                                surface.child(
+                                    div()
+                                        .id("composer-pinned-context")
+                                        .w_full()
+                                        .min_w_0()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(self.ui_text(10.5))
+                                                .text_color(rgba(c.foreground_subtle))
+                                                .child(format!(
+                                                    "{} ({pinned_total})",
+                                                    self.tr("长期固定上下文", "Pinned context")
+                                                )),
+                                        )
+                                        .children(pinned_context.iter().take(8).map(|rel| {
+                                            let rel_remove = rel.clone();
+                                            let short = std::path::Path::new(rel)
+                                                .file_name()
+                                                .and_then(|n| n.to_str())
+                                                .unwrap_or(rel.as_str())
+                                                .to_string();
+                                            div()
+                                                .h(px(21.))
+                                                .h_flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .pl(px(6.))
+                                                .pr(px(2.))
+                                                .rounded(px(999.))
+                                                .border_1()
+                                                .border_color(rgba(c.dock_border))
+                                                .bg(rgba(c.selected))
+                                                .text_size(self.ui_text(10.5))
+                                                .child(div().max_w(px(160.)).truncate().child(short))
+                                                .child(
+                                                    Button::new(format!(
+                                                        "composer-pinned-rm-{}",
+                                                        rel_remove
+                                                    ))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .h(px(16.))
+                                                    .w(px(16.))
+                                                    .p_0()
+                                                    .child("×")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_pin_workspace_file(
+                                                            rel_remove.clone(),
+                                                            cx,
+                                                        );
+                                                    })),
+                                                )
+                                        }))
+                                        .when(pinned_total > 8, |row| {
+                                            row.child(
+                                                div()
+                                                    .text_size(self.ui_text(10.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(format!(
+                                                        "{} +{} · {}",
+                                                        self.tr("仅注入前 8 个", "First 8 injected"),
+                                                        pinned_total - 8,
+                                                        self.tr(
+                                                            "每文件最多约 12k 字符",
+                                                            "up to ~12k chars each"
+                                                        )
+                                                    )),
+                                            )
+                                        }),
+                                )
+                            })
     }
     pub(super) fn composer_popup_data(
         &self,

@@ -55,16 +55,22 @@ impl PiDesktopApp {
             .values()
             .filter(|r| r.pending_approval.is_some() || r.pending_question.is_some())
             .count();
-        let unread_threads = self.unread_completed_sessions.len();
-        let unread_inbox = if self.preferences.activity_hide_scheduled {
-            0
+        let unread_inbox_sessions: HashSet<String> = if self.preferences.activity_hide_scheduled {
+            HashSet::new()
         } else {
             self.auto_state
                 .automation_inbox
                 .iter()
                 .filter(|i| !i.archived && i.unread)
-                .count()
+                .map(|i| i.session_id.clone())
+                .collect()
         };
+        let unread_inbox = unread_inbox_sessions.len();
+        let unread_threads = self
+            .unread_completed_sessions
+            .iter()
+            .filter(|sid| !unread_inbox_sessions.contains(*sid))
+            .count();
         pending_approvals + unread_threads + unread_inbox
     }
 
@@ -94,7 +100,22 @@ impl PiDesktopApp {
             .collect();
         running_session_ids.sort();
 
-        let mut unread_sids: Vec<String> = self.unread_completed_sessions.iter().cloned().collect();
+        let inbox_unread_sids: HashSet<String> = if hide_scheduled {
+            HashSet::new()
+        } else {
+            self.auto_state
+                .automation_inbox
+                .iter()
+                .filter(|i| !i.archived && i.unread)
+                .map(|i| i.session_id.clone())
+                .collect()
+        };
+        let mut unread_sids: Vec<String> = self
+            .unread_completed_sessions
+            .iter()
+            .filter(|sid| !inbox_unread_sids.contains(*sid))
+            .cloned()
+            .collect();
         unread_sids.sort_by(|a, b| {
             let ua = self.session_ref(a).map(|s| s.updated_at).unwrap_or(0);
             let ub = self.session_ref(b).map(|s| s.updated_at).unwrap_or(0);
@@ -419,8 +440,15 @@ impl PiDesktopApp {
             let ts = normalize_epoch_ms(item.created_at as i64);
             let open_id = item.id.clone();
             let apply_id = item.id.clone();
+            let review_id = item.id.clone();
             let archive_id = item.id.clone();
             let has_wt = item.worktree_path.is_some();
+            let confirm_apply =
+                self.auto_state.inbox_apply_confirm.as_deref() == Some(item.id.as_str());
+            let apply_target = item
+                .base_branch
+                .clone()
+                .unwrap_or_else(|| self.tr("目标分支", "target branch").to_string());
             let summary = item.summary.clone();
             let card = div()
                 .p_3()
@@ -476,14 +504,40 @@ impl PiDesktopApp {
                                             this.open_inbox_item(&open_id, window, cx);
                                         })),
                                 )
-                                .when(has_wt, |r| {
+                                .when(has_wt && !confirm_apply, |r| {
                                     r.child(
-                                        Button::new(format!("act-inbox-apply-{}", item.id))
+                                        Button::new(format!("act-inbox-review-apply-{}", item.id))
                                             .ghost()
                                             .xsmall()
-                                            .child(self.tr("应用变更", "Apply"))
+                                            .child(self.tr("审查并应用", "Review & Apply"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.begin_inbox_apply_review(
+                                                    &review_id, window, cx,
+                                                );
+                                            })),
+                                    )
+                                })
+                                .when(has_wt && confirm_apply, |r| {
+                                    r.child(
+                                        Button::new(format!("act-inbox-apply-{}", item.id))
+                                            .secondary()
+                                            .xsmall()
+                                            .child(format!(
+                                                "{} {}",
+                                                self.tr("确认应用到", "Confirm apply to"),
+                                                apply_target
+                                            ))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.apply_inbox_worktree(&apply_id, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new(format!("act-inbox-cancel-apply-{}", item.id))
+                                            .ghost()
+                                            .xsmall()
+                                            .child(self.tr("取消", "Cancel"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.cancel_inbox_apply(cx);
                                             })),
                                     )
                                 })
@@ -505,6 +559,21 @@ impl PiDesktopApp {
                             .text_color(rgba(c.foreground_subtle))
                             .truncate()
                             .child(summary),
+                    )
+                })
+                .when(confirm_apply, |card| {
+                    card.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(c.workflow_active))
+                            .child(format!(
+                                "{} {}",
+                                self.tr(
+                                    "请确认将工作树差异应用到",
+                                    "Confirm applying worktree diff to"
+                                ),
+                                apply_target
+                            )),
                     )
                 })
                 .into_any_element();

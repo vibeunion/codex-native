@@ -24,6 +24,7 @@ mod review_git_footer;
 mod review_git_tools;
 mod review_inspector;
 mod review_layout;
+mod review_scope;
 mod review_toolbar;
 mod review_view;
 mod rich_file_viewer;
@@ -443,6 +444,7 @@ impl PiDesktopApp {
             self.close_workflow_pane(window, cx);
         }
         self.review_ui.review_visible = true;
+        self.overlay_ui.right_panel_tab = RightPanelTab::Diff;
         self.scroll_ui.root_focus.focus(window, cx);
         let ws = self.active_workspace_dir();
         let extra_roots: Vec<PathBuf> = self
@@ -566,12 +568,22 @@ impl PiDesktopApp {
             .map(PathBuf::from)
             .collect();
         let mode = self.review.mode;
+        let review_turn_id = self.review_ui.review_turn_id.clone();
         let last_turn_paths = (mode == review::ReviewMode::LastTurn).then(|| {
             let refs: Vec<&cnx_runtime::Message> = self.session.messages.iter().collect();
-            crate::file_summary::collect_latest_turn_touched_files(
-                &refs,
-                self.task_states.get(&self.session.id),
-            )
+            let state = self.task_states.get(&self.session.id);
+            match review_turn_id.as_deref() {
+                Some("__task__") => {
+                    crate::file_summary::collect_session_touched_files(&refs, state)
+                        .into_iter()
+                        .map(|(path, _)| path)
+                        .collect()
+                }
+                Some(turn_id) => {
+                    crate::file_summary::collect_turn_touched_files(&refs, state, turn_id)
+                }
+                None => crate::file_summary::collect_latest_turn_touched_files(&refs, state),
+            }
         });
         let selected = self.review.selected.clone();
         let custom_base = self.review_ui.review_custom_base_ref.clone();

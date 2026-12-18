@@ -343,7 +343,7 @@ impl PiDesktopApp {
         }
         let is_dry_run_session = self
             .session_ref(&session_id)
-            .is_some_and(|s| s.title.starts_with("[Dry-Run] "));
+            .is_some_and(|s| s.dry_run || s.title.starts_with("[Dry-Run] "));
         if is_dry_run_session {
             sandbox_cfg.mode = cnx_runtime::SandboxMode::ReadOnly;
             sandbox_cfg.allow_network = false;

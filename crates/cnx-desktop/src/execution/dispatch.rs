@@ -376,10 +376,6 @@ impl PiDesktopApp {
             && self.active_draft_images().is_empty()
             && self.active_draft_pasted_snippets().is_empty()
         {
-            if self.active_pending_approval().is_some() {
-                let sid = self.session.id.clone();
-                self.resolve_tool_approval(&sid, cnx_runtime::ToolApprovalDecision::AllowOnce, cx);
-            }
             return;
         }
         self.input_state
@@ -1877,6 +1873,7 @@ impl PiDesktopApp {
                 .unwrap_or_default();
             if let Some(inv) = cnx_runtime::mcp::parse_mcp_slash_invocation(&prompt, &declared_args)
             {
+                let target_session = self.session.id.clone();
                 let mgr = self.mcp_manager.clone();
                 let worker = self.runtime.spawn(async move {
                     let (desc, msgs) = mgr
@@ -1901,19 +1898,28 @@ impl PiDesktopApp {
                     let outcome = worker.await;
                     let _ = this.update(cx, |this, cx| match outcome {
                         Ok(Ok(enriched)) => {
-                            this.submit_prompt_with_attachments(
-                                enriched, skills, files, images, cx,
+                            this.submit_prompt_for_session(
+                                target_session.clone(),
+                                enriched,
+                                skills,
+                                files,
+                                images,
+                                cx,
                             );
                         }
                         Ok(Err(err)) => {
-                            this.run_error = Some(format!(
-                                "{}: {err:#}",
-                                this.tr("MCP Prompt 调用失败", "MCP Prompt failed")
-                            ));
+                            if this.session.id == target_session {
+                                this.run_error = Some(format!(
+                                    "{}: {err:#}",
+                                    this.tr("MCP Prompt 调用失败", "MCP Prompt failed")
+                                ));
+                            }
                             cx.notify();
                         }
                         Err(err) => {
-                            this.run_error = Some(format!("MCP Prompt task error: {err}"));
+                            if this.session.id == target_session {
+                                this.run_error = Some(format!("MCP Prompt task error: {err}"));
+                            }
                             cx.notify();
                         }
                     });
@@ -1926,13 +1932,21 @@ impl PiDesktopApp {
         if prompt.contains("@mcp:") {
             let mgr = self.mcp_manager.clone();
             let base_prompt = prompt;
+            let target_session = self.session.id.clone();
             let worker = self
                 .runtime
                 .spawn(async move { expand_mcp_resource_refs(&mgr, base_prompt).await });
             cx.spawn(async move |this, cx| {
                 if let Ok(enriched) = worker.await {
                     let _ = this.update(cx, |this, cx| {
-                        this.submit_prompt_with_attachments(enriched, skills, files, images, cx);
+                        this.submit_prompt_for_session(
+                            target_session.clone(),
+                            enriched,
+                            skills,
+                            files,
+                            images,
+                            cx,
+                        );
                     });
                 }
             })

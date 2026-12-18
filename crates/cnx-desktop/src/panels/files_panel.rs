@@ -116,6 +116,32 @@ impl PiDesktopApp {
             .flex_1()
             .min_h_0()
             .w_full()
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .pt_2()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(self.ui_text(12.))
+                            .font_medium()
+                            .text_color(rgba(colors.foreground_subtle))
+                            .child(self.tr("工作区文件", "Workspace files")),
+                    )
+                    .child(
+                        Button::new("files-open-search-btn")
+                            .ghost()
+                            .xsmall()
+                            .child(self.tr("全文搜索", "Search in files"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.overlay_ui.right_panel_tab = RightPanelTab::Search;
+                                this.notify_review(cx);
+                            })),
+                    ),
+            )
             .when_some(env_drawer, |col, drawer| {
                 col.child(div().px_2().pt_2().child(drawer))
             })

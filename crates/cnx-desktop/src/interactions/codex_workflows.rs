@@ -1281,58 +1281,8 @@ impl PiDesktopApp {
     }
 
     // ========================================================================
-    // SUMMARY TAB & INLINE MEMORY / DRAFT ACTIONS
+    // SUMMARY TAB & INLINE DRAFT ACTIONS
     // ========================================================================
-
-    pub(crate) fn inline_toggle_memory_pin_action(
-        &mut self,
-        memory_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        if cnx_runtime::toggle_memory_pin(&mut self.sync_remote.local_memories, memory_id).is_some()
-        {
-            let _ = cnx_runtime::save_memories(
-                &cnx_runtime::default_memory_store_path(),
-                &self.sync_remote.local_memories,
-            );
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn inline_toggle_memory_scope_action(
-        &mut self,
-        memory_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let ws_key = self.workspace_dir.to_string_lossy().into_owned();
-        if cnx_runtime::toggle_memory_scope(
-            &mut self.sync_remote.local_memories,
-            memory_id,
-            &ws_key,
-        )
-        .is_some()
-        {
-            let _ = cnx_runtime::save_memories(
-                &cnx_runtime::default_memory_store_path(),
-                &self.sync_remote.local_memories,
-            );
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn inline_delete_memory_action(&mut self, memory_id: &str, cx: &mut Context<Self>) {
-        let before = self.sync_remote.local_memories.len();
-        self.sync_remote
-            .local_memories
-            .retain(|m| m.id != memory_id);
-        if self.sync_remote.local_memories.len() != before {
-            let _ = cnx_runtime::save_memories(
-                &cnx_runtime::default_memory_store_path(),
-                &self.sync_remote.local_memories,
-            );
-            cx.notify();
-        }
-    }
 
     pub(crate) fn save_summary_comment_draft_action(&mut self, cx: &mut Context<Self>) {
         let val = self

@@ -500,6 +500,43 @@ impl PiDesktopApp {
             .unwrap_or(&[])
     }
 
+    pub(crate) fn append_context_chip(
+        &mut self,
+        title: impl Into<String>,
+        content: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if content.trim().is_empty() {
+            return;
+        }
+        let line_count = content.lines().count().max(1);
+        let byte_len = content.len();
+        self.draft_state.pasted_snippet_seq += 1;
+        let id = format!("context-{}", self.draft_state.pasted_snippet_seq);
+        let chip = PastedSnippetChip {
+            id,
+            title: title.into(),
+            line_count,
+            byte_len,
+            content,
+        };
+        {
+            let list = self
+                .draft_state
+                .draft_pasted_snippets
+                .entry(self.session.id.clone())
+                .or_default();
+            if list.len() >= MAX_PASTED_SNIPPETS_PER_SESSION {
+                list.remove(0);
+            }
+            list.push(chip);
+        }
+        self.notify_composer(cx);
+        self.focus_composer(window, cx);
+        cx.notify();
+    }
+
     pub fn attach_pasted_text_chip(&mut self, text: String, cx: &mut Context<Self>) {
         if text.trim().is_empty() {
             return;

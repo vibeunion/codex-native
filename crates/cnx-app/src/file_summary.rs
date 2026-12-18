@@ -118,13 +118,108 @@ pub fn collect_session_touched_files(
     out
 }
 
+/// Returns the receipt-confirmed file paths modified in a specific user turn.
+pub fn collect_turn_touched_files(
+    messages: &[&Message],
+    state: Option<&TaskState>,
+    turn_id: &str,
+) -> Vec<String> {
+    let Some(start) = messages.iter().position(|m| m.id == turn_id) else {
+        return Vec::new();
+    };
+    if messages[start].role != Role::User {
+        return Vec::new();
+    }
+    let end = messages[start + 1..]
+        .iter()
+        .position(|message| message.role == Role::User)
+        .map_or(messages.len(), |offset| start + 1 + offset);
+    let turn = &messages[start..end];
+    let mut turn_paths = collect_turn_paths(turn, state);
+    turn_paths.sort();
+    turn_paths
+}
+
+fn collect_turn_paths(turn: &[&Message], state: Option<&TaskState>) -> Vec<String> {
+    use std::collections::BTreeSet;
+    let results: HashMap<_, _> = turn
+        .iter()
+        .enumerate()
+        .filter_map(|(index, message)| {
+            message
+                .tool_result
+                .as_ref()
+                .map(|result| (result.tool_call_id.as_str(), (index, result)))
+        })
+        .collect();
+    let mut turn_paths: BTreeSet<String> = BTreeSet::new();
+    for (index, message) in turn.iter().enumerate() {
+        for call in message.tool_calls.iter().flatten() {
+            let Some((result_index, result)) = results.get(call.id.as_str()) else {
+                continue;
+            };
+            if *result_index <= index || result.is_error || result.name != call.name {
+                continue;
+            }
+            match call.name.as_str() {
+                "write_file" | "edit_file" | "file_change" => {
+                    if let Some(p) = call
+                        .arguments
+                        .get("path")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        turn_paths.insert(p.to_owned());
+                    }
+                }
+                "apply_patch" => {
+                    if let Some(patch_raw) = call
+                        .arguments
+                        .get("patch")
+                        .or_else(|| call.arguments.get("input"))
+                        .and_then(|v| v.as_str())
+                    {
+                        for line in patch_raw.lines() {
+                            for prefix in [
+                                "*** Update File: ",
+                                "*** Add File: ",
+                                "*** Delete File: ",
+                                "+++ b/",
+                            ] {
+                                if let Some(p) = line.strip_prefix(prefix).map(str::trim) {
+                                    if !p.is_empty() && p != "/dev/null" {
+                                        turn_paths.insert(p.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(st) = state {
+        for message in turn {
+            if let Some(changes) = st.get_file_changes(&message.id) {
+                for item in &changes.items {
+                    if !item.path.trim().is_empty() {
+                        turn_paths.insert(item.path.trim().to_owned());
+                    }
+                }
+            }
+        }
+    }
+    turn_paths.into_iter().collect()
+}
+
 /// Returns the receipt-confirmed file paths modified in the latest turn that produced file edits
 /// (covering `write_file`, `edit_file`, `apply_patch` patch headers, `file_change`, and `TaskState`).
 pub fn collect_latest_turn_touched_files(
     messages: &[&Message],
     state: Option<&TaskState>,
 ) -> Vec<String> {
-    use std::collections::BTreeSet;
     let mut latest: Vec<String> = Vec::new();
     let mut start = 0;
     while start < messages.len() {
@@ -136,78 +231,9 @@ pub fn collect_latest_turn_touched_files(
             .iter()
             .position(|message| message.role == Role::User)
             .map_or(messages.len(), |offset| start + 1 + offset);
-        let turn = &messages[start..end];
-        let results: HashMap<_, _> = turn
-            .iter()
-            .enumerate()
-            .filter_map(|(index, message)| {
-                message
-                    .tool_result
-                    .as_ref()
-                    .map(|result| (result.tool_call_id.as_str(), (index, result)))
-            })
-            .collect();
-        let mut turn_paths: BTreeSet<String> = BTreeSet::new();
-        for (index, message) in turn.iter().enumerate() {
-            for call in message.tool_calls.iter().flatten() {
-                let Some((result_index, result)) = results.get(call.id.as_str()) else {
-                    continue;
-                };
-                if *result_index <= index || result.is_error || result.name != call.name {
-                    continue;
-                }
-                match call.name.as_str() {
-                    "write_file" | "edit_file" | "file_change" => {
-                        if let Some(p) = call
-                            .arguments
-                            .get("path")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            turn_paths.insert(p.to_owned());
-                        }
-                    }
-                    "apply_patch" => {
-                        if let Some(patch_raw) = call
-                            .arguments
-                            .get("patch")
-                            .or_else(|| call.arguments.get("input"))
-                            .and_then(|v| v.as_str())
-                        {
-                            for line in patch_raw.lines() {
-                                for prefix in [
-                                    "*** Update File: ",
-                                    "*** Add File: ",
-                                    "*** Delete File: ",
-                                    "+++ b/",
-                                ] {
-                                    if let Some(p) = line.strip_prefix(prefix).map(str::trim) {
-                                        if !p.is_empty() && p != "/dev/null" {
-                                            turn_paths.insert(p.to_owned());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
+        let turn_paths = collect_turn_paths(&messages[start..end], state);
         if !turn_paths.is_empty() {
-            if let Some(st) = state {
-                for message in turn {
-                    if let Some(changes) = st.get_file_changes(&message.id) {
-                        for item in &changes.items {
-                            if !item.path.trim().is_empty() {
-                                turn_paths.insert(item.path.trim().to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            latest = turn_paths.into_iter().collect();
+            latest = turn_paths;
         }
         start = end;
     }

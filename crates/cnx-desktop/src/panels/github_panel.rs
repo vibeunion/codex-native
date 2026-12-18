@@ -130,34 +130,32 @@ impl PiDesktopApp {
                                         .h_flex()
                                         .gap(px(4.))
                                         .child(
-                                            Button::new("gh-pr-ai-draft")
-                                                .ghost()
+                                            Button::new("gh-pr-generate-description")
+                                                .primary()
                                                 .xsmall()
-                                                .child(self.tr("AI 草拟", "AI Draft"))
+                                                .tooltip(self.tr(
+                                                    "根据分支真实变更生成 PR 标题与描述",
+                                                    "Generate PR title & body from real branch changes",
+                                                ))
+                                                .child(self.tr("生成描述", "Generate Description"))
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.draft_pr_with_ai_action(window, cx);
                                                 })),
                                         )
                                         .child(
-                                            Button::new("gh-pr-llm-draft")
+                                            Button::new("gh-pr-template-toggle")
                                                 .ghost()
                                                 .xsmall()
+                                                .selected(self.gh.pr_include_template)
                                                 .tooltip(self.tr(
-                                                    "调用 AI 生成高质量 PR 描述草稿",
-                                                    "Ask AI in composer to draft PR title & body",
+                                                    "生成描述时附带仓库 PR 模板",
+                                                    "Include repository PR template when generating",
                                                 ))
-                                                .child(self.tr("LLM 起草", "Ask AI"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.ask_ai_to_draft_pr_action(window, cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("gh-pr-load-template")
-                                                .ghost()
-                                                .xsmall()
-                                                .child(self.tr("加载模板", "Template"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.load_pr_template_action(window, cx);
+                                                .child(self.tr("含模板", "Use template"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.gh.pr_include_template =
+                                                        !this.gh.pr_include_template;
+                                                    cx.notify();
                                                 })),
                                         )
                                         .child(

@@ -150,6 +150,7 @@ pub enum SidebarStatusFilter {
     All,
     Running,
     NeedsApproval,
+    Pending,
     Unread,
     Pinned,
 }

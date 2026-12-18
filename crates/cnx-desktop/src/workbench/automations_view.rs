@@ -447,8 +447,15 @@ impl PiDesktopApp {
                         .children(inbox_items.into_iter().map(|item| {
                             let open_id = item.id.clone();
                             let apply_id = item.id.clone();
-                            let archive_id = item.id.clone();
+                            let review_id = item.id.clone();
+                                            let archive_id = item.id.clone();
                             let has_wt = item.worktree_path.is_some();
+                            let confirm_apply = self.auto_state.inbox_apply_confirm.as_deref()
+                                == Some(item.id.as_str());
+                            let apply_target = item
+                                .base_branch
+                                .clone()
+                                .unwrap_or_else(|| self.tr("目标分支", "target branch").to_string());
                             div()
                                 .p_4()
                                 .rounded(px(12.))
@@ -521,20 +528,56 @@ impl PiDesktopApp {
                                                             },
                                                         )),
                                                 )
-                                                .when(has_wt, |r| {
+                                                .when(has_wt && !confirm_apply, |r| {
+                                                    r.child(
+                                                        Button::new(format!(
+                                                            "inbox-review-apply-{}",
+                                                            item.id
+                                                        ))
+                                                        .ghost()
+                                                        .small()
+                                                        .child(self.tr("审查并应用", "Review & Apply"))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.begin_inbox_apply_review(
+                                                                    &review_id, window, cx,
+                                                                );
+                                                            },
+                                                        )),
+                                                    )
+                                                })
+                                                .when(has_wt && confirm_apply, |r| {
                                                     r.child(
                                                         Button::new(format!(
                                                             "inbox-apply-{}",
                                                             item.id
                                                         ))
-                                                        .ghost()
+                                                        .primary()
                                                         .small()
-                                                        .child(self.tr("应用变更", "Apply"))
+                                                        .child(format!(
+                                                            "{} {}",
+                                                            self.tr("确认应用到", "Confirm apply to"),
+                                                            apply_target
+                                                        ))
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 this.apply_inbox_worktree(
                                                                     &apply_id, cx,
                                                                 );
+                                                            },
+                                                        )),
+                                                    )
+                                                    .child(
+                                                        Button::new(format!(
+                                                            "inbox-cancel-apply-{}",
+                                                            item.id
+                                                        ))
+                                                        .ghost()
+                                                        .small()
+                                                        .child(self.tr("取消", "Cancel"))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.cancel_inbox_apply(cx);
                                                             },
                                                         )),
                                                     )
@@ -560,6 +603,22 @@ impl PiDesktopApp {
                                         .text_color(rgba(c.foreground_subtle))
                                         .child(item.summary),
                                 )
+                                .when(confirm_apply, |card| {
+                                    card.child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(rgb(c.workflow_active))
+                                            .child(format!(
+                                                "{} {}（{}）",
+                                                self.tr(
+                                                    "已要求先审查变更；确认后仅将源工作树差异应用到",
+                                                    "Review the changes first; confirming applies only the source worktree diff to"
+                                                ),
+                                                apply_target,
+                                                item.worktree_path.clone().unwrap_or_default()
+                                            )),
+                                    )
+                                })
                         })),
                 )
             })
@@ -588,6 +647,7 @@ impl PiDesktopApp {
                         .gap_2()
                         .children(self.auto_state.automation_runs.iter().take(40).map(|rec| {
                             let rerun_id = rec.automation_id.clone();
+                            let rerun_dry = rec.dry_run;
                             let push_sid = rec.session_id.clone();
                             let has_worktree = self
                                 .session_ref(&rec.session_id)
@@ -680,12 +740,22 @@ impl PiDesktopApp {
                                                     Button::new(format!("rerun-auto-{}", rec.id))
                                                         .ghost()
                                                         .xsmall()
-                                                        .child(self.tr("重跑", "Rerun"))
+                                                        .child(if rec.dry_run {
+                                                            self.tr("再次试跑", "Dry-Run again")
+                                                        } else {
+                                                            self.tr("重跑", "Rerun")
+                                                        })
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
-                                                                this.run_automation_now(
-                                                                    &rerun_id, cx,
-                                                                );
+                                                                if rerun_dry {
+                                                                    this.dry_run_automation(
+                                                                        &rerun_id, cx,
+                                                                    );
+                                                                } else {
+                                                                    this.run_automation_now(
+                                                                        &rerun_id, cx,
+                                                                    );
+                                                                }
                                                             },
                                                         )),
                                                 ),

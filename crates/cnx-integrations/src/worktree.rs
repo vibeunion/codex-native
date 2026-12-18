@@ -1022,33 +1022,30 @@ pub fn apply_worktree_to_base(
             worktree_dir.display()
         );
     }
-    let mut committed_in_worktree = false;
+    // Do not create implicit snapshot commits or stage tracked files. Mark new
+    // untracked files intent-to-add in the isolated worktree index so they are
+    // included in the patch diff without committing anything.
+    let committed_in_worktree = false;
     if worktree_has_changes(worktree_dir)? {
-        run_git(worktree_dir, &["add", "-A"])?;
-        run_git(
+        let untracked = run_git_raw(
             worktree_dir,
-            &[
-                "-c",
-                "user.name=Codex Native",
-                "-c",
-                "user.email=codex-native@local",
-                "commit",
-                "--no-verify",
-                "-m",
-                "chore(worktree): snapshot changes for apply",
-            ],
+            &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
-        committed_in_worktree = true;
+        for raw in untracked.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let rel = String::from_utf8_lossy(raw).into_owned();
+            if is_safe_relative_asset_path(&rel) {
+                run_git(worktree_dir, &["add", "-N", "--", &rel])?;
+            }
+        }
     }
 
-    let range = format!("{base_branch}..HEAD");
-    let changed_files = run_git(worktree_dir, &["diff", "--name-only", &range])?;
+    let changed_files = run_git(worktree_dir, &["diff", "--name-only", base_branch])?;
     let applied_files = changed_files
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty())
         .count();
-    let patch = run_git_raw(worktree_dir, &["diff", "--binary", &range])?;
+    let patch = run_git_raw(worktree_dir, &["diff", "--binary", base_branch])?;
     let patch_bytes = patch.len();
     if patch.is_empty() {
         return Ok(WorktreeApplyResult {
@@ -2184,7 +2181,7 @@ mod tests {
         let applied = apply_worktree_to_base(&info.path, repo.path(), &info.base_branch).unwrap();
         assert_eq!(applied.applied_files, 2);
         assert!(applied.patch_bytes > 0);
-        assert!(applied.committed_in_worktree);
+        assert!(!applied.committed_in_worktree);
         assert_eq!(
             fs::read_to_string(repo.path().join("README.md")).unwrap(),
             "hello from worktree\n"

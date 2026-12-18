@@ -217,11 +217,20 @@ impl PiDesktopApp {
             self.session.id.clone(),
             desktop_state::Store::session_filename(&self.session.id),
         );
+        let mut task_states = self.task_states.clone();
+        for state in task_states.values_mut() {
+            state.queued_prompts.clear();
+        }
+        for (sid, queue) in &self.follow_up_queues {
+            if !queue.is_empty() {
+                task_states.entry(sid.clone()).or_default().queued_prompts = queue.clone();
+            }
+        }
         desktop_state::SavedDesktopMeta {
             preferences: self.preferences.clone(),
             session_summaries,
             session_files,
-            task_states: self.task_states.clone(),
+            task_states,
             active_id: self.session.id.clone(),
             drafts: self.draft_state.drafts.clone(),
             draft_skills: self.draft_state.draft_skills.clone(),
@@ -428,9 +437,18 @@ impl PiDesktopApp {
         let preferences = self.preferences_with_workbench_layout();
         let mut sessions = self.session_history.clone();
         sessions.insert(self.session.id.clone(), self.session.clone());
+        let mut task_states = self.task_states.clone();
+        for state in task_states.values_mut() {
+            state.queued_prompts.clear();
+        }
+        for (sid, queue) in &self.follow_up_queues {
+            if !queue.is_empty() {
+                task_states.entry(sid.clone()).or_default().queued_prompts = queue.clone();
+            }
+        }
         SavedDesktop {
             sessions,
-            task_states: self.task_states.clone(),
+            task_states,
             active_id: self.session.id.clone(),
             drafts: self.draft_state.drafts.clone(),
             draft_skills: self.draft_state.draft_skills.clone(),
@@ -618,19 +636,8 @@ impl PiDesktopApp {
         if !self.session.engine.is_compiled() {
             self.session.set_engine(cnx_runtime::EngineKind::default());
         }
-        let engine_changed = self.preferences.engine != self.session.engine;
-        self.preferences.engine = self.session.engine;
-        if engine_changed {
-            self.preferences.policy_profile =
-                cnx_runtime::PolicyProfile::default_for_engine(self.session.engine);
-        }
-        self.settings_ui.settings_engine.update(cx, |state, cx| {
-            state.set_selected_index(
-                Some(IndexPath::new(settings::engine_index(self.session.engine))),
-                window,
-                cx,
-            );
-        });
+        // Navigating to an old thread must not silently rewrite global defaults
+        // (engine/policy). Global defaults change only through explicit settings.
         self.workflow_pane = None;
         self.touch_session_lru(id);
         self.evict_cold_sessions();

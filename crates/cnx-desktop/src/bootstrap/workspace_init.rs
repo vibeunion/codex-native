@@ -215,7 +215,6 @@ impl PiDesktopApp {
             .iter()
             .map(PathBuf::from)
             .collect();
-
         let mut session_history = saved.sessions;
         let mut session = projects::project_session(
             &session_history,
@@ -258,7 +257,6 @@ impl PiDesktopApp {
             );
             input.focus(window, cx);
         });
-
         let mut skill_registry = SkillRegistry::new();
         let skill_i18n_cache = skill_i18n::SkillTranslationCache::default();
         skill_i18n_cache.apply_to_registry(&mut skill_registry);
@@ -322,7 +320,6 @@ impl PiDesktopApp {
             }
             m
         };
-
         let settings_ui = state_init::init_settings_ui_state(
             &preferences,
             &api_base,
@@ -380,6 +377,14 @@ impl PiDesktopApp {
             saved.project_approval_rules,
             saved.lifecycle_hooks,
         );
+        let mut restored_follow_up_queues: HashMap<String, Vec<desktop_state::QueuedPromptItem>> =
+            HashMap::new();
+        for (sid, state) in saved.task_states.iter_mut() {
+            if !state.queued_prompts.is_empty() {
+                restored_follow_up_queues.insert(sid.clone(), state.queued_prompts.clone());
+                state.queue_paused = true;
+            }
+        }
         let ws_ops = state_init::init_workspace_ops_state(t, &workspace_dir, window, cx);
         let dev_preview = state_init::init_dev_preview_state(cx);
         let codex_eco = state_init::init_codex_ecosystem_state(t, &preferences, window, cx);
@@ -409,7 +414,7 @@ impl PiDesktopApp {
             pty_manager,
             project_overrides: saved.project_overrides,
             skill_i18n_cache,
-            follow_up_queues: HashMap::new(),
+            follow_up_queues: restored_follow_up_queues,
             activity,
             artifact_pane: None,
             artifact_visible: false,
@@ -524,7 +529,6 @@ impl PiDesktopApp {
                 native_tray,
                 native_helper_poller: None,
                 show_onboard_banner: true,
-                show_quick_actions: true,
                 coreutils_status: installer::InstallInfo::new()
                     .ok()
                     .map(|info| {

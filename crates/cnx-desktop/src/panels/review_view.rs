@@ -186,42 +186,55 @@ impl PiDesktopApp {
             self.tr("变更", "Changes").into()
         };
 
-        let tabs_bar = div()
-            .h_flex()
-            .items_center()
-            .justify_between()
-            .gap(px(4.))
-            .px_3()
-            .py(px(6.))
-            .border_b_1()
-            .border_color(rgba(colors.card_border))
-            .child(
-                div().h_flex().items_center().gap(px(4.)).children(
-                    [
-                        (RightPanelTab::Summary, self.tr("摘要", "Summary").into()),
-                        (RightPanelTab::Diff, diff_tab_label),
-                        (RightPanelTab::Files, self.tr("文件", "Files").into()),
-                        (RightPanelTab::Preview, self.tr("预览", "Preview").into()),
-                    ]
-                    .into_iter()
-                    .map(|(tab, label): (RightPanelTab, SharedString)| {
-                        Button::new(format!("rp-tab-{tab:?}"))
-                            .ghost()
-                            .xsmall()
-                            .h(px(26.))
-                            .px(px(9.))
-                            .rounded(px(6.))
-                            .selected(self.overlay_ui.right_panel_tab == tab)
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.overlay_ui.right_panel_tab = tab;
-                                this.overlay_ui.active_pinned_tab_id = None;
-                                this.notify_review(cx);
-                            }))
-                    }),
-                ),
-            )
-            .child(self.review_secondary_tabs_menu(colors, cx));
+        let show_preview_tab = self.overlay_ui.right_panel_tab == RightPanelTab::Preview
+            || self.dev_preview.dev_server.snapshot().running
+            || self.native_ui.browser_canvas.is_open()
+            || self.dev_preview.preview_snapshot_image.is_some()
+            || self
+                .dev_preview
+                .inputs
+                .as_ref()
+                .is_some_and(|i| !i.preview_url_input.read(cx).value().trim().is_empty());
+        let mut tab_entries: Vec<(RightPanelTab, SharedString)> = vec![
+            (RightPanelTab::Summary, self.tr("摘要", "Summary").into()),
+            (RightPanelTab::Diff, diff_tab_label),
+            (RightPanelTab::Files, self.tr("文件", "Files").into()),
+        ];
+        if show_preview_tab {
+            tab_entries.push((RightPanelTab::Preview, self.tr("预览", "Preview").into()));
+        }
+        let tabs_bar =
+            div()
+                .h_flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .px_3()
+                .py(px(6.))
+                .border_b_1()
+                .border_color(rgba(colors.card_border))
+                .child(
+                    div().h_flex().items_center().gap(px(4.)).children(
+                        tab_entries.into_iter().map(
+                            |(tab, label): (RightPanelTab, SharedString)| {
+                                Button::new(format!("rp-tab-{tab:?}"))
+                                    .ghost()
+                                    .xsmall()
+                                    .h(px(26.))
+                                    .px(px(9.))
+                                    .rounded(px(6.))
+                                    .selected(self.overlay_ui.right_panel_tab == tab)
+                                    .child(label)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.overlay_ui.right_panel_tab = tab;
+                                        this.overlay_ui.active_pinned_tab_id = None;
+                                        this.notify_review(cx);
+                                    }))
+                            },
+                        ),
+                    ),
+                )
+                .child(self.review_secondary_tabs_menu(colors, cx));
 
         let pinned_strip = (!self.overlay_ui.pinned_inspector_tabs.is_empty())
             .then(|| self.render_pinned_inspector_strip(colors, cx));

@@ -365,6 +365,7 @@ pub(crate) struct ProjectNavState {
     pub(crate) standalone_threads: Vec<projects::ProjectThreadItem>,
     pub(crate) recents_collapsed: bool,
     pub(crate) draft_execution_target: DraftExecutionTarget,
+    pub(crate) draft_execution_preparing: bool,
 }
 
 pub(crate) struct DraftState {
@@ -688,7 +689,6 @@ pub(crate) struct NativePlatformState {
     pub(crate) native_tray: Arc<native_tray::NativeTrayController>,
     pub(crate) native_helper_poller: Option<Task<()>>,
     pub(crate) show_onboard_banner: bool,
-    pub(crate) show_quick_actions: bool,
     pub(crate) coreutils_status: installer::windows_tools::CoreutilsStatus,
     #[cfg(feature = "codex-harness")]
     pub(crate) codex_engine_status: cnx_runtime::CodexEngineStatus,

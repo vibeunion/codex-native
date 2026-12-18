@@ -41,35 +41,53 @@ impl PiDesktopApp {
                                     })),
                             )
                             .child(
-                                Button::new("wt-setup-toggle-btn")
+                                Button::new("wt-advanced-toggle-btn")
                                     .ghost()
                                     .xsmall()
-                                    .selected(self.ws_ops.wt_setup_editor_open)
-                                    .child(self.tr("Setup 脚本", "Setup Script"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.toggle_wt_setup_editor(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("wt-prune-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(self.ws_ops.worktree_loading)
-                                    .child(self.tr("清理已合并", "Prune Merged"))
+                                    .selected(self.ws_ops.worktree_advanced_open)
+                                    .child(if self.ws_ops.worktree_advanced_open {
+                                        self.tr("高级 ▴", "Advanced ▴")
+                                    } else {
+                                        self.tr("高级 ▾", "Advanced ▾")
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.prune_merged_worktrees_action(cx);
+                                        this.ws_ops.worktree_advanced_open =
+                                            !this.ws_ops.worktree_advanced_open;
+                                        cx.notify();
                                     })),
                             )
-                            .child(
-                                Button::new("wt-prune-stale-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .disabled(self.ws_ops.worktree_loading)
-                                    .child(self.tr("清理陈旧(7d)", "Prune Stale"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.prune_stale_worktrees_action(cx);
-                                    })),
-                            )
+                            .when(self.ws_ops.worktree_advanced_open, |row| {
+                                row.child(
+                                    Button::new("wt-setup-toggle-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(self.ws_ops.wt_setup_editor_open)
+                                        .child(self.tr("Setup 脚本", "Setup Script"))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_wt_setup_editor(window, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("wt-prune-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(self.ws_ops.worktree_loading)
+                                        .child(self.tr("清理已合并", "Prune Merged"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.prune_merged_worktrees_action(cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new("wt-prune-stale-btn")
+                                        .ghost()
+                                        .xsmall()
+                                        .disabled(self.ws_ops.worktree_loading)
+                                        .child(self.tr("清理陈旧(7d)", "Prune Stale"))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.prune_stale_worktrees_action(cx);
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("wt-refresh-btn")
                                     .ghost()
@@ -150,7 +168,7 @@ impl PiDesktopApp {
                         ),
                 )
             })
-            .when(self.ws_ops.wt_setup_editor_open, |col| {
+            .when(self.ws_ops.wt_setup_editor_open && self.ws_ops.worktree_advanced_open, |col| {
                 col.child(
                     div()
                         .p_2()

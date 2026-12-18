@@ -1906,17 +1906,36 @@ impl PiDesktopApp {
         if self.ws_ops.preview_edit_mode {
             self.stash_current_open_file_tab_state(cx);
             self.ws_ops.preview_edit_mode = false;
+            self.ws_ops.preview_edit_baseline = None;
             self.ws_ops.preview_save_notice.clear();
         } else {
-            self.ws_ops.preview_edit_mode = true;
-            self.ws_ops.preview_save_notice.clear();
-            let initial = self
+            let ws = self.active_workspace_dir();
+            let saved_buffer = self
                 .ws_ops
                 .open_file_tabs
                 .iter()
                 .find(|t| t.rel_path == cur_rel)
-                .and_then(|t| t.unsaved_buffer.clone())
-                .unwrap_or_else(|| self.ws_ops.preview_file_content.clone());
+                .and_then(|t| t.unsaved_buffer.clone());
+            let full = match file_browser::read_workspace_file_full(&ws, &cur_rel, 4 * 1024 * 1024)
+            {
+                Ok(full) => full,
+                Err(err) => {
+                    self.ws_ops.preview_save_notice = if self.language == Language::Chinese {
+                        format!("无法进入安全编辑（仅保留只读预览）：{err}。请使用外部 IDE 编辑。")
+                    } else {
+                        format!(
+                            "Cannot enter safe edit mode (kept read-only preview): {err}. Use an external IDE."
+                        )
+                    };
+                    self.notify_review(cx);
+                    cx.notify();
+                    return;
+                }
+            };
+            let initial = saved_buffer.unwrap_or_else(|| full.clone());
+            self.ws_ops.preview_edit_baseline = Some(full);
+            self.ws_ops.preview_edit_mode = true;
+            self.ws_ops.preview_save_notice.clear();
             self.ws_ops
                 .preview_edit_input
                 .update(cx, |i, cx| i.set_value(initial, window, cx));
@@ -1936,8 +1955,31 @@ impl PiDesktopApp {
             return;
         };
         let updated = self.ws_ops.preview_edit_input.read(cx).value().to_string();
+        if let Some(baseline) = self.ws_ops.preview_edit_baseline.clone() {
+            match file_browser::read_workspace_file_full(&ws, &safe, 4 * 1024 * 1024) {
+                Ok(current) if current == baseline => {}
+                Ok(_) => {
+                    self.ws_ops.preview_save_notice = self
+                        .tr(
+                            "文件已在外部修改，保存已取消。请重新打开文件后再编辑，避免覆盖磁盘内容。",
+                            "File changed on disk; save cancelled to avoid overwriting external edits. Reopen the file before editing.",
+                        )
+                        .into();
+                    self.notify_review(cx);
+                    cx.notify();
+                    return;
+                }
+                Err(err) => {
+                    self.ws_ops.preview_save_notice = format!("Save conflict check failed: {err}");
+                    self.notify_review(cx);
+                    cx.notify();
+                    return;
+                }
+            }
+        }
         match file_browser::write_workspace_file(&ws, &safe, &updated) {
             Ok(()) => {
+                self.ws_ops.pending_dirty_close_tab = None;
                 if let Some(tab) = self
                     .ws_ops
                     .open_file_tabs
@@ -1963,7 +2005,8 @@ impl PiDesktopApp {
                     self.dev_tools.file_config_inspect =
                         Some(file_browser::inspect_toml_or_yaml(&rel, &updated));
                 }
-                self.ws_ops.preview_file_content = updated;
+                self.ws_ops.preview_file_content = updated.clone();
+                self.ws_ops.preview_edit_baseline = Some(updated);
                 self.ws_ops.preview_edit_mode = false;
                 self.ws_ops.preview_save_notice = self.tr("已保存修改", "Saved file edits").into();
                 if self.review_ui.review_visible {
@@ -1990,7 +2033,11 @@ impl PiDesktopApp {
                 tab.unsaved_buffer = None;
             }
         }
-        let original = self.ws_ops.preview_file_content.clone();
+        let original = self
+            .ws_ops
+            .preview_edit_baseline
+            .clone()
+            .unwrap_or_else(|| self.ws_ops.preview_file_content.clone());
         self.ws_ops
             .preview_edit_input
             .update(cx, |i, cx| i.set_value(original, window, cx));

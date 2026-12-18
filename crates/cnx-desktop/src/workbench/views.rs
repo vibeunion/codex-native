@@ -190,11 +190,15 @@ impl PiDesktopApp {
                             "在右侧审查面板查看本轮改动",
                             "Review changes in right panel",
                         ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(ref target_path) = first_review_path {
-                                this.open_review_file(target_path.clone(), window, cx);
-                            } else if !this.review_ui.review_visible {
-                                this.toggle_review(window, cx);
+                        .on_click(cx.listener({
+                            let turn_id = message_id.to_string();
+                            move |this, _, window, cx| {
+                                this.open_review_turn_file(
+                                    turn_id.clone(),
+                                    first_review_path.clone(),
+                                    window,
+                                    cx,
+                                );
                             }
                         }));
                         div()
@@ -219,6 +223,7 @@ impl PiDesktopApp {
                         .children(items.into_iter().enumerate().map(|(idx, item)| {
                             let open_path = item.path.clone();
                             let row_click_path = item.path.clone();
+                            let row_turn_id = message_id.to_string();
                             let revert_path = item.path.clone();
                             let revert_turn_id = message_id.to_string();
                             let p = std::path::Path::new(&item.path);
@@ -248,8 +253,9 @@ impl PiDesktopApp {
                                             .min_w_0()
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_review_file(
-                                                    row_click_path.clone(),
+                                                this.open_review_turn_file(
+                                                    row_turn_id.clone(),
+                                                    Some(row_click_path.clone()),
                                                     window,
                                                     cx,
                                                 );
@@ -355,9 +361,11 @@ impl PiDesktopApp {
                                                 .on_click(
                                                     cx.listener({
                                                         let target_path = open_path;
+                                                        let mid_for_review = mid_owned.clone();
                                                         move |this, _, window, cx| {
-                                                            this.open_review_file(
-                                                                target_path.clone(),
+                                                            this.open_review_turn_file(
+                                                                mid_for_review.clone(),
+                                                                Some(target_path.clone()),
                                                                 window,
                                                                 cx,
                                                             );

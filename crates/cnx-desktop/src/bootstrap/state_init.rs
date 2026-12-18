@@ -349,6 +349,7 @@ pub(super) fn init_project_nav_state(
         standalone_threads: Vec::new(),
         recents_collapsed: false,
         draft_execution_target: ui_state::DraftExecutionTarget::Local,
+        draft_execution_preparing: false,
     }
 }
 
@@ -372,6 +373,7 @@ pub(super) fn init_github_state(workspace_dir: &std::path::Path) -> app_state::G
         gh_local_workflows: Vec::new(),
         pr_create_open: false,
         pr_draft_mode: false,
+        pr_include_template: true,
         pr_merge_strategy: github::PrMergeStrategy::default(),
         active_pr_diff_number: None,
         active_pr_diff_files: Vec::new(),
@@ -801,6 +803,7 @@ pub(super) fn init_review_ui_state(
         ai_review_session_id: None,
         ai_review_notice: String::new(),
         review_highlight_line: None,
+        review_turn_id: None,
         stash_msg_input: new_input(t.ph_stash_msg, window, cx),
         stash_diff_preview: String::new(),
         review_custom_base_ref: None,
@@ -878,6 +881,7 @@ pub(super) fn init_automation_state(
         automation_form_model: None,
         automation_form_effort: None,
         automation_error: String::new(),
+        inbox_apply_confirm: None,
         timer: None,
         inputs: None,
     }
@@ -969,6 +973,7 @@ pub(super) fn init_workspace_ops_state(
         worktree_loading: false,
         worktree_notice: String::new(),
         wt_setup_editor_open: false,
+        worktree_advanced_open: false,
         wt_setup_script_input: cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(5, 14)
@@ -1001,6 +1006,8 @@ pub(super) fn init_workspace_ops_state(
         preview_line_start: None,
         preview_line_end: None,
         preview_edit_mode: false,
+        preview_edit_baseline: None,
+        pending_dirty_close_tab: None,
         preview_edit_input: cx.new(|cx| {
             TextareaState::new(window, cx)
                 .auto_grow(6, 20)
@@ -1068,6 +1075,7 @@ pub(super) fn init_dev_preview_state(cx: &mut Context<PiDesktopApp>) -> app_stat
         preview_cdp_busy: false,
         preview_live_auto_refresh: false,
         preview_canvas_expanded: false,
+        preview_tools_open: false,
         preview_canvas_focus: Some(cx.focus_handle().tab_stop(true)),
         preview_last_hover_at: None,
         agent_proc_expanded_id: None,

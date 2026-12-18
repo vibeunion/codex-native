@@ -90,7 +90,6 @@ impl PiDesktopApp {
             }
             hasher.finish()
         };
-
         let cached_hit = self.caches.sidebar_list_cache.borrow().as_ref().and_then(
             |(sig, cached_archived, cached_indices)| {
                 (*sig == sidebar_sig)
@@ -120,6 +119,11 @@ impl PiDesktopApp {
                     archived += 1;
                 }
                 let running = self.is_session_executing(&entry.id);
+                let has_draft = self
+                    .draft_state
+                    .drafts
+                    .get(&entry.id)
+                    .is_some_and(|d| !d.trim().is_empty());
                 let state = self.task_states.get(&entry.id);
                 let filter_match = match self.sidebar.task_filter {
                     TaskFilter::WithChanges if session.is_none() => {
@@ -132,7 +136,7 @@ impl PiDesktopApp {
                     }
                     _ => task_matches_filter(self.sidebar.task_filter, state, messages),
                 };
-                if (has_history || running)
+                if (has_history || running || has_draft)
                     && (!is_archived || self.sidebar.show_archived_sessions)
                     && (query.is_empty() || contains_ignore_case(&entry.title, &query))
                     && filter_match
@@ -141,6 +145,9 @@ impl PiDesktopApp {
                         SidebarStatusFilter::Running => running,
                         SidebarStatusFilter::NeedsApproval => {
                             self.session_needs_approval(&entry.id)
+                        }
+                        SidebarStatusFilter::Pending => {
+                            self.session_matches_pending_filter(&entry.id)
                         }
                         SidebarStatusFilter::Unread => {
                             self.unread_completed_sessions.contains(&entry.id)
@@ -221,8 +228,6 @@ impl PiDesktopApp {
             .min_h_0()
             .overflow_hidden()
             .bg(rgb(c.sidebar_bg))
-            // The 56px top strip matches the desktop drag/title clearance.
-            // On macOS: traffic lights take ~96px, followed by sidebar toggle, back, and forward.
             .child(
                 div()
                     .pt(px(10.))
@@ -279,7 +284,6 @@ impl PiDesktopApp {
                                     })),
                             ),
                     )
-                    // Keep the Windows drag hitbox on empty space, not around buttons.
                     .child(crate::ui_primitives::window_drag_spacer())
                     .child(
                         div()
@@ -469,9 +473,7 @@ impl PiDesktopApp {
                         },
                     ),
             )
-            // Spacing to divider: 21pt (42 Retina px), landing divider at Retina y=352
             .child(div().h(SIDEBAR_NAV_TO_TASKS_GAP))
-            // 1px horizontal divider matching the native sidebar layout at Retina y=352
             .child(
                 div()
                     .w_full()

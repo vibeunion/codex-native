@@ -406,6 +406,8 @@ pub(crate) fn format_pasted_snippets_block(snippets: &[PastedSnippetChip]) -> St
         }
         let kind = if chip.id.starts_with("file-") {
             "Attached file"
+        } else if chip.id.starts_with("context-") {
+            "Context"
         } else {
             "Pasted text"
         };

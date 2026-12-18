@@ -81,44 +81,13 @@ impl PiDesktopApp {
         let filter = self.overlay_ui.summary_section_filter;
         let (sources, artifacts) = collect_session_sources_and_artifacts(&self.session.messages);
         let task_state = self.task_states.get(&self.session.id);
-
-        let sections: [(u8, &str, &str); 6] = [
-            (0, "全部", "All"),
-            (1, "计划", "Plan"),
-            (2, "来源与记忆", "Sources"),
-            (3, "产物", "Artifacts"),
-            (4, "活动与草稿", "Activity"),
-            (5, "轨迹时间轴", "Trajectory"),
-        ];
+        let details_open = filter != 0;
 
         div()
             .id("right-panel-summary-body")
             .size_full()
             .v_flex()
             .bg(colors.panel_surface)
-            .child(
-                div()
-                    .w_full()
-                    .px_2p5()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(colors.border_subtle)
-                    .h_flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .children(sections.into_iter().map(|(code, zh, en)| {
-                        Button::new(("summary-sec-pill", code as usize))
-                            .ghost()
-                            .xsmall()
-                            .selected(filter == code)
-                            .child(if is_zh { zh } else { en })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.overlay_ui.summary_section_filter = code;
-                                cx.notify();
-                            }))
-                    })),
-            )
             .child(
                 div()
                     .id("right-panel-summary-scroll")
@@ -128,24 +97,428 @@ impl PiDesktopApp {
                     .p_3()
                     .v_flex()
                     .gap_3()
+                    .child(self.render_summary_results(task_state, is_zh, cx))
                     .child(
-                        self.render_summary_handoff_and_budget_bar(&sources, &artifacts, is_zh, cx),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                Button::new("summary-details-toggle")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(if details_open {
+                                        self.tr("收起更多信息 ▴", "Hide details ▴")
+                                    } else {
+                                        self.tr("更多信息（来源/产物/活动/时间轴）▾", "More details (sources / artifacts / activity / timeline) ▾")
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.overlay_ui.summary_section_filter = if details_open { 0 } else { 2 };
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(details_open, |row| {
+                                row.child(
+                                    div()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(
+                                            [
+                                                (1u8, "计划", "Plan"),
+                                                (2u8, "来源", "Sources"),
+                                                (3u8, "产物", "Artifacts"),
+                                                (4u8, "活动与草稿", "Activity"),
+                                                (5u8, "轨迹时间轴", "Trajectory"),
+                                            ]
+                                            .into_iter()
+                                            .map(|(code, zh, en)| {
+                                                Button::new(("summary-sec-pill", code as usize))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .selected(filter == code)
+                                                    .child(if is_zh { zh } else { en })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.overlay_ui
+                                                                .summary_section_filter = code;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                            }),
+                                        ),
+                                )
+                            }),
                     )
-                    .when(filter == 0 || filter == 1, |col| {
-                        col.child(self.render_summary_plan_section(task_state, is_zh, cx))
-                    })
-                    .when(filter == 0 || filter == 2, |col| {
-                        col.child(self.render_summary_sources_and_memories(&sources, is_zh, cx))
-                    })
-                    .when(filter == 0 || filter == 3, |col| {
-                        col.child(self.render_summary_artifacts_section(&artifacts, is_zh, cx))
-                    })
-                    .when(filter == 0 || filter == 4, |col| {
-                        col.child(self.render_summary_activity_and_drafts(is_zh, cx))
-                    })
-                    .when(filter == 0 || filter == 5, |col| {
-                        col.child(self.render_summary_trajectory_section(is_zh, cx))
+                    .when(details_open, |col| {
+                        col
+                            .child(self.render_summary_handoff_and_budget_bar(
+                                &sources, &artifacts, is_zh, cx,
+                            ))
+                            .when(filter == 1, |col| {
+                                col.child(self.render_summary_plan_section(task_state, is_zh, cx))
+                            })
+                            .when(filter == 2, |col| {
+                                col.child(self.render_summary_sources_and_memories(&sources, is_zh, cx))
+                            })
+                            .when(filter == 3, |col| {
+                                col.child(self.render_summary_artifacts_section(&artifacts, is_zh, cx))
+                            })
+                            .when(filter == 4, |col| {
+                                col.child(self.render_summary_activity_and_drafts(is_zh, cx))
+                            })
+                            .when(filter == 5, |col| {
+                                col.child(self.render_summary_trajectory_section(is_zh, cx))
+                            })
                     }),
+            )
+            .into_any_element()
+    }
+
+    fn render_summary_results(
+        &self,
+        task_state: Option<&task_state::TaskState>,
+        is_zh: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = self.colors(cx);
+        let last_assistant = self
+            .session
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())
+            .map(|m| m.content.trim().to_string());
+        let error = task_state.and_then(|s| s.error.clone());
+        let executing = self.is_executing;
+        let pending_plan = task_state.and_then(|s| s.plan_candidate.as_ref());
+        let approved_plan = task_state.and_then(|s| s.approved_plan.as_ref());
+
+        let mut changed_files: Vec<String> = self.review.files.clone();
+        if changed_files.is_empty() {
+            if let Some(state) = task_state {
+                for item in state.file_changes.values() {
+                    for file in &item.items {
+                        if !changed_files.contains(&file.path) {
+                            changed_files.push(file.path.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let additions = self.review.total_additions;
+        let deletions = self.review.total_deletions;
+        let files_count = changed_files.len();
+        let verification_status = task_state
+            .map(|s| s.verification_status.as_str())
+            .unwrap_or("not_applicable");
+        let verification_summary = task_state.and_then(|s| s.verification_summary.clone());
+        let (verify_label, verify_color) = match verification_status {
+            "passed" => (
+                if is_zh {
+                    "验证通过"
+                } else {
+                    "Verification passed"
+                },
+                colors.success_text,
+            ),
+            "failed" => (
+                if is_zh {
+                    "验证失败"
+                } else {
+                    "Verification failed"
+                },
+                colors.danger_text,
+            ),
+            "not_run" => (
+                if is_zh {
+                    "尚未验证"
+                } else {
+                    "Verification not run"
+                },
+                colors.warning_text,
+            ),
+            "running" => (
+                if is_zh { "验证中" } else { "Verifying" },
+                colors.warning_text,
+            ),
+            _ => (
+                if is_zh { "不适用" } else { "Not applicable" },
+                colors.text_muted,
+            ),
+        };
+
+        let conclusion = if executing {
+            self.tr("任务执行中…", "Task is running…").to_string()
+        } else if let Some(err) = error {
+            format!("{}: {err}", self.tr("执行失败", "Execution failed"))
+        } else if let Some(content) = &last_assistant {
+            let clipped: String = content.chars().take(800).collect();
+            if content.chars().count() > 800 {
+                format!("{clipped}…")
+            } else {
+                clipped
+            }
+        } else {
+            self.tr("尚无任务结论。", "No task conclusion yet.")
+                .to_string()
+        };
+
+        let brief_title = self.session.title.clone();
+        let brief_branch = self.review.active_branch.clone();
+        let brief_files = changed_files.clone();
+        let brief_conclusion = last_assistant.clone().unwrap_or_default();
+        let brief_verify = format!(
+            "{}: {}",
+            verify_label,
+            verification_summary.clone().unwrap_or_default()
+        );
+
+        div()
+            .v_flex()
+            .gap_2()
+            .child(
+                div()
+                    .p_2p5()
+                    .rounded(px(10.))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border_subtle)
+                    .v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_size(self.ui_px(12.))
+                            .font_semibold()
+                            .text_color(colors.text)
+                            .child(self.tr("任务结论", "Task outcome")),
+                    )
+                    .when_some(pending_plan, |col, plan| {
+                        col.child(
+                            div()
+                                .text_size(self.ui_px(11.))
+                                .text_color(colors.warning_text)
+                                .child(format!(
+                                    "{}{} #{}",
+                                    self.tr("待批准方案：", "Plan awaiting approval: "),
+                                    "",
+                                    plan.revision
+                                )),
+                        )
+                    })
+                    .when_some(approved_plan, |col, plan| {
+                        col.child(
+                            div()
+                                .text_size(self.ui_px(11.))
+                                .text_color(colors.success_text)
+                                .child(format!(
+                                    "{} #{}",
+                                    self.tr("已批准方案并执行", "Approved plan executing"),
+                                    plan.revision
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(self.ui_px(12.))
+                            .text_color(colors.text)
+                            .line_height(gpui::relative(1.45))
+                            .child(conclusion),
+                    ),
+            )
+            .child(
+                div()
+                    .p_2p5()
+                    .rounded(px(10.))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border_subtle)
+                    .v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(self.ui_px(12.))
+                                    .font_semibold()
+                                    .text_color(colors.text)
+                                    .child(self.tr("实际变更", "Actual changes")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_px(11.))
+                                    .text_color(colors.text_muted)
+                                    .child(format!(
+                                        "{} {} · +{} -{}",
+                                        files_count,
+                                        self.tr("个文件", "files"),
+                                        additions,
+                                        deletions
+                                    )),
+                            ),
+                    )
+                    .when(files_count == 0, |col| {
+                        col.child(
+                            div()
+                                .text_size(self.ui_px(11.5))
+                                .text_color(colors.text_muted)
+                                .child(self.tr(
+                                    "尚无文件变更，或当前 Diff 未刷新。",
+                                    "No file changes yet, or the diff has not been refreshed.",
+                                )),
+                        )
+                    })
+                    .children(changed_files.iter().take(8).map(|path| {
+                        div()
+                            .text_size(self.ui_px(11.))
+                            .text_color(colors.text_muted)
+                            .truncate()
+                            .child(path.clone())
+                    }))
+                    .when(files_count > 8, |col| {
+                        col.child(
+                            div()
+                                .text_size(self.ui_px(11.))
+                                .text_color(colors.text_muted)
+                                .child(format!("+{}", files_count - 8)),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .p_2p5()
+                    .rounded(px(10.))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border_subtle)
+                    .v_flex()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(self.ui_px(12.))
+                                    .font_semibold()
+                                    .text_color(colors.text)
+                                    .child(self.tr("验证证据", "Verification evidence")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(self.ui_px(11.))
+                                    .font_medium()
+                                    .text_color(verify_color)
+                                    .child(verify_label),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(self.ui_px(11.5))
+                            .text_color(colors.text_muted)
+                            .child(verification_summary.clone().unwrap_or_else(|| {
+                                self.tr(
+                                    "将根据最近一轮执行的验证命令与结果自动判断。",
+                                    "Derived from verification commands and results in the latest turn.",
+                                )
+                                .to_string()
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p_2p5()
+                    .rounded(px(10.))
+                    .bg(colors.surface)
+                    .border_1()
+                    .border_color(colors.border_subtle)
+                    .v_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(self.ui_px(12.))
+                            .font_semibold()
+                            .text_color(colors.text)
+                            .child(self.tr("下一步", "Next steps")),
+                    )
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("summary-action-review-changes")
+                                    .secondary()
+                                    .xsmall()
+                                    .child(self.tr("审查变更", "Review changes"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.overlay_ui.right_panel_tab = RightPanelTab::Diff;
+                                        this.review_ui.review_visible = true;
+                                        this.refresh_review(cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("summary-action-continue-fix")
+                                    .secondary()
+                                    .xsmall()
+                                    .child(self.tr("继续修复", "Continue fixing"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let prompt = this
+                                            .tr(
+                                                "请继续修复当前任务中未通过验证的问题，完成后重新运行相关验证并汇报结果。",
+                                                "Continue fixing the issues that failed verification for the current task, then rerun the relevant checks and report the results.",
+                                            )
+                                            .to_string();
+                                        this.input_state.update(cx, |input, cx| {
+                                            input.set_value(prompt.clone(), window, cx);
+                                        });
+                                        this.draft_state
+                                            .drafts
+                                            .insert(this.session.id.clone(), prompt);
+                                        this.persist_active_session();
+                                        this.focus_composer(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("summary-action-copy-handoff")
+                                    .secondary()
+                                    .xsmall()
+                                    .child(self.tr("复制交接简报", "Copy handoff"))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let brief = format!(
+                                            "# Engineering Handoff: {title}\n- **Branch**: `{branch}`\n- **Outcome**: {outcome}\n- **Verification**: {verify}\n- **Changed Files ({count})**: {files}\n",
+                                            title = brief_title,
+                                            branch = brief_branch,
+                                            outcome = brief_conclusion,
+                                            verify = brief_verify,
+                                            count = brief_files.len(),
+                                            files = brief_files
+                                                .iter()
+                                                .map(|p| format!("`{p}`"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        );
+                                        cx.write_to_clipboard(
+                                            gpui::ClipboardItem::new_string(brief),
+                                        );
+                                        this.status_message = this
+                                            .tr(
+                                                "已复制任务交付交接简报",
+                                                "Copied task handoff summary",
+                                            )
+                                            .into();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -290,18 +663,6 @@ impl PiDesktopApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = self.colors(cx);
-        let ws_key = self.workspace_dir.to_string_lossy();
-        let relevant_memories: Vec<&cnx_runtime::MemoryItem> = self
-            .sync_remote
-            .local_memories
-            .iter()
-            .filter(|m| {
-                m.workspace_key.is_none()
-                    || m.workspace_key.as_deref() == Some(ws_key.as_ref())
-                    || m.pinned
-            })
-            .take(12)
-            .collect();
 
         div()
             .p_2p5()
@@ -322,17 +683,9 @@ impl PiDesktopApp {
                             .font_semibold()
                             .text_color(colors.text)
                             .child(if is_zh {
-                                format!(
-                                    "上下文来源 ({}) 与长期记忆 ({})",
-                                    sources.len(),
-                                    relevant_memories.len()
-                                )
+                                format!("上下文来源 ({})", sources.len())
                             } else {
-                                format!(
-                                    "Sources ({}) & Memories ({})",
-                                    sources.len(),
-                                    relevant_memories.len()
-                                )
+                                format!("Sources ({})", sources.len())
                             }),
                     )
                     .child(
@@ -372,96 +725,6 @@ impl PiDesktopApp {
                                 }))
                             })
                             .child(src.clone())
-                    }),
-                ))
-            })
-            .when(!relevant_memories.is_empty(), |col| {
-                col.child(div().v_flex().gap_1().children(
-                    relevant_memories.into_iter().enumerate().map(|(idx, mem)| {
-                        let mem_id_pin = mem.id.clone();
-                        let mem_id_scope = mem.id.clone();
-                        let mem_id_del = mem.id.clone();
-                        let is_ws = mem.workspace_key.is_some();
-                        div()
-                            .id(("summary-mem-item", idx))
-                            .p_2()
-                            .rounded(px(7.))
-                            .bg(colors.panel_surface)
-                            .v_flex()
-                            .gap_0p5()
-                            .child(
-                                div()
-                                    .h_flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .truncate()
-                                            .text_size(self.ui_px(11.5))
-                                            .font_medium()
-                                            .text_color(colors.text)
-                                            .child(mem.title.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .h_flex()
-                                            .items_center()
-                                            .gap_0p5()
-                                            .child(
-                                                Button::new(("sum-mem-pin", idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .selected(mem.pinned)
-                                                    .child(if mem.pinned { "★" } else { "☆" })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.inline_toggle_memory_pin_action(
-                                                                &mem_id_pin,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("sum-mem-scope", idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .child(if is_ws { "WS" } else { "Global" })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.inline_toggle_memory_scope_action(
-                                                                &mem_id_scope,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                            .child(
-                                                Button::new(("sum-mem-del", idx))
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .icon(Glyph::Trash)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, _, cx| {
-                                                            this.inline_delete_memory_action(
-                                                                &mem_id_del,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(self.ui_px(11.))
-                                    .text_color(colors.text_muted)
-                                    .line_clamp(2)
-                                    .child(mem.content.clone()),
-                            )
                     }),
                 ))
             })

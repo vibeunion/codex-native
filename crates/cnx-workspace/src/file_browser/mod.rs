@@ -151,9 +151,43 @@ pub fn read_preview_file(
     }
 }
 
+/// Reads a complete UTF-8 workspace file for safe editing; refuses oversized files
+/// instead of returning a truncated preview that could overwrite data.
+pub fn read_workspace_file_full(
+    workspace: &Path,
+    rel_path: &str,
+    max_bytes: usize,
+) -> anyhow::Result<String> {
+    let target = resolve_safe_workspace_existing_path(workspace, rel_path)?;
+    let meta = std::fs::symlink_metadata(&target)?;
+    anyhow::ensure!(
+        meta.file_type().is_file(),
+        "Target is not a regular file: {rel_path}"
+    );
+    anyhow::ensure!(
+        meta.len() <= max_bytes as u64,
+        "File is too large to edit safely ({} bytes > {} bytes); open it in an external IDE instead",
+        meta.len(),
+        max_bytes
+    );
+    let bytes = std::fs::read(&target)?;
+    anyhow::ensure!(
+        !bytes.contains(&0),
+        "Binary file cannot be edited as text: {rel_path}"
+    );
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!("File is not valid UTF-8: {rel_path}"))
+}
+
 pub fn write_workspace_file(workspace: &Path, rel_path: &str, content: &str) -> anyhow::Result<()> {
+    use std::io::Write as _;
     let target = resolve_safe_workspace_write_path(workspace, rel_path, true)?;
-    std::fs::write(&target, content)?;
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Missing parent directory for {rel_path}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(content.as_bytes())?;
+    tmp.flush()?;
+    tmp.persist(&target).map_err(|err| err.error)?;
     Ok(())
 }
 

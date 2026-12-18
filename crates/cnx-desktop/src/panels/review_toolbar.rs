@@ -17,29 +17,119 @@ impl PiDesktopApp {
             .p_3()
             .gap_3()
             .child(
-                div().h_flex().w_full().flex_wrap().gap_1().children(
-                    [
-                        (review::ReviewMode::LastTurn, self.tr("本轮改动", "Last turn")),
-                        (review::ReviewMode::Unstaged, self.tr("未暂存", "Unstaged")),
-                        (review::ReviewMode::Staged, self.tr("已暂存", "Staged")),
-                        (
-                            review::ReviewMode::Untracked,
-                            self.tr("未跟踪", "Untracked"),
-                        ),
-                        (review::ReviewMode::Branch, self.tr("分支全量", "Branch")),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (mode, label))| {
-                        action(format!("review-mode-{index}"), label, Glyph::File)
-                            .selected(self.review.mode == mode)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.review.mode = mode;
+                div()
+                    .h_flex()
+                    .w_full()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        action("review-mode-last-turn", self.tr("本轮", "This turn"), Glyph::File)
+                            .selected(
+                                self.review.mode == review::ReviewMode::LastTurn
+                                    && self.review_ui.review_turn_id.is_none(),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.review.mode = review::ReviewMode::LastTurn;
+                                this.review_ui.review_turn_id = None;
                                 this.review.selected = None;
                                 this.refresh_review(cx);
-                            }))
-                    }),
+                            })),
+                    )
+                    .child(
+                        action("review-mode-task", self.tr("当前任务", "Task"), Glyph::File)
+                            .selected(
+                                self.review.mode == review::ReviewMode::LastTurn
+                                    && self.review_ui.review_turn_id.as_deref()
+                                        == Some("__task__"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.review.mode = review::ReviewMode::LastTurn;
+                                this.review_ui.review_turn_id = Some("__task__".into());
+                                this.review.selected = None;
+                                this.refresh_review(cx);
+                            })),
+                    )
+                    .child(
+                        action("review-mode-unstaged", self.tr("未暂存", "Working tree"), Glyph::File)
+                            .selected(self.review.mode == review::ReviewMode::Unstaged)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.review.mode = review::ReviewMode::Unstaged;
+                                this.review_ui.review_turn_id = None;
+                                this.review.selected = None;
+                                this.refresh_review(cx);
+                            })),
+                    )
+                    .child(
+                        action("review-mode-staged", self.tr("已暂存", "Staged"), Glyph::File)
+                            .selected(self.review.mode == review::ReviewMode::Staged)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.review.mode = review::ReviewMode::Staged;
+                                this.review_ui.review_turn_id = None;
+                                this.review.selected = None;
+                                this.refresh_review(cx);
+                            })),
+                    )
+                    .child(
+                        action("review-mode-untracked", self.tr("未跟踪", "Untracked"), Glyph::File)
+                            .selected(self.review.mode == review::ReviewMode::Untracked)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.review.mode = review::ReviewMode::Untracked;
+                                this.review_ui.review_turn_id = None;
+                                this.review.selected = None;
+                                this.refresh_review(cx);
+                            })),
+                    )
+                    .child(
+                        action("review-mode-branch", self.tr("分支对比", "Branch"), Glyph::File)
+                            .selected(self.review.mode == review::ReviewMode::Branch)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.review.mode = review::ReviewMode::Branch;
+                                this.review_ui.review_turn_id = None;
+                                this.review.selected = None;
+                                this.refresh_review(cx);
+                            })),
+                    )
+            .when(self.review.mode == review::ReviewMode::LastTurn, |col| {
+                let latest_user = self
+                    .session
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == cnx_runtime::Role::User)
+                    .map(|m| m.id.clone());
+                let hint = match self.review_ui.review_turn_id.as_deref() {
+                    Some("__task__") => self
+                        .tr(
+                            "当前任务范围：按本会话涉及的文件过滤当前工作区差异。",
+                            "Task scope: current workspace diff filtered to files touched in this session.",
+                        )
+                        .to_string(),
+                    Some(turn_id) if latest_user.as_deref() != Some(turn_id) => self
+                        .tr(
+                            "历史轮次：仅按该轮涉及的文件过滤当前工作区差异，可能包含后续修改；并非该轮精确快照。",
+                            "Historical turn: current workspace diff filtered to that turn's files; later edits may be included and this is not an exact snapshot.",
+                        )
+                        .to_string(),
+                    _ => self
+                        .tr(
+                            "本轮范围：仅显示本轮涉及的文件的当前工作区差异。",
+                            "This turn: current workspace diff filtered to files touched in this turn.",
+                        )
+                        .to_string(),
+                };
+                col.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded(px(6.))
+                        .bg(rgb(colors.card_bg))
+                        .border_1()
+                        .border_color(rgba(colors.card_border))
+                        .text_size(self.ui_px(11.))
+                        .text_color(rgba(colors.foreground_subtle))
+                        .child(hint),
                 )
+            })
                 .child(
                     div()
                         .h_flex()
@@ -56,6 +146,20 @@ impl PiDesktopApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.review.ignore_whitespace = !this.review.ignore_whitespace;
                                     this.refresh_review(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("review-open-checkpoints-btn")
+                                .ghost()
+                                .xsmall()
+                                .tooltip(self.tr(
+                                    "查看与恢复工作区快照",
+                                    "View and restore workspace checkpoints",
+                                ))
+                                .child(self.tr("快照", "Checkpoints"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.overlay_ui.right_panel_tab = RightPanelTab::Checkpoints;
+                                    this.notify_review(cx);
                                 })),
                         )
                         .child(
@@ -1018,10 +1122,9 @@ impl PiDesktopApp {
         let is_secondary_active = secondary_label.is_some();
         let trigger_text = secondary_label.unwrap_or_else(|| self.tr("更多", "More"));
 
-        let search_lbl = self.tr("全文搜索", "Search");
-        let checkpoints_lbl = self.tr("快照", "Checkpoints");
-        let problems_lbl = self.tr("问题", "Problems");
-        let logs_lbl = self.tr("诊断日志", "Logs");
+        let problems_lbl = self.tr("问题", "Problems").to_string();
+        let logs_lbl = self.tr("诊断日志", "Logs").to_string();
+        let show_github_entry = self.gh.code_review_remote_available;
         let app = cx.entity().downgrade();
 
         Button::new("rp-more-tabs")
@@ -1047,14 +1150,14 @@ impl PiDesktopApp {
                     .child(Icon::new(Glyph::ChevronDown).size(px(11.))),
             )
             .dropdown_menu_with_anchor(Anchor::BottomRight, move |mut menu, _, _| {
-                let entries = [
-                    (RightPanelTab::Search, search_lbl),
-                    (RightPanelTab::GitHub, "GitHub"),
-                    (RightPanelTab::Worktrees, "Worktrees"),
-                    (RightPanelTab::Checkpoints, checkpoints_lbl),
-                    (RightPanelTab::Problems, problems_lbl),
-                    (RightPanelTab::Logs, logs_lbl),
+                let mut entries = vec![
+                    (RightPanelTab::Worktrees, "Worktrees".to_string()),
+                    (RightPanelTab::Problems, problems_lbl.clone()),
+                    (RightPanelTab::Logs, logs_lbl.clone()),
                 ];
+                if show_github_entry {
+                    entries.push((RightPanelTab::GitHub, "GitHub".to_string()));
+                }
                 for (tab, lbl) in entries {
                     let app_t = app.clone();
                     menu = menu.item(PopupMenuItem::new(lbl).checked(active_tab == tab).on_click(

@@ -444,12 +444,22 @@ impl PiDesktopApp {
                                     } else {
                                         format!("Fix Errors with AI ({err_cnt})")
                                     })
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let prompt = format!(
-                                            "Resolve the following compiler/LSP errors in the workspace:\n{}",
-                                            err_lines.join("\n")
-                                        );
-                                        this.prefill_composer_draft(prompt, window, cx);
+                                    .on_click(cx.listener({
+                                        let chip_title = self
+                                            .tr("编译/LSP 诊断", "Compiler/LSP diagnostics")
+                                            .to_string();
+                                        move |this, _, window, cx| {
+                                            let context = format!(
+                                                "Resolve the following compiler/LSP errors in the workspace:\n{}",
+                                                err_lines.join("\n")
+                                            );
+                                            this.append_context_chip(
+                                                chip_title.clone(),
+                                                context,
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     })),
                             )
                         }),
@@ -703,12 +713,22 @@ impl PiDesktopApp {
                         .secondary()
                         .xsmall()
                         .child(self.tr("发给 AI 优化", "Optimize w/ AI"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            let url = this.current_preview_target_url(cx);
-                            let prompt = format!(
-                                "Optimize DOM structure, accessibility labels, and load performance for `{url}` based on this live CDP audit:\n- {summary_for_ai}"
-                            );
-                            this.prefill_composer_draft(prompt, window, cx);
+                        .on_click(cx.listener({
+                            let chip_title = self
+                                .tr("浏览器 DOM / 性能审计", "Browser DOM / performance audit")
+                                .to_string();
+                            move |this, _, window, cx| {
+                                let url = this.current_preview_target_url(cx);
+                                let context = format!(
+                                    "Optimize DOM structure, accessibility labels, and load performance for `{url}` based on this live CDP audit:\n- {summary_for_ai}"
+                                );
+                                this.append_context_chip(
+                                    chip_title.clone(),
+                                    context,
+                                    window,
+                                    cx,
+                                );
+                            }
                         })),
                 )
             })
@@ -800,11 +820,21 @@ impl PiDesktopApp {
                                     .primary()
                                     .xsmall()
                                     .child(self.tr("提取报错发给 AI", "Send Error to AI"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let prompt = format!(
-                                            "Diagnose and fix this terminal error:\n```text\n{fail_block}\n```"
-                                        );
-                                        this.prefill_composer_draft(prompt, window, cx);
+                                    .on_click(cx.listener({
+                                        let chip_title = self
+                                            .tr("终端报错片段", "Terminal error")
+                                            .to_string();
+                                        move |this, _, window, cx| {
+                                            let context = format!(
+                                                "Diagnose and fix this terminal error:\n```text\n{fail_block}\n```"
+                                            );
+                                            this.append_context_chip(
+                                                chip_title.clone(),
+                                                context,
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     })),
                             )
                         })

@@ -1,87 +1,9 @@
-//! Prominent Empty-State Execution Target Selector (`Local / Worktree / Cloud`)
-//! and Live Context-Aware Workspace Cards (Dirty Diff, LSP Problems, Automation Queue, Memories).
+//! State-driven workspace start cards (at most three): dirty diff, diagnostics,
+//! unread automation results, and remote PR/MR context.
 
 use super::*;
-use crate::ui_state::DraftExecutionTarget;
 
 impl PiDesktopApp {
-    pub(super) fn render_empty_state_target_selector(&self, cx: &mut Context<Self>) -> AnyElement {
-        let colors = self.colors(cx);
-        let is_zh = self.language == Language::Chinese;
-        let current = self.project_nav.draft_execution_target;
-        let targets = [
-            (
-                DraftExecutionTarget::Local,
-                Glyph::FolderOpen,
-                if is_zh { "本地工作区" } else { "Local" },
-            ),
-            (
-                DraftExecutionTarget::Worktree,
-                Glyph::GitBranch,
-                if is_zh { "隔离 Worktree" } else { "Worktree" },
-            ),
-            (
-                DraftExecutionTarget::Cloud,
-                Glyph::Globe,
-                if is_zh { "云端沙箱" } else { "Cloud" },
-            ),
-        ];
-
-        div()
-            .id("empty-target-selector")
-            .h_flex()
-            .items_center()
-            .gap_1()
-            .p(px(4.))
-            .rounded(px(999.))
-            .bg(colors.panel_surface)
-            .border_1()
-            .border_color(colors.border_subtle)
-            .children(targets.into_iter().map(|(target, icon, label)| {
-                let selected = current == target;
-                let id_key = match target {
-                    DraftExecutionTarget::Local => "empty-target-local",
-                    DraftExecutionTarget::Worktree => "empty-target-worktree",
-                    DraftExecutionTarget::Cloud => "empty-target-cloud",
-                };
-                div()
-                    .id(id_key)
-                    .cursor_pointer()
-                    .px_3()
-                    .h(px(28.))
-                    .rounded(px(999.))
-                    .h_flex()
-                    .items_center()
-                    .gap_1p5()
-                    .bg(if selected {
-                        colors.active_row
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .when(selected, |d| d.border_1().border_color(colors.border))
-                    .hover(|s| if selected { s } else { s.bg(colors.hover_row) })
-                    .text_size(self.ui_px(12.5))
-                    .font_medium()
-                    .text_color(if selected {
-                        colors.text
-                    } else {
-                        colors.text_muted
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.project_nav.draft_execution_target = target;
-                        cx.notify();
-                    }))
-                    .child(Icon::new(icon).size(px(13.5)).text_color(if selected {
-                        colors.link
-                    } else {
-                        colors.text_muted
-                    }))
-                    .child(label)
-                    .into_any_element()
-            }))
-            .into_any_element()
-    }
-
     pub(super) fn render_context_aware_empty_cards(
         &self,
         max_w: Pixels,
@@ -106,19 +28,6 @@ impl PiDesktopApp {
             .iter()
             .filter(|item| item.unread)
             .count();
-
-        let ws_key = self.workspace_dir.to_string_lossy();
-        let active_memories: Vec<&cnx_runtime::MemoryItem> = self
-            .sync_remote
-            .local_memories
-            .iter()
-            .filter(|m| {
-                m.pinned
-                    || m.workspace_key
-                        .as_deref()
-                        .is_some_and(|w| w == ws_key.as_ref())
-            })
-            .collect();
 
         let mut cards: Vec<AnyElement> = Vec::new();
 
@@ -220,37 +129,6 @@ impl PiDesktopApp {
             ));
         }
 
-        // 4. Active Workspace Memories Card
-        if !active_memories.is_empty() {
-            let first_title = active_memories[0].title.clone();
-            let count = active_memories.len();
-            let title = if is_zh {
-                format!("已加载 {count} 条工作区记忆（含「{first_title}」）")
-            } else {
-                format!("{count} active workspace memories ({first_title})")
-            };
-            let sub = if is_zh {
-                "在右侧 Summary -> Sources 中查看、置顶或编辑记忆条目"
-            } else {
-                "Inspect, pin, or edit workspace memories in Summary -> Sources"
-            };
-            cards.push(self.build_empty_context_card(
-                "ctx-card-memories",
-                Glyph::Sparkles,
-                colors.link,
-                title,
-                sub.into(),
-                if is_zh { "管理记忆" } else { "Memories" },
-                cx,
-                |this, _window, cx| {
-                    this.review_ui.review_visible = true;
-                    this.overlay_ui.right_panel_tab = RightPanelTab::Summary;
-                    this.overlay_ui.summary_section_filter = 2;
-                    cx.notify();
-                },
-            ));
-        }
-
         // Remote PR/MR workbench shortcut only when the workspace actually has
         // a recognizable GitHub/GitLab remote; local changes live in /review.
         if cards.len() < 2 && self.gh.code_review_remote_available {
@@ -312,7 +190,7 @@ impl PiDesktopApp {
             .flex_wrap()
             .justify_center()
             .gap_2p5()
-            .children(cards.into_iter().take(4))
+            .children(cards.into_iter().take(3))
             .into_any_element()
     }
 

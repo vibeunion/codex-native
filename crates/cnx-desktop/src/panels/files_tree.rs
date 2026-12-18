@@ -136,10 +136,6 @@ impl PiDesktopApp {
                                             Anchor::BottomRight,
                                             move |menu, _window, _cx| {
                                                 let e1 = app_menu.clone();
-                                                let e2 = app_menu.clone();
-                                                let e3 = app_menu.clone();
-                                                let e4 = app_menu.clone();
-                                                let e5 = app_menu.clone();
                                                 let e6 = app_menu.clone();
                                                 menu.item(
                                                     PopupMenuItem::new(if is_zh {
@@ -154,83 +150,6 @@ impl PiDesktopApp {
                                                         });
                                                     }),
                                                 )
-                                                .item(
-                                                    PopupMenuItem::new(if is_zh {
-                                                        "脱敏 .env 编辑器"
-                                                    } else {
-                                                        "Masked .env Editor"
-                                                    })
-                                                    .checked(env_open)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = e2.update(cx, |this, cx| {
-                                                            this.toggle_env_editor_action(cx);
-                                                        });
-                                                    }),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new(if is_zh {
-                                                        "代码行数与大文件统计"
-                                                    } else {
-                                                        "Workspace LOC & Stats"
-                                                    })
-                                                    .checked(stats_open)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = e3.update(cx, |this, cx| {
-                                                            this.dev_tools.workspace_stats_open =
-                                                                !this.dev_tools.workspace_stats_open;
-                                                            if this.dev_tools.workspace_stats_open
-                                                                && this.dev_tools.workspace_stats.is_none()
-                                                            {
-                                                                this.refresh_workspace_stats_action(cx);
-                                                            } else {
-                                                                this.notify_review(cx);
-                                                            }
-                                                        });
-                                                    }),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new(if is_zh {
-                                                        "依赖清单与过时检查"
-                                                    } else {
-                                                        "Manifest Deps & Outdated"
-                                                    })
-                                                    .checked(deps_open)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = e4.update(cx, |this, cx| {
-                                                            this.dev_tools.ws_deps_open =
-                                                                !this.dev_tools.ws_deps_open;
-                                                            if this.dev_tools.ws_deps_open
-                                                                && this.dev_tools.ws_deps_report.is_none()
-                                                            {
-                                                                this.inspect_workspace_deps_action(cx);
-                                                            } else {
-                                                                this.notify_review(cx);
-                                                            }
-                                                        });
-                                                    }),
-                                                )
-                                                .item(
-                                                    PopupMenuItem::new(if is_zh {
-                                                        "构建缓存清理器"
-                                                    } else {
-                                                        "Build Cache Cleaner"
-                                                    })
-                                                    .checked(caches_open)
-                                                    .on_click(move |_, _, cx| {
-                                                        let _ = e5.update(cx, |this, cx| {
-                                                            this.dev_tools.ws_caches_open =
-                                                                !this.dev_tools.ws_caches_open;
-                                                            if this.dev_tools.ws_caches_open
-                                                                && this.dev_tools.ws_caches.is_empty()
-                                                            {
-                                                                this.scan_workspace_caches_action(cx);
-                                                            } else {
-                                                                this.notify_review(cx);
-                                                            }
-                                                        });
-                                                    }),
-                                                )
-                                                .separator()
                                                 .item(
                                                     PopupMenuItem::new(if is_zh {
                                                         "刷新文件树"

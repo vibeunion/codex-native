@@ -226,11 +226,40 @@ fn expand_sync_virtual_mentions(input: MentionExpansionInput, prompt: &str) -> V
 
     if !input.pinned_files.is_empty() {
         let mut pin_parts = Vec::new();
-        for rel in input.pinned_files.iter().take(6) {
-            if let Some(safe) = crate::review::workspace_relative_path(ws, rel) {
-                if let Ok(content) = crate::file_browser::read_preview_file(ws, &safe, 16_384) {
-                    let snippet: String = content.chars().take(4000).collect();
-                    pin_parts.push(format!("#### `{safe}`\n```\n{}\n```", snippet.trim()));
+        let max_chars = 12_000usize;
+        for (idx, rel) in input.pinned_files.iter().enumerate() {
+            if idx >= 8 {
+                pin_parts.push(format!(
+                    "#### ({} omitted)\n{}",
+                    input.pinned_files.len() - idx,
+                    "Pinned context is limited to the first 8 files per turn."
+                ));
+                break;
+            }
+            let Some(safe) = crate::review::workspace_relative_path(ws, rel) else {
+                pin_parts.push(format!(
+                    "#### `{rel}`\n(unreadable: path outside workspace)"
+                ));
+                continue;
+            };
+            match crate::file_browser::read_preview_file(ws, &safe, max_chars + 512) {
+                Ok(content) => {
+                    let total_chars = content.chars().count();
+                    let snippet: String = content.chars().take(max_chars).collect();
+                    let trunc = if total_chars > max_chars {
+                        format!("\n[truncated at {max_chars} of {total_chars} chars]")
+                    } else {
+                        String::new()
+                    };
+                    pin_parts.push(format!(
+                        "#### `{safe}` (workspace: `{}`)\n```\n{}{}\n```",
+                        ws.display(),
+                        snippet.trim(),
+                        trunc
+                    ));
+                }
+                Err(err) => {
+                    pin_parts.push(format!("#### `{safe}`\n(read failed: {err})"));
                 }
             }
         }

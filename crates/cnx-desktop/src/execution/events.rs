@@ -1,5 +1,132 @@
 use super::*;
 
+fn now_epoch_ms_u64() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn is_verification_command(command: &str) -> bool {
+    let lower = command.to_ascii_lowercase();
+    const NEEDLES: &[&str] = &[
+        "cargo test",
+        "cargo check",
+        "cargo clippy",
+        "cargo build",
+        "cargo nextest",
+        "npm test",
+        "npm run test",
+        "npm run lint",
+        "npm run build",
+        "pnpm test",
+        "pnpm lint",
+        "pnpm build",
+        "yarn test",
+        "yarn lint",
+        "yarn build",
+        "bun test",
+        "pytest",
+        "go test",
+        "vitest",
+        "jest",
+        "tsc",
+        "typecheck",
+        "make test",
+        "make check",
+        "just test",
+    ];
+    NEEDLES.iter().any(|needle| lower.contains(needle))
+}
+
+/// Separates execution completion from verification evidence by inspecting
+/// tool calls/results in the latest user turn.
+fn evaluate_turn_verification(messages: &[cnx_runtime::Message]) -> (String, Option<String>) {
+    let Some(last_user_idx) = messages
+        .iter()
+        .rposition(|m| m.role == cnx_runtime::Role::User)
+    else {
+        return ("not_applicable".into(), None);
+    };
+    let turn = &messages[last_user_idx..];
+    let mut modified = false;
+    let mut verification_calls: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for msg in turn {
+        if let Some(calls) = msg.tool_calls.as_ref() {
+            for call in calls {
+                if matches!(
+                    call.name.as_str(),
+                    "write_file" | "edit_file" | "apply_patch" | "multi_edit" | "office"
+                ) {
+                    modified = true;
+                }
+                if matches!(
+                    call.name.as_str(),
+                    "bash" | "shell" | "exec_command" | "execute" | "terminal"
+                ) {
+                    if let Some(cmd) = call
+                        .arguments
+                        .get("command")
+                        .or_else(|| call.arguments.get("cmd"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if is_verification_command(cmd) {
+                            verification_calls.insert(call.id.clone(), cmd.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+    let mut first_failure: Option<String> = None;
+    for msg in turn {
+        if let Some(result) = msg.tool_result.as_ref() {
+            if let Some(cmd) = verification_calls.get(&result.tool_call_id) {
+                if result.is_error {
+                    failed += 1;
+                    if first_failure.is_none() {
+                        first_failure = Some(cmd.chars().take(120).collect());
+                    }
+                } else {
+                    passed += 1;
+                }
+            }
+        }
+    }
+    if failed > 0 {
+        (
+            "failed".into(),
+            Some(format!(
+                "{} verification command(s) failed{}",
+                failed,
+                first_failure
+                    .map(|cmd| format!("; first: {cmd}"))
+                    .unwrap_or_default()
+            )),
+        )
+    } else if passed > 0 {
+        (
+            "passed".into(),
+            Some(format!("{passed} verification command(s) passed")),
+        )
+    } else if modified {
+        (
+            "not_run".into(),
+            Some("Files changed without a recognized verification command".into()),
+        )
+    } else if !verification_calls.is_empty() {
+        (
+            "running".into(),
+            Some("Verification command did not produce a final result".into()),
+        )
+    } else {
+        ("not_applicable".into(), None)
+    }
+}
+
 impl PiDesktopApp {
     pub(super) fn apply_agent_event_batch_for_session(
         &mut self,
@@ -601,6 +728,43 @@ impl PiDesktopApp {
                 .task_states
                 .get(session_id)
                 .is_some_and(|s| !s.queue.is_empty());
+        let verification = self
+            .session_ref(session_id)
+            .map(|s| evaluate_turn_verification(&s.messages))
+            .unwrap_or_else(|| ("not_applicable".into(), None));
+        let verification_status = verification.0.clone();
+        let verification_summary = verification.1.clone();
+        if let Some(state) = self.task_states.get_mut(session_id) {
+            state.verification_status = verification_status.clone();
+            state.verification_summary = verification_summary.clone();
+        }
+        if !was_stopped && existing_error.is_none() && self.plan_mode_sessions.contains(session_id)
+        {
+            if let Some((msg_id, content)) = self.session_ref(session_id).and_then(|s| {
+                let msg = s.messages.iter().rev().find(|m| {
+                    m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty()
+                })?;
+                let trimmed = msg.content.trim();
+                if trimmed.ends_with('?') || trimmed.ends_with('？') {
+                    return None;
+                }
+                Some((msg.id.clone(), trimmed.to_string()))
+            }) {
+                if let Some(state) = self.task_states.get_mut(session_id) {
+                    let revision = state
+                        .plan_candidate
+                        .as_ref()
+                        .map(|p| p.revision.saturating_add(1))
+                        .unwrap_or(1);
+                    state.plan_candidate = Some(crate::task_state::PlanCandidate {
+                        message_id: msg_id,
+                        content,
+                        revision,
+                    });
+                    state.approved_plan = None;
+                }
+            }
+        }
         let status_text: String = if was_stopped {
             if has_pending_queue {
                 self.task_states
@@ -623,25 +787,21 @@ impl PiDesktopApp {
                 .entry(session_id.to_string())
                 .or_default()
                 .error = None;
-            self.tr("已完成", "Completed").into()
+            match verification_status.as_str() {
+                "failed" => self
+                    .tr("回合结束（验证失败）", "Finished (verification failed)")
+                    .into(),
+                "not_run" => self
+                    .tr("回合结束（尚未验证）", "Finished (verification not run)")
+                    .into(),
+                "passed" => self
+                    .tr("已完成（验证通过）", "Completed (verification passed)")
+                    .into(),
+                _ => self.tr("已完成", "Completed").into(),
+            }
         };
 
         let is_persistent = self.aux_ui.persistent_goal_sessions.contains(session_id);
-        let declared_done = self
-            .session_ref(session_id)
-            .and_then(|s| {
-                s.messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == cnx_runtime::Role::Assistant)
-                    .map(|m| m.content.as_str())
-            })
-            .is_some_and(|last_reply| {
-                let lower_reply = last_reply.to_ascii_lowercase();
-                lower_reply.contains("[goal_complete]")
-                    || lower_reply.contains("goal completed")
-                    || last_reply.contains("目标已完成")
-            });
         let mut persistent_continue_objective: Option<String> = None;
         if let Some(state) = self.task_states.get_mut(session_id) {
             let already_paused = state.goal.as_ref().is_some_and(|g| g.is_paused());
@@ -654,11 +814,26 @@ impl PiDesktopApp {
                 }
             } else if let Some(goal) = &mut state.goal {
                 goal.iteration += 1;
-                if is_persistent && !declared_done && goal.iteration < 8 {
-                    goal.status = "running".into();
-                    persistent_continue_objective = Some(goal.objective.clone());
-                } else {
+                if is_persistent {
+                    if goal.iteration < 8 {
+                        goal.status = "running".into();
+                        persistent_continue_objective = Some(goal.objective.clone());
+                    } else {
+                        // Reaching an iteration cap is not evidence that the goal is complete.
+                        if goal.started_at_ms > 0 {
+                            goal.accumulated_ms = goal.accumulated_ms.saturating_add(
+                                now_epoch_ms_u64().saturating_sub(goal.started_at_ms),
+                            );
+                        }
+                        goal.started_at_ms = 0;
+                        goal.status = "needs_continuation".into();
+                    }
+                } else if verification_status == "passed" {
+                    // Completion is tied to observed verification evidence, never
+                    // to model phrasing or an iteration counter.
                     let _ = state.complete_goal();
+                } else {
+                    goal.status = "needs_continuation".into();
                 }
             }
         }
@@ -669,7 +844,7 @@ impl PiDesktopApp {
                 .is_none_or(Vec::is_empty);
             if queue_empty {
                 let cont_text = format!(
-                    "[Persistent Goal Mode] Active objective: {obj}\nVerify whether every part of the objective is genuinely complete and tested. If work remains, continue executing the next concrete step; if fully verified and complete, summarize briefly and include `[GOAL_COMPLETE]`."
+                    "[Persistent Goal Mode] Active objective: {obj}\nVerify whether every part of the objective is genuinely complete and tested. If work remains, continue executing the next concrete step; if fully verified, summarize the result for user acceptance."
                 );
                 self.follow_up_queues
                     .entry(session_id.to_string())
@@ -756,7 +931,7 @@ impl PiDesktopApp {
                 .task_states
                 .get(session_id)
                 .and_then(|s| s.error.clone());
-        } else {
+        } else if automation_source.is_none() {
             self.unread_completed_sessions
                 .insert(session_id.to_string());
         }
@@ -806,7 +981,7 @@ impl PiDesktopApp {
             let duration_secs = now_secs.saturating_sub(started_at);
             let is_dry_run = self
                 .session_ref(session_id)
-                .is_some_and(|s| s.title.starts_with("[Dry-Run] "));
+                .is_some_and(|s| s.dry_run || s.title.starts_with("[Dry-Run] "));
             let display_name = if is_dry_run {
                 format!("[Dry-Run] {auto_name}")
             } else {
@@ -873,6 +1048,7 @@ impl PiDesktopApp {
                         cost_usd: format!("${:.4}", usage_est.estimated_cost_usd),
                         diff_summary,
                         summary: summary.clone(),
+                        dry_run: is_dry_run,
                     },
                 );
                 if self.auto_state.automation_runs.len() > 100 {

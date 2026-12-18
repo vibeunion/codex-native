@@ -2024,10 +2024,9 @@ mod tests {
         GreetingSlot, ReasoningSummaryRoll, SlashCommand, ThemeColors, ToolKindLabel,
         ToolSummaryPhase, ASSISTANT_BLOCK_GAP_REM, ASSISTANT_CODE_FONT, ASSISTANT_CODE_RADIUS,
         ASSISTANT_HEADING_PADDING_BOTTOM, ASSISTANT_HEADING_PADDING_TOP,
-        ASSISTANT_TABLE_CELL_PADDING_Y, ASSISTANT_TABLE_RADIUS, DRAFT_SUGGESTED_PROMPTS,
-        SIDEBAR_HIDE_BREAKPOINT, SIDEBAR_HISTORY_ROW_HEIGHT, SIDEBAR_NAV_RADIUS,
-        SIDEBAR_NAV_ROW_HEIGHT, SIDEBAR_NAV_TO_TASKS_GAP, SIDEBAR_WIDTH,
-        SUMMARY_ROLL_DRIFT_SKIP_MS, SUMMARY_ROLL_TOTAL_MS,
+        ASSISTANT_TABLE_CELL_PADDING_Y, ASSISTANT_TABLE_RADIUS, SIDEBAR_HIDE_BREAKPOINT,
+        SIDEBAR_HISTORY_ROW_HEIGHT, SIDEBAR_NAV_RADIUS, SIDEBAR_NAV_ROW_HEIGHT,
+        SIDEBAR_NAV_TO_TASKS_GAP, SIDEBAR_WIDTH, SUMMARY_ROLL_DRIFT_SKIP_MS, SUMMARY_ROLL_TOTAL_MS,
     };
     use cnx_runtime::Role;
     use gpui_kit::base::LengthExt;
@@ -3358,38 +3357,6 @@ mod tests {
     fn automation_schedule_metadata_is_compact_and_localized() {
         assert_eq!(automation_schedule_label(1, true), "每 1 分钟");
         assert_eq!(automation_schedule_label(60, false), "Every 60 min");
-    }
-
-    #[test]
-    fn draft_suggested_prompts_match_reference_contract() {
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS.len(), 4);
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].id, "review-changes");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].label_zh, "代码审查");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[0].label_en, "Review changes");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[1].id, "bug-fix");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[1].label_zh, "定位修错");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[2].id, "arch-map");
-        assert_eq!(DRAFT_SUGGESTED_PROMPTS[3].id, "add-tests");
-        for prompt in DRAFT_SUGGESTED_PROMPTS {
-            assert!(!prompt.prompt_zh.is_empty());
-            assert!(!prompt.prompt_en.is_empty());
-        }
-
-        let clean = super::resolve_repo_aware_draft_prompts(false, 0, 0, 0, true);
-        assert_eq!(clean.len(), 4);
-        assert_eq!(clean[0].id, "review-changes");
-        assert_eq!(clean[2].id, "arch-map");
-
-        let dirty = super::resolve_repo_aware_draft_prompts(false, 3, 42, 11, true);
-        assert_eq!(dirty.len(), 4);
-        assert_eq!(dirty[0].id, "review-changes");
-        assert!(dirty[0].label.as_ref().contains("+42 -11"));
-        assert_eq!(dirty[3].id, "draft-commit");
-
-        let standalone = super::resolve_repo_aware_draft_prompts(true, 5, 10, 2, false);
-        assert_eq!(standalone.len(), 4);
-        assert_eq!(standalone[0].id, "quick-script");
-        assert_eq!(standalone[1].id, "tech-design");
     }
 
     #[test]

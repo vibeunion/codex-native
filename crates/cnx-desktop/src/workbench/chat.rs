@@ -140,15 +140,12 @@ impl PiDesktopApp {
                         .items_center()
                         // native desktop's draft timeline uses a viewport-based leading spacer,
                         // then lets the trailing space absorb the remaining height.
-                        .child(
-                            div()
-                                .w_full()
-                                .min_h(px(52.))
-                                .flex_basis(window.viewport_size().height * 0.29),
-                        )
+                        .child(div().w_full().h(px(48.)))
                         .child(
                             draft_greeting_frame(content_width, window.viewport_size().width)
-                                .child(draft_greeting_text(greeting_size, c).child(greeting)),
+                                .child(
+                                    draft_greeting_text(greeting_size.min(22.), c).child(greeting),
+                                ),
                         )
                         .child(
                             draft_bottom_dock()
@@ -160,13 +157,6 @@ impl PiDesktopApp {
                                     cx,
                                 ))
                                 .children(self.draft_onboard_banner(content_width, c, cx))
-                                .child(
-                                    div()
-                                        .mb_2p5()
-                                        .h_flex()
-                                        .justify_center()
-                                        .child(self.render_empty_state_target_selector(cx)),
-                                )
                                 .child(self.queue_view(content_width, c, cx))
                                 .child(
                                     self.sub_views
@@ -177,13 +167,6 @@ impl PiDesktopApp {
                                             self.composer(content_width, c, window, cx)
                                         }),
                                 )
-                                .children(self.draft_suggested_prompts(
-                                    content_width,
-                                    c,
-                                    &draft_scroll,
-                                    window,
-                                    cx,
-                                ))
                                 .child(div().mt_3().w_full().h_flex().justify_center().child(
                                     self.render_context_aware_empty_cards(
                                         content_width.min(px(672.)),

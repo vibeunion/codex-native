@@ -881,14 +881,37 @@ impl PiDesktopApp {
         if self.is_session_executing(&self.session.id) {
             return;
         }
+        let Some(plan) = self
+            .task_states
+            .get_mut(&self.session.id)
+            .and_then(|state| state.plan_candidate.take())
+        else {
+            self.status_message = self
+                .tr(
+                    "当前没有可批准的明确方案；请先在计划模式下生成方案。",
+                    "No explicit plan is ready to approve; generate a plan in Plan Mode first.",
+                )
+                .into();
+            cx.notify();
+            return;
+        };
+        self.task_states
+            .entry(self.session.id.clone())
+            .or_default()
+            .approved_plan = Some(plan.clone());
         self.plan_mode_sessions.remove(&self.session.id);
         self.persist_active_session();
-        let prompt = self
-            .tr(
-                "请按照上面的计划开始执行。",
-                "Approved. Please proceed to execute the plan above.",
+        let prompt = if self.language == Language::Chinese {
+            format!(
+                "已批准以下计划（版本 v{}，消息 `{}`）。请严格按照该计划执行并验证：\n\n{}",
+                plan.revision, plan.message_id, plan.content
             )
-            .to_string();
+        } else {
+            format!(
+                "Approved plan (revision v{}, message `{}`). Execute and verify it strictly:\n\n{}",
+                plan.revision, plan.message_id, plan.content
+            )
+        };
         self.submit_prompt(prompt, cx);
     }
 
@@ -900,18 +923,23 @@ impl PiDesktopApp {
         if self.is_session_executing(&self.session.id) {
             return;
         }
-        let Some(plan_text) = self
-            .session
-            .messages
-            .iter()
-            .rev()
-            .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())
-            .map(|m| m.content.trim().to_string())
+        let Some(plan) = self
+            .task_states
+            .get_mut(&self.session.id)
+            .and_then(|state| state.plan_candidate.take())
         else {
-            self.approve_plan_and_execute(cx);
+            self.status_message = self
+                .tr(
+                    "当前没有可批准的明确方案；请先在计划模式下生成方案。",
+                    "No explicit plan is ready to approve; generate a plan in Plan Mode first.",
+                )
+                .into();
+            cx.notify();
             return;
         };
+        let plan_text = plan.content.clone();
         let parent_id = self.session.id.clone();
+        let approved_plan = Some(plan);
         let parent_title = self.session.title.clone();
         let wt_path = self.session.worktree_path.clone();
         let wt_branch = self.session.worktree_branch.clone();
@@ -921,6 +949,10 @@ impl PiDesktopApp {
 
         self.new_conversation(window, cx);
         self.session.parent_session_id = Some(parent_id);
+        self.task_states
+            .entry(self.session.id.clone())
+            .or_default()
+            .approved_plan = approved_plan;
         self.session.worktree_path = wt_path;
         self.session.worktree_branch = wt_branch;
         self.session.base_branch = base_branch;
@@ -1595,7 +1627,7 @@ impl PiDesktopApp {
             cnx_runtime::worktree::handoff_worktree_changes_to_local(
                 &repo_dir,
                 &wt_path,
-                true,
+                false,
                 wt_branch.as_deref(),
             )
         });
@@ -2027,22 +2059,11 @@ impl PiDesktopApp {
             crate::ui_state::DraftExecutionTarget::Local => {
                 self.project_nav.draft_execution_target =
                     crate::ui_state::DraftExecutionTarget::Local;
-                if self.session.messages.is_empty() {
-                    if let Some(wt_path) = self.session.worktree_path.take() {
-                        let branch = self.session.worktree_branch.take();
-                        self.session.base_branch = None;
-                        let _ = cnx_runtime::worktree::remove_thread_worktree(
-                            &self.workspace_dir,
-                            std::path::Path::new(&wt_path),
-                            branch.as_deref(),
-                            true,
-                        );
-                    }
-                    self.session.remote_sandbox_id = None;
-                    self.session.remote_sandbox_endpoint = None;
-                    self.persist_active_session();
-                    self.refresh_review(cx);
-                } else if self.session.worktree_path.is_some()
+                self.project_nav.draft_execution_preparing = false;
+                // Switching environment never deletes an existing worktree or branch;
+                // explicit cleanup remains a separate action.
+                if self.session.worktree_path.is_some()
+                    || self.session.worktree_branch.is_some()
                     || self.session.remote_sandbox_id.is_some()
                 {
                     self.session.worktree_path = None;
@@ -2082,6 +2103,7 @@ impl PiDesktopApp {
                 }
                 self.project_nav.draft_execution_target =
                     crate::ui_state::DraftExecutionTarget::Worktree;
+                self.project_nav.draft_execution_preparing = true;
                 self.session.remote_sandbox_id = None;
                 self.session.remote_sandbox_endpoint = None;
                 let sid = self.session.id.clone();
@@ -2126,6 +2148,7 @@ impl PiDesktopApp {
                         })
                         .await;
                     let _ = this.update_in(cx, |this, _, cx| {
+                        this.project_nav.draft_execution_preparing = false;
                         match result {
                             Ok(Ok((info, setup_res))) => {
                                 if let Some(Err(err)) = setup_res {
@@ -2213,17 +2236,11 @@ impl PiDesktopApp {
                     let target_host = self.effective_direct_remote().target.clone();
                     self.project_nav.draft_execution_target =
                         crate::ui_state::DraftExecutionTarget::Cloud;
-                    if self.session.messages.is_empty() {
-                        if let Some(wt_path) = self.session.worktree_path.take() {
-                            let branch = self.session.worktree_branch.take();
-                            self.session.base_branch = None;
-                            let _ = cnx_runtime::worktree::remove_thread_worktree(
-                                &self.workspace_dir,
-                                std::path::Path::new(&wt_path),
-                                branch.as_deref(),
-                                true,
-                            );
-                        }
+                    self.project_nav.draft_execution_preparing = false;
+                    if self.session.worktree_path.is_some() {
+                        self.session.worktree_path = None;
+                        self.session.worktree_branch = None;
+                        self.session.base_branch = None;
                         self.persist_active_session();
                     }
                     self.status_message = if self.language == Language::Chinese {
@@ -3245,6 +3262,40 @@ impl PiDesktopApp {
                     self.dev_tools.file_more_tools_open = !self.dev_tools.file_more_tools_open;
                     self.notify_review(cx);
                 }
+                command_palette::PaletteAction::OpenWorkspaceMaintenance(kind) => {
+                    self.review_ui.review_visible = true;
+                    self.overlay_ui.right_panel_tab = RightPanelTab::Files;
+                    match kind {
+                        command_palette::PaletteWorkspaceMaintenance::EnvEditor => {
+                            self.toggle_env_editor_action(cx);
+                        }
+                        command_palette::PaletteWorkspaceMaintenance::WorkspaceStats => {
+                            self.dev_tools.workspace_stats_open =
+                                !self.dev_tools.workspace_stats_open;
+                            if self.dev_tools.workspace_stats_open
+                                && self.dev_tools.workspace_stats.is_none()
+                            {
+                                self.refresh_workspace_stats_action(cx);
+                            }
+                        }
+                        command_palette::PaletteWorkspaceMaintenance::Dependencies => {
+                            self.dev_tools.ws_deps_open = !self.dev_tools.ws_deps_open;
+                            if self.dev_tools.ws_deps_open
+                                && self.dev_tools.ws_deps_report.is_none()
+                            {
+                                self.inspect_workspace_deps_action(cx);
+                            }
+                        }
+                        command_palette::PaletteWorkspaceMaintenance::BuildCaches => {
+                            self.dev_tools.ws_caches_open = !self.dev_tools.ws_caches_open;
+                            if self.dev_tools.ws_caches_open && self.dev_tools.ws_caches.is_empty()
+                            {
+                                self.scan_workspace_caches_action(cx);
+                            }
+                        }
+                    }
+                    self.notify_review(cx);
+                }
                 command_palette::PaletteAction::CloneGitHubRepo => {
                     self.open_clone_repo_modal(None, window, cx);
                     return;
@@ -3341,7 +3392,12 @@ impl PiDesktopApp {
         self.activate_conversation(&session_id, window, cx);
     }
 
-    pub(crate) fn apply_inbox_worktree(&mut self, inbox_id: &str, cx: &mut Context<Self>) {
+    pub(crate) fn begin_inbox_apply_review(
+        &mut self,
+        inbox_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(item) = self
             .auto_state
             .automation_inbox
@@ -3351,10 +3407,53 @@ impl PiDesktopApp {
         else {
             return;
         };
-        let (Some(wt_path), Some(base_branch)) = (item.worktree_path, item.base_branch) else {
+        if item.worktree_path.is_none() || item.base_branch.is_none() {
+            return;
+        }
+        self.auto_state.inbox_apply_confirm = Some(inbox_id.to_string());
+        self.open_inbox_item(inbox_id, window, cx);
+        self.status_message = self
+            .tr(
+                "请先审查该自动化结果的变更，再在收件箱确认应用到目标分支。",
+                "Review the automation changes, then confirm applying them from the Inbox.",
+            )
+            .into();
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_inbox_apply(&mut self, cx: &mut Context<Self>) {
+        self.auto_state.inbox_apply_confirm = None;
+        cx.notify();
+    }
+
+    pub(crate) fn apply_inbox_worktree(&mut self, inbox_id: &str, cx: &mut Context<Self>) {
+        if self.auto_state.inbox_apply_confirm.as_deref() != Some(inbox_id) {
+            self.run_error = Some(
+                self.tr(
+                    "请先点击“审查并应用”查看变更，再确认应用到目标分支。",
+                    "Review the changes with “Review & Apply”, then confirm applying them to the target branch.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        let Some(item) = self
+            .auto_state
+            .automation_inbox
+            .iter()
+            .find(|i| i.id == inbox_id)
+            .cloned()
+        else {
             return;
         };
-        let target_repo = self
+        let (Some(wt_path), Some(base_branch)) =
+            (item.worktree_path.clone(), item.base_branch.clone())
+        else {
+            return;
+        };
+        self.auto_state.inbox_apply_confirm = None;
+        let target_repo = match self
             .auto_state
             .automations
             .iter()
@@ -3367,8 +3466,20 @@ impl PiDesktopApp {
                     .and_then(|s| s.cwd.as_deref())
                     .map(PathBuf::from)
                     .filter(|p| p.is_dir())
-            })
-            .unwrap_or_else(|| self.workspace_dir.clone());
+            }) {
+            Some(repo) => repo,
+            None => {
+                self.run_error = Some(
+                    self.tr(
+                        "目标仓库目录不存在或未记录，已阻止应用变更。",
+                        "Target repository directory is missing or unknown; applying changes was blocked.",
+                    )
+                    .into(),
+                );
+                cx.notify();
+                return;
+            }
+        };
         match cnx_runtime::worktree::apply_worktree_to_base(
             std::path::Path::new(&wt_path),
             &target_repo,
@@ -3440,16 +3551,32 @@ impl PiDesktopApp {
         else {
             return;
         };
-        let target_ws = job
+        let target_ws = match job
             .workspace_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| self.workspace_dir.clone());
+        {
+            Some(dir) => {
+                let path = PathBuf::from(dir);
+                if !path.is_dir() {
+                    self.auto_state.automation_error = if self.language == Language::Chinese {
+                        format!("Dry-Run 已阻塞：目标工作目录不存在（{dir}）")
+                    } else {
+                        format!(
+                            "Dry-Run blocked: configured workspace directory is missing ({dir})"
+                        )
+                    };
+                    cx.notify();
+                    return;
+                }
+                path
+            }
+            None => self.workspace_dir.clone(),
+        };
         let dry_id = desktop_state::new_id();
         let mut session = Session::new(dry_id.clone(), format!("[Dry-Run] {}", job.name));
+        session.dry_run = true;
         session.set_engine(self.preferences.engine);
         session.cwd = Some(target_ws.to_string_lossy().into_owned());
         session.model = job.model.clone();
@@ -3471,6 +3598,9 @@ impl PiDesktopApp {
             "[Dry-Run Read-Only Preview — DO NOT modify files or run mutating commands; analyze and summarize proposed actions only]\n\n{}",
             job.effective_prompt_with_memory()
         );
+        self.auto_state
+            .automation_run_starts
+            .insert(dry_id.clone(), desktop_state::now());
         self.submit_prompt_for_session(
             dry_id.clone(),
             dry_prompt,
@@ -3482,9 +3612,6 @@ impl PiDesktopApp {
         if let Some(run) = self.active_runs.get_mut(&dry_id) {
             run.automation_source = Some((job.id, job.name.clone()));
         }
-        self.auto_state
-            .automation_run_starts
-            .insert(dry_id, desktop_state::now());
         self.status_message = if self.language == Language::Chinese {
             format!("已启动只读 Dry-Run 试跑：{}", job.name)
         } else {

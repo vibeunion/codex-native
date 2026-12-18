@@ -1294,6 +1294,25 @@ impl PiDesktopApp {
         else {
             return;
         };
+        if self.ws_ops.open_file_tabs[pos].unsaved_buffer.is_some() {
+            if self.ws_ops.pending_dirty_close_tab.as_deref() != Some(rel_path.as_str()) {
+                self.ws_ops.pending_dirty_close_tab = Some(rel_path.clone());
+                self.ws_ops.preview_save_notice = self
+                    .tr(
+                        "此文件有未保存修改：请先保存；再次点击关闭将放弃更改并关闭。",
+                        "This tab has unsaved changes: save first, or click close again to discard and close.",
+                    )
+                    .into();
+                self.notify_review(cx);
+                cx.notify();
+                return;
+            }
+            self.ws_ops.pending_dirty_close_tab = None;
+            if self.ws_ops.selected_preview_file.as_deref() == Some(rel_path.as_str()) {
+                self.ws_ops.preview_edit_baseline = None;
+                self.ws_ops.preview_edit_mode = false;
+            }
+        }
         self.ws_ops.open_file_tabs.remove(pos);
         if self.ws_ops.selected_preview_file.as_deref() == Some(rel_path.as_str()) {
             if let Some(next_tab) = self

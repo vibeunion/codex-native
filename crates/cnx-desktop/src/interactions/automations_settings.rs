@@ -29,14 +29,34 @@ impl PiDesktopApp {
             let end = ctx[start..].find(']')? + start;
             ctx[start..end].trim().parse::<u64>().ok()
         });
-        let target_ws = job
+        let target_ws = match job
             .workspace_dir
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(|| self.workspace_dir.clone());
+        {
+            Some(dir) => {
+                let path = PathBuf::from(dir);
+                if !path.is_dir() {
+                    let msg = if self.language == Language::Chinese {
+                        format!("自动化已阻塞：目标工作目录不存在或不可访问（{dir}）")
+                    } else {
+                        format!(
+                            "Automation blocked: configured workspace directory is missing ({dir})"
+                        )
+                    };
+                    self.auto_state.automations[index].last_status =
+                        Some("blocked: workspace missing".into());
+                    self.auto_state.automation_error = msg.clone();
+                    self.status_message = msg;
+                    self.persist_active_session();
+                    cx.notify();
+                    return;
+                }
+                path
+            }
+            None => self.workspace_dir.clone(),
+        };
         let base_prompt = job.effective_prompt_with_memory();
         let full_prompt = match extra_context {
             Some(ctx) if !ctx.trim().is_empty() => {
@@ -67,9 +87,9 @@ impl PiDesktopApp {
                     );
                 }
             }
-            if let Some(run) = self.active_runs.get_mut(&reuse_id) {
-                run.automation_source = Some((job.id.clone(), job.name.clone()));
-            }
+            self.auto_state
+                .automation_run_starts
+                .insert(reuse_id.clone(), now);
             self.submit_prompt_for_session(
                 reuse_id.clone(),
                 full_prompt,
@@ -81,7 +101,6 @@ impl PiDesktopApp {
             if let Some(run) = self.active_runs.get_mut(&reuse_id) {
                 run.automation_source = Some((job.id, job.name));
             }
-            self.auto_state.automation_run_starts.insert(reuse_id, now);
             self.persist_active_session();
             cx.emit(projects::ProjectEvent::RefreshTree);
             cx.notify();
@@ -121,52 +140,79 @@ impl PiDesktopApp {
             self.persist_active_session();
             cx.emit(projects::ProjectEvent::RefreshTree);
             cx.notify();
+            let job_id_for_block = job.id.clone();
             cx.spawn(async move |this, cx| {
-                let wt_info = rt
-                    .spawn_blocking(move || {
-                        if !cnx_runtime::worktree::is_git_repo(&ws) {
-                            return None;
-                        }
-                        let wt_res = if let Some(pr_num) = pr_from_ctx {
-                            github::checkout_pr_into_worktree(&ws, pr_num, &trigger_filter)
+                let wt_result = rt
+                    .spawn_blocking(move || -> anyhow::Result<cnx_runtime::worktree::WorktreeInfo> {
+                        anyhow::ensure!(
+                            cnx_runtime::worktree::is_git_repo(&ws),
+                            "Workspace is not a Git repository; cannot create isolated worktree"
+                        );
+                        let info = if let Some(pr_num) = pr_from_ctx {
+                            github::checkout_pr_into_worktree(&ws, pr_num, &trigger_filter)?
                         } else {
-                            cnx_runtime::worktree::create_thread_worktree(&ws, &sid)
+                            cnx_runtime::worktree::create_thread_worktree(&ws, &sid)?
                         };
-                        match wt_res {
-                            Ok(info) => {
-                                if trusted {
-                                    let _ = cnx_runtime::worktree::run_worktree_setup_script(
-                                        &ws, &info.path,
-                                    );
-                                }
-                                Some(info)
-                            }
-                            Err(_) => None,
+                        if trusted {
+                            let _ = cnx_runtime::worktree::run_worktree_setup_script(
+                                &ws, &info.path,
+                            );
                         }
+                        Ok(info)
                     })
-                    .await
-                    .ok()
-                    .flatten();
+                    .await;
                 let _ = this.update(cx, |this, cx| {
-                    if let Some(info) = wt_info {
-                        if let Some(s) = this.session_mut(&new_id) {
-                            s.worktree_path = Some(info.path.to_string_lossy().into_owned());
-                            s.worktree_branch = Some(info.branch);
-                            s.base_branch = Some(info.base_branch);
+                    let blocked_err: Option<String> = match wt_result {
+                        Ok(Ok(info)) => {
+                            if let Some(s) = this.session_mut(&new_id) {
+                                s.worktree_path =
+                                    Some(info.path.to_string_lossy().into_owned());
+                                s.worktree_branch = Some(info.branch);
+                                s.base_branch = Some(info.base_branch);
+                            }
+                            this.auto_state
+                                .automation_run_starts
+                                .insert(new_id.clone(), now);
+                            this.submit_prompt_for_session(
+                                new_id.clone(),
+                                full_prompt,
+                                Vec::new(),
+                                Vec::new(),
+                                Vec::new(),
+                                cx,
+                            );
+                            if let Some(run) = this.active_runs.get_mut(&new_id) {
+                                run.automation_source = Some((job_id, job_name));
+                            }
+                            None
                         }
+                        Ok(Err(err)) => Some(err.to_string()),
+                        Err(err) => Some(format!("worktree task failed: {err}")),
+                    };
+                    if let Some(err_text) = blocked_err {
+                        if let Some(job) = this
+                            .auto_state
+                            .automations
+                            .iter_mut()
+                            .find(|a| a.id == job_id_for_block)
+                        {
+                            job.last_status = Some(format!("blocked: {err_text}"));
+                        }
+                        if let Some(session) = this.session_mut(&new_id) {
+                            session.worktree_path = None;
+                            session.worktree_branch = None;
+                            session.base_branch = None;
+                        }
+                        if let Some(state) = this.task_states.get_mut(&new_id) {
+                            state.error = Some(err_text.clone());
+                        }
+                        this.auto_state.automation_error = if this.language == Language::Chinese {
+                            format!("自动化已阻塞：Worktree 创建失败，未启动任务（{err_text}）")
+                        } else {
+                            format!("Automation blocked: worktree creation failed; run was not started ({err_text})")
+                        };
+                        this.status_message = this.auto_state.automation_error.clone();
                     }
-                    this.submit_prompt_for_session(
-                        new_id.clone(),
-                        full_prompt,
-                        Vec::new(),
-                        Vec::new(),
-                        Vec::new(),
-                        cx,
-                    );
-                    if let Some(run) = this.active_runs.get_mut(&new_id) {
-                        run.automation_source = Some((job_id, job_name));
-                    }
-                    this.auto_state.automation_run_starts.insert(new_id, now);
                     this.persist_active_session();
                     cx.emit(projects::ProjectEvent::RefreshTree);
                     cx.notify();
@@ -177,6 +223,9 @@ impl PiDesktopApp {
         }
 
         let target_id = new_id;
+        self.auto_state
+            .automation_run_starts
+            .insert(target_id.clone(), now);
         self.submit_prompt_for_session(
             target_id.clone(),
             full_prompt,
@@ -188,7 +237,6 @@ impl PiDesktopApp {
         if let Some(run) = self.active_runs.get_mut(&target_id) {
             run.automation_source = Some((job.id, job.name));
         }
-        self.auto_state.automation_run_starts.insert(target_id, now);
         self.persist_active_session();
         cx.emit(projects::ProjectEvent::RefreshTree);
         cx.notify();

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 mod dispatch;
 mod events;
+mod local_command;
 mod mentions;
 mod rewind;
 mod turn;
@@ -197,23 +198,11 @@ pub(super) async fn expand_mcp_resource_refs(
     format!("{base_prompt}{appendix}")
 }
 
+/// Only explicit `$command` input is routed to the local shell directly.
+/// Natural language and bare command prefixes always go through the AI agent.
 pub(super) fn local_command(prompt: &str) -> Option<String> {
-    let trimmed = prompt.trim();
-    if let Some(command) = trimmed.strip_prefix('$') {
-        return Some(command.trim().to_string());
-    }
-    if ["cargo ", "git ", "cat ", "ls "]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
-    {
-        return Some(trimmed.to_string());
-    }
-    match trimmed.to_lowercase().as_str() {
-        "test" | "测试" => Some("cargo test -p cnx-runtime".into()),
-        "lint" | "clippy" => Some("cargo clippy -p cnx-runtime".into()),
-        "build" => Some("cargo check -p cnx-desktop".into()),
-        _ => None,
-    }
+    let command = prompt.trim().strip_prefix('$')?.trim();
+    (!command.is_empty()).then(|| command.to_string())
 }
 
 pub use cnx_app::task_state::reconcile_interrupted_tools;
@@ -512,6 +501,59 @@ impl PiDesktopApp {
             return;
         };
         let is_active = self.session.id == session_id;
+        if is_active && self.project_nav.draft_execution_preparing {
+            self.run_error = Some(
+                self.tr(
+                    "执行环境正在准备中，请等待准备完成后再发送。",
+                    "Execution environment is still preparing; wait until it is ready before sending.",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        if let Some(wt) = existing_session
+            .worktree_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            if !std::path::Path::new(wt).is_dir() {
+                let msg = self
+                    .tr(
+                        "隔离 Worktree 已失效，已阻止启动（不会静默回退到本地工作区）。请切换执行环境或重新创建 Worktree。",
+                        "The isolated Worktree is missing; execution was blocked instead of silently falling back to Local. Switch targets or recreate the Worktree.",
+                    )
+                    .to_string();
+                self.run_error = Some(msg.clone());
+                if let Some(state) = self.task_states.get_mut(&session_id) {
+                    state.error = Some(msg);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        if is_active {
+            let target = self.effective_draft_execution_target();
+            if target == crate::ui_state::DraftExecutionTarget::Worktree
+                && existing_session
+                    .worktree_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .is_none()
+            {
+                self.run_error = Some(
+                    self.tr(
+                        "隔离 Worktree 尚未就绪，已阻止发送；请等待创建成功或切换到本地工作区。",
+                        "Isolated Worktree is not ready; sending was blocked until creation succeeds or you switch to Local.",
+                    )
+                    .into(),
+                );
+                cx.notify();
+                return;
+            }
+        }
         let today = desktop_state::today_utc_date();
         let month_prefix = today.get(..7).unwrap_or(today.as_str());
         let today_usd: f64 = self
@@ -576,6 +618,8 @@ impl PiDesktopApp {
         {
             let state = self.task_states.entry(session_id.clone()).or_default();
             state.begin();
+            state.plan_candidate = None;
+            state.approved_plan = None;
             if state.goal.as_ref().is_some_and(|g| !g.is_paused()) {
                 state.resume_goal();
             }
@@ -609,7 +653,6 @@ impl PiDesktopApp {
         self.unread_completed_sessions.remove(&session_id);
         self.sync_keep_awake_state();
         self.publish_remote_host_snapshot();
-
         let needs_title = !existing_session
             .messages
             .iter()
@@ -734,7 +777,6 @@ impl PiDesktopApp {
         }
         cx.emit(projects::ProjectEvent::RefreshTree);
         cx.notify();
-
         let mention_input = self.prepare_mention_expansion_input(&session_id, cx);
         let worker = self.runtime.spawn(expand_virtual_mentions_async(
             mention_input,
@@ -820,101 +862,6 @@ impl PiDesktopApp {
             self.run_error = Some(err);
         }
         self.finish_run_for_session(session_id, cx);
-    }
-
-    pub(super) fn start_local_command_for_session(
-        &mut self,
-        session_id: String,
-        generation: u64,
-        command: String,
-        cx: &mut Context<Self>,
-    ) {
-        let run_workspace = self.session_workspace_dir(&session_id);
-        let mut spec =
-            cnx_runtime::AgentAssemblySpec::new(run_workspace, self.agent.model_config.clone());
-        spec.policy_options.profile = self.preferences.policy_profile;
-        let agent = cnx_runtime::AgentAssembler::assemble(spec);
-        let id = desktop_state::new_id();
-        let mut call = Message::assistant("");
-        call.tool_calls = Some(vec![cnx_runtime::ToolCall {
-            id: id.clone(),
-            name: "bash".into(),
-            arguments: serde_json::json!({"command":command}),
-        }]);
-        if let Some(target) = self.session_mut(&session_id) {
-            target.messages.push(call);
-        }
-        self.persist_active_session();
-        if !self.persistence.storage_error.is_empty() {
-            let err_msg = self
-                .tr(
-                    "历史记录无法保存，命令未启动。",
-                    "History could not be saved. The command was not started.",
-                )
-                .to_string();
-            if let Some(target) = self.session_mut(&session_id) {
-                target
-                    .messages
-                    .push(Message::tool_result(id, "bash", err_msg, true));
-            }
-            self.fail_unsaved_run_for_session(&session_id, cx);
-            return;
-        }
-        let worker = self.runtime.spawn(async move {
-            let start = std::time::Instant::now();
-            let result = match agent.tools.get("bash") {
-                Some(tool) => tool.execute(serde_json::json!({"command":command})).await,
-                None => Err(anyhow::anyhow!("bash is unavailable")),
-            };
-            (result, start.elapsed())
-        });
-        if let Some(run) = self.active_runs.get_mut(&session_id) {
-            if run.generation == generation {
-                run.abort_handle = Some(worker.abort_handle());
-            }
-        }
-        cx.spawn(async move |this, cx| {
-            let outcome = worker.await;
-            let _ = this.update(cx, |this, cx| {
-                let Some(run_stopped) = this
-                    .active_runs
-                    .get(&session_id)
-                    .filter(|r| r.generation == generation)
-                    .map(|r| r.stopped)
-                else {
-                    return;
-                };
-                let (output, is_error) = match outcome {
-                    Ok((Ok(output), elapsed)) => {
-                        (format!("{output}\n\n{:.2}s", elapsed.as_secs_f32()), false)
-                    }
-                    Ok((Err(error), _)) => (error.to_string(), true),
-                    Err(error) => (error.to_string(), true),
-                };
-                if is_error && !run_stopped {
-                    this.task_states
-                        .entry(session_id.clone())
-                        .or_default()
-                        .error = Some(output.clone());
-                    if this.session.id == session_id {
-                        this.run_error = Some(output.clone());
-                    }
-                }
-                if let Some(target) = this.session_mut(&session_id) {
-                    target.messages.push(Message::tool_result(
-                        id.clone(),
-                        "bash",
-                        output,
-                        is_error,
-                    ));
-                }
-                if is_error {
-                    this.transcript_ui.expanded_tools.insert(id);
-                }
-                this.finish_run_for_session(&session_id, cx);
-            });
-        })
-        .detach();
     }
 
     pub(crate) fn restart_active_turn_for_regenerate(
@@ -1117,22 +1064,6 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub(crate) fn enable_yolo_and_approve(&mut self, session_id: &str, cx: &mut Context<Self>) {
-        self.preferences.policy_profile = cnx_runtime::PolicyProfile::PiUnrestricted;
-        self.status_message = self
-            .tr(
-                "已切换至 YOLO 模式并放行当前会话",
-                "Switched to YOLO mode and approved session",
-            )
-            .into();
-        self.resolve_tool_approval(
-            session_id,
-            cnx_runtime::ToolApprovalDecision::AllowAllForSession,
-            cx,
-        );
-        self.persist_active_session();
-    }
-
     pub fn stop_run(&mut self, cx: &mut Context<Self>) {
         let session_id = self.session.id.clone();
         self.stop_session_run(&session_id, cx);
@@ -1310,7 +1241,6 @@ impl PiDesktopApp {
 
     pub fn stop_workflow(&mut self, workflow_id: String, cx: &mut Context<Self>) {
         if self.workflow_controls.stop(&workflow_id) {
-            // The card owns its pending-stop label. The parent turn continues.
             cx.notify();
         }
     }
@@ -1615,7 +1545,6 @@ mod tests {
     fn effective_sandbox_mode_aligns_yolo_plan_and_project_overrides() {
         use cnx_runtime::{PolicyProfile, SandboxMode};
 
-        // YOLO mode upgrades default WorkspaceWrite to FullAccess (matching Codex Full Access),
         // eliminating false sandbox degradation banners when running unrestricted.
         assert_eq!(
             super::resolve_effective_sandbox_mode(

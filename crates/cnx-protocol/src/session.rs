@@ -56,6 +56,9 @@ pub struct Session {
     pub codex_project_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// True for read-only automation dry-run sessions (not derived from title).
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 impl Default for Session {
@@ -93,6 +96,7 @@ impl Session {
             model_provider: None,
             codex_project_id: None,
             tags: Vec::new(),
+            dry_run: false,
         }
     }
 

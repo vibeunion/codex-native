@@ -35,6 +35,15 @@ pub enum PaletteAction {
     OpenEngineeringTools,
     ToggleMoreFileTools,
     CloneGitHubRepo,
+    OpenWorkspaceMaintenance(PaletteWorkspaceMaintenance),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaletteWorkspaceMaintenance {
+    EnvEditor,
+    WorkspaceStats,
+    Dependencies,
+    BuildCaches,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -462,6 +471,66 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
             .into(),
             badge: tr("文件", "Files").into(),
             kind: PaletteItemKind::Action(PaletteAction::ToggleMoreFileTools),
+        },
+        PaletteItem {
+            id: "act-workspace-env-editor".into(),
+            title: tr(
+                "打开维护工具：.env 编辑器",
+                "Maintenance: Masked .env Editor",
+            )
+            .into(),
+            subtitle: tr(
+                "按需打开脱敏环境变量编辑器",
+                "Open masked environment editor on demand",
+            )
+            .into(),
+            badge: tr("维护", "Maintenance").into(),
+            kind: PaletteItemKind::Action(PaletteAction::OpenWorkspaceMaintenance(
+                PaletteWorkspaceMaintenance::EnvEditor,
+            )),
+        },
+        PaletteItem {
+            id: "act-workspace-stats".into(),
+            title: tr(
+                "打开维护工具：代码统计",
+                "Maintenance: Workspace LOC & Stats",
+            )
+            .into(),
+            subtitle: tr(
+                "统计代码行数与大文件",
+                "Count workspace lines and large files",
+            )
+            .into(),
+            badge: tr("维护", "Maintenance").into(),
+            kind: PaletteItemKind::Action(PaletteAction::OpenWorkspaceMaintenance(
+                PaletteWorkspaceMaintenance::WorkspaceStats,
+            )),
+        },
+        PaletteItem {
+            id: "act-workspace-deps".into(),
+            title: tr(
+                "打开维护工具：依赖清单",
+                "Maintenance: Manifest Dependencies",
+            )
+            .into(),
+            subtitle: tr(
+                "检查依赖清单与过时项",
+                "Inspect manifests and outdated dependencies",
+            )
+            .into(),
+            badge: tr("维护", "Maintenance").into(),
+            kind: PaletteItemKind::Action(PaletteAction::OpenWorkspaceMaintenance(
+                PaletteWorkspaceMaintenance::Dependencies,
+            )),
+        },
+        PaletteItem {
+            id: "act-workspace-caches".into(),
+            title: tr("打开维护工具：构建缓存", "Maintenance: Build Caches").into(),
+            subtitle: tr("扫描并清理构建缓存", "Scan and clean build caches").into(),
+            badge: tr("维护", "Maintenance").into(),
+            kind: PaletteItemKind::Action(PaletteAction::OpenWorkspaceMaintenance(
+                PaletteWorkspaceMaintenance::BuildCaches,
+            )),
         },
     ];
 

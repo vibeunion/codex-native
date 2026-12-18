@@ -304,11 +304,6 @@ impl PiDesktopApp {
                         let name = skill.localized_name(chinese).to_string();
                         let description = skill.localized_description(chinese).to_string();
                         let source_badge = self.skill_source_label(skill);
-                        let prompt = format!(
-                            "{}\n\n{}",
-                            skill.localized_instructions(chinese),
-                            t.skills_task_prompt_prefix
-                        );
                         let detail = skill.clone();
                         div()
                             .h_flex()
@@ -388,36 +383,6 @@ impl PiDesktopApp {
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_skill_detail(&detail, window, cx);
                                     })),
-                            )
-                            .child(
-                                SettingsCommand::new(
-                                    format!("settings-use-{}", skill.id),
-                                    settings_secondary_button(
-                                        format!("settings-use-{}", skill.id),
-                                        t.skills_use_in_task,
-                                        Glyph::Plus,
-                                        self.ui_text(14.),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            let prompt = prompt.clone();
-                                            this.settings_ui.show_settings = false;
-                                            this.sidebar.selected_nav = "chat";
-                                            this.input_state.update(cx, |input, cx| {
-                                                input.set_value(prompt.clone(), window, cx)
-                                            });
-                                            this.draft_state
-                                                .drafts
-                                                .insert(this.session.id.clone(), prompt);
-                                            this.persist_active_session();
-                                            this.focus_composer(window, cx);
-                                        },
-                                    )),
-                                    CommandKind::Neutral,
-                                    c,
-                                    self.preferences.reduced_motion,
-                                )
-                                .disabled(self.is_executing),
                             )
                             .child({
                                 let eval_id = skill.id.clone();

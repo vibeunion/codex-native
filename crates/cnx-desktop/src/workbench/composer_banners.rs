@@ -1307,10 +1307,30 @@ impl PiDesktopApp {
                                         .font_medium()
                                         .text_color(rgb(c.text_primary))
                                         .truncate()
-                                        .child(self.tr(
-                                            "只读计划模式：方案分析完成，可批准后自动执行",
-                                            "Plan Mode (read-only): ready to approve and execute",
-                                        )),
+                                        .child(match self
+                                            .task_states
+                                            .get(&self.session.id)
+                                            .and_then(|s| s.plan_candidate.as_ref())
+                                        {
+                                            Some(plan) if self.language == Language::Chinese => {
+                                                format!(
+                                                    "只读计划模式：方案 v{} 待批准（绑定消息 `{}`）",
+                                                    plan.revision,
+                                                    plan.message_id.chars().take(8).collect::<String>()
+                                                )
+                                            }
+                                            Some(plan) => format!(
+                                                "Plan Mode (read-only): plan v{} ready (message `{}`)",
+                                                plan.revision,
+                                                plan.message_id.chars().take(8).collect::<String>()
+                                            ),
+                                            None => self
+                                                .tr(
+                                                    "只读计划模式：已有已批准方案",
+                                                    "Plan Mode (read-only): approved plan ready",
+                                                )
+                                                .to_string(),
+                                        }),
                                 ),
                         )
                         .child(
@@ -1362,69 +1382,6 @@ impl PiDesktopApp {
             })
     }
 
-    pub(super) fn draft_suggested_prompts(
-        &self,
-        content_width: Pixels,
-        c: &ThemeColors,
-        outer_scroll: &ScrollHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if !self.native_ui.show_quick_actions {
-            return None;
-        }
-        let target_width = content_width.min(px(672.));
-        let scroll = window
-            .use_keyed_state("draft-prompts-scroll", cx, |_, _| ScrollHandle::new())
-            .read(cx)
-            .clone();
-        let resolved = resolve_repo_aware_draft_prompts(
-            self.is_standalone_active_workspace(),
-            self.review.files.len(),
-            self.review.total_additions,
-            self.review.total_deletions,
-            self.language == Language::Chinese,
-        );
-        let actions = resolved.into_iter().enumerate().map(|(ordinal, item)| {
-            let label = item.label;
-            let prompt = item.prompt;
-            let id: SharedString = format!("suggested-prompt-{}", item.id).into();
-            draft_prompts::PromptAction {
-                id: id.clone(),
-                button: Button::new(id)
-                    .tooltip(prompt.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.input_state.update(cx, |input, cx| {
-                            input.set_value(prompt.clone(), window, cx);
-                        });
-                        this.draft_state
-                            .drafts
-                            .insert(this.session.id.clone(), prompt.clone());
-                        this.persist_active_session();
-                        this.focus_composer(window, cx);
-                    })),
-                label,
-                glyph: item.glyph,
-                font_size: self.ui_text(14.),
-                colors: *c,
-                disabled: self.is_executing,
-                reduced_motion: self.preferences.reduced_motion,
-                ordinal,
-                scroll: scroll.clone(),
-                outer_scroll: outer_scroll.clone(),
-            }
-        });
-        Some(
-            draft_prompts::wrapper()
-                .child(
-                    draft_prompts::viewport(target_width)
-                        .track_scroll(&scroll)
-                        .child(draft_prompts::strip().children(actions)),
-                )
-                .into_any_element(),
-        )
-    }
-
     pub(crate) fn toggle_active_goal_paused(&mut self, cx: &mut Context<Self>) {
         let sid = self.session.id.clone();
         let (now_paused, objective) = {
@@ -1463,11 +1420,11 @@ impl PiDesktopApp {
             if !self.is_session_executing(&sid) && !objective.trim().is_empty() {
                 let prompt = if self.language == Language::Chinese {
                     format!(
-                        "[目标续跑] 当前目标：{objective}\n请基于已完成进度继续推进剩余步骤，避免重复已完成工作；全部验证完成后请附带 `[GOAL_COMPLETE]`。"
+                        "[目标续跑] 当前目标：{objective}\n请基于已完成进度继续推进剩余步骤，避免重复已完成工作；全部验证完成后汇总结论并等待用户验收。"
                     )
                 } else {
                     format!(
-                        "[Goal Resume] Active objective: {objective}\nContinue remaining steps from the current checkpoint without repeating completed work; include `[GOAL_COMPLETE]` once verified."
+                        "[Goal Resume] Active objective: {objective}\nContinue remaining steps from the current checkpoint without repeating completed work; summarize the verified result for user acceptance."
                     )
                 };
                 self.submit_prompt(prompt, cx);
@@ -1496,6 +1453,7 @@ impl PiDesktopApp {
         let status_display = match goal.status.as_str() {
             "paused" => self.tr("已暂停", "Paused"),
             "completed" => self.tr("已完成", "Completed"),
+            "needs_continuation" => self.tr("需要继续", "Needs continuation"),
             "failed" => self.tr("异常暂停", "Failed"),
             _ => self.tr("推进中", "Running"),
         };
@@ -1566,6 +1524,26 @@ impl PiDesktopApp {
                 )
                 .when(!is_completed, |bar| {
                     bar.child(
+                        Button::new("goal-manual-complete")
+                            .ghost()
+                            .xsmall()
+                            .tooltip(self.tr(
+                                "由用户确认目标已验收完成",
+                                "Mark goal accepted and completed by user",
+                            ))
+                            .child(self.tr("✓ 标记完成", "✓ Mark done"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let sid = this.session.id.clone();
+                                if let Some(state) = this.task_states.get_mut(&sid) {
+                                    let _ = state.complete_goal();
+                                    state.queue_paused = false;
+                                }
+                                this.aux_ui.persistent_goal_sessions.remove(&sid);
+                                this.persist_active_session();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         Button::new("goal-pause-resume")
                             .ghost()
                             .xsmall()

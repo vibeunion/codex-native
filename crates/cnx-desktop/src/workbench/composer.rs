@@ -72,11 +72,9 @@ impl PiDesktopApp {
         let plan_active = self.is_plan_mode_active();
         let show_plan_approve_bar = plan_active
             && !self.is_executing
-            && self
-                .session
-                .messages
-                .iter()
-                .any(|m| m.role == cnx_runtime::Role::Assistant);
+            && self.task_states.get(&self.session.id).is_some_and(|state| {
+                state.plan_candidate.is_some() || state.approved_plan.is_some()
+            });
         let show_context_usage = !empty;
         let ctx_usage = self.cached_context_usage(&self.effective_model_id());
         let pct_label = format!("{}%", ctx_usage.usage_pct);

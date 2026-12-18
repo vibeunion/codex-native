@@ -2928,6 +2928,20 @@ impl PiDesktopApp {
         } else {
             base
         };
+        let include_template = self.gh.pr_include_template;
+        let verification = self
+            .task_states
+            .get(&self.session.id)
+            .map(|s| {
+                let status = s.verification_status.clone();
+                let summary = s.verification_summary.clone().unwrap_or_default();
+                if summary.trim().is_empty() {
+                    status
+                } else {
+                    format!("{status}: {summary}")
+                }
+            })
+            .unwrap_or_default();
         let worker = self.runtime.spawn_blocking(move || {
             let run_git = |args: &[&str]| -> String {
                 let mut cmd = std::process::Command::new("git");
@@ -2948,15 +2962,17 @@ impl PiDesktopApp {
             let log = run_git(&["log", "-n", "12", "--oneline", &log_range]);
             let stat_range = format!("{base_ref}...HEAD");
             let stat = run_git(&["diff", "--stat", &stat_range]);
-            let tpl = github::discover_pr_template(&ws);
-            (branch, log, stat, tpl)
+            let tpl = include_template
+                .then(|| github::discover_pr_template(&ws))
+                .flatten();
+            (branch, log, stat, tpl, verification)
         });
         let win = window.window_handle();
         cx.spawn(async move |this, cx| {
             let res = worker.await;
             let _ = cx.update_window(win, |_, window, cx| {
                 let _ = this.update(cx, |this, cx| {
-                    if let Ok((branch, log, stat, tpl)) = res {
+                    if let Ok((branch, log, stat, tpl, verification)) = res {
                         let first_commit = log
                             .lines()
                             .next()
@@ -2977,6 +2993,12 @@ impl PiDesktopApp {
                             if log.is_empty() { "(local changes)".into() } else { log },
                             if stat.is_empty() { "(clean)".into() } else { stat }
                         ));
+                        if !verification.trim().is_empty() {
+                            body.push_str(&format!(
+                                "\n## Verification\n\n{}\n",
+                                verification.trim()
+                            ));
+                        }
                         if let Some(g) = this.gh.inputs.as_ref() {
                             let (t_in, b_in) = (g.pr_title_input.clone(), g.pr_body_input.clone());
                             t_in.update(cx, |i, cx| {
@@ -2992,29 +3014,6 @@ impl PiDesktopApp {
             });
         })
         .detach();
-    }
-
-    pub fn load_pr_template_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.ensure_github_inputs(window, cx);
-        let ws = self.active_workspace_dir();
-        if let Some(tpl) = github::discover_pr_template(&ws) {
-            if let Some(g) = self.gh.inputs.as_ref() {
-                g.pr_body_input.update(cx, |i, cx| {
-                    i.set_value(tpl, window, cx);
-                });
-            }
-            self.review_ui.review_action_notice = self
-                .tr("已填充仓库 PR 模板", "Loaded repository PR template")
-                .into();
-        } else {
-            self.review_ui.review_action_notice = self
-                .tr(
-                    "当前仓库未发现 PR 模板文件",
-                    "No PR template found in repository",
-                )
-                .into();
-        }
-        cx.notify();
     }
 
     pub fn create_github_pr_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {

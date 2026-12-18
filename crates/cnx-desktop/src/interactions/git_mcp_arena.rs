@@ -1015,64 +1015,6 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub(crate) fn ask_ai_to_draft_pr_action(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.ensure_github_inputs(window, cx);
-        let ws = self.active_workspace_dir();
-        let base = self
-            .gh
-            .inputs
-            .as_ref()
-            .map(|g| g.pr_base_input.read(cx).value().trim().to_string())
-            .unwrap_or_default();
-        let base_ref = if base.is_empty() {
-            "main".to_string()
-        } else {
-            base
-        };
-        let worker = self.runtime.spawn_blocking(move || {
-            github::collect_branch_pr_context(&ws, &base_ref)
-                .map(|(branch, ctx)| (branch, base_ref, ctx))
-        });
-        let win = window.window_handle();
-        cx.spawn(async move |this, cx| {
-            let res = worker.await;
-            let _ = cx.update_window(win, |_, window, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    match res {
-                        Ok(Ok((branch, base_ref, ctx))) => {
-                            let prompt = github::build_ai_pr_draft_prompt(&branch, &base_ref, &ctx);
-                            this.input_state.update(cx, |i, cx| {
-                                i.set_value(prompt.clone(), window, cx);
-                                i.focus(window, cx);
-                            });
-                            this.draft_state
-                                .drafts
-                                .insert(this.session.id.clone(), prompt);
-                            this.status_message = this
-                                .tr(
-                                    "已生成 AI PR 描述提示词并填入输入框",
-                                    "Loaded AI PR draft prompt into composer",
-                                )
-                                .into();
-                        }
-                        Ok(Err(err)) => {
-                            this.gh.gh_error = format!("Collect PR context failed: {err:#}");
-                        }
-                        Err(err) => {
-                            this.gh.gh_error = format!("Task error: {err}");
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-    }
-
     pub(crate) fn set_review_context_lines_action(&mut self, lines: usize, cx: &mut Context<Self>) {
         self.review.context_lines = lines.clamp(1, 50);
         self.refresh_review(cx);

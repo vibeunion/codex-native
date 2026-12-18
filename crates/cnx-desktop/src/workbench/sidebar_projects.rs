@@ -8,10 +8,16 @@ pub(super) fn external_thread_matches_sidebar_filters(
     show_archived: bool,
     status_filter: SidebarStatusFilter,
     task_filter: TaskFilter,
-    has_tag_filter: bool,
+    tag_filter: Option<&str>,
 ) -> bool {
-    if has_tag_filter || task_filter != TaskFilter::All {
-        return false;
+    if let Some(tag) = tag_filter.map(str::trim).filter(|t| !t.is_empty()) {
+        if !thread
+            .tags
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(tag))
+        {
+            return false;
+        }
     }
     if thread.archived && !show_archived {
         return false;
@@ -19,12 +25,27 @@ pub(super) fn external_thread_matches_sidebar_filters(
     if !query.is_empty() && !contains_ignore_case(&thread.title, query) {
         return false;
     }
+    let task_match = match task_filter {
+        TaskFilter::All => true,
+        TaskFilter::WithChanges => thread.has_changes || thread.has_worktree,
+        TaskFilter::WithGoal => thread.has_goal,
+        TaskFilter::WithErrors => thread.has_errors,
+    };
+    if !task_match {
+        return false;
+    }
     match status_filter {
         SidebarStatusFilter::All => true,
         SidebarStatusFilter::Running => thread.running,
         SidebarStatusFilter::NeedsApproval => thread.needs_approval,
+        SidebarStatusFilter::Pending => {
+            thread.needs_approval
+                || thread.has_errors
+                || thread.unread
+                || (thread.has_changes && !thread.running)
+        }
         SidebarStatusFilter::Pinned => thread.pinned,
-        SidebarStatusFilter::Unread => false,
+        SidebarStatusFilter::Unread => thread.unread,
     }
 }
 
@@ -70,6 +91,7 @@ pub(super) fn summarize_active_sidebar_filters(
             }
             .into(),
         ),
+        SidebarStatusFilter::Pending => parts.push(if is_zh { "待处理" } else { "Pending" }.into()),
         SidebarStatusFilter::Unread => parts.push(if is_zh { "未读" } else { "Unread" }.into()),
         SidebarStatusFilter::Pinned => parts.push(if is_zh { "仅看置顶" } else { "Pinned" }.into()),
     }
@@ -120,6 +142,28 @@ pub(super) fn disambiguated_project_label(
 }
 
 impl PiDesktopApp {
+    pub(super) fn session_matches_pending_filter(&self, session_id: &str) -> bool {
+        self.session_needs_approval(session_id)
+            || self
+                .task_states
+                .get(session_id)
+                .and_then(|s| s.error.as_deref())
+                .is_some_and(|e| {
+                    crate::workbench::run_notice::parse_iteration_limit_error(e).is_none()
+                })
+            || self.unread_completed_sessions.contains(session_id)
+            || self
+                .auto_state
+                .automation_inbox
+                .iter()
+                .any(|i| !i.archived && i.unread && i.session_id == session_id)
+            || (self
+                .task_states
+                .get(session_id)
+                .is_some_and(|s| !s.file_changes.is_empty() && s.error.is_none())
+                && !self.is_session_executing(session_id))
+    }
+
     pub(super) fn sidebar_filter_sort_button(
         &self,
         archived_count: usize,
@@ -161,6 +205,10 @@ impl PiDesktopApp {
             let all_label = self.tr("全部线程", "All threads");
             let running_label = self.tr("运行中", "Running");
             let approval_label = self.tr("待审批", "Awaiting approval");
+            let pending_label = self.tr(
+                "待处理（审批/失败/待验收）",
+                "Pending (approval/failed/review)",
+            );
             let unread_label = self.tr("未读", "Unread");
             let pinned_label = self.tr("仅看置顶", "Pinned only");
 
@@ -191,6 +239,7 @@ impl PiDesktopApp {
                 let status_entries = [
                     (SidebarStatusFilter::Running, running_label),
                     (SidebarStatusFilter::NeedsApproval, approval_label),
+                    (SidebarStatusFilter::Pending, pending_label),
                     (SidebarStatusFilter::Unread, unread_label),
                     (SidebarStatusFilter::Pinned, pinned_label),
                 ];
@@ -331,8 +380,8 @@ impl PiDesktopApp {
         let sort_mode = self.preferences.sidebar_sort_mode;
         let status_filter = self.sidebar.sidebar_status_filter;
         let task_filter = self.sidebar.task_filter;
-        let has_tag_filter = self.sidebar.sidebar_tag_filter.is_some();
         let show_archived = self.sidebar.show_archived_sessions;
+        let tag_filter = self.sidebar.sidebar_tag_filter.as_deref();
 
         let active_is_standalone = self.is_standalone_active_workspace();
         let standalone_root = if active_is_standalone {
@@ -368,7 +417,7 @@ impl PiDesktopApp {
                         show_archived,
                         status_filter,
                         task_filter,
-                        has_tag_filter,
+                        tag_filter,
                     )
                 {
                     pinned_external.push((&group.root, group.name.as_str(), thread));
@@ -384,7 +433,7 @@ impl PiDesktopApp {
                         show_archived,
                         status_filter,
                         task_filter,
-                        has_tag_filter,
+                        tag_filter,
                     )
                 {
                     pinned_external.push((&standalone_root, standalone_badge, thread));
@@ -802,7 +851,7 @@ impl PiDesktopApp {
                                                 show_archived,
                                                 status_filter,
                                                 task_filter,
-                                                has_tag_filter,
+                                                tag_filter,
                                             )
                                     })
                                     .collect()
@@ -1358,7 +1407,7 @@ impl PiDesktopApp {
                                         show_archived,
                                         status_filter,
                                         task_filter,
-                                        has_tag_filter,
+                                        tag_filter,
                                     )
                             })
                             .collect()
@@ -2393,6 +2442,11 @@ mod tests {
             running,
             needs_approval: false,
             has_worktree: false,
+            has_changes: false,
+            has_errors: false,
+            has_goal: false,
+            unread: false,
+            tags: Vec::new(),
         }
     }
 
@@ -2407,7 +2461,7 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::All,
-            false
+            None
         ));
         assert!(external_thread_matches_sidebar_filters(
             &active_run,
@@ -2415,7 +2469,7 @@ mod tests {
             false,
             SidebarStatusFilter::Running,
             TaskFilter::All,
-            false
+            None
         ));
         assert!(!external_thread_matches_sidebar_filters(
             &active_run,
@@ -2423,16 +2477,45 @@ mod tests {
             false,
             SidebarStatusFilter::Pinned,
             TaskFilter::All,
-            false
+            None
         ));
-        // Tag and task-state filters scope to the active workspace.
+        let mut changed = sample_thread("t3", "Changed", 1, 1, false, false, false);
+        changed.has_changes = true;
+        changed.has_errors = true;
+        changed.has_goal = true;
+        changed.unread = true;
+        changed.tags = vec!["release".into()];
+        assert!(external_thread_matches_sidebar_filters(
+            &changed,
+            "",
+            false,
+            SidebarStatusFilter::All,
+            TaskFilter::WithChanges,
+            None
+        ));
+        assert!(external_thread_matches_sidebar_filters(
+            &changed,
+            "",
+            false,
+            SidebarStatusFilter::All,
+            TaskFilter::WithGoal,
+            Some("release")
+        ));
+        assert!(external_thread_matches_sidebar_filters(
+            &changed,
+            "",
+            false,
+            SidebarStatusFilter::Unread,
+            TaskFilter::WithErrors,
+            None
+        ));
         assert!(!external_thread_matches_sidebar_filters(
             &active_run,
             "",
             false,
             SidebarStatusFilter::All,
             TaskFilter::WithChanges,
-            false
+            None
         ));
         assert!(!external_thread_matches_sidebar_filters(
             &active_run,
@@ -2440,7 +2523,7 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::All,
-            true
+            Some("release")
         ));
 
         assert!(!external_thread_matches_sidebar_filters(
@@ -2449,7 +2532,7 @@ mod tests {
             false,
             SidebarStatusFilter::All,
             TaskFilter::All,
-            false
+            None
         ));
         assert!(external_thread_matches_sidebar_filters(
             &archived_pin,
@@ -2457,7 +2540,7 @@ mod tests {
             true,
             SidebarStatusFilter::Pinned,
             TaskFilter::All,
-            false
+            None
         ));
     }
 

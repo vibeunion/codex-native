@@ -81,10 +81,20 @@ impl TurnFileChanges {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanCandidate {
+    pub message_id: String,
+    pub content: String,
+    #[serde(default)]
+    pub revision: u64,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskState {
     pub queue: VecDeque<String>,
+    /// Structured follow-up prompts (including attachments), persisted with the task.
+    pub queued_prompts: Vec<QueuedPromptItem>,
     pub queue_paused: bool,
     pub error: Option<String>,
     pub tokens: usize,
@@ -94,6 +104,14 @@ pub struct TaskState {
     pub file_changes: HashMap<String, TurnFileChanges>,
     #[serde(default)]
     pub rewind_records: HashMap<String, cnx_runtime::rewind::TurnRewindRecord>,
+    #[serde(default)]
+    pub plan_candidate: Option<PlanCandidate>,
+    #[serde(default)]
+    pub approved_plan: Option<PlanCandidate>,
+    #[serde(default)]
+    pub verification_status: String,
+    #[serde(default)]
+    pub verification_summary: Option<String>,
 }
 impl TaskState {
     pub fn update_workflow(&mut self, snapshot: cnx_runtime::workflow::WorkflowSnapshot) {
@@ -258,6 +276,46 @@ fn interrupted_tool_results(
             )
         })
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueuedPromptMode {
+    #[default]
+    AfterTurn,
+    SteerNow,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptItem {
+    pub id: String,
+    pub text: String,
+    pub mode: QueuedPromptMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<cnx_runtime::ImageAttachment>,
+}
+
+impl QueuedPromptItem {
+    pub fn has_attachments(&self) -> bool {
+        !self.skills.is_empty() || !self.files.is_empty() || !self.images.is_empty()
+    }
+
+    pub fn display_preview(&self) -> String {
+        if let Some(line) = self.text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return line.to_string();
+        }
+        if !self.images.is_empty() {
+            return format!("[{} image(s)]", self.images.len());
+        }
+        if !self.files.is_empty() || !self.skills.is_empty() {
+            return "[Attachments]".to_string();
+        }
+        String::new()
+    }
 }
 
 #[cfg(test)]

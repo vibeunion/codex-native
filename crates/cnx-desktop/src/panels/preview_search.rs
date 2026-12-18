@@ -749,16 +749,6 @@ impl PiDesktopApp {
                             })),
                     )
                     .child(
-                        Button::new("ds-auto-live-btn")
-                            .ghost()
-                            .xsmall()
-                            .selected(self.dev_preview.preview_live_auto_refresh)
-                            .child(self.tr("实时流", "Auto Live"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_preview_live_auto_refresh(cx);
-                            })),
-                    )
-                    .child(
                         Button::new("ds-browser-canvas-btn")
                             .secondary()
                             .xsmall()
@@ -787,53 +777,102 @@ impl PiDesktopApp {
                             })),
                     )
                     .child(
-                        Button::new("ds-browser-dl-dir-btn")
+                        Button::new("ds-preview-send-ai-btn")
                             .ghost()
                             .xsmall()
-                            .child(self.tr("下载目录", "Downloads"))
-                            .on_click(cx.listener(|this, _, _window, cx| {
-                                this.choose_browser_download_dir_action(cx);
+                            .child(self.tr("交给 AI", "Send to AI"))
+                            .on_click(cx.listener({
+                                let title = self.tr("本地预览页面", "Local preview page").to_string();
+                                move |this, _, window, cx| {
+                                    let url = this.current_preview_target_url(cx);
+                                    let context = format!(
+                                        "Inspect the local preview page at `{url}` (viewport {:?}) and suggest concrete UI/UX or implementation improvements.",
+                                        this.dev_preview.preview_viewport
+                                    );
+                                    this.append_context_chip(title.clone(), context, window, cx);
+                                }
                             })),
                     )
-                    .child({
-                        let site_policy = cnx_runtime::extract_browser_site_origin(
-                            &self.current_preview_target_url(cx),
-                        )
-                        .and_then(|orig| {
-                            self.preferences
-                                .browser_site_download_policies
-                                .get(&orig)
-                                .copied()
-                        })
-                        .unwrap_or(cnx_runtime::BrowserSiteDownloadPolicy::Ask);
-                        let (dl_zh, dl_en) = site_policy.label_zh_en();
-                        Button::new("ds-browser-site-dl-policy")
-                            .ghost()
-                            .xsmall()
-                            .selected(site_policy == cnx_runtime::BrowserSiteDownloadPolicy::Allow)
-                            .child(self.tr(dl_zh, dl_en))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_browser_site_download_policy_action(cx);
-                            }))
-                    })
                     .child(
-                        Button::new("ds-browser-expand-btn")
+                        Button::new("ds-browser-tools-toggle")
                             .ghost()
                             .xsmall()
-                            .selected(self.dev_preview.preview_canvas_expanded)
-                            .child(if self.dev_preview.preview_canvas_expanded {
-                                self.tr("收起画布 (240px)", "Compact (240px)")
+                            .selected(self.dev_preview.preview_tools_open)
+                            .child(if self.dev_preview.preview_tools_open {
+                                self.tr("浏览器工具 ▴", "Browser tools ▴")
                             } else {
-                                self.tr("展开画布 (520px)", "Expand (520px)")
+                                self.tr("浏览器工具 ▾", "Browser tools ▾")
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.dev_preview.preview_canvas_expanded =
-                                    !this.dev_preview.preview_canvas_expanded;
+                                this.dev_preview.preview_tools_open =
+                                    !this.dev_preview.preview_tools_open;
                                 cx.notify();
                             })),
-                    ),
+                    )
+                    .when(self.dev_preview.preview_tools_open, |row| {
+                        row.child(
+                            Button::new("ds-auto-live-btn")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.dev_preview.preview_live_auto_refresh)
+                                .child(self.tr("实时流", "Auto Live"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_preview_live_auto_refresh(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("ds-browser-dl-dir-btn")
+                                .ghost()
+                                .xsmall()
+                                .child(self.tr("下载目录", "Downloads"))
+                                .on_click(cx.listener(|this, _, _window, cx| {
+                                    this.choose_browser_download_dir_action(cx);
+                                })),
+                        )
+                        .child({
+                            let site_policy = cnx_runtime::extract_browser_site_origin(
+                                &self.current_preview_target_url(cx),
+                            )
+                            .and_then(|orig| {
+                                self.preferences
+                                    .browser_site_download_policies
+                                    .get(&orig)
+                                    .copied()
+                            })
+                            .unwrap_or(cnx_runtime::BrowserSiteDownloadPolicy::Ask);
+                            let (dl_zh, dl_en) = site_policy.label_zh_en();
+                            Button::new("ds-browser-site-dl-policy")
+                                .ghost()
+                                .xsmall()
+                                .selected(
+                                    site_policy == cnx_runtime::BrowserSiteDownloadPolicy::Allow,
+                                )
+                                .child(self.tr(dl_zh, dl_en))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cycle_browser_site_download_policy_action(cx);
+                                }))
+                        })
+                        .child(
+                            Button::new("ds-browser-expand-btn")
+                                .ghost()
+                                .xsmall()
+                                .selected(self.dev_preview.preview_canvas_expanded)
+                                .child(if self.dev_preview.preview_canvas_expanded {
+                                    self.tr("收起画布 (240px)", "Compact (240px)")
+                                } else {
+                                    self.tr("展开画布 (520px)", "Expand (520px)")
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dev_preview.preview_canvas_expanded =
+                                        !this.dev_preview.preview_canvas_expanded;
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             )
-            .child(self.render_browser_dom_audit_strip(colors, cx))
+            .when(self.dev_preview.preview_tools_open, |col| {
+                col.child(self.render_browser_dom_audit_strip(colors, cx))
+            })
             .when(
                 self.native_ui.browser_canvas.is_open()
                     || self.dev_preview.preview_snapshot_image.is_some()

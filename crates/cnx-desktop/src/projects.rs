@@ -18,6 +18,11 @@ pub(crate) struct ProjectThreadItem {
     pub running: bool,
     pub needs_approval: bool,
     pub has_worktree: bool,
+    pub has_changes: bool,
+    pub has_errors: bool,
+    pub has_goal: bool,
+    pub unread: bool,
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -806,6 +811,11 @@ fn build_threads_from_sessions(sessions: Vec<(&Session, bool, bool)>) -> Vec<Pro
             running,
             needs_approval,
             has_worktree: s.worktree_branch.is_some(),
+            has_changes: false,
+            has_errors: false,
+            has_goal: false,
+            unread: false,
+            tags: s.tags.clone(),
         })
         .collect();
     items.sort_by(|a, b| {
@@ -832,6 +842,11 @@ fn build_threads_from_summaries(
             running: false,
             needs_approval: false,
             has_worktree: s.has_worktree,
+            has_changes: s.has_changes,
+            has_errors: s.has_errors,
+            has_goal: false,
+            unread: false,
+            tags: Vec::new(),
         })
         .collect();
     items.sort_by(|a, b| {
@@ -892,22 +907,55 @@ impl DesktopShell {
                 .session_summaries
                 .values()
                 .filter(|s| s.id != app.session.id)
-                .filter(|s| app.is_session_executing(&s.id) || s.message_count > 0)
-                .map(|s| ProjectThreadItem {
-                    id: s.id.clone(),
-                    title: s.title.clone(),
-                    created_at: s.created_at,
-                    updated_at: s.updated_at,
-                    pinned: s.pinned,
-                    archived: s.archived,
-                    running: app.is_session_executing(&s.id),
-                    needs_approval: app.session_needs_approval(&s.id),
-                    has_worktree: s.has_worktree,
+                .filter(|s| {
+                    app.is_session_executing(&s.id)
+                        || s.message_count > 0
+                        || app
+                            .draft_state
+                            .drafts
+                            .get(&s.id)
+                            .is_some_and(|d| !d.trim().is_empty())
+                })
+                .map(|s| {
+                    let state = app.task_states.get(&s.id);
+                    ProjectThreadItem {
+                        id: s.id.clone(),
+                        title: s.title.clone(),
+                        created_at: s.created_at,
+                        updated_at: s.updated_at,
+                        pinned: s.pinned,
+                        archived: s.archived,
+                        running: app.is_session_executing(&s.id),
+                        needs_approval: app.session_needs_approval(&s.id),
+                        has_worktree: s.has_worktree,
+                        has_changes: s.has_changes
+                            || state.is_some_and(|st| !st.file_changes.is_empty()),
+                        has_errors: s.has_errors || state.is_some_and(|st| st.error.is_some()),
+                        has_goal: state.and_then(|st| st.goal.as_ref()).is_some(),
+                        unread: app.unread_completed_sessions.contains(&s.id)
+                            || app
+                                .auto_state
+                                .automation_inbox
+                                .iter()
+                                .any(|i| !i.archived && i.unread && i.session_id == s.id),
+                        tags: app
+                            .preferences
+                            .session_tags
+                            .get(&s.id)
+                            .cloned()
+                            .unwrap_or_default(),
+                    }
                 })
                 .collect();
             let active = &app.session;
             let active_running = app.is_session_executing(&active.id);
-            if active_running || !active.messages.is_empty() {
+            let active_has_draft = app
+                .draft_state
+                .drafts
+                .get(&active.id)
+                .is_some_and(|d| !d.trim().is_empty());
+            if active_running || !active.messages.is_empty() || active_has_draft {
+                let state = app.task_states.get(&active.id);
                 items.push(ProjectThreadItem {
                     id: active.id.clone(),
                     title: active.title.clone(),
@@ -918,6 +966,21 @@ impl DesktopShell {
                     running: active_running,
                     needs_approval: app.session_needs_approval(&active.id),
                     has_worktree: active.worktree_branch.is_some(),
+                    has_changes: state.is_some_and(|st| !st.file_changes.is_empty()),
+                    has_errors: state.is_some_and(|st| st.error.is_some()),
+                    has_goal: state.and_then(|st| st.goal.as_ref()).is_some(),
+                    unread: app.unread_completed_sessions.contains(&active.id)
+                        || app
+                            .auto_state
+                            .automation_inbox
+                            .iter()
+                            .any(|i| !i.archived && i.unread && i.session_id == active.id),
+                    tags: app
+                        .preferences
+                        .session_tags
+                        .get(&active.id)
+                        .cloned()
+                        .unwrap_or_default(),
                 });
             }
             items.sort_by(|a, b| {
