@@ -261,7 +261,7 @@ pub fn try_forward_to_running_instance(socket_path: &Path, payload: &CliLaunchPa
     use std::io::Write;
     use std::os::unix::net::UnixStream;
 
-    if is_single_instance_ipc_disabled() || payload.new_window || payload.is_empty() {
+    if is_single_instance_ipc_disabled() || payload.new_window {
         return false;
     }
     let Ok(mut stream) = UnixStream::connect(socket_path) else {
@@ -292,7 +292,7 @@ pub fn try_forward_to_running_instance(_socket_path: &Path, payload: &CliLaunchP
     use std::io::Write;
     use std::net::TcpStream;
 
-    if is_single_instance_ipc_disabled() || payload.new_window || payload.is_empty() {
+    if is_single_instance_ipc_disabled() || payload.new_window {
         return false;
     }
     let port_file = default_windows_ipc_port_path();
@@ -485,6 +485,27 @@ mod tests {
             let received = rx.blocking_recv().unwrap();
             assert_eq!(received.prompt.as_deref(), Some("Run cargo test"));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forwards_bare_launch_to_running_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("bare.sock");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        start_ipc_listener(sock.clone(), tx);
+        for _ in 0..20 {
+            if sock.exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        assert!(try_forward_to_running_instance(
+            &sock,
+            &CliLaunchPayload::default()
+        ));
+        let received = rx.blocking_recv().unwrap();
+        assert!(received.is_empty());
     }
 
     #[test]
