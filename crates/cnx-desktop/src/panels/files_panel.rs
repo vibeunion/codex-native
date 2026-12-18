@@ -17,6 +17,10 @@ impl PiDesktopApp {
         let mut base_h = std::collections::hash_map::DefaultHasher::new();
         show_dotfiles.hash(&mut base_h);
         filter_query.hash(&mut base_h);
+        self.review.files.len().hash(&mut base_h);
+        for gf in &self.review.files {
+            gf.hash(&mut base_h);
+        }
         let mut expanded_sig = base_h.finish();
         for dir in &self.ws_ops.file_tree_expanded {
             let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -53,11 +57,13 @@ impl PiDesktopApp {
             let built = cx
                 .background_executor()
                 .spawn(async move {
-                    std::sync::Arc::new(crate::file_browser::build_visible_file_tree_with_options(
+                    let git_map = crate::file_browser::collect_workspace_git_status_map(&ws_bg);
+                    std::sync::Arc::new(crate::file_browser::build_visible_file_tree_with_git(
                         &ws_bg,
                         &expanded_bg,
                         show_dotfiles,
                         &filter_query,
+                        &git_map,
                         200,
                     ))
                 })

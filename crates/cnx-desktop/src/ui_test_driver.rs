@@ -1016,6 +1016,7 @@ fn parse_right_panel_tab_slug(raw: &str) -> Option<RightPanelTab> {
         "worktrees" => Some(RightPanelTab::Worktrees),
         "checkpoints" => Some(RightPanelTab::Checkpoints),
         "problems" => Some(RightPanelTab::Problems),
+        "logs" | "diag" | "diagnostics" => Some(RightPanelTab::Logs),
         _ => None,
     }
 }

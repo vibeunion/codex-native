@@ -87,6 +87,26 @@ pub fn stage_frame_shadows(is_dark: bool) -> Vec<gpui_kit::BoxShadow> {
     }
 }
 
+/// Dual-layer floating elevation shadow for the `rounded-2xl` (`16px`) Toast stack,
+pub fn toast_shadows(is_dark: bool) -> Vec<gpui_kit::BoxShadow> {
+    use gpui_kit::{hsla, px, BoxShadow};
+    if is_dark {
+        vec![
+            BoxShadow::new(px(0.), px(2.), hsla(0., 0., 0., 0.34)).blur_radius(px(4.)),
+            BoxShadow::new(px(0.), px(12.), hsla(0., 0., 0., 0.44))
+                .blur_radius(px(20.))
+                .spread_radius(px(-2.)),
+        ]
+    } else {
+        vec![
+            BoxShadow::new(px(0.), px(1.), hsla(0., 0., 0., 0.06)).blur_radius(px(3.)),
+            BoxShadow::new(px(0.), px(10.), hsla(0., 0., 0., 0.10))
+                .blur_radius(px(18.))
+                .spread_radius(px(-2.)),
+        ]
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ThemeColors {
     pub root_bg: u32,
@@ -94,6 +114,8 @@ pub struct ThemeColors {
     pub text_primary: u32,
     pub card_bg: u32,
     pub panel_bg: u32,
+    pub toast_bg: u32,
+    pub toast_border: u32,
     pub inline_code_bg: u32,
     pub link: u32,
     pub card_border: u32,
@@ -127,6 +149,23 @@ pub struct ThemeColors {
     pub destructive_border: u32,
     pub workflow_connector: u32,
     pub workflow_avatars: [u32; 9],
+    pub workspace_admission_unread: u32,
+    #[allow(dead_code)]
+    pub progress_surface: u32,
+    #[allow(dead_code)]
+    pub progress_foreground: u32,
+    /// 7-state semantic Git file tree palette (`DESIGN.md` `--color-git-*`).
+    pub git_modified: u32,
+    pub git_added: u32,
+    pub git_deleted: u32,
+    pub git_renamed: u32,
+    pub git_untracked: u32,
+    /// RGBA muted alpha for ignored paths.
+    pub git_ignored: u32,
+    /// Collapsed ancestor folder dirty propagation dot (`--color-git-descendant`).
+    pub git_descendant: u32,
+    /// 6-slice + tail categorical palette for Usage Stats trend lines & donut ring.
+    pub usage_chart_palette: [u32; 7],
 }
 
 impl ThemeColors {
@@ -137,6 +176,8 @@ impl ThemeColors {
             text_primary: 0x0d0d0d,
             card_bg: 0xffffff,
             panel_bg: 0xffffff,
+            toast_bg: 0xffffff,
+            toast_border: 0x0d0d0d1f,
             inline_code_bg: 0xe6e6e680,
             link: 0x0066dd,
             card_border: 0x0d0d0d1a,
@@ -167,6 +208,19 @@ impl ThemeColors {
                 0x54b9a6, 0xf19d38, 0x6464ef, 0x885cf5, 0x3c82f6, 0xed712e, 0xeb4699, 0x5bc67a,
                 0xea4045,
             ],
+            workspace_admission_unread: 0x0ea5e9,
+            progress_surface: 0x0d0d0d14,
+            progress_foreground: 0x2563eb,
+            git_modified: 0xc97a00,
+            git_added: 0x1e8a3e,
+            git_deleted: 0xe03131,
+            git_renamed: 0x0284c7,
+            git_untracked: 0x16a34a,
+            git_ignored: 0x0d0d0d61,
+            git_descendant: 0xd97706,
+            usage_chart_palette: [
+                0x2563eb, 0x16a34a, 0xd97706, 0x7c3aed, 0x0891b2, 0xdb2777, 0x64748b,
+            ],
         }
     }
 
@@ -179,6 +233,8 @@ impl ThemeColors {
             text_primary: 0xffffff,
             card_bg: 0x2b2b2b,
             panel_bg: 0x202024,
+            toast_bg: 0x2f2f35,
+            toast_border: 0xffffff24,
             inline_code_bg: 0x38383e8c,
             link: 0x80beff,
             card_border: 0xffffff1a,
@@ -208,6 +264,19 @@ impl ThemeColors {
             workflow_avatars: [
                 0x54b9a6, 0xf19d38, 0x6464ef, 0x885cf5, 0x3c82f6, 0xed712e, 0xeb4699, 0x5bc67a,
                 0xea4045,
+            ],
+            workspace_admission_unread: 0x38bdf8,
+            progress_surface: 0xffffff1a,
+            progress_foreground: 0x60a5fa,
+            git_modified: 0xf59e0b,
+            git_added: 0x46bf72,
+            git_deleted: 0xff5c5c,
+            git_renamed: 0x38bdf8,
+            git_untracked: 0x34d399,
+            git_ignored: 0xffffff54,
+            git_descendant: 0xfbbf24,
+            usage_chart_palette: [
+                0x60a5fa, 0x46bf72, 0xfbbf24, 0xa78bfa, 0x22d3ee, 0xf472b6, 0x94a3b8,
             ],
         }
     }

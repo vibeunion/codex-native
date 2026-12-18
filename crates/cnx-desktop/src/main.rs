@@ -52,7 +52,9 @@ mod sub_views;
 mod syntax;
 pub(crate) mod terminal_split;
 mod theme;
+pub(crate) mod toast_stack;
 pub(crate) mod trajectory_model;
+pub(crate) mod usage_stats_model;
 mod transcript_scroll;
 mod ui_action;
 mod ui_primitives;
@@ -115,6 +117,7 @@ pub enum RightPanelTab {
     Worktrees,
     Checkpoints,
     Problems,
+    Logs,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]

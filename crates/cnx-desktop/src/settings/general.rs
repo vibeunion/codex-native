@@ -767,41 +767,72 @@ impl PiDesktopApp {
         let small_text = self.ui_text(12.);
         let cur_personality = self.preferences.personality;
         let personality_row = div()
-            .h_flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .children(
-                [
-                    (
-                        cnx_runtime::AgentPersonality::Pragmatic,
-                        "pers-pragmatic",
-                        self.tr("务实 (Pragmatic)", "Pragmatic"),
-                    ),
-                    (
-                        cnx_runtime::AgentPersonality::Friendly,
-                        "pers-friendly",
-                        self.tr("友好 (Friendly)", "Friendly"),
-                    ),
-                    (
-                        cnx_runtime::AgentPersonality::Concise,
-                        "pers-concise",
-                        self.tr("极简 (Concise)", "Concise"),
-                    ),
-                    (
-                        cnx_runtime::AgentPersonality::Detailed,
-                        "pers-detailed",
-                        self.tr("详尽 (Detailed)", "Detailed"),
-                    ),
-                ]
-                .into_iter()
-                .map(|(p, id, lbl)| {
-                    chip_button(id, cur_personality == p, lbl, small_text, primary, c).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.set_personality(p, cx);
+            .v_flex()
+            .w_full()
+            .gap(px(8.))
+            .child(
+                div()
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .children(
+                        [
+                            (
+                                cnx_runtime::AgentPersonality::Pragmatic,
+                                "pers-pragmatic",
+                                self.tr("务实", "Pragmatic"),
+                            ),
+                            (
+                                cnx_runtime::AgentPersonality::Friendly,
+                                "pers-friendly",
+                                self.tr("友好", "Friendly"),
+                            ),
+                            (
+                                cnx_runtime::AgentPersonality::Concise,
+                                "pers-concise",
+                                self.tr("极简", "Concise"),
+                            ),
+                            (
+                                cnx_runtime::AgentPersonality::Detailed,
+                                "pers-detailed",
+                                self.tr("详尽", "Detailed"),
+                            ),
+                            (
+                                cnx_runtime::AgentPersonality::None,
+                                "pers-none",
+                                self.tr("默认无预设", "None"),
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(p, id, lbl)| {
+                            chip_button(id, cur_personality == p, lbl, small_text, primary, c)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_personality(p, cx);
+                                }))
                         }),
+                    ),
+            )
+            .child(
+                div()
+                    .h_flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.codex_eco.personality_note_input)),
                     )
-                }),
+                    .child(
+                        Button::new("personality-note-save")
+                            .outline()
+                            .small()
+                            .child(self.tr("保存补充风格", "Save Note"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_personality_note(cx);
+                            })),
+                    ),
             )
             .into_any_element();
         let cur_quota = self.preferences.max_managed_worktrees.clamp(5, 30);
@@ -829,11 +860,11 @@ impl PiDesktopApp {
             .child(setting_row(
                 self.tr("回复风格 (Personality)", "Agent personality"),
                 self.tr(
-                    "选择 Codex 的语气与沟通密度；开启自动同步时会写回 ~/.codex/config.toml。",
-                    "Choose Codex's communication style; synced to ~/.codex/config.toml when auto-sync is enabled.",
+                    "统一设置 Codex 的沟通密度与自定义补充偏好（自动同步 ~/.codex/config.toml）。",
+                    "Unified Codex communication style and custom personality note.",
                 ),
                 personality_row,
-                false,
+                true,
                 c,
             ))
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
@@ -2549,9 +2580,7 @@ impl PiDesktopApp {
                 .gap_2()
                 .p_3()
                 .rounded(px(8.))
-                .border_1()
-                .border_color(rgba(c.card_border))
-                .bg(rgb(c.card_bg))
+                .bg(rgba(c.card_user_bg))
                 .child(
                     div()
                         .h_flex()
@@ -2609,7 +2638,13 @@ impl PiDesktopApp {
         );
 
         panel = panel.child(
-            card(c)
+            div()
+                .v_flex()
+                .w_full()
+                .gap(px(8.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(rgba(c.card_user_bg))
                 .child(
                     div()
                         .text_size(self.ui_text(13.))
@@ -2809,8 +2844,8 @@ impl PiDesktopApp {
                     .child(setting_row(
                         self.tr("界面字号", "Interface text size"),
                         self.tr(
-                            "12–20 px，默认 14。按 Enter 或离开输入框后生效。",
-                            "12–20 px. The default is 14. Apply with Enter or by leaving the field.",
+                            "12–20 px，默认 14。控制导航、正文与常规控件字号。",
+                            "12–20 px (default 14). Controls UI navigation, prose, and controls.",
                         ),
                         interface_font_frame()
                             .child(
@@ -2827,6 +2862,112 @@ impl PiDesktopApp {
                                 ),
                             )
                             .child(interface_font_unit(self.ui_text(14.), c))
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("代码与 Diff 字号", "Code & Diff font size"),
+                        self.tr(
+                            "11–20 px，默认 13。独立控制代码块、文件预览与 Git Diff 等宽字号。",
+                            "11–20 px (default 13). Independent monospace size for code blocks, file preview, and Git diffs.",
+                        ),
+                        interface_font_frame()
+                            .child(
+                                SettingsField::new(
+                                    &self.settings_ui.settings_code_font_input,
+                                    interface_font_input(
+                                        Input::new(&self.settings_ui.settings_code_font_input),
+                                        self.ui_text(14.),
+                                        c,
+                                    )
+                                    .aria_label(
+                                        self.tr("代码与 Diff 字号", "Code & Diff font size"),
+                                    ),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ),
+                            )
+                            .child(interface_font_unit(self.ui_text(14.), c))
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("终端字号", "Terminal font size"),
+                        self.tr(
+                            "11–20 px，默认 13。独立控制嵌入式二叉分屏 PTY 终端与命令输出字号。",
+                            "11–20 px (default 13). Independent monospace size for embedded PTY terminals and command output.",
+                        ),
+                        interface_font_frame()
+                            .child(
+                                SettingsField::new(
+                                    &self.settings_ui.settings_terminal_font_input,
+                                    interface_font_input(
+                                        Input::new(&self.settings_ui.settings_terminal_font_input),
+                                        self.ui_text(14.),
+                                        c,
+                                    )
+                                    .aria_label(self.tr("终端字号", "Terminal font size")),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ),
+                            )
+                            .child(interface_font_unit(self.ui_text(14.), c))
+                            .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("最大对话与输入框宽度", "Max conversation width"),
+                        self.tr(
+                            "调整超宽屏幕下的对话流与 Composer 最大列宽（自适应或固定像素上限）。",
+                            "Set the maximum conversation and Composer column width on wide displays.",
+                        ),
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .justify_end()
+                            .gap(px(4.))
+                            .children(
+                                [
+                                    (0u16, self.tr("自适应", "Auto")),
+                                    (768, "768px"),
+                                    (960, "960px"),
+                                    (1280, "1280px"),
+                                    (1600, "1600px"),
+                                ]
+                                .into_iter()
+                                .map(|(w_px, lbl)| {
+                                    let active =
+                                        self.preferences.max_conversation_width_px == w_px;
+                                    Button::new(format!("appearance-max-conv-w-{w_px}"))
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(active)
+                                        .child(lbl)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preferences.max_conversation_width_px = w_px;
+                                            this.schedule_save(cx);
+                                            this.notify_composer(cx);
+                                            this.notify_transcript(cx);
+                                            let toast_lbl = if w_px == 0 {
+                                                this.tr("最大对话宽度：自适应", "Max width: Auto").to_string()
+                                            } else {
+                                                format!("{}: {w_px}px", this.tr("最大对话宽度", "Max width"))
+                                            };
+                                            this.push_toast(
+                                                crate::toast_stack::ToastKind::Success,
+                                                toast_lbl,
+                                                None,
+                                                cx,
+                                            );
+                                        }))
+                                }),
+                            )
                             .into_any_element(),
                         false,
                         c,

@@ -18,7 +18,9 @@ mod general;
 mod integrations;
 mod providers;
 mod remote_card;
+mod search_index;
 mod select_motion;
+mod usage_dashboard;
 #[cfg(test)]
 use activity::suggest_approval_prefix_from_audit;
 #[cfg(test)]
@@ -483,6 +485,7 @@ fn setting_row_frame(stacked: bool) -> Div {
         .gap(px(16.))
         .px(px(16.))
         .py(px(12.))
+        .when(!stacked, |row| row.flex_wrap())
         .when(stacked, |row| row.v_flex().items_start())
 }
 
@@ -511,7 +514,7 @@ fn setting_row(
                 .gap(px(4.))
                 .min_w_0()
                 .when(stacked, |text| text.w_full())
-                .when(!stacked, |text| text.flex_1())
+                .when(!stacked, |text| text.flex_1().min_w(px(160.)))
                 .child(div().font_medium().child(label.into()))
                 .child(
                     div()
@@ -690,6 +693,23 @@ impl PiDesktopApp {
     ) -> AnyElement {
         let compact = window.viewport_size().width < px(1024.);
         let narrow = window.viewport_size().width < px(640.);
+        let search_query = self
+            .settings_ui
+            .settings_search_input
+            .read(cx)
+            .value()
+            .to_string();
+        let search_active = !search_query.trim().is_empty();
+        let search_hits = if search_active {
+            search_index::filter_settings_search(&search_query)
+        } else {
+            Vec::new()
+        };
+        let section_hit_counts = if search_active {
+            search_index::section_search_match_counts(&search_hits)
+        } else {
+            HashMap::new()
+        };
         let mut navigation = div()
             .v_flex()
             .w(px(if compact { 68. } else { 268. }))
@@ -707,7 +727,7 @@ impl PiDesktopApp {
                 div()
                     .px(px(8.))
                     .pt(px(12.))
-                    .pb(px(12.))
+                    .pb(px(8.))
                     .child(SettingsCommand::new(
                         "settings-back",
                         settings_back_button(
@@ -726,7 +746,24 @@ impl PiDesktopApp {
                         c,
                         self.preferences.reduced_motion,
                     )),
-            );
+            )
+            .when(!compact, |nav| {
+                nav.child(
+                    div().px(px(12.)).pb(px(12.)).child(SettingsField::new(
+                        &self.settings_ui.settings_search_input,
+                        settings_input(
+                            Input::new(&self.settings_ui.settings_search_input),
+                            px(32.),
+                            self.ui_text(13.),
+                            c,
+                        )
+                        .w_full()
+                        .aria_label(self.tr("搜索所有设置项", "Search settings")),
+                        c,
+                        self.preferences.reduced_motion,
+                    )),
+                )
+            });
         let mut nav_items = div()
             .id("settings-nav")
             .v_flex()
@@ -763,22 +800,55 @@ impl PiDesktopApp {
                 let item_index = index;
                 index += 1;
                 let label = section.label(self.language);
-                let selected = self.settings_ui.settings_section == section
-                    || (section == Section::General
-                        && self.settings_ui.settings_section == Section::Appearance)
-                    || (section == Section::Activity
-                        && self.settings_ui.settings_section == Section::AgentConfig);
+                let hit_badge = section_hit_counts.get(&section).copied().unwrap_or(0);
+                let selected = !search_active
+                    && (self.settings_ui.settings_section == section
+                        || (section == Section::General
+                            && self.settings_ui.settings_section == Section::Appearance)
+                        || (section == Section::Activity
+                            && self.settings_ui.settings_section == Section::AgentConfig));
                 let id = format!("settings-section-{item_index}");
+                let nav_inner = if !compact && hit_badge > 0 {
+                    settings_nav_content(label, section.icon(), false, self.ui_text(14.))
+                        .justify_between()
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(5.))
+                                .bg(rgba(c.selected))
+                                .text_size(px(10.5))
+                                .font_family(crate::theme::MONO_FONT_FAMILY)
+                                .font_features(crate::theme::tabular_nums())
+                                .text_color(rgb(c.link))
+                                .child(hit_badge.to_string()),
+                        )
+                } else {
+                    settings_nav_content(label, section.icon(), compact, self.ui_text(14.))
+                };
                 let button = settings_section_button(
                     id.clone(),
                     label,
                     compact,
-                    settings_nav_content(label, section.icon(), compact, self.ui_text(14.)),
+                    nav_inner,
                     selected,
                     c,
                     cx,
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !this
+                        .settings_ui
+                        .settings_search_input
+                        .read(cx)
+                        .value()
+                        .is_empty()
+                    {
+                        this.settings_ui
+                            .settings_search_input
+                            .update(cx, |inp, cx| {
+                                inp.set_value(String::new(), window, cx);
+                            });
+                    }
                     this.settings_ui.settings_section = section;
                     this.preferences.settings_section = Some(section.key().into());
                     this.settings_ui.settings_error.clear();
@@ -801,16 +871,25 @@ impl PiDesktopApp {
             navigation = navigation.child(self.settings_footer(c));
         }
         let content_inset = if cfg!(target_os = "windows") { 6. } else { 4. };
-        let content = match self.settings_ui.settings_section {
-            Section::General => self.general_settings(c, cx),
-            Section::Appearance => self.appearance_settings(c, cx),
-            Section::Providers => self.provider_settings_v2(c, cx),
-            Section::AgentConfig => self.advanced_and_sync_settings(c, cx),
-            Section::Shortcuts => self.shortcut_settings(window, c, cx),
-            Section::AgentCapabilities => self.agent_capabilities_settings(narrow, c, cx),
-            Section::Subagents => self.subagents_settings(narrow, c, cx),
-            Section::Skills => self.skills_settings(c, cx),
-            Section::Activity => self.activity_settings(c, cx),
+        let page_title = if search_active {
+            self.tr("搜索设置", "Search Settings")
+        } else {
+            self.settings_ui.settings_section.label(self.language)
+        };
+        let content = if search_active {
+            self.render_settings_search_results(&search_query, &search_hits, c, cx)
+        } else {
+            match self.settings_ui.settings_section {
+                Section::General => self.general_settings(c, cx),
+                Section::Appearance => self.appearance_settings(c, cx),
+                Section::Providers => self.provider_settings_v2(c, cx),
+                Section::AgentConfig => self.advanced_and_sync_settings(c, cx),
+                Section::Shortcuts => self.shortcut_settings(window, c, cx),
+                Section::AgentCapabilities => self.agent_capabilities_settings(narrow, c, cx),
+                Section::Subagents => self.subagents_settings(narrow, c, cx),
+                Section::Skills => self.skills_settings(c, cx),
+                Section::Activity => self.activity_settings(c, cx),
+            }
         };
         let root = settings_frame(self.ui_text(14.), c)
             .child(navigation)
@@ -823,9 +902,6 @@ impl PiDesktopApp {
                     .pr(px(content_inset))
                     .pb(px(content_inset))
                     .pt(px(content_inset))
-                    .when(compact && cfg!(target_os = "macos"), |pane| {
-                        pane.pt(px(64.))
-                    })
                     .child(
                         div()
                             .v_flex()
@@ -867,10 +943,27 @@ impl PiDesktopApp {
                                             .px(px(if compact { 16. } else { 32. }))
                                             .pb(px(if compact { 32. } else { 40. }))
                                             .gap(px(28.))
+                                            .when(compact, |col| {
+                                                col.child(SettingsField::new(
+                                                    &self.settings_ui.settings_search_input,
+                                                    settings_input(
+                                                        Input::new(
+                                                            &self.settings_ui.settings_search_input,
+                                                        ),
+                                                        px(32.),
+                                                        self.ui_text(13.),
+                                                        c,
+                                                    )
+                                                    .w_full()
+                                                    .aria_label(
+                                                        self.tr("搜索所有设置项", "Search settings"),
+                                                    ),
+                                                    c,
+                                                    self.preferences.reduced_motion,
+                                                ))
+                                            })
                                             .child(settings_title(
-                                                self.settings_ui
-                                                    .settings_section
-                                                    .label(self.language),
+                                                page_title,
                                                 compact,
                                                 self.ui_text(14.),
                                             ))

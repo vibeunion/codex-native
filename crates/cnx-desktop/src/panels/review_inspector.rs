@@ -48,6 +48,9 @@ impl PiDesktopApp {
                     PinnedInspectorTarget::Problems => Icon::new(Glyph::CircleAlert)
                         .size(px(11.5))
                         .into_any_element(),
+                    PinnedInspectorTarget::Logs => Icon::new(Glyph::FileText)
+                        .size(px(11.5))
+                        .into_any_element(),
                     PinnedInspectorTarget::Artifact { .. } => {
                         Icon::new(Glyph::FileText).size(px(11.5)).into_any_element()
                     }
@@ -186,6 +189,14 @@ impl PiDesktopApp {
                 },
                 PinnedInspectorTarget::Problems,
             ),
+            RightPanelTab::Logs => (
+                if is_zh {
+                    "诊断日志".to_string()
+                } else {
+                    "Logs".to_string()
+                },
+                PinnedInspectorTarget::Logs,
+            ),
             RightPanelTab::Summary => {
                 if self.overlay_ui.summary_section_filter == 5 {
                     let rf = self.overlay_ui.trajectory_role_filter;
@@ -292,6 +303,9 @@ impl PiDesktopApp {
             PinnedInspectorTarget::Problems => {
                 self.overlay_ui.right_panel_tab = RightPanelTab::Problems;
             }
+            PinnedInspectorTarget::Logs => {
+                self.overlay_ui.right_panel_tab = RightPanelTab::Logs;
+            }
             PinnedInspectorTarget::Artifact {
                 id,
                 title,
@@ -354,7 +368,7 @@ impl PiDesktopApp {
                 let sid = self.session.id.clone();
                 crate::popout_window::open_popout_trajectory_live(weak, sid, role_filter, lang, cx);
             }
-            PinnedInspectorTarget::Problems | PinnedInspectorTarget::Artifact { .. } => {
+            PinnedInspectorTarget::Problems | PinnedInspectorTarget::Logs | PinnedInspectorTarget::Artifact { .. } => {
                 self.activate_pinned_inspector_tab(tab_id, cx);
                 self.detach_side_pane_to_window(cx);
             }

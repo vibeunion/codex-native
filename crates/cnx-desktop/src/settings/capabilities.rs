@@ -868,7 +868,6 @@ impl PiDesktopApp {
             3 => div()
                 .v_flex()
                 .gap(px(16.))
-                .child(self.personality_card(c, cx))
                 .child(self.local_memory_card(c, cx))
                 .child(self.local_llm_discovery_card(c, cx))
                 .child(self.cross_tool_import_card(c, cx))
@@ -877,6 +876,7 @@ impl PiDesktopApp {
                 .v_flex()
                 .gap(px(16.))
                 .child(self.mcp_extensions_card(c, cx))
+                .child(self.workspace_mcp_declarations_card(c, cx))
                 .child(self.ide_bridge_card(c, cx))
                 .child(collapsible_card(
                     "ext-codex-plugins",
@@ -1110,9 +1110,7 @@ impl PiDesktopApp {
                 div()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .h_flex()
                     .items_center()
                     .justify_between()
@@ -1184,9 +1182,7 @@ impl PiDesktopApp {
                 div()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .h_flex()
                     .items_center()
                     .justify_between()
@@ -1247,9 +1243,7 @@ impl PiDesktopApp {
                     .gap_2()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .child(
                         div()
                             .h_flex()
@@ -1426,9 +1420,7 @@ impl PiDesktopApp {
                     .gap_2()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .child(
                         div()
                             .h_flex()
@@ -1532,9 +1524,7 @@ impl PiDesktopApp {
                     .gap_2()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .child(
                         div()
                             .h_flex()
@@ -1638,9 +1628,7 @@ impl PiDesktopApp {
                     .gap_2()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .child(
                         div()
                             .h_flex()
@@ -1719,9 +1707,7 @@ impl PiDesktopApp {
                 div()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .h_flex()
                     .items_center()
                     .justify_between()
@@ -1796,9 +1782,7 @@ impl PiDesktopApp {
                 div()
                     .p_3()
                     .rounded(px(8.))
-                    .border_1()
-                    .border_color(rgba(c.card_border))
-                    .bg(rgb(c.card_bg))
+                    .bg(rgba(c.card_user_bg))
                     .v_flex()
                     .gap_2()
                     .child(
@@ -2326,72 +2310,244 @@ impl PiDesktopApp {
             .into_any_element()
     }
 
-    fn personality_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
-        let is_zh = self.language == Language::Chinese;
-        let current = self.preferences.personality;
-        let presets = [
-            cnx_runtime::AgentPersonality::Pragmatic,
-            cnx_runtime::AgentPersonality::Friendly,
-            cnx_runtime::AgentPersonality::Concise,
-            cnx_runtime::AgentPersonality::Detailed,
-            cnx_runtime::AgentPersonality::None,
-        ];
+    fn workspace_mcp_declarations_card(
+        &self,
+        c: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let report = self.cached_workspace_mcp_scan(cx);
+        if report.declarations.is_empty() {
+            return div().into_any_element();
+        }
+        let ws = self.active_workspace_dir();
+        let untrusted_count = report
+            .declarations
+            .iter()
+            .filter(|decl| {
+                let k = Self::workspace_mcp_trust_key(&ws, decl);
+                self.preferences
+                    .trusted_workspace_mcp_hashes
+                    .get(&k)
+                    .is_none_or(|h| h != &decl.sha256_digest)
+            })
+            .count();
+
         card(c)
             .child(
                 div()
                     .px(px(16.))
                     .py(px(12.))
-                    .v_flex()
+                    .border_b_1()
+                    .border_color(rgba(c.settings_border))
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(self.ui_text(14.))
-                            .font_medium()
-                            .text_color(rgb(c.text_primary))
-                            .child(self.tr(
-                                "Agent 个性与沟通风格 (/personality)",
-                                "Agent Personality & Communication Style (/personality)",
-                            )),
-                    )
-                    .child(div().h_flex().flex_wrap().gap(px(6.)).children(
-                        presets.into_iter().map(|preset| {
-                            let label = if is_zh {
-                                preset.label_zh()
-                            } else {
-                                preset.label_en()
-                            };
-                            Button::new(format!("personality-{preset:?}"))
-                                .ghost()
-                                .small()
-                                .selected(current == preset)
-                                .child(label)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_personality(preset, cx);
-                                }))
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap(px(6.))
+                            .v_flex()
+                            .gap(px(2.))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.codex_eco.personality_note_input)),
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(14.))
+                                            .font_semibold()
+                                            .text_color(rgb(c.text_primary))
+                                            .child(self.tr(
+                                                "工作区本地 MCP 声明 (.mcp.json / .codex/mcp.json)",
+                                                "Workspace MCP Declarations (.mcp.json / .codex/mcp.json)",
+                                            )),
+                                    )
+                                    .when(untrusted_count > 0, |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(7.))
+                                                .py(px(1.))
+                                                .rounded(px(6.))
+                                                .bg(rgba(c.selected))
+                                                .text_size(px(11.))
+                                                .font_medium()
+                                                .text_color(rgb(c.workspace_admission_unread))
+                                                .child(format!(
+                                                    "{untrusted_count} {}",
+                                                    self.tr("待信任", "untrusted")
+                                                )),
+                                        )
+                                    }),
                             )
                             .child(
-                                Button::new("personality-note-save")
-                                    .outline()
-                                    .small()
-                                    .child(self.tr("保存补充风格", "Save Note"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_personality_note(cx);
-                                    })),
+                                div()
+                                    .text_size(self.ui_text(12.))
+                                    .text_color(rgba(c.muted_foreground))
+                                    .child(self.tr(
+                                        "基于命令、参数与环境变量指纹 (SHA-256) 进行工作区准入校验，不保存任何明文密钥。",
+                                        "Admissions are pinned by SHA-256 digest over command, args, and hashed env values without storing secrets.",
+                                    )),
                             ),
+                    )
+                    .child(
+                        Button::new("ws-mcp-rescan-btn")
+                            .ghost()
+                            .small()
+                            .child(self.tr("重新扫描", "Rescan"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.invalidate_workspace_mcp_scan();
+                                cx.notify();
+                            })),
                     ),
             )
+            .children(report.declarations.iter().enumerate().map(|(idx, decl)| {
+                let trust_key = Self::workspace_mcp_trust_key(&ws, decl);
+                let trusted = self
+                    .preferences
+                    .trusted_workspace_mcp_hashes
+                    .get(&trust_key)
+                    .is_some_and(|saved| saved == &decl.sha256_digest);
+                let short_sha: String = decl.sha256_digest.chars().take(12).collect();
+                let digest_clone = decl.sha256_digest.clone();
+                let server_name = decl.server_id.clone();
+                let env_meta = if decl.env_keys.is_empty() {
+                    format!("sha256:{short_sha}")
+                } else {
+                    format!("sha256:{short_sha} · env: {}", decl.env_keys.join(", "))
+                };
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .when(idx > 0, |row| {
+                        row.border_t_1().border_color(rgba(c.settings_border))
+                    })
+                    .h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .v_flex()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(self.ui_text(13.5))
+                                            .font_medium()
+                                            .text_color(rgb(c.text_primary))
+                                            .child(decl.server_id.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(rgba(c.card_user_bg))
+                                            .text_size(px(10.5))
+                                            .font_family(crate::theme::MONO_FONT_FAMILY)
+                                            .text_color(rgba(c.foreground_subtle))
+                                            .child(decl.source_rel_path.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(5.))
+                                            .bg(rgba(if trusted {
+                                                c.card_user_bg
+                                            } else {
+                                                c.selected
+                                            }))
+                                            .text_size(px(10.5))
+                                            .font_medium()
+                                            .text_color(rgb(if trusted {
+                                                c.accent_green
+                                            } else {
+                                                c.workflow_active
+                                            }))
+                                            .child(if trusted {
+                                                self.tr("已信任", "trusted")
+                                            } else {
+                                                self.tr("未信任", "untrusted")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                    .text_color(rgba(c.foreground_subtle))
+                                    .truncate()
+                                    .child(decl.transport_summary.clone()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                    .text_color(rgba(c.foreground_subtlest))
+                                    .truncate()
+                                    .child(env_meta),
+                            ),
+                    )
+                    .child(if trusted {
+                        let key_rm = trust_key;
+                        Button::new(format!("ws-mcp-revoke-{idx}"))
+                            .ghost()
+                            .small()
+                            .child(self.tr("撤销信任", "Revoke"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preferences
+                                    .trusted_workspace_mcp_hashes
+                                    .remove(&key_rm);
+                                this.schedule_save(cx);
+                                this.notify_composer(cx);
+                                let msg = format!(
+                                    "{}: {server_name}",
+                                    this.tr("已撤销工作区 MCP 信任", "Revoked workspace MCP trust")
+                                );
+                                this.push_toast(
+                                    crate::toast_stack::ToastKind::Info,
+                                    msg,
+                                    None,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                    } else {
+                        let key_add = trust_key;
+                        Button::new(format!("ws-mcp-trust-{idx}"))
+                            .primary()
+                            .small()
+                            .child(self.tr("信任声明", "Trust"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.preferences
+                                    .trusted_workspace_mcp_hashes
+                                    .insert(key_add.clone(), digest_clone.clone());
+                                this.schedule_save(cx);
+                                this.notify_composer(cx);
+                                let msg = format!(
+                                    "{}: {server_name}",
+                                    this.tr("已信任工作区 MCP 声明", "Trusted workspace MCP")
+                                );
+                                this.push_toast(
+                                    crate::toast_stack::ToastKind::Success,
+                                    msg,
+                                    None,
+                                    cx,
+                                );
+                            }))
+                            .into_any_element()
+                    })
+            }))
             .into_any_element()
     }
 

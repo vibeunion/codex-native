@@ -233,6 +233,7 @@ impl PiDesktopApp {
                 RightPanelTab::Worktrees => self.worktrees_panel(colors, cx),
                 RightPanelTab::Checkpoints => self.checkpoints_panel(colors, cx),
                 RightPanelTab::Problems => self.problems_panel(colors, cx),
+                RightPanelTab::Logs => self.extension_logs_panel(colors, cx),
                 RightPanelTab::Diff => unreachable!(),
             };
             let side_focus = self.review_ui.side_pane_focus.clone();

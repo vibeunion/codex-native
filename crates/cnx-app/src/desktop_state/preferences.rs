@@ -37,6 +37,12 @@ pub struct Preferences {
     /// Interface text size in px. Icons, spacing, and fixed workflow geometry stay unscaled.
     #[serde(default = "default_ui_font_size")]
     pub ui_font_size_px: u8,
+    /// Independent monospace font size in px (`11..=20`, default `13`) for code blocks, file preview, and Git diff.
+    #[serde(default = "default_code_font_size")]
+    pub code_font_size_px: u8,
+    /// Independent monospace font size in px (`11..=20`, default `13`) for embedded PTY terminals and bash logs.
+    #[serde(default = "default_terminal_font_size")]
+    pub terminal_font_size_px: u8,
     #[serde(default)]
     pub engine: EngineKind,
     #[serde(default = "default_policy_profile")]
@@ -245,6 +251,8 @@ pub struct Preferences {
     pub desktop_always_allowed_apps: Vec<String>,
     #[serde(default)]
     pub trusted_hook_hashes: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub trusted_workspace_mcp_hashes: std::collections::BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub enforce_hook_hash_trust: bool,
     #[serde(default = "default_prompt_presets")]
@@ -320,6 +328,7 @@ pub enum PersistedPinnedInspectorTarget {
         role_filter: u8,
     },
     Problems,
+    Logs,
     Artifact {
         id: String,
         title: String,
@@ -679,6 +688,12 @@ where
 fn default_ui_font_size() -> u8 {
     14
 }
+fn default_code_font_size() -> u8 {
+    13
+}
+fn default_terminal_font_size() -> u8 {
+    13
+}
 pub fn commit_ui_font_size(draft: &str, current: u8) -> u8 {
     let current = current.clamp(12, 20);
     let Some(parsed) = draft.trim().parse::<f32>().ok() else {
@@ -688,6 +703,26 @@ pub fn commit_ui_font_size(draft: &str, current: u8) -> u8 {
         return current;
     }
     parsed.round().clamp(12., 20.) as u8
+}
+pub fn commit_code_font_size(draft: &str, current: u8) -> u8 {
+    let current = current.clamp(11, 20);
+    let Some(parsed) = draft.trim().parse::<f32>().ok() else {
+        return current;
+    };
+    if !parsed.is_finite() {
+        return current;
+    }
+    parsed.round().clamp(11., 20.) as u8
+}
+pub fn commit_terminal_font_size(draft: &str, current: u8) -> u8 {
+    let current = current.clamp(11, 20);
+    let Some(parsed) = draft.trim().parse::<f32>().ok() else {
+        return current;
+    };
+    if !parsed.is_finite() {
+        return current;
+    }
+    parsed.round().clamp(11., 20.) as u8
 }
 pub fn ui_text_px(base: f32, font_size: u8) -> f32 {
     // native desktop font tokens retain their pixel offset from the interface size.
@@ -704,6 +739,8 @@ impl Default for Preferences {
             reduced_motion: false,
             settings_section: None,
             ui_font_size_px: default_ui_font_size(),
+            code_font_size_px: default_code_font_size(),
+            terminal_font_size_px: default_terminal_font_size(),
             engine: EngineKind::default(),
             policy_profile: default_policy_profile(),
             auth_provider: None,
@@ -805,6 +842,7 @@ impl Default for Preferences {
             browser_full_cdp_enabled: true,
             desktop_always_allowed_apps: Vec::new(),
             trusted_hook_hashes: std::collections::BTreeMap::new(),
+            trusted_workspace_mcp_hashes: std::collections::BTreeMap::new(),
             enforce_hook_hash_trust: true,
             prompt_presets: default_prompt_presets(),
             rollout_token_budget: 0,
@@ -859,6 +897,9 @@ pub struct DesktopSettingsBundle {
     pub language: Language,
     pub theme: ThemePreference,
     pub ui_font_size_px: u8,
+    pub code_font_size_px: u8,
+    pub terminal_font_size_px: u8,
+    pub max_conversation_width_px: u16,
     pub diff_word_wrap: bool,
     pub collapse_test_files_by_default: Option<bool>,
     pub sidebar_sort_mode: SidebarSortMode,
@@ -887,6 +928,9 @@ pub fn export_safe_settings_bundle_json(
         language: prefs.language,
         theme: prefs.theme,
         ui_font_size_px: prefs.ui_font_size_px,
+        code_font_size_px: prefs.code_font_size_px,
+        terminal_font_size_px: prefs.terminal_font_size_px,
+        max_conversation_width_px: prefs.max_conversation_width_px,
         diff_word_wrap: prefs.diff_word_wrap,
         collapse_test_files_by_default: Some(prefs.collapse_test_files_by_default),
         sidebar_sort_mode: prefs.sidebar_sort_mode,
@@ -918,8 +962,15 @@ pub fn apply_safe_settings_bundle_json(
     prefs.language = bundle.language;
     prefs.theme = bundle.theme;
     if bundle.ui_font_size_px > 0 {
-        prefs.ui_font_size_px = bundle.ui_font_size_px;
+        prefs.ui_font_size_px = bundle.ui_font_size_px.clamp(12, 20);
     }
+    if bundle.code_font_size_px > 0 {
+        prefs.code_font_size_px = bundle.code_font_size_px.clamp(11, 20);
+    }
+    if bundle.terminal_font_size_px > 0 {
+        prefs.terminal_font_size_px = bundle.terminal_font_size_px.clamp(11, 20);
+    }
+    prefs.max_conversation_width_px = bundle.max_conversation_width_px;
     prefs.diff_word_wrap = bundle.diff_word_wrap;
     if let Some(collapse_tests) = bundle.collapse_test_files_by_default {
         prefs.collapse_test_files_by_default = collapse_tests;

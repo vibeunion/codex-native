@@ -269,6 +269,14 @@ impl PiDesktopApp {
                 _ => {}
             },
         ));
+        subscriptions.push(cx.subscribe(
+            &self.settings_ui.settings_search_input,
+            |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &self.settings_ui.settings_font_input,
             window,
@@ -276,17 +284,79 @@ impl PiDesktopApp {
                 if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
                     return;
                 }
-                let next = desktop_state::commit_ui_font_size(
-                    &input.read(cx).value(),
-                    this.preferences.ui_font_size_px,
-                );
+                let prev = this.preferences.ui_font_size_px;
+                let next = desktop_state::commit_ui_font_size(&input.read(cx).value(), prev);
                 this.preferences.ui_font_size_px = next;
                 this.settings_ui.settings_saved = true;
                 this.persist_active_session();
                 input.update(cx, |field, cx| {
                     field.set_value(next.to_string(), window, cx)
                 });
-                cx.notify();
+                if next != prev {
+                    let msg = format!(
+                        "{}: {next} px",
+                        this.tr("界面字号已更新", "UI font size updated")
+                    );
+                    this.push_toast(crate::toast_stack::ToastKind::Success, msg, None, cx);
+                } else {
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &self.settings_ui.settings_code_font_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                let prev = this.preferences.code_font_size_px;
+                let next = desktop_state::commit_code_font_size(&input.read(cx).value(), prev);
+                this.preferences.code_font_size_px = next;
+                this.settings_ui.settings_saved = true;
+                this.persist_active_session();
+                input.update(cx, |field, cx| {
+                    field.set_value(next.to_string(), window, cx)
+                });
+                this.notify_transcript(cx);
+                this.notify_review(cx);
+                if next != prev {
+                    let msg = format!(
+                        "{}: {next} px",
+                        this.tr("代码与 Diff 字号已更新", "Code & Diff font size updated")
+                    );
+                    this.push_toast(crate::toast_stack::ToastKind::Success, msg, None, cx);
+                } else {
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &self.settings_ui.settings_terminal_font_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    return;
+                }
+                let prev = this.preferences.terminal_font_size_px;
+                let next =
+                    desktop_state::commit_terminal_font_size(&input.read(cx).value(), prev);
+                this.preferences.terminal_font_size_px = next;
+                this.settings_ui.settings_saved = true;
+                this.persist_active_session();
+                input.update(cx, |field, cx| {
+                    field.set_value(next.to_string(), window, cx)
+                });
+                this.notify_terminal(cx);
+                if next != prev {
+                    let msg = format!(
+                        "{}: {next} px",
+                        this.tr("终端字号已更新", "Terminal font size updated")
+                    );
+                    this.push_toast(crate::toast_stack::ToastKind::Success, msg, None, cx);
+                } else {
+                    cx.notify();
+                }
             },
         ));
         for field in [

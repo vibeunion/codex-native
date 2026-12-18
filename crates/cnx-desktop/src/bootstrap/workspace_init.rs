@@ -507,6 +507,10 @@ impl PiDesktopApp {
                 pinned_inspector_tabs: Vec::new(),
                 active_pinned_tab_id: None,
                 focused_island_index: 0,
+                toast_stack: crate::toast_stack::ToastStack::new(), toast_expiry_task: None,
+                admission_popover_open: false, read_admission_digests: HashSet::new(), ignored_admission_digests: HashSet::new(),
+                ext_logs_source_filter: "all".to_string(), ext_logs_level_filter: 0, ext_logs_auto_scroll: true,
+                ext_logs_cleared_at_ms: 0,
             },
             transcript_ui: ui_state::TranscriptUiState {
                 expanded_tools: saved.expanded_tools,

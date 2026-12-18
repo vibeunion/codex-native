@@ -6,6 +6,7 @@ use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::prelude::FluentBuilder;
 mod drawers;
+mod extension_logs_pane;
 mod files_panel;
 mod files_preview;
 mod files_tools;

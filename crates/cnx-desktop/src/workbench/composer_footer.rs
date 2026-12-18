@@ -1226,6 +1226,12 @@ impl PiDesktopApp {
                                                                         },
                                                                     ),
                                                             )
+                                                            .when_some(
+                                                                self.render_composer_admission_trigger(
+                                                                    c, cx,
+                                                                ),
+                                                                |bar, trigger| bar.child(trigger),
+                                                            )
                                                             .when(
                                                                 self.session
                                                                     .messages

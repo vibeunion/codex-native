@@ -470,7 +470,7 @@ pub(crate) fn session_change_sig(s: &Session) -> u64 {
     h.finish()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub(crate) enum SettingsSection {
     #[default]
     General,
@@ -764,6 +764,7 @@ mod keymap_and_layout_persistence_tests {
             RightPanelTab::Worktrees,
             RightPanelTab::Checkpoints,
             RightPanelTab::Problems,
+            RightPanelTab::Logs,
         ] {
             assert_eq!(right_panel_tab_from_key(right_panel_tab_to_key(tab)), tab);
         }
@@ -794,6 +795,11 @@ mod keymap_and_layout_persistence_tests {
                 id: "pin-prob".into(),
                 label: "Problems".into(),
                 target: PinnedInspectorTarget::Problems,
+            },
+            PinnedInspectorTab {
+                id: "pin-logs".into(),
+                label: "Logs".into(),
+                target: PinnedInspectorTarget::Logs,
             },
         ];
 

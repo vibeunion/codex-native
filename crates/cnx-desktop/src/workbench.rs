@@ -17,6 +17,7 @@ mod chat;
 mod clone_modal;
 mod code_review_view;
 mod composer;
+mod composer_admission;
 mod composer_attachments;
 mod composer_banners;
 mod composer_footer;
@@ -44,6 +45,7 @@ pub(crate) mod slash_commands;
 pub(crate) mod specialized_tool_cards;
 mod splitters;
 mod thread_outline;
+mod toast_overlay;
 mod views;
 mod vim_slash;
 pub(crate) mod work_group;
@@ -1592,6 +1594,12 @@ impl Render for PiDesktopApp {
                 }
             }))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.overlay_ui.admission_popover_open {
+                    this.overlay_ui.admission_popover_open = false;
+                    this.notify_composer(cx);
+                    cx.notify();
+                    return;
+                }
                 if this.ws_ops.clone_repo_open {
                     this.close_clone_repo_modal(window, cx);
                     return;
@@ -1905,6 +1913,9 @@ impl Render for PiDesktopApp {
                     ),
                 |root| root.child(self.automation_stop_bar(&colors, cx)),
             )
+            .when(!self.overlay_ui.toast_stack.is_empty(), |root| {
+                root.child(self.toast_stack_overlay(&colors, dark, cx))
+            })
     }
 }
 

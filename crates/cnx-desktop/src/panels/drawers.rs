@@ -953,6 +953,11 @@ impl PiDesktopApp {
             }
         }
 
+        let term_px = self.terminal_text_px();
+        let term_font_f32 = f32::from(term_px);
+        let term_char_w = term_font_f32 * 0.60;
+        let term_row_h = (term_font_f32 * 1.38).round();
+
         // Dynamic TIOCSWINSZ resize probe measured from live GPUI pane pixel bounds
         let dims_cell = pane.last_dims.clone();
         let resize_tab_id = tab.id.clone();
@@ -964,8 +969,8 @@ impl PiDesktopApp {
                     f32::from(bounds.size.height),
                     16.0,
                     16.0,
-                    7.8,
-                    18.0,
+                    term_char_w,
+                    term_row_h,
                 );
                 if dims_cell.get() != (rows, cols) {
                     dims_cell.set((rows, cols));
@@ -1002,7 +1007,7 @@ impl PiDesktopApp {
                     let line = &lines[lidx];
                     let app_jump = app_list.clone();
                     div()
-                        .h(px(18.))
+                        .h(px(term_row_h))
                         .h_flex()
                         .items_center()
                         .justify_between()
@@ -1057,8 +1062,8 @@ impl PiDesktopApp {
         .size_full()
         .p_2()
         .font_family(mono_font)
-        .text_size(px(13.))
-        .line_height(px(18.))
+        .text_size(term_px)
+        .line_height(px(term_row_h))
         .track_scroll(&pane.scroll);
 
         let border_col: gpui::Hsla = if total_panes > 1 && is_focused {

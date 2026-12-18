@@ -70,6 +70,7 @@ impl PiDesktopApp {
             let app_tree = cx.entity();
             let rows_arc = rows.clone();
             let selected_preview = self.ws_ops.selected_preview_file.clone();
+            let colors_tree = colors.clone();
             div()
                 .id("file-browser-tree")
                 .w(px(195.))
@@ -242,8 +243,16 @@ impl PiDesktopApp {
                                     let rel = row.rel_path.clone();
                                     let rel_mention = rel.clone();
                                     let is_dir = row.is_dir;
+                                    let row_git_status = row.git_status;
                                     let selected = !is_dir
                                         && selected_preview.as_deref() == Some(rel.as_str());
+                                    let (git_fg, git_strikethrough, git_badge, git_dot) =
+                                        Self::file_tree_git_visuals(
+                                            row_git_status,
+                                            is_dir,
+                                            selected,
+                                            &colors_tree,
+                                        );
                                     let pad_left = px(6. + (row.depth as f32) * 10.);
                                     let app_click = app_tree.clone();
                                     let app_mention = app_tree.clone();
@@ -285,9 +294,33 @@ impl PiDesktopApp {
                                                         .child(
                                                             div()
                                                                 .text_size(px(11.))
+                                                                .text_color(git_fg)
+                                                                .when(git_strikethrough, |el| el.line_through())
                                                                 .truncate()
                                                                 .child(row.name.clone()),
-                                                        ),
+                                                        )
+                                                        .when_some(git_badge, |el, (btxt, bfg)| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .pl(px(4.))
+                                                                    .font_family(crate::theme::MONO_FONT_FAMILY)
+                                                                    .text_size(px(9.5))
+                                                                    .text_color(bfg)
+                                                                    .child(btxt),
+                                                            )
+                                                        })
+                                                        .when(git_dot, |el| {
+                                                            el.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .ml(px(4.))
+                                                                    .w(px(6.))
+                                                                    .h(px(6.))
+                                                                    .rounded_full()
+                                                                    .bg(rgb(colors_tree.git_descendant)),
+                                                            )
+                                                        }),
                                                 )
                                                 .on_click(move |_, _, cx| {
                                                     app_click.update(cx, |this, cx| {
@@ -330,6 +363,55 @@ impl PiDesktopApp {
                     .size_full()
                     .p_2(),
                 )
+        }
+    }
+
+    fn file_tree_git_visuals(
+        git_status: file_browser::FileGitStatus,
+        is_dir: bool,
+        selected: bool,
+        colors: &ThemeColors,
+    ) -> (gpui::Rgba, bool, Option<(&'static str, gpui::Rgba)>, bool) {
+        use file_browser::FileGitStatus;
+        let default_fg = if selected {
+            rgb(colors.text_primary)
+        } else {
+            rgb(colors.muted_foreground)
+        };
+        match git_status {
+            FileGitStatus::Modified => (
+                rgb(colors.git_modified),
+                false,
+                if is_dir { None } else { Some(("M", rgb(colors.git_modified))) },
+                is_dir,
+            ),
+            FileGitStatus::Added => (
+                rgb(colors.git_added),
+                false,
+                if is_dir { None } else { Some(("A", rgb(colors.git_added))) },
+                is_dir,
+            ),
+            FileGitStatus::Deleted => (
+                rgb(colors.git_deleted),
+                true,
+                if is_dir { None } else { Some(("D", rgb(colors.git_deleted))) },
+                false,
+            ),
+            FileGitStatus::Renamed => (
+                rgb(colors.git_renamed),
+                false,
+                if is_dir { None } else { Some(("R", rgb(colors.git_renamed))) },
+                is_dir,
+            ),
+            FileGitStatus::Untracked => (
+                rgb(colors.git_untracked),
+                false,
+                if is_dir { None } else { Some(("U", rgb(colors.git_untracked))) },
+                is_dir,
+            ),
+            FileGitStatus::Ignored => (rgba(colors.git_ignored), false, None, false),
+            FileGitStatus::Descendant => (default_fg, false, None, is_dir),
+            FileGitStatus::None => (default_fg, false, None, false),
         }
     }
 }

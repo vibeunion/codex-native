@@ -851,6 +851,7 @@ impl PiDesktopApp {
             RightPanelTab::Worktrees => "Worktrees",
             RightPanelTab::Checkpoints => self.tr("快照", "Checkpoints"),
             RightPanelTab::Problems => self.tr("问题", "Problems"),
+            RightPanelTab::Logs => self.tr("诊断日志", "Logs"),
         }
     }
 
@@ -1011,6 +1012,7 @@ impl PiDesktopApp {
             RightPanelTab::Worktrees => Some("Worktrees"),
             RightPanelTab::Checkpoints => Some(self.tr("快照", "Checkpoints")),
             RightPanelTab::Problems => Some(self.tr("问题", "Problems")),
+            RightPanelTab::Logs => Some(self.tr("日志", "Logs")),
             _ => None,
         };
         let is_secondary_active = secondary_label.is_some();
@@ -1019,6 +1021,7 @@ impl PiDesktopApp {
         let search_lbl = self.tr("全文搜索", "Search");
         let checkpoints_lbl = self.tr("快照", "Checkpoints");
         let problems_lbl = self.tr("问题", "Problems");
+        let logs_lbl = self.tr("诊断日志", "Logs");
         let app = cx.entity().downgrade();
 
         Button::new("rp-more-tabs")
@@ -1050,6 +1053,7 @@ impl PiDesktopApp {
                     (RightPanelTab::Worktrees, "Worktrees"),
                     (RightPanelTab::Checkpoints, checkpoints_lbl),
                     (RightPanelTab::Problems, problems_lbl),
+                    (RightPanelTab::Logs, logs_lbl),
                 ];
                 for (tab, lbl) in entries {
                     let app_t = app.clone();

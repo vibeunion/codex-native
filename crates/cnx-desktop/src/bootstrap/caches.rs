@@ -521,6 +521,8 @@ impl PiDesktopApp {
         self.ws_index.workspace_files_loaded = false;
         *self.caches.file_tree_cache.borrow_mut() = None;
         *self.caches.file_preview_cache.borrow_mut() = None;
+        *self.caches.workspace_git_tree_cache.borrow_mut() = None;
+        *self.caches.workspace_mcp_scan_cache.borrow_mut() = None;
         *self.caches.composer_popup_cache.borrow_mut() = None;
         self.caches.assistant_segment_cache.borrow_mut().clear();
     }

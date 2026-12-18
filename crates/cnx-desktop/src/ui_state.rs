@@ -192,6 +192,22 @@ pub(crate) struct CachedPersistedSubagentRuns {
     pub(crate) runs: Arc<Vec<cnx_runtime::PersistedSubagentRun>>,
 }
 
+pub(crate) struct CachedWorkspaceMcpScan {
+    pub(crate) workspace: PathBuf,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) report: Arc<file_browser::WorkspaceMcpScanReport>,
+}
+
+#[allow(dead_code)]
+pub(crate) struct CachedWorkspaceGitTree {
+    pub(crate) workspace: PathBuf,
+    pub(crate) fetched_at: std::time::Instant,
+    pub(crate) refreshing: bool,
+    pub(crate) version: u64,
+    pub(crate) map: Arc<HashMap<String, file_browser::FileGitStatus>>,
+}
+
 #[derive(Default)]
 pub(crate) struct RenderCaches {
     pub(crate) tool_image_cache: std::cell::RefCell<HashMap<String, Arc<Image>>>,
@@ -239,6 +255,8 @@ pub(crate) struct RenderCaches {
     pub(crate) pty_file_refs_inflight: std::cell::Cell<Option<(u64, u64)>>,
     pub(crate) file_preview_cache: std::cell::RefCell<Option<panels::CachedFilePreview>>,
     pub(crate) file_tree_cache: std::cell::RefCell<Option<panels::CachedFileTree>>,
+    pub(crate) workspace_mcp_scan_cache: std::cell::RefCell<Option<CachedWorkspaceMcpScan>>,
+    pub(crate) workspace_git_tree_cache: std::cell::RefCell<Option<CachedWorkspaceGitTree>>,
     pub(crate) skills_untranslated_cache: std::cell::RefCell<Option<(u64, usize)>>,
     pub(crate) marketplace_view_cache: MarketplaceViewCache,
     pub(crate) cross_tool_rules_cache: CrossToolRulesCache,
@@ -251,10 +269,17 @@ pub(crate) struct SettingsUiState {
     pub(crate) settings_appearance_theme: Entity<SelectState<settings::SettingsChoices>>,
     pub(crate) settings_footer_language: Entity<SelectState<settings::SettingsChoices>>,
     pub(crate) settings_footer_theme: Entity<SelectState<settings::SettingsChoices>>,
+    pub(crate) settings_search_input: Entity<InputState>,
     pub(crate) settings_base_input: Entity<InputState>,
     pub(crate) settings_key_input: Entity<InputState>,
     pub(crate) settings_model_input: Entity<InputState>,
     pub(crate) settings_font_input: Entity<InputState>,
+    pub(crate) settings_code_font_input: Entity<InputState>,
+    pub(crate) settings_terminal_font_input: Entity<InputState>,
+    pub(crate) usage_activity_mode: crate::usage_stats_model::UsageActivityMode,
+    pub(crate) usage_trend_range: crate::usage_stats_model::UsageTrendRange,
+    pub(crate) usage_hovered_cell: Option<(usize, usize)>,
+    pub(crate) usage_hovered_trend_day: Option<usize>,
     pub(crate) show_settings: bool,
     pub(crate) settings_section: settings::Section,
     pub(crate) settings_expanded_cards: HashSet<&'static str>,
@@ -439,6 +464,7 @@ pub(crate) enum PinnedInspectorTarget {
         role_filter: u8,
     },
     Problems,
+    Logs,
     Artifact {
         id: String,
         title: String,
@@ -486,6 +512,7 @@ impl PinnedInspectorTab {
                 }
             }
             PinnedInspectorTarget::Problems => PersistedPinnedInspectorTarget::Problems,
+            PinnedInspectorTarget::Logs => PersistedPinnedInspectorTarget::Logs,
             PinnedInspectorTarget::Artifact {
                 id,
                 title,
@@ -546,6 +573,7 @@ impl PinnedInspectorTab {
                 }
             }
             PersistedPinnedInspectorTarget::Problems => PinnedInspectorTarget::Problems,
+            PersistedPinnedInspectorTarget::Logs => PinnedInspectorTarget::Logs,
             PersistedPinnedInspectorTarget::Artifact {
                 id,
                 title,
@@ -577,6 +605,7 @@ pub(crate) fn right_panel_tab_to_key(tab: RightPanelTab) -> &'static str {
         RightPanelTab::Worktrees => "worktrees",
         RightPanelTab::Checkpoints => "checkpoints",
         RightPanelTab::Problems => "problems",
+        RightPanelTab::Logs => "logs",
     }
 }
 
@@ -590,6 +619,7 @@ pub(crate) fn right_panel_tab_from_key(key: &str) -> RightPanelTab {
         "worktrees" => RightPanelTab::Worktrees,
         "checkpoints" => RightPanelTab::Checkpoints,
         "problems" => RightPanelTab::Problems,
+        "logs" => RightPanelTab::Logs,
         _ => RightPanelTab::Diff,
     }
 }
@@ -625,6 +655,15 @@ pub(crate) struct OverlayUiState {
     pub(crate) pinned_inspector_tabs: Vec<PinnedInspectorTab>,
     pub(crate) active_pinned_tab_id: Option<String>,
     pub(crate) focused_island_index: u8,
+    pub(crate) toast_stack: crate::toast_stack::ToastStack,
+    pub(crate) toast_expiry_task: Option<Task<()>>,
+    pub(crate) admission_popover_open: bool,
+    pub(crate) read_admission_digests: HashSet<String>,
+    pub(crate) ignored_admission_digests: HashSet<String>,
+    pub(crate) ext_logs_source_filter: String,
+    pub(crate) ext_logs_level_filter: u8,
+    pub(crate) ext_logs_auto_scroll: bool,
+    pub(crate) ext_logs_cleared_at_ms: i64,
 }
 
 pub(crate) struct TranscriptUiState {

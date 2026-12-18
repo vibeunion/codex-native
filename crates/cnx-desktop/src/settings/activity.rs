@@ -740,6 +740,7 @@ impl PiDesktopApp {
                         )
                     }),
             )
+            .child(self.render_usage_dashboard(c, cx))
             .child(usage_strip(&items, font_size + px(2.), font_size, c))
             .child(h_flex().flex_wrap().items_center().gap(px(8.)).children(
                 usage_tabs.into_iter().map(|(idx, id, label)| {
@@ -1163,47 +1164,7 @@ impl PiDesktopApp {
                                 }),
                             ),
                     )
-                    .child(
-                        div()
-                            .h_flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                div()
-                                    .text_size(self.ui_text(12.))
-                                    .text_color(rgba(c.foreground_subtle))
-                                    .child(self.tr(
-                                        "最大对话与输入框宽度 (Max Width):",
-                                        "Max Conversation Width:",
-                                    )),
-                            )
-                            .children(
-                                [
-                                    (0u16, "Default"),
-                                    (768, "768px"),
-                                    (960, "960px"),
-                                    (1280, "1280px"),
-                                    (1600, "1600px"),
-                                ]
-                                .into_iter()
-                                .map(|(w_px, lbl)| {
-                                    let active =
-                                        self.preferences.max_conversation_width_px == w_px;
-                                    Button::new(format!("settings-max-conv-w-{w_px}"))
-                                        .ghost()
-                                        .xsmall()
-                                        .selected(active)
-                                        .child(lbl)
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.preferences.max_conversation_width_px = w_px;
-                                            this.schedule_save(cx);
-                                            this.notify_composer(cx);
-                                            cx.notify();
-                                        }))
-                                }),
-                            ),
-                    )
+
                     .child(
                         div()
                             .h_flex()

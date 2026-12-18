@@ -50,6 +50,16 @@ impl PiDesktopApp {
         self.ui_text(base)
     }
 
+    pub(crate) fn code_text_px(&self) -> Pixels {
+        px(f32::from(self.preferences.code_font_size_px.clamp(11, 20)))
+    }
+
+    pub(crate) fn terminal_text_px(&self) -> Pixels {
+        px(f32::from(
+            self.preferences.terminal_font_size_px.clamp(11, 20),
+        ))
+    }
+
     pub(crate) fn type_scale(&self) -> crate::theme::TypeScale {
         crate::theme::TypeScale::from_base_px(f32::from(self.preferences.ui_font_size_px))
     }
@@ -187,5 +197,203 @@ impl PiDesktopApp {
         } else {
             cx.notify();
         }
+    }
+
+    pub(crate) fn now_unix_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn push_toast(
+        &mut self,
+        kind: crate::toast_stack::ToastKind,
+        title: impl Into<String>,
+        detail: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let now_ms = Self::now_unix_ms();
+        self.overlay_ui.toast_stack.push(kind, title, detail, now_ms);
+        self.schedule_toast_expiry_timer(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_toast(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.overlay_ui.toast_stack.dismiss(id) {
+            self.schedule_toast_expiry_timer(cx);
+            cx.notify();
+        }
+    }
+
+    fn schedule_toast_expiry_timer(&mut self, cx: &mut Context<Self>) {
+        let now_ms = Self::now_unix_ms();
+        let Some(delay_ms) = self.overlay_ui.toast_stack.next_expiry_delay_ms(now_ms) else {
+            self.overlay_ui.toast_expiry_task = None;
+            return;
+        };
+        self.overlay_ui.toast_expiry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(delay_ms.saturating_add(25)))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let now = Self::now_unix_ms();
+                this.overlay_ui.toast_stack.prune_expired(now);
+                this.schedule_toast_expiry_timer(cx);
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(crate) fn workspace_mcp_trust_key(
+        workspace: &std::path::Path,
+        decl: &file_browser::WorkspaceMcpDeclaration,
+    ) -> String {
+        format!(
+            "{}::{}::{}",
+            workspace_trust::canonical_workspace_key(workspace),
+            decl.source_rel_path,
+            decl.server_id
+        )
+    }
+
+    pub(crate) fn invalidate_workspace_mcp_scan(&self) {
+        self.caches.workspace_mcp_scan_cache.borrow_mut().take();
+    }
+
+    pub(crate) fn cached_workspace_mcp_scan(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Arc<file_browser::WorkspaceMcpScanReport> {
+        let ws = self.active_workspace_dir();
+        let ttl = std::time::Duration::from_secs(6);
+        let (needs_refresh, current) = {
+            let mut guard = self.caches.workspace_mcp_scan_cache.borrow_mut();
+            match guard.as_mut() {
+                Some(entry) if entry.workspace == ws => {
+                    let stale = !entry.refreshing && entry.fetched_at.elapsed() >= ttl;
+                    if stale {
+                        entry.refreshing = true;
+                    }
+                    (stale, entry.report.clone())
+                }
+                _ => {
+                    let empty = Arc::new(file_browser::WorkspaceMcpScanReport::default());
+                    *guard = Some(ui_state::CachedWorkspaceMcpScan {
+                        workspace: ws.clone(),
+                        fetched_at: std::time::Instant::now(),
+                        refreshing: true,
+                        report: empty.clone(),
+                    });
+                    (true, empty)
+                }
+            }
+        };
+        if needs_refresh {
+            let ws_bg = ws.clone();
+            cx.spawn(async move |this, cx| {
+                let scanned = cx
+                    .background_executor()
+                    .spawn(async move {
+                        Arc::new(file_browser::scan_workspace_mcp_declarations(&ws_bg))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let changed = this
+                        .caches
+                        .workspace_mcp_scan_cache
+                        .borrow()
+                        .as_ref()
+                        .is_none_or(|c| c.report != scanned);
+                    *this.caches.workspace_mcp_scan_cache.borrow_mut() =
+                        Some(ui_state::CachedWorkspaceMcpScan {
+                            workspace: ws,
+                            fetched_at: std::time::Instant::now(),
+                            refreshing: false,
+                            report: scanned,
+                        });
+                    if changed {
+                        this.notify_composer(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        current
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn invalidate_workspace_git_tree_cache(&self) {
+        self.caches.workspace_git_tree_cache.borrow_mut().take();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cached_workspace_git_tree_map(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> (u64, Arc<HashMap<String, file_browser::FileGitStatus>>) {
+        let ws = self.active_workspace_dir();
+        let ttl = std::time::Duration::from_secs(4);
+        let (needs_refresh, version, current) = {
+            let mut guard = self.caches.workspace_git_tree_cache.borrow_mut();
+            match guard.as_mut() {
+                Some(entry) if entry.workspace == ws => {
+                    let stale = !entry.refreshing && entry.fetched_at.elapsed() >= ttl;
+                    if stale {
+                        entry.refreshing = true;
+                    }
+                    (stale, entry.version, entry.map.clone())
+                }
+                _ => {
+                    let empty = Arc::new(HashMap::new());
+                    *guard = Some(ui_state::CachedWorkspaceGitTree {
+                        workspace: ws.clone(),
+                        fetched_at: std::time::Instant::now(),
+                        refreshing: true,
+                        version: 0,
+                        map: empty.clone(),
+                    });
+                    (true, 0, empty)
+                }
+            }
+        };
+        if needs_refresh {
+            let ws_bg = ws.clone();
+            cx.spawn(async move |this, cx| {
+                let git_map = cx
+                    .background_executor()
+                    .spawn(async move {
+                        Arc::new(file_browser::collect_workspace_git_status_map(&ws_bg))
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    let (changed, next_ver) = {
+                        let prev = this.caches.workspace_git_tree_cache.borrow();
+                        match prev.as_ref() {
+                            Some(c) if c.workspace == ws => {
+                                let diff = *c.map != *git_map;
+                                (diff, if diff { c.version.wrapping_add(1) } else { c.version })
+                            }
+                            _ => (true, 1),
+                        }
+                    };
+                    *this.caches.workspace_git_tree_cache.borrow_mut() =
+                        Some(ui_state::CachedWorkspaceGitTree {
+                            workspace: ws,
+                            fetched_at: std::time::Instant::now(),
+                            refreshing: false,
+                            version: next_ver,
+                            map: git_map,
+                        });
+                    if changed {
+                        this.caches.file_tree_cache.borrow_mut().take();
+                        this.notify_review(cx);
+                    }
+                });
+            })
+            .detach();
+        }
+        (version, current)
     }
 }

@@ -108,6 +108,11 @@ pub(super) fn init_settings_ui_state(
             cx,
         )
     });
+    let settings_search_ph = match language {
+        Language::Chinese => "搜索所有设置项...",
+        Language::English => "Search settings...",
+    };
+    let settings_search_input = new_input(settings_search_ph, window, cx);
     let settings_base_input = new_prefilled_input(
         "https://api.example.com/v1",
         Some(api_base.to_string()),
@@ -120,6 +125,16 @@ pub(super) fn init_settings_ui_state(
     let font_val = desktop_state::commit_ui_font_size(&preferences.ui_font_size_px.to_string(), 14)
         .to_string();
     let settings_font_input = new_prefilled_input("", Some(font_val), window, cx);
+    let code_font_val =
+        desktop_state::commit_code_font_size(&preferences.code_font_size_px.to_string(), 13)
+            .to_string();
+    let settings_code_font_input = new_prefilled_input("", Some(code_font_val), window, cx);
+    let term_font_val = desktop_state::commit_terminal_font_size(
+        &preferences.terminal_font_size_px.to_string(),
+        13,
+    )
+    .to_string();
+    let settings_terminal_font_input = new_prefilled_input("", Some(term_font_val), window, cx);
 
     ui_state::SettingsUiState {
         settings_general_language,
@@ -128,10 +143,17 @@ pub(super) fn init_settings_ui_state(
         settings_appearance_theme,
         settings_footer_language,
         settings_footer_theme,
+        settings_search_input,
         settings_base_input,
         settings_key_input,
         settings_model_input,
         settings_font_input,
+        settings_code_font_input,
+        settings_terminal_font_input,
+        usage_activity_mode: crate::usage_stats_model::UsageActivityMode::Daily,
+        usage_trend_range: crate::usage_stats_model::UsageTrendRange::Days30,
+        usage_hovered_cell: None,
+        usage_hovered_trend_day: None,
         show_settings: false,
         settings_section: settings::section_from_key(preferences.settings_section.as_deref()),
         settings_expanded_cards: HashSet::new(),
