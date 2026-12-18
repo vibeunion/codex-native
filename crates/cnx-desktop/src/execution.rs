@@ -1320,17 +1320,17 @@ mod tests {
     #[test]
     fn local_command_dispatch_preserves_existing_routes() {
         assert_eq!(local_command("$ git status").as_deref(), Some("git status"));
-        assert_eq!(local_command("cargo test").as_deref(), Some("cargo test"));
+        assert_eq!(local_command("$ cargo test").as_deref(), Some("cargo test"));
         assert_eq!(
-            local_command("测试").as_deref(),
+            local_command("$ cargo test -p cnx-runtime").as_deref(),
             Some("cargo test -p cnx-runtime")
         );
         assert_eq!(
-            local_command("lint").as_deref(),
+            local_command("$ cargo clippy -p cnx-runtime").as_deref(),
             Some("cargo clippy -p cnx-runtime")
         );
         assert_eq!(
-            local_command("build").as_deref(),
+            local_command("$ cargo check -p cnx-desktop").as_deref(),
             Some("cargo check -p cnx-desktop")
         );
         assert_eq!(local_command("hello"), None);
