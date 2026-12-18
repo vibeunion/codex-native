@@ -293,6 +293,14 @@ pub(super) fn init_provider_ui_state(
         meta_context_window_input: new_input("128000", window, cx),
         meta_max_output_input: new_input("16384", window, cx),
         meta_vision_override: None,
+        ccswitch_link_input: new_masked_input(
+            "ccswitch://v1/import?resource=provider&app=codex&...",
+            window,
+            cx,
+        ),
+        ccswitch_preview: None,
+        ccswitch_activate: false,
+        ccswitch_error: String::new(),
     }
 }
 

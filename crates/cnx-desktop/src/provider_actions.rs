@@ -56,14 +56,220 @@ impl PiDesktopApp {
         }
     }
 
-    pub(crate) fn save_provider_registry(&mut self) {
-        if let Err(err) = self
+    pub(crate) fn save_provider_registry(&mut self) -> bool {
+        match self
             .provider_ui
             .provider_registry_store
             .save(&self.provider_ui.provider_registry)
         {
-            self.settings_ui.settings_error =
-                format!("{}: {err:#}", self.tr("保存配置失败", "Save failed"));
+            Ok(()) => true,
+            Err(err) => {
+                self.settings_ui.settings_error =
+                    format!("{}: {err:#}", self.tr("保存配置失败", "Save failed"));
+                false
+            }
+        }
+    }
+
+    pub(crate) fn parse_ccswitch_link_action(&mut self, cx: &mut Context<Self>) {
+        self.settings_ui.settings_error.clear();
+        let raw = self
+            .provider_ui
+            .ccswitch_link_input
+            .read(cx)
+            .unmask_value()
+            .to_string();
+        match cnx_runtime::ccswitch::parse_ccswitch_codex_link(&raw) {
+            Ok(provider) => {
+                self.provider_ui.ccswitch_activate = provider.activate;
+                self.provider_ui.ccswitch_preview = Some(provider);
+                self.provider_ui.ccswitch_error.clear();
+            }
+            Err(err) => {
+                self.provider_ui.ccswitch_preview = None;
+                self.provider_ui.ccswitch_activate = false;
+                self.provider_ui.ccswitch_error = format!(
+                    "{}: {err}",
+                    self.tr("无法解析 ccswitch 链接", "Invalid ccswitch link")
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn read_ccswitch_link_from_clipboard_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            self.provider_ui.ccswitch_preview = None;
+            self.provider_ui.ccswitch_error = self
+                .tr("剪贴板中没有文本内容", "Clipboard does not contain text")
+                .to_string();
+            cx.notify();
+            return;
+        };
+        self.provider_ui
+            .ccswitch_link_input
+            .update(cx, |input, cx| {
+                input.set_value(text.trim().to_string(), window, cx);
+            });
+        self.parse_ccswitch_link_action(cx);
+    }
+
+    pub(crate) fn toggle_ccswitch_activate_action(&mut self, cx: &mut Context<Self>) {
+        self.provider_ui.ccswitch_activate = !self.provider_ui.ccswitch_activate;
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_ccswitch_import_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.provider_ui.ccswitch_preview = None;
+        self.provider_ui.ccswitch_activate = false;
+        self.provider_ui.ccswitch_error.clear();
+        self.provider_ui
+            .ccswitch_link_input
+            .update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+            });
+        cx.notify();
+    }
+
+    pub(crate) fn confirm_ccswitch_import_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(provider) = self.provider_ui.ccswitch_preview.clone() else {
+            return;
+        };
+        self.settings_ui.settings_error.clear();
+        let current_raw = self
+            .provider_ui
+            .ccswitch_link_input
+            .read(cx)
+            .unmask_value()
+            .to_string();
+        match cnx_runtime::ccswitch::parse_ccswitch_codex_link(&current_raw) {
+            Ok(current) if current == provider => {}
+            Ok(_) => {
+                self.provider_ui.ccswitch_preview = None;
+                self.provider_ui.ccswitch_error = self
+                    .tr(
+                        "链接已修改，请重新解析后再确认导入。",
+                        "The link changed; parse it again before importing.",
+                    )
+                    .to_string();
+                cx.notify();
+                return;
+            }
+            Err(err) => {
+                self.provider_ui.ccswitch_preview = None;
+                self.provider_ui.ccswitch_error = format!(
+                    "{}: {err}",
+                    self.tr("无法解析 ccswitch 链接", "Invalid ccswitch link")
+                );
+                cx.notify();
+                return;
+            }
+        }
+        if !desktop_state::validate_endpoint(&provider.base_url) {
+            self.provider_ui.ccswitch_error = self
+                .tr(
+                    "端点 URL 无效，请检查链接中的 endpoint。",
+                    "Invalid endpoint URL in the ccswitch link.",
+                )
+                .to_string();
+            cx.notify();
+            return;
+        }
+        let activate = self.provider_ui.ccswitch_activate;
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let previous_channel_id = self.provider_ui.provider_registry.find_matching_channel_id(
+            &provider.name,
+            &provider.base_url,
+            provider.wire_api,
+        );
+        let previous_key = previous_channel_id
+            .as_ref()
+            .and_then(|id| creds.get_channel_key(id).ok().flatten());
+        let previous_registry = self.provider_ui.provider_registry.clone();
+        match self
+            .provider_ui
+            .provider_registry
+            .import_ccswitch_codex_provider(&provider, &creds, activate)
+        {
+            Ok(outcome) => {
+                if !self.save_provider_registry() {
+                    self.provider_ui.provider_registry = previous_registry;
+                    match (previous_channel_id.as_ref(), previous_key) {
+                        (Some(id), Some(key)) => {
+                            let _ = creds.save_channel_key(id, key);
+                        }
+                        _ => {
+                            let _ = creds.remove_channel_key(&outcome.channel_id);
+                        }
+                    }
+                    self.provider_ui.ccswitch_error = format!(
+                        "{}: {}",
+                        self.tr("保存配置失败", "Save failed"),
+                        self.settings_ui.settings_error
+                    );
+                    cx.notify();
+                    return;
+                }
+                self.sync_active_target_to_fields(window, cx);
+                self.provider_ui.selected_node =
+                    settings::ProviderNavSelection::Channel(outcome.channel_id.clone());
+                self.load_channel_into_editor(&outcome.channel_id, window, cx);
+                self.provider_ui.ccswitch_preview = None;
+                self.provider_ui.ccswitch_activate = false;
+                self.provider_ui.ccswitch_error.clear();
+                self.provider_ui
+                    .ccswitch_link_input
+                    .update(cx, |input, cx| {
+                        input.set_value(String::new(), window, cx);
+                    });
+                let mut status = match (self.language, outcome.channel_created) {
+                    (Language::Chinese, true) => {
+                        format!("已从 ccswitch 链接导入供应商「{}」", provider.name)
+                    }
+                    (Language::Chinese, false) => {
+                        format!("已从 ccswitch 链接更新供应商「{}」", provider.name)
+                    }
+                    (Language::English, true) => {
+                        format!("Imported provider \"{}\" from ccswitch link", provider.name)
+                    }
+                    (Language::English, false) => {
+                        format!("Updated provider \"{}\" from ccswitch link", provider.name)
+                    }
+                };
+                if outcome.activated {
+                    status.push_str(self.tr("，并已切换到该模型", ", activated its model"));
+                }
+                if provider.models.is_empty() {
+                    status.push_str(self.tr(
+                        "；链接未指定模型，请手动添加模型。",
+                        "; no model in link, add one manually.",
+                    ));
+                }
+                self.status_message = status;
+                cx.notify();
+            }
+            Err(err) => {
+                self.provider_ui.ccswitch_error = format!(
+                    "{}: {err:#}",
+                    self.tr(
+                        "导入 ccswitch 供应商失败",
+                        "Failed to import ccswitch provider"
+                    )
+                );
+                cx.notify();
+            }
         }
     }
 

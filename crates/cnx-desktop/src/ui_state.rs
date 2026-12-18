@@ -340,6 +340,10 @@ pub(crate) struct ProviderUiState {
     pub(crate) meta_context_window_input: Entity<InputState>,
     pub(crate) meta_max_output_input: Entity<InputState>,
     pub(crate) meta_vision_override: Option<bool>,
+    pub(crate) ccswitch_link_input: Entity<InputState>,
+    pub(crate) ccswitch_preview: Option<cnx_runtime::ccswitch::CcswitchCodexProvider>,
+    pub(crate) ccswitch_activate: bool,
+    pub(crate) ccswitch_error: String,
 }
 
 pub(crate) struct SidebarState {

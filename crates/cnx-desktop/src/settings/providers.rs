@@ -1,5 +1,6 @@
 use super::*;
 use cnx_runtime::auth::{AuthProvider, CredentialStore};
+use cnx_runtime::ccswitch::CcswitchWarning;
 use cnx_runtime::provider_registry::{
     wire_api_display_label, wire_api_endpoint_preview, ModelSource, WireApi, CHANNEL_PRESETS,
 };
@@ -957,6 +958,269 @@ impl PiDesktopApp {
                 })),
             );
 
+        let ccswitch_error = self.provider_ui.ccswitch_error.clone();
+        let ccswitch_preview = self.provider_ui.ccswitch_preview.clone();
+        let ccswitch_masked = self
+            .provider_ui
+            .ccswitch_link_input
+            .read(cx)
+            .presentation()
+            .is_masked();
+        let ccswitch_row = |label: &'static str, value: SharedString| {
+            div()
+                .h_flex()
+                .items_start()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w(px(92.))
+                        .flex_shrink_0()
+                        .text_size(small_text)
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(small_text)
+                        .text_color(rgb(c.text_primary))
+                        .child(value),
+                )
+        };
+
+        let mut ccswitch_card = div()
+            .v_flex()
+            .gap(px(8.))
+            .p(px(14.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgba(c.settings_border))
+            .bg(rgba(c.card_user_bg))
+            .child(
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .v_flex()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(font_size)
+                                    .font_medium()
+                                    .text_color(rgb(c.text_primary))
+                                    .child(self.tr(
+                                        "从 ccswitch 链接导入",
+                                        "Import from ccswitch Link",
+                                    )),
+                            )
+                            .child(settings_caption(
+                                self.tr(
+                                    "支持 ccswitch://v1/import?resource=provider&app=codex 链接；先解析预览，再确认导入。",
+                                    "Supports ccswitch://v1/import?resource=provider&app=codex links; parse to preview, then confirm.",
+                                ),
+                                font_size,
+                                c,
+                            )),
+                    )
+                    .child(
+                        settings_secondary_button(
+                            "ccswitch-read-clipboard-btn",
+                            self.tr("读取剪贴板", "Read Clipboard"),
+                            Glyph::Download,
+                            small_text,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.read_ccswitch_link_from_clipboard_action(window, cx);
+                        })),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div().flex_1().min_w(px(180.)).child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .h(px(32.))
+                                .child(SettingsField::new(
+                                    &self.provider_ui.ccswitch_link_input,
+                                    settings_input(
+                                        Input::new(&self.provider_ui.ccswitch_link_input),
+                                        px(32.),
+                                        font_size,
+                                        c,
+                                    )
+                                    .w_full()
+                                    .pr(px(40.)),
+                                    c,
+                                    self.preferences.reduced_motion,
+                                ))
+                                .child(
+                                    api_key_visibility_button(ccswitch_masked, self.language)
+                                        .absolute()
+                                        .right(px(5.))
+                                        .top(px(4.))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.provider_ui.ccswitch_link_input.update(
+                                                cx,
+                                                |state, cx| {
+                                                    state.toggle_masked(window, cx);
+                                                },
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                    )
+                    .child(
+                        Button::new("ccswitch-parse-btn")
+                            .secondary()
+                            .small()
+                            .h(px(32.))
+                            .px(px(12.))
+                            .rounded(px(8.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(small_text)
+                                    .child(Icon::new(Glyph::Download).size(px(13.)))
+                                    .child(self.tr("解析链接", "Parse Link")),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.parse_ccswitch_link_action(cx);
+                            })),
+                    ),
+            );
+        if !ccswitch_error.is_empty() {
+            ccswitch_card = ccswitch_card.child(
+                div()
+                    .text_size(small_text)
+                    .text_color(rgb(c.workflow_error))
+                    .child(ccswitch_error),
+            );
+        }
+        if let Some(preview) = ccswitch_preview {
+            let models_text: SharedString = if preview.models.is_empty() {
+                self.tr("（未指定模型）", "(no model specified)").into()
+            } else {
+                preview.models.join(", ").into()
+            };
+            let activate_label = if self.provider_ui.ccswitch_activate {
+                self.tr("导入后立即切换：开", "Activate after import: On")
+            } else {
+                self.tr("导入后立即切换：关", "Activate after import: Off")
+            };
+            let mut preview_card = div()
+                .v_flex()
+                .gap(px(6.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgba(c.settings_border))
+                .bg(rgba(c.card_bg))
+                .child(ccswitch_row(
+                    self.tr("供应商名称", "Provider"),
+                    preview.name.clone().into(),
+                ))
+                .child(ccswitch_row("Base URL", preview.base_url.clone().into()))
+                .child(ccswitch_row(
+                    self.tr("接口协议", "API Format"),
+                    wire_api_display_label(preview.wire_api).into(),
+                ))
+                .child(ccswitch_row("API Key", preview.masked_api_key().into()))
+                .child(ccswitch_row(self.tr("模型", "Model"), models_text));
+            for warning in &preview.warnings {
+                let warning_text = match warning {
+                    CcswitchWarning::IgnoredUsageFields => self.tr(
+                        "已忽略用量查询字段（不会执行链接中的脚本）。",
+                        "Ignored usage query fields (scripts in links are never executed).",
+                    ),
+                    CcswitchWarning::IgnoredIconUrl => self.tr(
+                        "已忽略 iconUrl（不会自动下载远程图标）。",
+                        "Ignored iconUrl (remote icons are not downloaded).",
+                    ),
+                    CcswitchWarning::MultipleEndpoints => self.tr(
+                        "链接包含多个 endpoint，当前仅导入第一个。",
+                        "Link contains multiple endpoints; only the first one is imported.",
+                    ),
+                    CcswitchWarning::InsecureHttpEndpoint => self.tr(
+                        "端点使用 HTTP 而非 HTTPS，请仅在可信网络中使用。",
+                        "Endpoint uses HTTP instead of HTTPS; use it only on trusted networks.",
+                    ),
+                    CcswitchWarning::LocalOrPrivateEndpoint => self.tr(
+                        "端点指向本机或内网地址，请确认你信任该服务。",
+                        "Endpoint points to localhost or a private network address; import it only if you trust it.",
+                    ),
+                    CcswitchWarning::MissingModel => self.tr(
+                        "链接未指定模型；导入后需手动添加模型。",
+                        "No model in the link; add one to the provider after import.",
+                    ),
+                };
+                preview_card = preview_card.child(
+                    div()
+                        .text_size(small_text)
+                        .text_color(rgb(c.workflow_error))
+                        .child(format!("⚠ {warning_text}")),
+                );
+            }
+            preview_card = preview_card.child(
+                h_flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("ccswitch-confirm-import-btn")
+                            .primary()
+                            .small()
+                            .h(px(30.))
+                            .px(px(12.))
+                            .rounded(px(8.))
+                            .child(
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(small_text)
+                                    .child(Icon::new(Glyph::Check).size(px(13.)))
+                                    .child(self.tr("确认导入", "Import")),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.confirm_ccswitch_import_action(window, cx);
+                            })),
+                    )
+                    .child(
+                        settings_secondary_button(
+                            "ccswitch-toggle-activate-btn",
+                            activate_label,
+                            Glyph::Check,
+                            small_text,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_ccswitch_activate_action(cx);
+                        })),
+                    )
+                    .child(
+                        Button::new("ccswitch-cancel-btn")
+                            .ghost()
+                            .small()
+                            .h(px(30.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .text_size(small_text)
+                            .child(self.tr("取消", "Cancel"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_ccswitch_import_action(window, cx);
+                            })),
+                    ),
+            );
+            ccswitch_card = ccswitch_card.child(preview_card);
+        }
+
         let oauth_box = div()
             .p(px(14.))
             .rounded(px(10.))
@@ -1066,6 +1330,7 @@ impl PiDesktopApp {
             .child(header)
             .child(preset_grid)
             .child(custom_and_scan_row)
+            .child(ccswitch_card)
             .child(oauth_box)
             .into_any_element()
     }

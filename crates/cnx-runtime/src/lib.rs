@@ -46,7 +46,7 @@ pub use cnx_mcp as mcp;
 pub use cnx_policy::{audit_log, codex_rules, dlp, hook_trust, hooks, output_spool, runtime};
 pub use cnx_protocol::session;
 pub use cnx_providers::{
-    auth, codex_config, endpoint_is_amazon_bedrock, endpoint_is_google_vertex,
+    auth, ccswitch, codex_config, endpoint_is_amazon_bedrock, endpoint_is_google_vertex,
     endpoint_supports_openai_service_tier, endpoint_supports_persistent_prompt_cache, keychain,
     local_llm, model_capabilities, provider, provider_registry, proxy, quota_otel,
 };

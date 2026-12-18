@@ -32,6 +32,7 @@ Captured from the native GPUI desktop build at a 1200 × 800 logical window size
 * **AgentConfig Bundle compatibility**: Import/export of VibeUnion `.acfg` bundles and `agentconfig://` deep-link payloads, with shared credential-free exchange and encrypted self backups.
 * **Codex Harness compatibility**: Codex Harness is the default desktop runtime, with the same CodexStrict session contract plus a stdio JSON-RPC harness for external hosts; sessions support import/export/fork and Pi-native runtime forks.
 * **Authentication**: API keys, ChatGPT OAuth, Provider OAuth account authorization, and OAuth 2.0 PKCE for configured providers.
+* **CC Switch link import**: Paste a `ccswitch://v1/import?resource=provider&app=codex` link in Provider Settings to preview and import its Codex provider, endpoint, model, and API key.
 
 Provider OAuth uses the provider browser login flow. It authorizes a provider account but does not configure model access in this app. For GLM model requests, configure a separate Coding Plan API key and its matching endpoint.
 
