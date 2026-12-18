@@ -74,6 +74,8 @@ zbus = { version = "5.19.0", default-features = false, features = ["async-io", "
 # Remove once nsh-platform-gpui publishes an upstream fix.
 [patch.crates-io]
 nsh-platform-gpui = { path = "vendor/nsh-platform-gpui" }
+# Temporary backport for the Windows startup repaint wake (see vendor/gpui-fast-windows/PATCHES.md).
+gpui-fast-windows = { path = "vendor/gpui-fast-windows" }
 
 [profile.release]
 lto = "thin"
