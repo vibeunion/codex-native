@@ -271,9 +271,10 @@ pub fn probe_codex_binary(path: &Path, source: CodexBinarySource) -> Option<Code
 /// 3. System `PATH` & common installation directories
 pub fn detect_codex_engine() -> CodexEngineStatus {
     let env_override = std::env::var_os("CODEX_NATIVE_CODEX_BIN").map(PathBuf::from);
-    let bundled = std::env::current_exe()
-        .ok()
-        .map(|exe| bundled_codex_candidates_for_exe(&exe))
+    let current_exe = std::env::current_exe().ok();
+    let bundled = current_exe
+        .as_deref()
+        .map(bundled_codex_candidates_for_exe)
         .unwrap_or_default();
     let managed = managed_codex_binary_path();
     let system = system_codex_candidates();
@@ -289,28 +290,24 @@ pub fn detect_codex_engine() -> CodexEngineStatus {
     // Release packages ship `codex-harness.zst`; when no official `codex`
     // binary is present, use that bundled harness instead of downloading the
     // official engine from the network (required for intranet deployments).
-    bundled_harness_engine_status().unwrap_or(status)
+    current_exe
+        .as_deref()
+        .and_then(|exe| {
+            bundled_harness_engine_status(
+                exe,
+                crate::bundled_harness::managed_harness_binary_path().as_deref(),
+            )
+        })
+        .unwrap_or(status)
 }
 
 /// Reports the bundled `codex-harness` payload as an installed local engine.
 ///
-/// Prefers the extracted managed binary, then the packaged archive beside the
-/// executable so a partially completed first-run extraction still counts.
-pub fn bundled_harness_engine_status() -> Option<CodexEngineStatus> {
-    if let Some(binary) = crate::bundled_harness::managed_harness_binary_path() {
-        if let Some(status) = bundled_harness_engine_status_at(&binary) {
-            return Some(status);
-        }
-    }
-    let exe = std::env::current_exe().ok()?;
-    let archive = crate::bundled_harness::bundled_harness_archive_path_for_exe(&exe)?;
-    bundled_harness_engine_status_at(&archive)
-}
-
-pub fn bundled_harness_engine_status_at(path: &Path) -> Option<CodexEngineStatus> {
-    if !path.is_file() {
-        return None;
-    }
+/// The managed binary may belong to a different installation. Only this
+/// executable's archive establishes that the current build ships the harness.
+fn bundled_harness_engine_status(exe: &Path, managed: Option<&Path>) -> Option<CodexEngineStatus> {
+    let archive = crate::bundled_harness::bundled_harness_archive_path_for_exe(exe)?;
+    let path = managed.filter(|p| p.is_file()).unwrap_or(&archive);
     Some(CodexEngineStatus {
         installed: true,
         binary_path: Some(path.to_path_buf()),
@@ -985,14 +982,20 @@ mod tests {
     #[test]
     fn bundled_harness_is_reported_as_installed_fallback() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("codex-harness");
-        assert!(bundled_harness_engine_status_at(&missing).is_none());
+        let exe = dir.path().join("app");
+        let binary = dir.path().join("codex-harness");
+        fs::write(&binary, b"harness").unwrap();
+        assert!(bundled_harness_engine_status(&exe, Some(&binary)).is_none());
 
-        fs::write(&missing, b"harness").unwrap();
-        let st = bundled_harness_engine_status_at(&missing).unwrap();
+        let archive = dir.path().join(crate::bundled_harness::BUNDLED_HARNESS_ARCHIVE_NAME);
+        fs::write(&archive, b"archive").unwrap();
+        let pending = bundled_harness_engine_status(&exe, None).unwrap();
+        assert_eq!(pending.binary_path.as_deref(), Some(archive.as_path()));
+        assert!(pending.official_app_server_binary().is_none());
+        let st = bundled_harness_engine_status(&exe, Some(&binary)).unwrap();
         assert!(st.installed);
         assert_eq!(st.source, Some(CodexBinarySource::BundledHarness));
-        assert_eq!(st.binary_path.as_deref(), Some(missing.as_path()));
+        assert_eq!(st.binary_path.as_deref(), Some(binary.as_path()));
         assert!(st.version.as_deref().unwrap().starts_with("codex-harness "));
         // Not the official app-server protocol: the desktop bridge must keep
         // running turns on the built-in runtime instead of spawning it.
