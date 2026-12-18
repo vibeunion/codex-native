@@ -692,6 +692,15 @@ pub(crate) fn heading(title: impl Into<SharedString>) -> Div {
     div().text_size(px(18.)).font_semibold().child(title.into())
 }
 
+/// Transparent spacer that drags the native window (Windows hit-tests this region).
+pub(crate) fn window_drag_spacer() -> Div {
+    div()
+        .h_full()
+        .flex_1()
+        .min_w(px(0.))
+        .window_control_area(gpui::WindowControlArea::Drag)
+}
+
 #[cfg(test)]
 mod keymap_and_layout_persistence_tests {
     use super::{
