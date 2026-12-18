@@ -1310,9 +1310,7 @@ mod imp {
             if let Some(protected) =
                 crate::command_guard::command_writes_protected_metadata(&check_str)
             {
-                eprintln!(
-                    "Sandbox blocked write to protected metadata ({protected})"
-                );
+                eprintln!("Sandbox blocked write to protected metadata ({protected})");
                 return 126;
             }
         }
@@ -1327,8 +1325,9 @@ mod imp {
                     .collect()
             })
             .unwrap_or_default();
-        let _metadata_guard = (level == WindowsRestrictionLevel::WorkspaceWrite)
-            .then(|| ProtectedMetadataReadOnlyGuard::acquire_for_workspace(&cwd, &writable_roots_from_env));
+        let _metadata_guard = (level == WindowsRestrictionLevel::WorkspaceWrite).then(|| {
+            ProtectedMetadataReadOnlyGuard::acquire_for_workspace(&cwd, &writable_roots_from_env)
+        });
 
         let Some(job) = create_hardened_job_object() else {
             eprintln!("cnx windows sandbox helper: failed creating hardened Win32 JobObject");
@@ -1778,14 +1777,32 @@ mod tests {
         let cfg_file = codex_dir.join("config.toml");
         std::fs::write(&hook_file, "#!/bin/sh\nexit 0\n").unwrap();
         std::fs::write(&cfg_file, "model = \"default\"\n").unwrap();
-        assert!(!std::fs::metadata(&hook_file).unwrap().permissions().readonly());
-        assert!(!std::fs::metadata(&cfg_file).unwrap().permissions().readonly());
+        assert!(!std::fs::metadata(&hook_file)
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(!std::fs::metadata(&cfg_file)
+            .unwrap()
+            .permissions()
+            .readonly());
         {
             let _guard = ProtectedMetadataReadOnlyGuard::acquire_for_workspace(dir.path(), &[]);
-            assert!(std::fs::metadata(&hook_file).unwrap().permissions().readonly());
-            assert!(std::fs::metadata(&cfg_file).unwrap().permissions().readonly());
+            assert!(std::fs::metadata(&hook_file)
+                .unwrap()
+                .permissions()
+                .readonly());
+            assert!(std::fs::metadata(&cfg_file)
+                .unwrap()
+                .permissions()
+                .readonly());
         }
-        assert!(!std::fs::metadata(&hook_file).unwrap().permissions().readonly());
-        assert!(!std::fs::metadata(&cfg_file).unwrap().permissions().readonly());
+        assert!(!std::fs::metadata(&hook_file)
+            .unwrap()
+            .permissions()
+            .readonly());
+        assert!(!std::fs::metadata(&cfg_file)
+            .unwrap()
+            .permissions()
+            .readonly());
     }
 }

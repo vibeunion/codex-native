@@ -922,9 +922,9 @@ pub fn snapshot_to_saved_workflow(snapshot: &WorkflowSnapshot) -> SavedWorkflowS
                             model_tier: "inherit".into(),
                             verify_cmd: None,
                             resume_worker_id: None,
-                    stage_index: None,
-                    stage_label: None,
-                    workspace_root: None,
+                            stage_index: None,
+                            stage_label: None,
+                            workspace_root: None,
                         })
                         .collect()
                 })
@@ -1095,7 +1095,8 @@ pub fn reconcile_crashed_workflow_journals_in_dir(
         snap.interrupt();
         if snap.delivery.trim().is_empty() {
             snap.delivery =
-                "Recovered interrupted workflow after host restart; ready to Amend & Resume.".into();
+                "Recovered interrupted workflow after host restart; ready to Amend & Resume."
+                    .into();
         }
         let next_seq = events.last().map(|e| e.seq + 1).unwrap_or(1);
         let settle_ev = WorkflowJournalEvent {

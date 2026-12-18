@@ -1001,13 +1001,15 @@ impl PiDesktopApp {
                                         .disabled(busy)
                                         .tooltip("Discard line")
                                         .child("↩")
-                                        .on_click(move |_, _, cx| {
-                                            app_d.update(cx, |this, cx| {
-                                                this.apply_review_diff_line(
-                                                    hidx, lidx, false, true, cx,
-                                                );
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                app_d.update(cx, |this, cx| {
+                                                    this.apply_review_diff_line(
+                                                        hidx, lidx, false, true, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
                                     )
                                 })
                                 .when(half_can_unstage, |row| {
@@ -1024,13 +1026,15 @@ impl PiDesktopApp {
                                         .disabled(busy)
                                         .tooltip("Unstage line")
                                         .child("-")
-                                        .on_click(move |_, _, cx| {
-                                            app_u.update(cx, |this, cx| {
-                                                this.apply_review_diff_line(
-                                                    hidx, lidx, true, true, cx,
-                                                );
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                app_u.update(cx, |this, cx| {
+                                                    this.apply_review_diff_line(
+                                                        hidx, lidx, true, true, cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
                                     )
                                 })
                                 .child(

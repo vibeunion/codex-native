@@ -125,13 +125,7 @@ impl TweakControlSpec {
     }
 
     pub fn quantized_ratio_slider_value(&self, ratio: f32) -> String {
-        let TweakControlKind::Slider {
-            min,
-            max,
-            step,
-            ..
-        } = &self.kind
-        else {
+        let TweakControlKind::Slider { min, max, step, .. } = &self.kind else {
             return self.default_value_string();
         };
         let lo = min.min(*max);
@@ -357,7 +351,14 @@ impl SessionWidgetStateStore {
             .map(|c| (c.key.clone(), c.default_value_string()))
             .collect();
         let model_json = serde_json::to_string(&defaults).unwrap_or_default();
-        self.upsert_raw(session_id, widget_id, title, &model_json, "reset=true", defaults);
+        self.upsert_raw(
+            session_id,
+            widget_id,
+            title,
+            &model_json,
+            "reset=true",
+            defaults,
+        );
     }
 
     #[allow(dead_code)]
@@ -365,10 +366,7 @@ impl SessionWidgetStateStore {
         self.by_session.remove(session_id);
     }
 
-    pub fn export_session_json(
-        &self,
-        session_id: &str,
-    ) -> HashMap<String, serde_json::Value> {
+    pub fn export_session_json(&self, session_id: &str) -> HashMap<String, serde_json::Value> {
         let Some(entries) = self.by_session.get(session_id) else {
             return HashMap::new();
         };
@@ -392,7 +390,8 @@ impl SessionWidgetStateStore {
         let sess = self.by_session.entry(session_id.to_string()).or_default();
         for (wid, val) in raw_map.iter().take(32) {
             if let Ok(mut parsed) = serde_json::from_value::<WidgetStateEntry>(val.clone()) {
-                let (m, p) = bound_widget_state_pair(&parsed.model_content, &parsed.private_content);
+                let (m, p) =
+                    bound_widget_state_pair(&parsed.model_content, &parsed.private_content);
                 parsed.model_content = m;
                 parsed.private_content = p;
                 if parsed.widget_id.trim().is_empty() {
@@ -418,7 +417,10 @@ impl SessionWidgetStateStore {
             } else {
                 entry.title.as_str()
             };
-            lines.push(format!("- {} (`{}`): {}", heading, entry.widget_id, trimmed));
+            lines.push(format!(
+                "- {} (`{}`): {}",
+                heading, entry.widget_id, trimmed
+            ));
         }
         if lines.is_empty() {
             return None;
@@ -576,14 +578,37 @@ mod tests {
         assert_eq!(stepped, "8");
         assert_eq!(controls[0].display_value(Some(&stepped)), "8x");
 
-        store.apply_control_change("s1", "panel-1", "Runtime Knobs", &controls, "concurrency", stepped);
-        let toggled = controls[1].toggle_switch_value(store.control_value("s1", "panel-1", "cache"));
+        store.apply_control_change(
+            "s1",
+            "panel-1",
+            "Runtime Knobs",
+            &controls,
+            "concurrency",
+            stepped,
+        );
+        let toggled =
+            controls[1].toggle_switch_value(store.control_value("s1", "panel-1", "cache"));
         assert_eq!(toggled, "true");
-        store.apply_control_change("s1", "panel-1", "Runtime Knobs", &controls, "cache", toggled);
+        store.apply_control_change(
+            "s1",
+            "panel-1",
+            "Runtime Knobs",
+            &controls,
+            "cache",
+            toggled,
+        );
 
-        let cycled = controls[2].cycle_select_value(store.control_value("s1", "panel-1", "profile"));
+        let cycled =
+            controls[2].cycle_select_value(store.control_value("s1", "panel-1", "profile"));
         assert_eq!(cycled, "strict");
-        store.apply_control_change("s1", "panel-1", "Runtime Knobs", &controls, "profile", cycled);
+        store.apply_control_change(
+            "s1",
+            "panel-1",
+            "Runtime Knobs",
+            &controls,
+            "profile",
+            cycled,
+        );
 
         let ctx = store.format_session_model_context("s1").unwrap();
         assert!(ctx.contains("\"concurrency\":\"8\""));
@@ -591,9 +616,15 @@ mod tests {
         assert!(ctx.contains("\"profile\":\"strict\""));
 
         store.reset_widget("s1", "panel-1", "Runtime Knobs", &controls);
-        assert_eq!(store.control_value("s1", "panel-1", "concurrency"), Some("4"));
+        assert_eq!(
+            store.control_value("s1", "panel-1", "concurrency"),
+            Some("4")
+        );
         assert_eq!(store.control_value("s1", "panel-1", "cache"), Some("false"));
-        assert_eq!(store.control_value("s1", "panel-1", "profile"), Some("balanced"));
+        assert_eq!(
+            store.control_value("s1", "panel-1", "profile"),
+            Some("balanced")
+        );
     }
 
     #[test]
@@ -616,7 +647,10 @@ mod tests {
                 body: "| case | p99 |\n| a | 4ms |".into(),
             },
         ];
-        assert_eq!(chips[0].display_chip_title(true), "文件片段: src/lib.rs:L12-L24");
+        assert_eq!(
+            chips[0].display_chip_title(true),
+            "文件片段: src/lib.rs:L12-L24"
+        );
         let serialized = format_quote_chips_for_prompt(&chips).unwrap();
         assert!(serialized.contains("lines=\"12-24\""));
         assert!(serialized.contains("pub fn run() {}"));

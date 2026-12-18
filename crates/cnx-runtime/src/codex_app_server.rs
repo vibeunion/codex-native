@@ -287,10 +287,7 @@ fn map_item_to_tool_call(item: &Value) -> Option<(String, String, Value)> {
             Some((id, "web_search".into(), json!({ "query": query })))
         }
         "imageView" => {
-            let path = item
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
+            let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
             Some((id, "view_image".into(), json!({ "path": path })))
         }
         _ => None,
@@ -395,10 +392,7 @@ fn extract_completed_tool_output(item: &Value) -> (String, bool) {
             (format!("Searched web for: {query}"), is_error)
         }
         "imageView" => {
-            let path = item
-                .get("path")
-                .and_then(Value::as_str)
-                .unwrap_or("image");
+            let path = item.get("path").and_then(Value::as_str).unwrap_or("image");
             (format!("Viewed image: {path}"), is_error)
         }
         _ => (String::new(), is_error),
@@ -409,10 +403,7 @@ fn extract_completed_tool_images(item: &Value) -> Vec<ImageAttachment> {
     let mut images = Vec::new();
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
     if item_type == "mcpToolCall" {
-        if let Some(content) = item
-            .pointer("/result/content")
-            .and_then(Value::as_array)
-        {
+        if let Some(content) = item.pointer("/result/content").and_then(Value::as_array) {
             for entry in content {
                 if entry.get("type").and_then(Value::as_str) == Some("image") {
                     if let Some(raw_data) = entry
@@ -542,7 +533,11 @@ fn resolve_refreshed_auth_tokens(spec: &CodexAppServerTurnSpec) -> Result<Value>
         if let Some(cred) = accounts
             .values()
             .find(|c| !c.access_token.trim().is_empty() && !c.is_expired(now))
-            .or_else(|| accounts.values().find(|c| !c.access_token.trim().is_empty()))
+            .or_else(|| {
+                accounts
+                    .values()
+                    .find(|c| !c.access_token.trim().is_empty())
+            })
         {
             let acct_id = cred
                 .account_id
@@ -2751,7 +2746,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn escalated_approval_bypasses_wildcard_and_bridges_mcp_elicitation_rollback_and_images() {
+    async fn escalated_approval_bypasses_wildcard_and_bridges_mcp_elicitation_rollback_and_images()
+    {
         assert!(!request_requires_fresh_unsandboxed_approval(&json!({
             "command": "cargo test"
         })));
@@ -2897,9 +2893,9 @@ mod tests {
         tokio::spawn(async move {
             if let Some(req) = elicit_rx.recv().await {
                 assert_eq!(req.server_id, "playwright");
-                let _ = req
-                    .responder
-                    .send(cnx_mcp::McpElicitationResponse::accept(json!({ "env": "staging" })));
+                let _ = req.responder.send(cnx_mcp::McpElicitationResponse::accept(
+                    json!({ "env": "staging" }),
+                ));
             }
         });
 
@@ -2942,6 +2938,9 @@ mod tests {
                 }
             }
         }
-        assert!(saw_img, "MCP tool image must propagate through ToolCallFinished");
+        assert!(
+            saw_img,
+            "MCP tool image must propagate through ToolCallFinished"
+        );
     }
 }

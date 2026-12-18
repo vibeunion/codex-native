@@ -1054,10 +1054,7 @@ mod tests {
             parse_ppid_from_proc_stat("4123 (node (worker 2)) S 3980 3980 3980 0 -1 4194304"),
             Some(3980)
         );
-        assert_eq!(
-            parse_ppid_from_proc_stat("99 (sh) R 1 99 99 0 -1"),
-            Some(1)
-        );
+        assert_eq!(parse_ppid_from_proc_stat("99 (sh) R 1 99 99 0 -1"), Some(1));
         assert_eq!(parse_ppid_from_proc_stat("malformed"), None);
     }
 }

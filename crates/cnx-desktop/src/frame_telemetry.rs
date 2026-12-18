@@ -314,8 +314,7 @@ impl FrameTelemetryStore {
     }
 
     pub fn record_full_segment_cache_hit(&mut self) {
-        self.prefix_cache.full_segment_hits =
-            self.prefix_cache.full_segment_hits.saturating_add(1);
+        self.prefix_cache.full_segment_hits = self.prefix_cache.full_segment_hits.saturating_add(1);
     }
 
     pub fn record_incremental_prefix_hit(&mut self, frozen_bytes: usize) {

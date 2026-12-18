@@ -99,7 +99,11 @@ impl Render for ComposerView {
             .caches
             .frame_telemetry
             .borrow_mut()
-            .record_sub_view_render(SubViewKind::Composer, now.saturating_duration_since(t0), now);
+            .record_sub_view_render(
+                SubViewKind::Composer,
+                now.saturating_duration_since(t0),
+                now,
+            );
         el
     }
 }

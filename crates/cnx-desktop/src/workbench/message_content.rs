@@ -500,7 +500,8 @@ impl PiDesktopApp {
                     }
                 }
                 CachedAssistantSegment::GenerativeUi(node) => {
-                    let quote_summary = crate::generative_ui::summarize_ui_node_for_quote(node.as_ref());
+                    let quote_summary =
+                        crate::generative_ui::summarize_ui_node_for_quote(node.as_ref());
                     let msg_origin = format!("{message_id}:ui:{idx}");
                     elements.push(
                         div()
@@ -746,7 +747,10 @@ pub(super) fn find_stable_markdown_prefix_boundary(text: &str) -> usize {
         let trimmed = raw_line.trim();
 
         if let Some((fence_char, fence_len)) = active_fence {
-            let count = trimmed.chars().take_while(|c| fence_char.starts_with(*c)).count();
+            let count = trimmed
+                .chars()
+                .take_while(|c| fence_char.starts_with(*c))
+                .count();
             if count >= fence_len && trimmed[count..].trim().is_empty() {
                 active_fence = None;
             }
@@ -948,27 +952,21 @@ fn demo() {
         assert!(b1 > 0);
         assert!(!chunk1[..b1].contains("fn demo"));
 
-        let c1 = super::build_cached_assistant_content_incremental(
-            "m1",
-            chunk1,
-            ws,
-            &mut prefix_cache,
-        );
+        let c1 =
+            super::build_cached_assistant_content_incremental("m1", chunk1, ws, &mut prefix_cache);
         assert_eq!(prefix_cache.get("m1").map(|e| e.prefix_len), Some(b1));
         assert!(!c1.segments.is_empty());
 
-        let chunk2 = format!("{chunk1}}}
+        let chunk2 = format!(
+            "{chunk1}}}
 ```
 
-Trailing live summary sentence");
+Trailing live summary sentence"
+        );
         let b2 = super::find_stable_markdown_prefix_boundary(&chunk2);
         assert!(b2 > b1);
-        let c2 = super::build_cached_assistant_content_incremental(
-            "m1",
-            &chunk2,
-            ws,
-            &mut prefix_cache,
-        );
+        let c2 =
+            super::build_cached_assistant_content_incremental("m1", &chunk2, ws, &mut prefix_cache);
         assert_eq!(prefix_cache.get("m1").map(|e| e.prefix_len), Some(b2));
         let full = crate::workbench::build_cached_assistant_content(&chunk2, ws);
         assert_eq!(c2.has_table, full.has_table);

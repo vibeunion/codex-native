@@ -3,8 +3,8 @@ use crate::ui_primitives::{
     CycleModelQuick, Dismiss, EditPromptExternal, EmergencyStop, FindInThread, FocusComposer,
     NewTask, OpenProjectPicker, PasteImage, Settings, SettingsSection, ToggleActivityView,
     ToggleBrowserPreview, ToggleConversationOnly, TogglePlanMode, TogglePromptHistorySearch,
-    ToggleQuickAsk, ToggleReview, ToggleSearch, ToggleShortcutsModal, ToggleSidebar, ToggleTerminal,
-    ZoomIn, ZoomOut, ZoomReset,
+    ToggleQuickAsk, ToggleReview, ToggleSearch, ToggleShortcutsModal, ToggleSidebar,
+    ToggleTerminal, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::StatefulInteractiveElement;
 use gpui_kit::assets::IconName as Glyph;
@@ -1450,14 +1450,22 @@ impl Render for PiDesktopApp {
                 this.sidebar.sidebar_visible = !this.sidebar.sidebar_visible;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleConversationOnly, _, cx| this.toggle_conversation_only_mode(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| this.open_command_palette(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleConversationOnly, _, cx| {
+                this.toggle_conversation_only_mode(cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
+                this.open_command_palette(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Settings, _, cx| {
                 this.settings_ui.show_settings = !this.settings_ui.show_settings;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleBrowserPreview, window, cx| {
                 this.toggle_browser_preview_shortcut(window, cx)
             }))
@@ -1689,11 +1697,13 @@ impl Render for PiDesktopApp {
                     this.handle_dropped_external_paths(&paths.0, window, cx);
                 },
             ))
-            .bg(rgb(if viewport_width >= px(560.) || !self.settings_ui.show_settings {
-                colors.sidebar_bg
-            } else {
-                colors.root_bg
-            }))
+            .bg(rgb(
+                if viewport_width >= px(560.) || !self.settings_ui.show_settings {
+                    colors.sidebar_bg
+                } else {
+                    colors.root_bg
+                },
+            ))
             .font_family(crate::theme::UI_FONT_FAMILY)
             .text_color(rgb(colors.text_primary))
             .text_size(self.type_scale().body)
@@ -1714,7 +1724,11 @@ impl Render for PiDesktopApp {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .bg(rgb(if viewport_width >= px(560.) { colors.sidebar_bg } else { colors.root_bg }))
+                        .bg(rgb(if viewport_width >= px(560.) {
+                            colors.sidebar_bg
+                        } else {
+                            colors.root_bg
+                        }))
                         .when(!self.persistence.storage_error.is_empty(), |root| {
                             root.child(
                                 div()

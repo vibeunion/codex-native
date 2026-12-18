@@ -787,9 +787,9 @@ impl PiDesktopApp {
                             .text_size(self.ui_text(13.))
                             .font_medium()
                             .child(self.tr(
-                                "GPUI 帧耗时与子视图隔离遥测 (256 帧环形窗口)",
-                                "GPUI Frame Latency & Sub-View Isolation Telemetry (256-Frame Ring)",
-                            )),
+                            "GPUI 帧耗时与子视图隔离遥测 (256 帧环形窗口)",
+                            "GPUI Frame Latency & Sub-View Isolation Telemetry (256-Frame Ring)",
+                        )),
                     )
                     .child(
                         Button::new("reset-frame-telemetry-btn")

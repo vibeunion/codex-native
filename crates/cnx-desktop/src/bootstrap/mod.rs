@@ -175,7 +175,11 @@ impl PiDesktopApp {
             }
         };
         if let Some(view) = &self.sub_views.composer_view {
-            record_routed(crate::ui_state::DOMAIN_COMPOSER, SubViewKind::Composer, true);
+            record_routed(
+                crate::ui_state::DOMAIN_COMPOSER,
+                SubViewKind::Composer,
+                true,
+            );
             if mask & crate::ui_state::DOMAIN_COMPOSER != 0 {
                 view.update(cx, |_, cx| cx.notify());
                 routed = true;
@@ -193,7 +197,11 @@ impl PiDesktopApp {
             }
         }
         if let Some(view) = &self.sub_views.review_pane_view {
-            record_routed(crate::ui_state::DOMAIN_REVIEW, SubViewKind::ReviewPane, true);
+            record_routed(
+                crate::ui_state::DOMAIN_REVIEW,
+                SubViewKind::ReviewPane,
+                true,
+            );
             if mask & crate::ui_state::DOMAIN_REVIEW != 0 {
                 view.update(cx, |_, cx| cx.notify());
                 routed = true;

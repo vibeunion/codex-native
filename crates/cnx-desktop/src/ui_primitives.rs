@@ -90,7 +90,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(primary_key!("n"), NewTask, Some("Desktop")),
         KeyBinding::new(primary_key!("b"), ToggleSidebar, Some("Desktop")),
-        KeyBinding::new(primary_key!("shift-o"), ToggleConversationOnly, Some("Desktop")),
+        KeyBinding::new(
+            primary_key!("shift-o"),
+            ToggleConversationOnly,
+            Some("Desktop"),
+        ),
         KeyBinding::new("ctrl-x o", ToggleConversationOnly, Some("Desktop")),
         KeyBinding::new(primary_key!("k"), ToggleSearch, Some("Desktop")),
         KeyBinding::new(primary_key!(","), Settings, Some("Desktop")),

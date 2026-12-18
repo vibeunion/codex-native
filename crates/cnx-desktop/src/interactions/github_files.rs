@@ -839,9 +839,15 @@ impl PiDesktopApp {
                     });
                     this.aux_ui.last_thread_interaction_at = Some(std::time::Instant::now());
                     this.status_message = if this.language == Language::Chinese {
-                        format!("已将 PR #{} 的 CI 失败日志填入草稿（确认后按回车发送）", pr.number)
+                        format!(
+                            "已将 PR #{} 的 CI 失败日志填入草稿（确认后按回车发送）",
+                            pr.number
+                        )
                     } else {
-                        format!("Prepared PR #{} CI failure draft in composer (review before sending)", pr.number)
+                        format!(
+                            "Prepared PR #{} CI failure draft in composer (review before sending)",
+                            pr.number
+                        )
                     };
                     this.notify_composer(cx);
                 }

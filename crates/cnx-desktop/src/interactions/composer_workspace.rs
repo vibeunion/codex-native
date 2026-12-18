@@ -3783,7 +3783,10 @@ impl PiDesktopApp {
                 self.sidebar.sidebar_visible = saved_left;
                 self.review_ui.review_visible = saved_right;
                 self.status_message = self
-                    .tr("已退出纯对话专注模式，恢复侧栏布局", "Exited Conversation-Only Focus mode")
+                    .tr(
+                        "已退出纯对话专注模式，恢复侧栏布局",
+                        "Exited Conversation-Only Focus mode",
+                    )
                     .into();
                 cx.notify();
                 return;
@@ -3803,9 +3806,7 @@ impl PiDesktopApp {
                 .into();
         } else {
             self.sidebar.sidebar_visible = true;
-            self.status_message = self
-                .tr("已恢复侧栏视图", "Restored sidebar chrome")
-                .into();
+            self.status_message = self.tr("已恢复侧栏视图", "Restored sidebar chrome").into();
         }
         cx.notify();
     }
@@ -4006,11 +4007,7 @@ impl PiDesktopApp {
         out
     }
 
-    pub(crate) fn reload_extension_slot(
-        &mut self,
-        extension_id: String,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn reload_extension_slot(&mut self, extension_id: String, cx: &mut Context<Self>) {
         self.aux_ui.stopped_extension_ids.remove(&extension_id);
         if let Some(mcp_id) = extension_id.strip_prefix("mcp:") {
             self.restart_mcp_server(mcp_id, cx);
@@ -4048,9 +4045,17 @@ impl PiDesktopApp {
         let msg = if self.language == Language::Chinese {
             format!("已从远程进度无缝接管会话「{}」", self.session.title)
         } else {
-            format!("Took over active session \"{}\" from remote progress", self.session.title)
+            format!(
+                "Took over active session \"{}\" from remote progress",
+                self.session.title
+            )
         };
-        self.push_toast(crate::toast_stack::ToastKind::Success, msg.clone(), None, cx);
+        self.push_toast(
+            crate::toast_stack::ToastKind::Success,
+            msg.clone(),
+            None,
+            cx,
+        );
         self.status_message = msg;
         self.notify_transcript(cx);
         cx.notify();

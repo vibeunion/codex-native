@@ -723,8 +723,8 @@ impl PiDesktopApp {
             target.messages.push(msg);
             target.updated_at = desktop_state::now() as i64 * 1000;
         }
-        let switched_surface = is_active
-            && (self.settings_ui.show_settings || self.sidebar.selected_nav != "chat");
+        let switched_surface =
+            is_active && (self.settings_ui.show_settings || self.sidebar.selected_nav != "chat");
         if is_active {
             self.settings_ui.show_settings = false;
             self.sidebar.selected_nav = "chat";

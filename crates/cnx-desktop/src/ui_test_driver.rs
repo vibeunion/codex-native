@@ -1401,9 +1401,12 @@ fn dispatch_foreground_rpc(
             "brand": app.identity.brand_name,
         })),
         "ui/snapshot" => Ok(build_ui_snapshot(app)),
-        "ui/perf_snapshot" | "perf.snapshot" => {
-            Ok(app.caches.frame_telemetry.borrow().snapshot().to_json_value())
-        }
+        "ui/perf_snapshot" | "perf.snapshot" => Ok(app
+            .caches
+            .frame_telemetry
+            .borrow()
+            .snapshot()
+            .to_json_value()),
         "ui/perf_reset" | "perf.reset" => {
             app.caches.frame_telemetry.borrow_mut().reset();
             Ok(json!({ "ok": true }))

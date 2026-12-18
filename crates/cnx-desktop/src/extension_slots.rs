@@ -202,7 +202,10 @@ mod tests {
     #[test]
     fn enforces_27_icon_whitelist_with_puzzle_fallback_and_unread_caps() {
         assert_eq!(ALLOWED_EXTENSION_ICONS.len(), 27);
-        assert_eq!(sanitize_extension_icon("git-pull-request"), "git-pull-request");
+        assert_eq!(
+            sanitize_extension_icon("git-pull-request"),
+            "git-pull-request"
+        );
         assert_eq!(sanitize_extension_icon("  SPARKLES "), "sparkles");
         assert_eq!(sanitize_extension_icon("arbitrary-custom-svg"), "puzzle");
         assert_eq!(sanitize_extension_icon(""), "puzzle");
@@ -241,18 +244,8 @@ mod tests {
         slot.lifecycle = ExtensionHostLifecycle::Running;
         assert!(!slot.needs_reload_action());
 
-        let cmp = build_continuity_comparison(
-            "sess-9",
-            "Refactor Auth",
-            6,
-            10,
-            true,
-            1,
-            0,
-            24,
-            1,
-        )
-        .expect("should build continuity comparison");
+        let cmp = build_continuity_comparison("sess-9", "Refactor Auth", 6, 10, true, 1, 0, 24, 1)
+            .expect("should build continuity comparison");
         assert_eq!(cmp.missed_messages_delta, 4);
         assert!(cmp.remote_running);
         assert_eq!(cmp.remote_pending_approvals, 1);

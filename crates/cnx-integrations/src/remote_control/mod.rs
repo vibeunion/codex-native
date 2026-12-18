@@ -1082,18 +1082,11 @@ impl RemoteControlGateway {
 
     pub fn publish_snapshot(&self, snapshot: RemoteHostSnapshot) {
         let auto_stream_key = snapshot.active_session_id.as_deref().and_then(|sid| {
-            let running = snapshot
-                .threads
-                .iter()
-                .any(|t| t.id == sid && t.running);
+            let running = snapshot.threads.iter().any(|t| t.id == sid && t.running);
             if !running {
                 return None;
             }
-            let msg_count = snapshot
-                .transcripts
-                .get(sid)
-                .map(|m| m.len())
-                .unwrap_or(0);
+            let msg_count = snapshot.transcripts.get(sid).map(|m| m.len()).unwrap_or(0);
             Some(format!("stream:{sid}:{msg_count}"))
         });
         self.publish_streaming_snapshot(snapshot, auto_stream_key);

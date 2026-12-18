@@ -188,8 +188,8 @@ pub(crate) async fn authorize_tool_call_with(
         && !matches!(verdict, ToolPolicyVerdict::Deny { .. })
     {
         unsandboxed_bypass = true;
-        let preview = crate::extract_command_display_string(&tc.arguments)
-            .unwrap_or_else(|| tc.name.clone());
+        let preview =
+            crate::extract_command_display_string(&tc.arguments).unwrap_or_else(|| tc.name.clone());
         verdict = ToolPolicyVerdict::RequireApproval {
             reason: format!(
                 "[非沙箱执行 / Unsandboxed] 命令请求脱离沙箱边界运行，需单独重新审批：`{preview}` / Command requested unsandboxed execution and requires separate fresh approval: `{preview}`"
@@ -458,9 +458,14 @@ mod tests {
             let first = rx.recv().await.expect("first unsandboxed approval request");
             assert!(first.reason.contains("Unsandboxed"));
             assert!(first.approval_key.starts_with("unsandboxed:bash:tc-u1"));
-            let _ = first.decision.send(ToolApprovalDecision::AllowAllForSession);
+            let _ = first
+                .decision
+                .send(ToolApprovalDecision::AllowAllForSession);
 
-            let second = rx.recv().await.expect("second unsandboxed call must still prompt");
+            let second = rx
+                .recv()
+                .await
+                .expect("second unsandboxed call must still prompt");
             assert!(second.approval_key.starts_with("unsandboxed:bash:tc-u2"));
             let _ = second.decision.send(ToolApprovalDecision::Deny {
                 reason: Some("keep inside sandbox".into()),

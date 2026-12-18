@@ -166,7 +166,8 @@ fn build_live_stage_artifact(
     report_text: &str,
 ) -> cnx_protocol::workflow::WorkflowArtifact {
     let trimmed = report_text.trim();
-    let is_json = trimmed.contains("```json") || (trimmed.starts_with('{') && trimmed.ends_with('}'));
+    let is_json =
+        trimmed.contains("```json") || (trimmed.starts_with('{') && trimmed.ends_with('}'));
     let kind = if is_json {
         cnx_protocol::workflow::WorkflowArtifactKind::Metrics
     } else {
@@ -1639,7 +1640,10 @@ pub async fn execute(
             let upstream_block = if upstream_sections.is_empty() {
                 String::new()
             } else {
-                format!("\n\n## Upstream Stage Findings\n{}", upstream_sections.join("\n\n"))
+                format!(
+                    "\n\n## Upstream Stage Findings\n{}",
+                    upstream_sections.join("\n\n")
+                )
             };
             let stage_specs: Vec<(usize, TaskSpec, String)> = task_data
                 .iter()
@@ -2511,7 +2515,9 @@ pub async fn precheck_swarm_worktree_merge_matrix(
         per_worker_files.push((node_id.clone(), files));
 
         let mut diff_cmd = Command::new("git");
-        diff_cmd.args(["diff", "--binary", "HEAD"]).current_dir(wt_path);
+        diff_cmd
+            .args(["diff", "--binary", "HEAD"])
+            .current_dir(wt_path);
         if let Ok((st, out, _, false)) = run_tokio_command_bounded(
             &mut diff_cmd,
             "git diff --binary",
@@ -3183,8 +3189,12 @@ mod tests {
             assert!(status.success());
         }
         let target = main_dir.path().join("lib.rs");
-        std::fs::write(&target, "pub fn value() -> i32 { 1 }
-").unwrap();
+        std::fs::write(
+            &target,
+            "pub fn value() -> i32 { 1 }
+",
+        )
+        .unwrap();
         assert!(std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(main_dir.path())
@@ -3198,9 +3208,14 @@ mod tests {
             .unwrap()
             .success());
 
-        let wt = crate::worktree::create_thread_worktree(main_dir.path(), "undo-roundtrip").unwrap();
-        std::fs::write(wt.path.join("lib.rs"), "pub fn value() -> i32 { 42 }
-").unwrap();
+        let wt =
+            crate::worktree::create_thread_worktree(main_dir.path(), "undo-roundtrip").unwrap();
+        std::fs::write(
+            wt.path.join("lib.rs"),
+            "pub fn value() -> i32 { 42 }
+",
+        )
+        .unwrap();
 
         apply_swarm_worktree_patch(main_dir.path(), &wt.path)
             .await

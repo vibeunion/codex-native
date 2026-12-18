@@ -1,8 +1,8 @@
 use crate::theme::ThemeColors;
 pub use crate::ui_action::UiAction;
 use gpui_kit::base::{Disableable, StyledExt};
-use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
+use gpui_kit::component::Sizable;
 use gpui_kit::gpui::*;
 use gpui_kit::prelude::FluentBuilder;
 use serde::{Deserialize, Serialize};
@@ -843,7 +843,12 @@ pub fn summarize_ui_node_for_quote(
             let title = if headers.is_empty() {
                 "Table".to_string()
             } else {
-                headers.iter().take(3).cloned().collect::<Vec<_>>().join(" / ")
+                headers
+                    .iter()
+                    .take(3)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(" / ")
             };
             let mut md = Vec::new();
             if !headers.is_empty() {
@@ -854,9 +859,11 @@ pub fn summarize_ui_node_for_quote(
             }
             Some((QuoteSourceKind::DataTable, title, md.join("\n")))
         }
-        UiNode::Mermaid { id, source } => {
-            Some((QuoteSourceKind::Diagram, id.clone(), source.trim().to_string()))
-        }
+        UiNode::Mermaid { id, source } => Some((
+            QuoteSourceKind::Diagram,
+            id.clone(),
+            source.trim().to_string(),
+        )),
         UiNode::Card {
             title,
             subtitle,
@@ -2263,160 +2270,160 @@ pub fn render_ui_node_with_state<T: 'static>(
                     "param_key": spec.key,
                     "controls": controls,
                 });
-                let control_el: AnyElement = match &spec.kind {
-                    crate::widget_state_model::TweakControlKind::Slider { .. } => {
-                        let dec_val = spec.step_slider_value(current_raw.as_deref(), -1);
-                        let inc_val = spec.step_slider_value(current_raw.as_deref(), 1);
-                        let mut dec_payload = payload_val.clone();
-                        dec_payload["next_value"] = serde_json::Value::String(dec_val);
-                        let mut inc_payload = payload_val.clone();
-                        inc_payload["next_value"] = serde_json::Value::String(inc_val);
-                        let dec_act = UiAction {
-                            id: format!("widget_tweak_set:{id}:{}:dec", spec.key),
-                            label: "-".into(),
-                            prompt: None,
-                            url: None,
-                            copy_text: None,
-                            payload: Some(dec_payload),
-                        };
-                        let inc_act = UiAction {
-                            id: format!("widget_tweak_set:{id}:{}:inc", spec.key),
-                            label: "+".into(),
-                            prompt: None,
-                            url: None,
-                            copy_text: None,
-                            payload: Some(inc_payload),
-                        };
-                        let cb_dec = on_action.clone();
-                        let cb_inc = on_action.clone();
-                        let progress = spec.slider_progress_ratio(current_raw.as_deref());
-                        let mut track_stops = div().h_flex().items_center().gap(px(3.));
-                        for (stop_ix, ratio) in [0.0f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
-                            let stop_val = spec.quantized_ratio_slider_value(ratio);
-                            let mut stop_payload = payload_val.clone();
-                            stop_payload["next_value"] = serde_json::Value::String(stop_val);
-                            let stop_act = UiAction {
-                                id: format!("widget_tweak_set:{id}:{}:s{stop_ix}", spec.key),
-                                label: format!("{}%", (ratio * 100.0).round() as u32),
+                let control_el: AnyElement =
+                    match &spec.kind {
+                        crate::widget_state_model::TweakControlKind::Slider { .. } => {
+                            let dec_val = spec.step_slider_value(current_raw.as_deref(), -1);
+                            let inc_val = spec.step_slider_value(current_raw.as_deref(), 1);
+                            let mut dec_payload = payload_val.clone();
+                            dec_payload["next_value"] = serde_json::Value::String(dec_val);
+                            let mut inc_payload = payload_val.clone();
+                            inc_payload["next_value"] = serde_json::Value::String(inc_val);
+                            let dec_act = UiAction {
+                                id: format!("widget_tweak_set:{id}:{}:dec", spec.key),
+                                label: "-".into(),
                                 prompt: None,
                                 url: None,
                                 copy_text: None,
-                                payload: Some(stop_payload),
+                                payload: Some(dec_payload),
                             };
-                            let cb_stop = on_action.clone();
-                            let active_fill = progress + 0.05 >= ratio;
-                            track_stops = track_stops.child(
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "tweak-track-{id}-{}-{stop_ix}",
+                            let inc_act = UiAction {
+                                id: format!("widget_tweak_set:{id}:{}:inc", spec.key),
+                                label: "+".into(),
+                                prompt: None,
+                                url: None,
+                                copy_text: None,
+                                payload: Some(inc_payload),
+                            };
+                            let cb_dec = on_action.clone();
+                            let cb_inc = on_action.clone();
+                            let progress = spec.slider_progress_ratio(current_raw.as_deref());
+                            let mut track_stops = div().h_flex().items_center().gap(px(3.));
+                            for (stop_ix, ratio) in
+                                [0.0f32, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate()
+                            {
+                                let stop_val = spec.quantized_ratio_slider_value(ratio);
+                                let mut stop_payload = payload_val.clone();
+                                stop_payload["next_value"] = serde_json::Value::String(stop_val);
+                                let stop_act = UiAction {
+                                    id: format!("widget_tweak_set:{id}:{}:s{stop_ix}", spec.key),
+                                    label: format!("{}%", (ratio * 100.0).round() as u32),
+                                    prompt: None,
+                                    url: None,
+                                    copy_text: None,
+                                    payload: Some(stop_payload),
+                                };
+                                let cb_stop = on_action.clone();
+                                let active_fill = progress + 0.05 >= ratio;
+                                track_stops = track_stops.child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "tweak-track-{id}-{}-{stop_ix}",
+                                            spec.key
+                                        )))
+                                        .cursor_pointer()
+                                        .w(px(14.))
+                                        .h(px(6.))
+                                        .rounded(px(3.))
+                                        .bg(if active_fill {
+                                            rgb(c.link)
+                                        } else {
+                                            rgba(c.card_border)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            cb_stop(&stop_act, this, window, cx);
+                                        })),
+                                );
+                            }
+                            div()
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "tweak-dec-{id}-{}",
                                         spec.key
                                     )))
-                                    .cursor_pointer()
-                                    .w(px(14.))
-                                    .h(px(6.))
-                                    .rounded(px(3.))
-                                    .bg(if active_fill {
-                                        rgb(c.link)
-                                    } else {
-                                        rgba(c.card_border)
-                                    })
+                                    .outline()
+                                    .xsmall()
+                                    .child("−")
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        cb_stop(&stop_act, this, window, cx);
+                                        cb_dec(&dec_act, this, window, cx);
                                     })),
-                            );
+                                )
+                                .child(track_stops)
+                                .child(
+                                    div()
+                                        .min_w(px(54.))
+                                        .text_center()
+                                        .text_size(px(font_size - 1.))
+                                        .font_medium()
+                                        .text_color(rgb(c.link))
+                                        .child(display_val),
+                                )
+                                .child(
+                                    Button::new(SharedString::from(format!(
+                                        "tweak-inc-{id}-{}",
+                                        spec.key
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .child("+")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cb_inc(&inc_act, this, window, cx);
+                                    })),
+                                )
+                                .into_any_element()
                         }
-                        div()
-                            .h_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "tweak-dec-{id}-{}",
-                                    spec.key
-                                )))
-                                .outline()
-                                .xsmall()
-                                .child("−")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cb_dec(&dec_act, this, window, cx);
-                                })),
-                            )
-                            .child(track_stops)
-                            .child(
-                                div()
-                                    .min_w(px(54.))
-                                    .text_center()
-                                    .text_size(px(font_size - 1.))
-                                    .font_medium()
-                                    .text_color(rgb(c.link))
-                                    .child(display_val),
-                            )
-                            .child(
-                                Button::new(SharedString::from(format!(
-                                    "tweak-inc-{id}-{}",
-                                    spec.key
-                                )))
-                                .outline()
-                                .xsmall()
-                                .child("+")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cb_inc(&inc_act, this, window, cx);
-                                })),
-                            )
+                        crate::widget_state_model::TweakControlKind::Switch { .. } => {
+                            let next_val = spec.toggle_switch_value(current_raw.as_deref());
+                            let is_on = display_val == "ON";
+                            let mut sw_payload = payload_val.clone();
+                            sw_payload["next_value"] = serde_json::Value::String(next_val);
+                            let sw_act = UiAction {
+                                id: format!("widget_tweak_set:{id}:{}:toggle", spec.key),
+                                label: display_val.clone(),
+                                prompt: None,
+                                url: None,
+                                copy_text: None,
+                                payload: Some(sw_payload),
+                            };
+                            let cb_sw = on_action.clone();
+                            let btn = Button::new(SharedString::from(format!(
+                                "tweak-sw-{id}-{}",
+                                spec.key
+                            )))
+                            .xsmall()
+                            .child(display_val);
+                            let btn = if is_on { btn.primary() } else { btn.outline() };
+                            btn.on_click(cx.listener(move |this, _, window, cx| {
+                                cb_sw(&sw_act, this, window, cx);
+                            }))
                             .into_any_element()
-                    }
-                    crate::widget_state_model::TweakControlKind::Switch { .. } => {
-                        let next_val = spec.toggle_switch_value(current_raw.as_deref());
-                        let is_on = display_val == "ON";
-                        let mut sw_payload = payload_val.clone();
-                        sw_payload["next_value"] = serde_json::Value::String(next_val);
-                        let sw_act = UiAction {
-                            id: format!("widget_tweak_set:{id}:{}:toggle", spec.key),
-                            label: display_val.clone(),
-                            prompt: None,
-                            url: None,
-                            copy_text: None,
-                            payload: Some(sw_payload),
-                        };
-                        let cb_sw = on_action.clone();
-                        let btn = Button::new(SharedString::from(format!(
-                            "tweak-sw-{id}-{}",
-                            spec.key
-                        )))
-                        .xsmall()
-                        .child(display_val);
-                        let btn = if is_on { btn.primary() } else { btn.outline() };
-                        btn.on_click(cx.listener(move |this, _, window, cx| {
-                            cb_sw(&sw_act, this, window, cx);
-                        }))
-                        .into_any_element()
-                    }
-                    crate::widget_state_model::TweakControlKind::Select { .. } => {
-                        let next_val = spec.cycle_select_value(current_raw.as_deref());
-                        let mut sel_payload = payload_val;
-                        sel_payload["next_value"] = serde_json::Value::String(next_val);
-                        let sel_act = UiAction {
-                            id: format!("widget_tweak_set:{id}:{}:cycle", spec.key),
-                            label: display_val.clone(),
-                            prompt: None,
-                            url: None,
-                            copy_text: None,
-                            payload: Some(sel_payload),
-                        };
-                        let cb_sel = on_action.clone();
-                        Button::new(SharedString::from(format!(
-                            "tweak-sel-{id}-{}",
-                            spec.key
-                        )))
-                        .outline()
-                        .xsmall()
-                        .child(format!("{display_val} ↻"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cb_sel(&sel_act, this, window, cx);
-                        }))
-                        .into_any_element()
-                    }
-                };
+                        }
+                        crate::widget_state_model::TweakControlKind::Select { .. } => {
+                            let next_val = spec.cycle_select_value(current_raw.as_deref());
+                            let mut sel_payload = payload_val;
+                            sel_payload["next_value"] = serde_json::Value::String(next_val);
+                            let sel_act = UiAction {
+                                id: format!("widget_tweak_set:{id}:{}:cycle", spec.key),
+                                label: display_val.clone(),
+                                prompt: None,
+                                url: None,
+                                copy_text: None,
+                                payload: Some(sel_payload),
+                            };
+                            let cb_sel = on_action.clone();
+                            Button::new(SharedString::from(format!("tweak-sel-{id}-{}", spec.key)))
+                                .outline()
+                                .xsmall()
+                                .child(format!("{display_val} ↻"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cb_sel(&sel_act, this, window, cx);
+                                }))
+                                .into_any_element()
+                        }
+                    };
                 div()
                     .w_full()
                     .h_flex()

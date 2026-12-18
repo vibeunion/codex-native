@@ -179,9 +179,7 @@ fn read_bounded_text(path: &Path) -> Result<String> {
 }
 
 pub fn run_office_cli_args(args: &[String]) -> Result<()> {
-    if args.is_empty()
-        || args.iter().any(|a| a == "--help" || a == "-h")
-    {
+    if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         print_office_help();
         return Ok(());
     }
@@ -191,8 +189,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
 
     match (cmd1, cmd2) {
         ("table", "query") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             if file.is_empty() {
                 bail!("Missing --file argument");
             }
@@ -248,8 +246,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             println!("{}", res.to_markdown());
         }
         ("table", "to-md") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             if file.is_empty() {
                 bail!("Missing --file argument");
             }
@@ -259,8 +257,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             println!("{}", table.to_markdown());
         }
         ("table", "to-csv") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             if file.is_empty() {
                 bail!("Missing --file argument");
             }
@@ -269,8 +267,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             print!("{}", table.to_csv(','));
         }
         ("table", "stats") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             let col = get_arg(args, "--col").unwrap_or_default();
             if file.is_empty() || col.is_empty() {
                 bail!("Both --file and --col arguments are required");
@@ -337,8 +335,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             );
         }
         ("xlsx", "read") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             if file.is_empty() {
                 bail!("Missing --file argument");
             }
@@ -401,8 +399,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             println!("✅ Word document saved to: {} ({} bytes)", out, bytes);
         }
         ("docx", "read") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             if file.is_empty() {
                 bail!("Missing --file argument");
             }
@@ -410,8 +408,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             println!("{}", text);
         }
         ("docx", "stats") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             if file.is_empty() {
                 bail!("Missing --file argument");
             }
@@ -431,10 +429,7 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             if out.trim().is_empty() {
                 bail!("Missing --out <OUTPUT.pptx> argument");
             }
-            let default_author = format!(
-                "{} Office",
-                AppIdentity::from_environment().brand_name
-            );
+            let default_author = format!("{} Office", AppIdentity::from_environment().brand_name);
             let author = get_arg(args, "--author")
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(default_author);
@@ -494,8 +489,8 @@ pub fn run_office_cli_args(args: &[String]) -> Result<()> {
             println!("✅ PowerPoint deck saved to: {} ({} bytes)", out, bytes);
         }
         ("pptx", "read") => {
-            let file = get_arg(args, "--file")
-                .unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
+            let file =
+                get_arg(args, "--file").unwrap_or_else(|| get_arg(args, "-f").unwrap_or_default());
             if file.is_empty() {
                 bail!("Missing --file argument");
             }
@@ -920,7 +915,9 @@ mod tests {
             Some(MulticallTool::OfficeCli)
         );
         assert_eq!(
-            detect_multicall_tool_name(OsStr::new("/Applications/Codex Native.app/Contents/MacOS/calc-cli")),
+            detect_multicall_tool_name(OsStr::new(
+                "/Applications/Codex Native.app/Contents/MacOS/calc-cli"
+            )),
             Some(MulticallTool::CalcCli)
         );
         assert_eq!(

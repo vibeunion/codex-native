@@ -622,30 +622,24 @@ impl PiDesktopApp {
         let session_id = scope.session.to_string();
         let wf_id = workflow.id.clone();
 
-        let concurrency_row =
-            [1usize, 2, 3, 5]
-                .into_iter()
-                .fold(div().h_flex().items_center().gap_1(), |row, cap| {
-                    let sid = session_id.clone();
-                    let wid = wf_id.clone();
-                    let tier = current_tier.clone();
-                    row.child(
-                        Button::new(format!("wf-cfg-cap-{}-{cap}", workflow.id))
-                            .small()
-                            .ghost()
-                            .selected(current_concurrency == cap)
-                            .child(format!("{cap}x"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.apply_workflow_amendment_action(
-                                    &sid,
-                                    &wid,
-                                    cap,
-                                    tier.clone(),
-                                    cx,
-                                );
-                            })),
-                    )
-                });
+        let concurrency_row = [1usize, 2, 3, 5].into_iter().fold(
+            div().h_flex().items_center().gap_1(),
+            |row, cap| {
+                let sid = session_id.clone();
+                let wid = wf_id.clone();
+                let tier = current_tier.clone();
+                row.child(
+                    Button::new(format!("wf-cfg-cap-{}-{cap}", workflow.id))
+                        .small()
+                        .ghost()
+                        .selected(current_concurrency == cap)
+                        .child(format!("{cap}x"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_workflow_amendment_action(&sid, &wid, cap, tier.clone(), cx);
+                        })),
+                )
+            },
+        );
 
         let tier_specs: [(&str, Option<&str>, (&str, &str)); 3] = [
             ("inherit", None, ("继承", "Inherit")),
@@ -849,7 +843,11 @@ impl PiDesktopApp {
                                     rgb(c.accent_green),
                                 )
                             } else {
-                                let n = matrix.conflicting_files.len().max(matrix.pairs.len()).max(1);
+                                let n = matrix
+                                    .conflicting_files
+                                    .len()
+                                    .max(matrix.pairs.len())
+                                    .max(1);
                                 (
                                     if self.language == Language::Chinese {
                                         format!("{n} 处重叠冲突")
@@ -875,16 +873,21 @@ impl PiDesktopApp {
                                 && sid_res == self.session.id
                             {
                                 row.child(
-                                    Button::new(format!("workflow-resolve-conflicts-{}", workflow.id))
-                                        .ghost()
-                                        .small()
-                                        .child(Icon::new(Glyph::GitCompareArrows).size(px(12.)))
-                                        .child(self.tr("消解冲突", "Resolve"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    Button::new(format!(
+                                        "workflow-resolve-conflicts-{}",
+                                        workflow.id
+                                    ))
+                                    .ghost()
+                                    .small()
+                                    .child(Icon::new(Glyph::GitCompareArrows).size(px(12.)))
+                                    .child(self.tr("消解冲突", "Resolve"))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.prepare_workflow_conflict_resolver_draft(
                                                 &sid_res, &wid_res, window, cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                             } else {
                                 row
@@ -909,7 +912,9 @@ impl PiDesktopApp {
                                     .child(Icon::new(Glyph::Check).size(px(12.)))
                                     .child(apply_lbl)
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.apply_all_workflow_changes_action(&sid_act, &wid_act, cx);
+                                        this.apply_all_workflow_changes_action(
+                                            &sid_act, &wid_act, cx,
+                                        );
                                     })),
                             )
                         } else {
@@ -917,10 +922,8 @@ impl PiDesktopApp {
                         }
                     })
                     .map(|row| {
-                        let already_undone = workflow
-                            .meta
-                            .as_ref()
-                            .is_some_and(|m| m.changes_undone);
+                        let already_undone =
+                            workflow.meta.as_ref().is_some_and(|m| m.changes_undone);
                         let has_reversible_patch = workflow.stages.iter().any(|st| {
                             st.nodes.iter().any(|n| {
                                 n.worktree_path
@@ -942,7 +945,10 @@ impl PiDesktopApp {
                             self.tr("撤销", "Undo")
                         };
                         let tooltip_text = if already_undone {
-                            self.tr("该工作流的补丁变更已撤销", "Workflow changes already undone")
+                            self.tr(
+                                "该工作流的补丁变更已撤销",
+                                "Workflow changes already undone",
+                            )
                         } else if can_undo {
                             self.tr(
                                 "在主工作区逆向回滚此工作流应用的补丁",

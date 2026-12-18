@@ -902,7 +902,9 @@ mod tests {
                 .recv()
                 .await
                 .expect("unsandboxed retry must still emit a fresh approval prompt");
-            assert!(req.approval_key.starts_with("unsandboxed_retry:printf:tc-1"));
+            assert!(req
+                .approval_key
+                .starts_with("unsandboxed_retry:printf:tc-1"));
             assert!(req.reason.contains("Unsandboxed Retry"));
             let _ = req.decision.send(ToolApprovalDecision::Deny {
                 reason: Some("denied unsandboxed retry".into()),

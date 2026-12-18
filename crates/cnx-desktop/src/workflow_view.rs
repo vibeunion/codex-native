@@ -391,7 +391,8 @@ impl PiDesktopApp {
                             })
                             .map(|actions| {
                                 let cfg_key = scope.key(&["configure"]);
-                                let cfg_active = self.transcript_ui.expanded_tools.contains(&cfg_key);
+                                let cfg_active =
+                                    self.transcript_ui.expanded_tools.contains(&cfg_key);
                                 actions
                                     .child(
                                         Button::new(format!("workflow-configure-{}", workflow.id))
@@ -400,11 +401,15 @@ impl PiDesktopApp {
                                             .w(px(28.))
                                             .h(px(28.))
                                             .selected(cfg_active)
-                                            .tooltip(self.tr("配置并发与模型策略", "Configure workflow"))
+                                            .tooltip(
+                                                self.tr("配置并发与模型策略", "Configure workflow"),
+                                            )
                                             .accessibility_label(
                                                 self.tr("配置工作流", "Configure workflow"),
                                             )
-                                            .child(Icon::new(Glyph::SlidersHorizontal).size(px(14.)))
+                                            .child(
+                                                Icon::new(Glyph::SlidersHorizontal).size(px(14.)),
+                                            )
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.toggle_tool_expansion(&cfg_key);
                                                 cx.notify();

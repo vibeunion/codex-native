@@ -730,7 +730,9 @@ pub fn build_sandboxed_shell_command_with_proxy(
         let ws = canonical_or_raw(workspace_dir);
         let writable = config.mode == SandboxMode::WorkspaceWrite;
         if writable {
-            if let Some(protected) = crate::command_guard::command_writes_protected_metadata(command_str) {
+            if let Some(protected) =
+                crate::command_guard::command_writes_protected_metadata(command_str)
+            {
                 let mut blocked = Command::new("sh");
                 blocked
                     .arg("-c")
@@ -1765,7 +1767,9 @@ mod tests {
         inject_local_proxy_env(&mut cmd, Some(43123));
 
         let mut policy = cnx_providers::codex_config::CodexShellEnvPolicy::default();
-        policy.set.insert("HTTP_PROXY".into(), "override-attempt".into());
+        policy
+            .set
+            .insert("HTTP_PROXY".into(), "override-attempt".into());
         policy.set.insert("CUSTOM_FLAG".into(), "1".into());
         apply_env_policy_preserving_sandbox(&mut cmd, &policy);
 
@@ -1810,7 +1814,10 @@ mod tests {
     fn landlock_v4_net_ruleset_selection_matches_uapi_abi_thresholds() {
         assert_eq!(std::mem::size_of::<LandlockRulesetAttrV4>(), 16);
         assert_eq!(std::mem::size_of::<LandlockNetPortAttr>(), 16);
-        assert_eq!(compute_landlock_handled_net_access(3, false, None), (0, None));
+        assert_eq!(
+            compute_landlock_handled_net_access(3, false, None),
+            (0, None)
+        );
         assert_eq!(
             compute_landlock_handled_net_access(4, false, None),
             (
@@ -1822,6 +1829,9 @@ mod tests {
             compute_landlock_handled_net_access(4, true, Some(18080)),
             (LANDLOCK_ACCESS_NET_CONNECT_TCP_BIT, Some(18080))
         );
-        assert_eq!(compute_landlock_handled_net_access(5, true, None), (0, None));
+        assert_eq!(
+            compute_landlock_handled_net_access(5, true, None),
+            (0, None)
+        );
     }
 }

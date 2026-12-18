@@ -403,7 +403,12 @@ impl PiDesktopApp {
                         .border_color(rgba(c.card_border))
                         .selected(explore_active)
                         .tooltip(tip)
-                        .child(div().text_size(self.ui_text(11.)).text_color(subtle).child(txt))
+                        .child(
+                            div()
+                                .text_size(self.ui_text(11.))
+                                .text_color(subtle)
+                                .child(txt),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_tool_expansion(&bkey);
                             this.notify_transcript(cx);
@@ -468,7 +473,12 @@ impl PiDesktopApp {
                         .border_color(rgba(c.card_border))
                         .selected(terminal_active)
                         .tooltip(tip)
-                        .child(div().text_size(self.ui_text(11.)).text_color(subtle).child(txt))
+                        .child(
+                            div()
+                                .text_size(self.ui_text(11.))
+                                .text_color(subtle)
+                                .child(txt),
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.toggle_tool_expansion(&bkey);
                             this.notify_transcript(cx);

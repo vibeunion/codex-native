@@ -253,10 +253,8 @@ pub async fn run_deterministic_swarm_stress_benchmark(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "cnx-swarm-bench-{}-{stamp}",
-                std::process::id()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("cnx-swarm-bench-{}-{stamp}", std::process::id()));
             std::fs::create_dir_all(&dir).context("Failed to create benchmark tempdir")?;
             Ok(Self(dir))
         }
@@ -364,7 +362,13 @@ pub async fn run_deterministic_swarm_stress_benchmark(
                         last_workflow_id = Some(snap.id);
                     }
                 }
-                (snap_count, inter_arrivals_us, last_workflow_id, steered, worktrees_seen)
+                (
+                    snap_count,
+                    inter_arrivals_us,
+                    last_workflow_id,
+                    steered,
+                    worktrees_seen,
+                )
             });
 
             let report_text = delegation::execute(&agent, &call, &messages, &ev_tx).await?;
@@ -506,6 +510,8 @@ mod tests {
         assert!(report.workflow_snapshots_emitted > 0);
         assert_eq!(report.worktrees_leaked, 0);
         assert!(report.events_per_sec > 0.0);
-        assert!(report.to_markdown().contains("Multi-Agent Swarm Stress Benchmark Report"));
+        assert!(report
+            .to_markdown()
+            .contains("Multi-Agent Swarm Stress Benchmark Report"));
     }
 }

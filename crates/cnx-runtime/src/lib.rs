@@ -70,8 +70,6 @@ pub use agent::delegation::{
     precheck_swarm_worktree_merge_matrix, reverse_patch_bytes_in_workspace,
     reverse_swarm_worktree_patch, PersistedSubagentRun,
 };
-pub use workflow_journal::reconcile_crashed_workflow_journals;
-pub use workflow_control::WorkflowRuntimeAmendment;
 pub use agent::{
     AgentBuilder, AgentModelTiers, AgentPolicyOptions, AgentPromptOptions, MiddlewareFlow,
     MiddlewarePipeline, PiAgent, RolloutBudgetVerdict, RolloutTokenBudget, ToolApprovalRequest,
@@ -301,6 +299,8 @@ pub use types::{
 };
 pub use updater::{ReleaseAsset, UpdateCheckResult};
 pub use voice_models::WhisperModelPreset;
+pub use workflow_control::WorkflowRuntimeAmendment;
+pub use workflow_journal::reconcile_crashed_workflow_journals;
 pub use workspace_context::{
     build_prompt_context_breakdown, build_prompt_context_breakdown_full,
     discover_instructions_for_paths, estimate_tokens, PromptContextBreakdown, PromptContextItem,

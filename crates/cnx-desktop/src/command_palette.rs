@@ -216,7 +216,11 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
         },
         PaletteItem {
             id: "act-conversation-only".into(),
-            title: tr("一键纯对话专注模式（隐藏/恢复双侧栏）", "Toggle Conversation-Only Focus Mode").into(),
+            title: tr(
+                "一键纯对话专注模式（隐藏/恢复双侧栏）",
+                "Toggle Conversation-Only Focus Mode",
+            )
+            .into(),
             subtitle: "⌘⇧O · Ctrl+X O".into(),
             badge: tr("专注", "Focus").into(),
             kind: PaletteItemKind::Action(PaletteAction::ToggleConversationOnly),

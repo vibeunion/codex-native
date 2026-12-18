@@ -732,10 +732,7 @@ impl PiDesktopApp {
         }
     }
 
-    pub(crate) fn publish_remote_host_snapshot_throttled(
-        &self,
-        min_interval: std::time::Duration,
-    ) {
+    pub(crate) fn publish_remote_host_snapshot_throttled(&self, min_interval: std::time::Duration) {
         if !self.preferences.remote_control.enabled && !self.native_ui.remote_gateway.is_running() {
             return;
         }

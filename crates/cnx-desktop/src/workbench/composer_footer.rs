@@ -1985,10 +1985,7 @@ impl PiDesktopApp {
             return div().into_any_element();
         }
         let collapsed = self.aux_ui.composer_ext_status_collapsed;
-        let stopped_slot = slots
-            .iter()
-            .find(|s| s.needs_reload_action())
-            .cloned();
+        let stopped_slot = slots.iter().find(|s| s.needs_reload_action()).cloned();
         if let Some(stopped) = stopped_slot {
             let reload_id = stopped.extension_id.clone();
             let lbl = if self.language == Language::Chinese {

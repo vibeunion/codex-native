@@ -369,8 +369,7 @@ impl PiDesktopApp {
                 match res {
                     Ok(Ok(msg)) => {
                         if let Some(state) = this.task_states.get_mut(&sid_owned) {
-                            if let Some(wf) =
-                                state.workflows.iter_mut().find(|w| w.id == wid_owned)
+                            if let Some(wf) = state.workflows.iter_mut().find(|w| w.id == wid_owned)
                             {
                                 let meta = wf.meta.get_or_insert_with(
                                     cnx_runtime::workflow::WorkflowRunMeta::default,
@@ -533,8 +532,7 @@ impl PiDesktopApp {
                 match res {
                     Ok(Ok(count)) => {
                         if let Some(state) = this.task_states.get_mut(&sid_owned) {
-                            if let Some(wf) =
-                                state.workflows.iter_mut().find(|w| w.id == wid_owned)
+                            if let Some(wf) = state.workflows.iter_mut().find(|w| w.id == wid_owned)
                             {
                                 let meta = wf.meta.get_or_insert_with(
                                     cnx_runtime::workflow::WorkflowRunMeta::default,

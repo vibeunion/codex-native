@@ -1286,9 +1286,17 @@ mod tests {
         prefs.model_routing.review_model = "review-specialist-v1".into();
         let bundle_json = export_safe_settings_bundle_json(&prefs, &[], &[]).unwrap();
         let mut imported = Preferences::default();
-        apply_safe_settings_bundle_json(&bundle_json, &mut imported, &mut Vec::new(), &mut Vec::new())
-            .unwrap();
-        assert_eq!(imported.window_capture_destination, WindowCaptureDestination::NewThread);
+        apply_safe_settings_bundle_json(
+            &bundle_json,
+            &mut imported,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            imported.window_capture_destination,
+            WindowCaptureDestination::NewThread
+        );
         assert!(imported.review_delivery_detached);
 
         let encoded = serde_json::to_string(&prefs).unwrap();

@@ -221,24 +221,22 @@ pub fn command_writes_protected_metadata(command: &str) -> Option<&'static str> 
 
     // Explicit `git config` read-only queries are safe; mutating `git config` targeting `.git/config` is not.
     if normalized.contains("git config")
-        && (normalized.contains("--get") || normalized.contains("--list") || normalized.contains(" -l"))
+        && (normalized.contains("--get")
+            || normalized.contains("--list")
+            || normalized.contains(" -l"))
         && !normalized.contains('>')
     {
         return None;
     }
 
-    let has_redirect_to_target = normalized
-        .split([';', '&', '|'])
-        .any(|seg| {
-            if let Some(idx) = seg.find('>') {
-                let rhs = &seg[idx + 1..];
-                rhs.contains(".git/hooks")
-                    || rhs.contains(".git/config")
-                    || rhs.contains(".codex")
-            } else {
-                false
-            }
-        });
+    let has_redirect_to_target = normalized.split([';', '&', '|']).any(|seg| {
+        if let Some(idx) = seg.find('>') {
+            let rhs = &seg[idx + 1..];
+            rhs.contains(".git/hooks") || rhs.contains(".git/config") || rhs.contains(".codex")
+        } else {
+            false
+        }
+    });
     if has_redirect_to_target {
         return Some(matched_target);
     }
