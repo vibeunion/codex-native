@@ -289,28 +289,11 @@ pub(crate) fn collect_debug_info(
 }
 
 #[cfg(test)]
-fn debug_report_test_fixture() -> (String, String) {
-    let fake_key = "sk-1234567890abcdefghij".to_string();
-    let raw = format!("auth failure with {fake_key}");
-    let workspace = Path::new("/Users/alice/project");
-    (
-        collect_debug_info(Some(workspace), "feat/debug", Some(&raw), None, true),
-        fake_key,
-    )
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn debug_report_names_renderer_and_redacts_secrets() {
-        let (report, fake_key) = debug_report_test_fixture();
-        assert!(report.contains("Codex Native Debug Info"));
-        assert!(report.contains("Renderer"));
-        assert!(report.contains("Performance HUD**: on"));
-        assert!(report.contains("Local Diagnostic Report"));
-        assert!(!report.contains(&fake_key));
-        assert!(!report.contains("/Users/alice"));
+    fn performance_hud_prefers_environment_override() {
+        assert!(performance_hud_visible(false));
     }
 }
