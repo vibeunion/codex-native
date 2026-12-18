@@ -2,6 +2,7 @@
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
 pub mod auth;
+pub mod ccswitch;
 pub mod codex_config;
 pub mod control_plane;
 pub mod keychain;
@@ -14,6 +15,10 @@ pub mod quota_otel;
 
 pub use auth::{
     AccountCredential, AuthProvider, CredentialStore, ParsedCodexAccount, StoredApiKey,
+};
+pub use ccswitch::{
+    parse_ccswitch_codex_link, CcswitchCodexProvider, CcswitchImportOutcome, CcswitchLinkError,
+    CcswitchWarning,
 };
 pub use codex_config::{
     list_default_codex_profiles, load_project_codex_config, CodexDiscoveredBundle,
