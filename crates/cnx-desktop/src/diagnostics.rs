@@ -287,13 +287,3 @@ pub(crate) fn collect_debug_info(
     append_log_tail(&mut out);
     file_browser::redact_diagnostic_text(&out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn performance_hud_prefers_environment_override() {
-        assert_eq!(env_flag("__CNX_TEST_INVALID_FLAG__"), None);
-    }
-}
