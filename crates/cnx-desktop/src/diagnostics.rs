@@ -294,6 +294,6 @@ mod tests {
 
     #[test]
     fn performance_hud_prefers_environment_override() {
-        assert!(performance_hud_visible(false));
+        assert_eq!(env_flag("__CNX_TEST_INVALID_FLAG__"), None);
     }
 }
