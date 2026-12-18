@@ -658,6 +658,19 @@ impl PiDesktopApp {
                             ),
                     ),
             )
+            .when_some(self.lsp_availability_notice(), |col, notice| {
+                col.child(
+                    div()
+                        .p(px(6.))
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgba(colors.card_border))
+                        .bg(rgba(colors.card_user_bg))
+                        .text_size(px(11.))
+                        .text_color(rgba(colors.foreground_subtle))
+                        .child(notice),
+                )
+            })
             .child(
                 div().h_flex().items_center().gap(px(4.)).children(
                     [

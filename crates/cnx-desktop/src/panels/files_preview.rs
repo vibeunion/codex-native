@@ -198,18 +198,49 @@ impl PiDesktopApp {
                         .border_color(rgba(colors.card_border))
                         .child(
                             div()
-                                .text_size(px(11.))
-                                .truncate()
-                                .font_medium()
-                                .child({
-                                    let dirty = self.ws_ops.preview_edit_mode
-                                        && self.ws_ops.preview_edit_input.read(cx).value().as_ref()
-                                            != self.ws_ops.preview_file_content.as_str();
-                                    format!(
-                                        "{rel_file}{} · {range_badge}",
-                                        if dirty { " •" } else { "" }
-                                    )
-                                }),
+                                .h_flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .truncate()
+                                        .font_medium()
+                                        .child({
+                                            let dirty = self.ws_ops.preview_edit_mode
+                                                && self
+                                                    .ws_ops
+                                                    .preview_edit_input
+                                                    .read(cx)
+                                                    .value()
+                                                    .as_ref()
+                                                    != self.ws_ops.preview_file_content.as_str();
+                                            format!(
+                                                "{rel_file}{} · {range_badge}",
+                                                if dirty { " •" } else { "" }
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .border_1()
+                                        .border_color(rgba(colors.card_border))
+                                        .bg(rgba(colors.card_user_bg))
+                                        .text_size(px(9.5))
+                                        .text_color(rgba(colors.foreground_subtle))
+                                        .child(if is_remote {
+                                            self.tr("只读远程副本", "Remote Copy")
+                                        } else if self.ws_ops.preview_edit_mode {
+                                            self.tr("轻量编辑", "Quick Edit")
+                                        } else {
+                                            self.tr("只读预览", "Read-only Preview")
+                                        }),
+                                ),
                         )
                         .child(
                             div()
@@ -400,10 +431,14 @@ impl PiDesktopApp {
                                             .xsmall()
                                             .selected(edit_active)
                                             .child(if edit_active {
-                                                self.tr("预览模式", "Preview")
+                                                self.tr("返回预览", "Preview")
                                             } else {
-                                                self.tr("编辑", "Edit")
+                                                self.tr("轻量编辑", "Quick Edit")
                                             })
+                                            .tooltip(self.tr(
+                                                "轻量编辑：仅直接修改与保存，不含补全和实时诊断；完整 IDE 功能请用 IDE 按钮",
+                                                "Quick Edit: direct edit and save only, without completion or live diagnostics; use the IDE button for a full editor",
+                                            ))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.toggle_preview_edit_mode(window, cx);
                                             })),
@@ -434,6 +469,38 @@ impl PiDesktopApp {
                                 }),
                         ),
                 )
+                .when(is_remote, |col| {
+                    col.child(
+                        div()
+                            .px_2()
+                            .py(px(4.))
+                            .border_b_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgba(colors.card_user_bg))
+                            .text_size(px(10.))
+                            .text_color(rgba(colors.foreground_subtle))
+                            .child(self.tr(
+                                "远程沙箱只读模式：仅提供预览与片段引用，就地编辑、符号大纲、测试、LSP 诊断与打开 IDE 不可用；可点击「下载副本」后用本地 IDE 编辑。",
+                                "Remote sandbox read-only mode: preview and snippet citation only. In-place edit, outline, tests, LSP diagnostics, and IDE open are unavailable; download a copy and edit locally.",
+                            )),
+                    )
+                })
+                .when(!is_remote && self.effective_direct_remote().enabled, |col| {
+                    col.child(
+                        div()
+                            .px_2()
+                            .py(px(4.))
+                            .border_b_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgba(colors.card_user_bg))
+                            .text_size(px(10.))
+                            .text_color(rgba(colors.foreground_subtle))
+                            .child(self.tr(
+                                "远程主机会话：符号大纲、测试、LSP 诊断与富预览可能受限；可点击「下载副本」后在本地 IDE 编辑。",
+                                "Remote host session: outline, tests, LSP diagnostics, and rich preview may be limited; download a copy to edit in a local IDE.",
+                            )),
+                    )
+                })
                 .when(!is_remote && self.dev_tools.file_more_tools_open, |col| {
                     let copy_rel = rel_file.clone();
                     col.child(
@@ -967,6 +1034,22 @@ impl PiDesktopApp {
                                             .child(format!("{prefix} {}", dl.text))
                                     })),
                             ),
+                    )
+                })
+                .when(self.ws_ops.preview_edit_mode, |col| {
+                    col.child(
+                        div()
+                            .px_2()
+                            .py(px(4.))
+                            .border_b_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgba(colors.card_user_bg))
+                            .text_size(px(10.))
+                            .text_color(rgba(colors.foreground_subtle))
+                            .child(self.tr(
+                                "轻量编辑模式：直接修改并保存，不含补全、格式化或实时 LSP 诊断；完整 IDE 体验请点击上方「IDE」在外部编辑器打开。",
+                                "Quick Edit mode: edit and save directly without completion, formatting, or live LSP diagnostics. Use the IDE button above for a full editor.",
+                            )),
                     )
                 })
                 .child(if self.dev_tools.file_hex_mode {

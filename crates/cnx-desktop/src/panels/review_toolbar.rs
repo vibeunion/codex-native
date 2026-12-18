@@ -754,6 +754,14 @@ impl PiDesktopApp {
                                     })),
                             ),
                     )
+                    .when_some(self.lsp_availability_notice(), |box_div, notice| {
+                        box_div.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgba(colors.foreground_subtle))
+                                .child(notice),
+                        )
+                    })
                     .when(!diags.is_empty(), |box_div| {
                         box_div.children(diags.iter().take(6).enumerate().map(
                             |(didx, d)| {

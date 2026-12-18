@@ -1,6 +1,57 @@
 use super::*;
 
+/// Builds a user-facing notice describing which local language servers are
+/// missing (or that no probe has run yet).
+pub(crate) fn lsp_server_availability_notice(
+    servers: &[cnx_runtime::lsp::LspServerStatus],
+    is_zh: bool,
+) -> Option<String> {
+    if servers.is_empty() {
+        return Some(if is_zh {
+            "尚未检测本机语言服务器。点击「刷新 LSP」检查 rust-analyzer / typescript-language-server / pyright 或 pylsp / gopls / clangd；未安装时诊断结果为空。".into()
+        } else {
+            "No language servers checked yet. Click Check LSP to probe rust-analyzer / typescript-language-server / pyright or pylsp / gopls / clangd; diagnostics stay empty until one is installed.".into()
+        });
+    }
+    let missing: Vec<String> = servers
+        .iter()
+        .filter(|s| !s.available)
+        .map(|s| format!("{} ({})", s.language, s.command))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let available = servers.iter().filter(|s| s.available).count();
+    if is_zh {
+        if available == 0 {
+            Some(format!(
+                "未检测到任何本机语言服务器：{}。安装后重新点击「刷新 LSP」即可启用诊断。",
+                missing.join(", ")
+            ))
+        } else {
+            Some(format!(
+                "部分语言服务器未安装：{}。其余语言诊断可用。",
+                missing.join(", ")
+            ))
+        }
+    } else if available == 0 {
+        Some(format!(
+            "No local language servers found: {}. Install one and click Check LSP to enable diagnostics.",
+            missing.join(", ")
+        ))
+    } else {
+        Some(format!(
+            "Missing language servers: {}. Diagnostics for other languages remain available.",
+            missing.join(", ")
+        ))
+    }
+}
+
 impl PiDesktopApp {
+    pub(crate) fn lsp_availability_notice(&self) -> Option<String> {
+        lsp_server_availability_notice(&self.ws_ops.lsp_servers, self.language == Language::Chinese)
+    }
+
     pub fn refresh_lsp_diagnostics_action(&mut self, cx: &mut Context<Self>) {
         if self.ws_ops.lsp_loading {
             return;

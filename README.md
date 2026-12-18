@@ -193,6 +193,8 @@ published as a separate release asset.
 
 ## 🪟 Windows 安装与系统集成 (Inno Setup & System Integration)
 
+> **系统要求**：Windows 10 x64 1809（build 17763）及以上；不支持 32 位或 ARM 架构。
+
 Codex Native 在 Windows 上提供了标准的 **Inno Setup 6 图形化安装向导（推荐）**，支持免管理员权限用户级安装（参考 VS Code User Setup）：
 
 ### 1. 标准图形化安装向导（推荐）
