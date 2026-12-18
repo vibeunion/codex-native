@@ -342,20 +342,20 @@ impl PiDesktopApp {
 
                             title_row
                                 .child(
+                                    // Only the title cell is draggable; sibling controls need
+                                    // client hit tests on Windows.
                                     div()
+                                        .h(WORKBENCH_HEADER_HEIGHT)
+                                        .h_flex()
+                                        .items_center()
                                         .min_w_0()
                                         .flex_1()
                                         .flex_shrink(1.)
-                                        .truncate()
                                         .text_size(self.ui_text(14.))
                                         .font_semibold()
                                         .text_color(rgb(c.text_primary))
-                                        // Windows hit-tests the whole drag region before
-                                        // dispatching clicks, so the drag area must not wrap
-                                        // any interactive buttons. Keep it on the title text
-                                        // and empty header space only.
                                         .window_control_area(gpui::WindowControlArea::Drag)
-                                        .child(title),
+                                        .child(div().min_w_0().truncate().child(title)),
                                 )
                                 .when(self.native_ui.live_skill_recorder.is_recording(), |row| {
                                     let steps = self.native_ui.live_skill_recorder.step_count();

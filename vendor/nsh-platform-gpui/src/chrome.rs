@@ -1273,6 +1273,8 @@ fn title_row(surface: &Rc<Surface>, theme: &Theme) -> AnyElement {
                 div()
                     .flex_1()
                     .h_full()
+                    .flex()
+                    .items_center()
                     .pl(px(12.0))
                     .text_size(px(12.0))
                     .text_color(color)
