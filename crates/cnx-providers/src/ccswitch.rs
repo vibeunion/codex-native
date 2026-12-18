@@ -282,6 +282,99 @@ pub fn parse_ccswitch_codex_link(raw: &str) -> Result<CcswitchCodexProvider, Ccs
     })
 }
 
+/// Build a `ccswitch://v1/import?resource=provider&app=codex` link for a Codex
+/// provider. The link embeds the API key (plaintext, like CC Switch itself) and
+/// an inline `config` JSON payload for interoperability with CC Switch.
+pub fn build_ccswitch_codex_link(
+    provider: &CcswitchCodexProvider,
+) -> Result<String, CcswitchLinkError> {
+    let name = provider.name.trim();
+    if name.is_empty() {
+        return Err(CcswitchLinkError::new("Provider name cannot be empty."));
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(CcswitchLinkError::new(format!(
+            "Provider name is too long (limit: {MAX_NAME_CHARS} characters)."
+        )));
+    }
+    if name.chars().any(char::is_control) {
+        return Err(CcswitchLinkError::new(
+            "Provider name must not contain control characters.",
+        ));
+    }
+    let endpoint = validate_and_normalize_endpoint(&provider.base_url)?;
+    let api_key = validate_api_key(provider.api_key.clone())?;
+    let model = provider
+        .models
+        .first()
+        .map(|value| validate_model_id(value.clone()))
+        .transpose()?;
+
+    let api_format = match provider.wire_api {
+        WireApi::ChatCompletions => "openai_chat",
+        WireApi::Responses => "openai_responses",
+        WireApi::AnthropicMessages => "anthropic",
+        WireApi::GeminiNative => "gemini_native",
+    };
+    let codex_wire = match provider.wire_api {
+        WireApi::ChatCompletions => "chat",
+        WireApi::Responses => "responses",
+        WireApi::AnthropicMessages => "anthropic",
+        WireApi::GeminiNative => "gemini_native",
+    };
+
+    let mut provider_table = toml::Table::new();
+    provider_table.insert("name".into(), toml::Value::String(name.to_string()));
+    provider_table.insert("base_url".into(), toml::Value::String(endpoint.clone()));
+    provider_table.insert(
+        "wire_api".into(),
+        toml::Value::String(codex_wire.to_string()),
+    );
+    let mut providers_table = toml::Table::new();
+    providers_table.insert("codex_native".into(), toml::Value::Table(provider_table));
+    let mut root_table = toml::Table::new();
+    root_table.insert(
+        "model_provider".into(),
+        toml::Value::String("codex_native".into()),
+    );
+    if let Some(model) = model.as_deref() {
+        root_table.insert("model".into(), toml::Value::String(model.to_string()));
+    }
+    root_table.insert(
+        "model_providers".into(),
+        toml::Value::Table(providers_table),
+    );
+    let config_toml = toml::to_string(&toml::Value::Table(root_table))
+        .map_err(|err| CcswitchLinkError::new(format!("Failed to encode Codex config: {err}")))?;
+    let config_json = serde_json::json!({
+        "auth": { "OPENAI_API_KEY": api_key },
+        "config": config_toml,
+    });
+    let config_b64 = STANDARD.encode(config_json.to_string().as_bytes());
+
+    let mut url = Url::parse("ccswitch://v1/import")
+        .map_err(|err| CcswitchLinkError::new(format!("Invalid ccswitch URL: {err}")))?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("resource", "provider");
+        query.append_pair("app", "codex");
+        query.append_pair("name", name);
+        query.append_pair("homepage", &endpoint);
+        query.append_pair("endpoint", &endpoint);
+        query.append_pair("apiKey", &api_key);
+        query.append_pair("apiFormat", api_format);
+        if let Some(model) = model.as_deref() {
+            query.append_pair("model", model);
+        }
+        query.append_pair("configFormat", "json");
+        query.append_pair("config", &config_b64);
+        if provider.activate {
+            query.append_pair("enabled", "true");
+        }
+    }
+    Ok(url.to_string())
+}
+
 impl ProviderRegistry {
     /// Import a parsed CC Switch provider into the registry and credential store.
     pub fn import_ccswitch_codex_provider(
@@ -1062,5 +1155,58 @@ experimental_bearer_token = "sk-secret-unterminated
             "sk-new-secret"
         );
         assert!(!outcome2.activated);
+    }
+    #[test]
+    fn builds_link_that_round_trips_provider_and_escapes_values() {
+        let provider = CcswitchCodexProvider {
+            name: "Relay & Co".into(),
+            base_url: "https://relay.example.com/v1".into(),
+            wire_api: WireApi::Responses,
+            api_key: "sk-a+b&c=d".into(),
+            models: vec!["gpt-5.4".into()],
+            activate: true,
+            warnings: Vec::new(),
+        };
+        let raw = build_ccswitch_codex_link(&provider).unwrap();
+        assert!(raw.starts_with("ccswitch://v1/import?"));
+        assert!(raw.contains("apiKey=sk-a%2Bb%26c%3Dd"));
+        assert!(raw.contains("configFormat=json"));
+        assert!(!raw.contains("sk-a+b&c=d"));
+        let parsed = parse_ccswitch_codex_link(&raw).unwrap();
+        assert_eq!(parsed.name, provider.name);
+        assert_eq!(parsed.base_url, provider.base_url);
+        assert_eq!(parsed.wire_api, provider.wire_api);
+        assert_eq!(parsed.api_key, provider.api_key);
+        assert_eq!(parsed.models, provider.models);
+        assert!(parsed.activate);
+        assert!(parsed.warnings.is_empty());
+    }
+
+    #[test]
+    fn builder_rejects_empty_api_key_and_encodes_each_wire_api() {
+        let mut provider = CcswitchCodexProvider {
+            name: "Relay".into(),
+            base_url: "https://relay.example.com/v1".into(),
+            wire_api: WireApi::ChatCompletions,
+            api_key: String::new(),
+            models: Vec::new(),
+            activate: false,
+            warnings: Vec::new(),
+        };
+        assert!(build_ccswitch_codex_link(&provider).is_err());
+        provider.api_key = "sk-test".into();
+        for wire in [
+            WireApi::ChatCompletions,
+            WireApi::Responses,
+            WireApi::AnthropicMessages,
+            WireApi::GeminiNative,
+        ] {
+            provider.wire_api = wire;
+            let raw = build_ccswitch_codex_link(&provider).unwrap();
+            let parsed = parse_ccswitch_codex_link(&raw).unwrap();
+            assert_eq!(parsed.wire_api, wire);
+            assert!(parsed.models.is_empty());
+            assert!(!parsed.activate);
+        }
     }
 }

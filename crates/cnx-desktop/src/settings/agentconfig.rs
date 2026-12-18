@@ -452,6 +452,19 @@ impl PiDesktopApp {
                     self.preferences.reduced_motion,
                 ))
                 .child(SettingsCommand::new(
+                    "agentconfig-copy-ccswitch-link",
+                    settings_secondary_button(
+                        "agentconfig-copy-ccswitch-link",
+                        self.tr("复制 CC Switch 链接", "Copy CC Switch link"),
+                        Glyph::Copy,
+                        self.ui_text(14.),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_ccswitch_link(cx))),
+                    CommandKind::Neutral,
+                    c,
+                    self.preferences.reduced_motion,
+                ))
+                .child(SettingsCommand::new(
                     "agentconfig-export",
                     settings_secondary_button(
                         "agentconfig-export",

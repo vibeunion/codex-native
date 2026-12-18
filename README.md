@@ -29,10 +29,10 @@ Captured from the native GPUI desktop build at a 1200 × 800 logical window size
   * `calc-cli`: Scientific expression solver, sample statistics, bivariate linear regression, matrix operations, mortgage PMT & compound interest, unit converter, and business days calculation.
 * **Ultra-Low Overhead**: Zero Electron, zero Node/V8 runtime overhead, native process startup without a bundled browser runtime. Performance depends on the workload and platform; no benchmark claims are made here.
 * **No External Codex CLI**: Standalone native agent runtime without dependencies on npm or proprietary wrappers.
-* **AgentConfig Bundle compatibility**: Import/export of VibeUnion `.acfg` bundles and `agentconfig://` deep-link payloads, with shared credential-free exchange, optional encrypted self backups, and plaintext self backups when the user explicitly leaves the backup password empty.
+* **AgentConfig Bundle compatibility**: Import/export of VibeUnion `.acfg` bundles and `agentconfig://` deep-link payloads, with credential-free shared exchange, encrypted self backups, and plaintext API-key deep links and backups for one-step import.
 * **Codex Harness compatibility**: Codex Harness is the default desktop runtime, with the same CodexStrict session contract plus a stdio JSON-RPC harness for external hosts; sessions support import/export/fork and Pi-native runtime forks.
 * **Authentication**: API keys, ChatGPT OAuth, Provider OAuth account authorization, and OAuth 2.0 PKCE for configured providers.
-* **CC Switch link import**: Paste a `ccswitch://v1/import?resource=provider&app=codex` link in Provider Settings to preview and import its Codex provider, endpoint, model, and API key.
+* **CC Switch link import/export**: Paste a `ccswitch://v1/import?resource=provider&app=codex` link in Provider Settings to preview and import its Codex provider, endpoint, model, and API key; copy the current configuration or a provider channel back into a ccswitch link.
 
 Provider OAuth uses the provider browser login flow. It authorizes a provider account but does not configure model access in this app. For GLM model requests, configure a separate Coding Plan API key and its matching endpoint.
 

@@ -1385,6 +1385,7 @@ impl PiDesktopApp {
 
         let ch_id_toggle = channel.id.clone();
         let ch_id_del = channel.id.clone();
+        let ch_id_copy_ccswitch = channel.id.clone();
         let ch_id_probe = channel.id.clone();
         let ch_id_up = channel.id.clone();
         let ch_id_down = channel.id.clone();
@@ -1481,6 +1482,17 @@ impl PiDesktopApp {
                                 })),
                         )
                     })
+                    .child(
+                        settings_secondary_button(
+                            "ch-copy-ccswitch-btn",
+                            self.tr("复制 CC Switch", "Copy CC Switch"),
+                            Glyph::Copy,
+                            small_text,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.copy_channel_ccswitch_link(&ch_id_copy_ccswitch, cx);
+                        })),
+                    )
                     .child(
                         settings_secondary_button(
                             "ch-quick-probe-btn",

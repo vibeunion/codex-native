@@ -139,16 +139,70 @@ impl PiDesktopApp {
             provider: "openai-compatible".into(),
             model: self.model_identifier.clone(),
             api_base: Some(self.api_base.clone()),
-            api_key: None,
+            api_key: (!self.api_key.trim().is_empty()).then_some(self.api_key.clone()),
             ..ModelConfig::default()
         };
-        match agent_config::export_bundle(&config, &[], ExportOptions::default()) {
+        let options = ExportOptions {
+            trust: TrustMode::Self_,
+            include_credentials: true,
+            password: None,
+            ..ExportOptions::default()
+        };
+        match agent_config::export_bundle(&config, &[], options) {
             Ok((_, link)) => {
                 cx.write_to_clipboard(ClipboardItem::new_string(link));
                 self.agentconfig.agentconfig_utility_status = self
                     .tr(
-                        "分享链接已复制，不含凭据",
-                        "Shared link copied (no credentials)",
+                        "分享链接已复制（含 API Key，请勿公开分享）",
+                        "Shared link copied with API key (do not share publicly)",
+                    )
+                    .into();
+            }
+            Err(error) => {
+                self.agentconfig.agentconfig_utility_status =
+                    format!("{}: {error}", self.tr("分享失败", "Sharing failed"));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn copy_ccswitch_link(&mut self, cx: &mut Context<Self>) {
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let env_fallback = (!self.api_key.trim().is_empty()).then_some(self.api_key.as_str());
+        let target = self
+            .provider_ui
+            .provider_registry
+            .resolve_active_target(&creds, env_fallback);
+        let wire_api = target
+            .as_ref()
+            .map(|target| target.wire_api)
+            .unwrap_or(cnx_runtime::provider_registry::WireApi::Responses);
+        let name = target
+            .as_ref()
+            .map(|target| target.source_label.trim())
+            .filter(|label| !label.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.identity.brand_name.trim().to_string());
+        let provider = cnx_runtime::ccswitch::CcswitchCodexProvider {
+            name,
+            base_url: self.api_base.trim().to_string(),
+            wire_api,
+            api_key: self.api_key.trim().to_string(),
+            models: if self.model_identifier.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![self.model_identifier.trim().to_string()]
+            },
+            activate: true,
+            warnings: Vec::new(),
+        };
+        match cnx_runtime::ccswitch::build_ccswitch_codex_link(&provider) {
+            Ok(link) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(link));
+                self.agentconfig.agentconfig_utility_status = self
+                    .tr(
+                        "CC Switch 链接已复制（含 API Key，请勿公开分享）",
+                        "CC Switch link copied with API key (do not share publicly)",
                     )
                     .into();
             }

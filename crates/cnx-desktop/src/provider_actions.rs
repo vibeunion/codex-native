@@ -273,6 +273,80 @@ impl PiDesktopApp {
         }
     }
 
+    pub(crate) fn copy_channel_ccswitch_link(&mut self, channel_id: &str, cx: &mut Context<Self>) {
+        let Some(channel) = self
+            .provider_ui
+            .provider_registry
+            .channels
+            .iter()
+            .find(|channel| channel.id == channel_id)
+            .cloned()
+        else {
+            return;
+        };
+        let creds = CredentialStore::new(CredentialStore::default_path());
+        let api_key = creds
+            .get_channel_key(&channel.id)
+            .ok()
+            .flatten()
+            .map(|key| key.api_key)
+            .unwrap_or_default();
+        let registry = &self.provider_ui.provider_registry;
+        let model = registry
+            .models
+            .iter()
+            .find(|model| {
+                model.enabled
+                    && matches!(
+                        &model.source,
+                        ModelSource::Channel { channel_id: cid } if cid == &channel.id
+                    )
+            })
+            .or_else(|| {
+                registry.models.iter().find(|model| {
+                    matches!(
+                        &model.source,
+                        ModelSource::Channel { channel_id: cid } if cid == &channel.id
+                    )
+                })
+            })
+            .map(|model| model.model_id.clone());
+        let activate = registry.active_model().is_some_and(|active| {
+            matches!(
+                &active.source,
+                ModelSource::Channel { channel_id: cid } if cid == &channel.id
+            )
+        });
+        let provider = cnx_runtime::ccswitch::CcswitchCodexProvider {
+            name: channel.name.clone(),
+            base_url: channel.base_url.clone(),
+            wire_api: channel.wire_api,
+            api_key,
+            models: model.into_iter().collect(),
+            activate,
+            warnings: Vec::new(),
+        };
+        match cnx_runtime::ccswitch::build_ccswitch_codex_link(&provider) {
+            Ok(link) => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(link));
+                self.settings_ui.settings_error.clear();
+                self.status_message = self
+                    .tr(
+                        "CC Switch 链接已复制（含 API Key，请勿公开分享）",
+                        "CC Switch link copied with API key (do not share publicly)",
+                    )
+                    .into();
+            }
+            Err(error) => {
+                self.settings_ui.settings_error = format!(
+                    "{}: {error}",
+                    self.tr("生成 CC Switch 链接失败", "Failed to build CC Switch link")
+                );
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn load_channel_into_editor(
         &mut self,
         channel_id: &str,
