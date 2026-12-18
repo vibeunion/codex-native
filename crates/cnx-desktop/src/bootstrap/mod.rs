@@ -84,7 +84,7 @@ impl PiDesktopApp {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let workspace_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let workspace_dir = projects::resolve_default_startup_workspace_dir();
         Self::for_workspace(workspace_dir, false, None, window, cx)
     }
 

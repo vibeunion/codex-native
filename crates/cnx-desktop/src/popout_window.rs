@@ -263,24 +263,47 @@ impl Render for DetachedDockWindowView {
     }
 }
 
+fn popout_window_options(
+    title: impl Into<SharedString>,
+    win_size: Size<Pixels>,
+    cx: &App,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, win_size, cx))),
+        focus: true,
+        show: true,
+        is_resizable: true,
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            appears_transparent: cfg!(target_os = "macos"),
+            traffic_light_position: cfg!(target_os = "macos").then(|| point(px(14.), px(14.))),
+        }),
+        ..Default::default()
+    }
+}
+
 pub(crate) fn open_detached_dock_window(
     app: Entity<crate::PiDesktopApp>,
     kind: DetachedDockKind,
     language: Language,
     cx: &mut App,
 ) {
-    let win_size = match kind {
-        DetachedDockKind::SidePane => size(px(860.), px(720.)),
-        DetachedDockKind::Terminal => size(px(920.), px(560.)),
+    let (win_size, win_title) = match (kind, language) {
+        (DetachedDockKind::SidePane, Language::Chinese) => {
+            (size(px(860.), px(720.)), "独立检视工作台")
+        }
+        (DetachedDockKind::SidePane, Language::English) => {
+            (size(px(860.), px(720.)), "Inspector Workbench")
+        }
+        (DetachedDockKind::Terminal, Language::Chinese) => {
+            (size(px(920.), px(560.)), "独立终端工作台")
+        }
+        (DetachedDockKind::Terminal, Language::English) => {
+            (size(px(920.), px(560.)), "Terminal Workbench")
+        }
     };
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(None, win_size, cx))),
-        focus: true,
-        show: true,
-        is_resizable: true,
-        ..Default::default()
-    };
-    cx.open_window(options, move |_, cx| {
+    let options = popout_window_options(win_title, win_size, cx);
+    gpui_kit::open_window(options, cx, move |_, cx| {
         cx.new(|cx| DetachedDockWindowView::new(app, kind, language, cx))
     })
     .detach();
@@ -1518,36 +1541,20 @@ impl Render for PopoutWindowView {
 }
 
 pub fn open_popout_diff(workspace: PathBuf, language: Language, cx: &mut App) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(960.), px(680.)),
-            cx,
-        ))),
-        focus: true,
-        show: true,
-        is_resizable: true,
-        ..Default::default()
-    };
-    cx.open_window(options, move |_, cx| {
+    let options = popout_window_options(
+        format!("Diff — {}", workspace.display()),
+        size(px(960.), px(680.)),
+        cx,
+    );
+    gpui_kit::open_window(options, cx, move |_, cx| {
         cx.new(|cx| PopoutWindowView::new_diff(workspace, language, cx))
     })
     .detach();
 }
 
 pub fn open_popout_thread(title: String, messages: Vec<Message>, language: Language, cx: &mut App) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(760.), px(640.)),
-            cx,
-        ))),
-        focus: true,
-        show: true,
-        is_resizable: true,
-        ..Default::default()
-    };
-    cx.open_window(options, move |_, cx| {
+    let options = popout_window_options(title.clone(), size(px(760.), px(640.)), cx);
+    gpui_kit::open_window(options, cx, move |_, cx| {
         cx.new(|_| PopoutWindowView::new_thread(title, messages, language))
     })
     .detach();
@@ -1562,18 +1569,8 @@ pub fn open_popout_thread_live(
     language: Language,
     cx: &mut App,
 ) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(760.), px(640.)),
-            cx,
-        ))),
-        focus: true,
-        show: true,
-        is_resizable: true,
-        ..Default::default()
-    };
-    cx.open_window(options, move |_, cx| {
+    let options = popout_window_options(title.clone(), size(px(760.), px(640.)), cx);
+    gpui_kit::open_window(options, cx, move |_, cx| {
         cx.new(|cx| {
             PopoutWindowView::new_thread_live(
                 app, session_id, title, messages, is_running, language, cx,
@@ -1590,18 +1587,12 @@ pub(crate) fn open_popout_trajectory_live(
     language: Language,
     cx: &mut App,
 ) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(820.), px(680.)),
-            cx,
-        ))),
-        focus: true,
-        show: true,
-        is_resizable: true,
-        ..Default::default()
+    let win_title = match language {
+        Language::Chinese => "模型轨迹",
+        Language::English => "Model Trajectory",
     };
-    cx.open_window(options, move |_, cx| {
+    let options = popout_window_options(win_title, size(px(820.), px(680.)), cx);
+    gpui_kit::open_window(options, cx, move |_, cx| {
         cx.new(|cx| {
             PopoutWindowView::new_trajectory_live(
                 app,
@@ -1622,18 +1613,8 @@ pub(crate) fn open_popout_file_preview(
     language: Language,
     cx: &mut App,
 ) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(860.), px(660.)),
-            cx,
-        ))),
-        focus: true,
-        show: true,
-        is_resizable: true,
-        ..Default::default()
-    };
-    cx.open_window(options, move |_, cx| {
+    let options = popout_window_options(rel_path.clone(), size(px(860.), px(660.)), cx);
+    gpui_kit::open_window(options, cx, move |_, cx| {
         cx.new(|cx| {
             PopoutWindowView::new_file_preview(workspace, rel_path, target_line, language, cx)
         })
@@ -2026,18 +2007,12 @@ pub fn open_quick_ask_window(
     language: Language,
     cx: &mut App,
 ) {
-    let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(620.), px(164.)),
-            cx,
-        ))),
-        focus: true,
-        show: true,
-        is_resizable: true,
-        ..Default::default()
+    let win_title = match language {
+        Language::Chinese => "Quick Ask 快速伴随窗",
+        Language::English => "Quick Ask Companion",
     };
-    cx.open_window(options, move |window, cx| {
+    let options = popout_window_options(win_title, size(px(620.), px(164.)), cx);
+    gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| QuickAskView::new(app, language, window, cx))
     })
     .detach();

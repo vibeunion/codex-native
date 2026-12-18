@@ -323,7 +323,11 @@ impl PiDesktopApp {
                         ])
                     })
                     .child(
-                        header_title_cluster().when(!self.settings_ui.show_settings, |title_row| {
+                        header_title_cluster()
+                            .when(self.settings_ui.show_settings, |title_row| {
+                                title_row.child(crate::ui_primitives::window_drag_spacer())
+                            })
+                            .when(!self.settings_ui.show_settings, |title_row| {
                             let header_ws = self
                                 .session
                                 .cwd

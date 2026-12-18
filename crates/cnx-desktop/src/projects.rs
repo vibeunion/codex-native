@@ -58,10 +58,77 @@ pub(crate) fn standalone_workspace_dir() -> PathBuf {
         .join("standalone")
 }
 
+pub(crate) fn normalize_workspace_path(path: PathBuf) -> PathBuf {
+    let Some(raw) = path.to_str() else {
+        return path;
+    };
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
+    if let Some(drive) = raw.strip_prefix(r"\\?\") {
+        if drive.as_bytes().get(1) == Some(&b':') {
+            return PathBuf::from(drive);
+        }
+    }
+    path
+}
+
+fn is_installed_app_or_system_launch_dir(dir: &Path) -> bool {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    is_installed_app_or_system_launch_dir_with_exe(dir, exe_dir.as_deref())
+}
+
+fn is_installed_app_or_system_launch_dir_with_exe(dir: &Path, exe_dir: Option<&Path>) -> bool {
+    if dir == Path::new("/") {
+        return true;
+    }
+    let lower = dir.to_string_lossy().to_ascii_lowercase();
+    if lower.ends_with(r"\windows\system32") || lower.ends_with("/windows/system32") {
+        return true;
+    }
+    if let Some(exe_dir) = exe_dir {
+        let norm_dir =
+            normalize_workspace_path(dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+        let norm_exe = normalize_workspace_path(
+            exe_dir
+                .canonicalize()
+                .unwrap_or_else(|_| exe_dir.to_path_buf()),
+        );
+        if norm_dir == norm_exe
+            && !norm_dir.join(".git").exists()
+            && (norm_dir.join("AppIcon.ico").is_file()
+                || norm_dir.join("unins000.exe").is_file()
+                || norm_dir.join("coreutils").is_dir())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn resolve_default_startup_workspace_dir() -> PathBuf {
+    if let Ok(cwd) = std::env::current_dir() {
+        let clean_cwd = normalize_workspace_path(cwd);
+        if !is_installed_app_or_system_launch_dir(&clean_cwd) {
+            return clean_cwd;
+        }
+    }
+    if let Ok(registry) = desktop_state::ProjectRegistryStore::default_store().load() {
+        for root in registry.roots() {
+            if !is_standalone_workspace(&root) && root.is_dir() {
+                return normalize_workspace_path(root);
+            }
+        }
+    }
+    ensure_standalone_workspace_dir()
+}
+
 pub(crate) fn ensure_standalone_workspace_dir() -> PathBuf {
     let raw = standalone_workspace_dir();
     let _ = std::fs::create_dir_all(&raw);
-    raw.canonicalize().unwrap_or(raw)
+    normalize_workspace_path(raw.canonicalize().unwrap_or(raw))
 }
 
 pub(crate) fn is_standalone_workspace(path: &Path) -> bool {
@@ -97,7 +164,7 @@ pub(super) fn project_name(path: &Path) -> String {
 
 fn validate_directory(path: &Path) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(path.is_absolute(), "Project path must be absolute");
-    let path = path.canonicalize()?;
+    let path = normalize_workspace_path(path.canonicalize()?);
     anyhow::ensure!(path.is_dir(), "Project path must be a directory");
     Ok(path)
 }
@@ -1573,5 +1640,40 @@ mod tests {
         reg.upsert_with_offline(regular_proj.clone(), None, None, 20, true);
         let roots = super::filter_visible_roots(&reg, &managed);
         assert_eq!(roots, vec![regular_proj]);
+    }
+
+    #[test]
+    fn windows_verbatim_paths_and_installer_launch_dirs_normalize_cleanly() {
+        assert_eq!(
+            super::normalize_workspace_path(PathBuf::from(r"\\?\C:\Users\dev\repo")),
+            PathBuf::from(r"C:\Users\dev\repo")
+        );
+        assert_eq!(
+            super::normalize_workspace_path(PathBuf::from(r"\\?\UNC\srv\share\repo")),
+            PathBuf::from(r"\\srv\share\repo")
+        );
+        assert!(super::is_installed_app_or_system_launch_dir_with_exe(
+            Path::new("/"),
+            None
+        ));
+        assert!(super::is_installed_app_or_system_launch_dir_with_exe(
+            Path::new(r"C:\Windows\System32"),
+            None
+        ));
+
+        let temp = tempfile::tempdir().unwrap();
+        let install_dir = temp.path().join("app");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::write(install_dir.join("unins000.exe"), b"stub").unwrap();
+        assert!(super::is_installed_app_or_system_launch_dir_with_exe(
+            &install_dir,
+            Some(&install_dir)
+        ));
+
+        std::fs::create_dir_all(install_dir.join(".git")).unwrap();
+        assert!(!super::is_installed_app_or_system_launch_dir_with_exe(
+            &install_dir,
+            Some(&install_dir)
+        ));
     }
 }
