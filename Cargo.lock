@@ -1462,6 +1462,7 @@ dependencies = [
  "anyhow",
  "cnx-harness",
  "cnx-runtime",
+ "cnx-tools",
  "rand 0.10.5",
  "serde_json",
  "tempfile",
