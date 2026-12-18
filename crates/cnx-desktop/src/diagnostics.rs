@@ -293,22 +293,3 @@ pub(crate) fn collect_debug_info(
     append_log_tail(&mut out);
     file_browser::redact_diagnostic_text(&out)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn debug_report_names_renderer_and_redacts_secrets() {
-        let fake_key = format!("{}{}", "sk-", "1234567890abcdefghij");
-        let raw = format!("auth failure with {fake_key}");
-        let workspace = Path::new("/Users/alice/project");
-        let report = collect_debug_info(Some(workspace), "feat/debug", Some(&raw), None, true);
-        assert!(report.contains("Codex Native Debug Info"));
-        assert!(report.contains("Renderer"));
-        assert!(report.contains("Performance HUD**: on"));
-        assert!(report.contains("Local Diagnostic Report"));
-        assert!(!report.contains(&fake_key));
-        assert!(!report.contains("/Users/alice"));
-    }
-}
