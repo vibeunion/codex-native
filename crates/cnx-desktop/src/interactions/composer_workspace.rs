@@ -3182,6 +3182,30 @@ impl PiDesktopApp {
                 }
                 command_palette::PaletteAction::ToggleFastMode => self.cycle_service_tier(cx),
                 command_palette::PaletteAction::RunDoctor => self.run_doctor_command(true, cx),
+                command_palette::PaletteAction::TogglePerformanceHud => {
+                    self.preferences.performance_hud_enabled =
+                        !self.preferences.performance_hud_enabled;
+                    self.persist_active_session();
+                    let enabled = crate::diagnostics::performance_hud_visible(
+                        self.preferences.performance_hud_enabled,
+                    );
+                    let message = if self.language == Language::Chinese {
+                        if enabled {
+                            "已开启性能调试浮层"
+                        } else {
+                            "已关闭性能调试浮层"
+                        }
+                    } else if enabled {
+                        "Performance HUD enabled"
+                    } else {
+                        "Performance HUD disabled"
+                    };
+                    self.status_message = message.to_string();
+                    cx.notify();
+                }
+                command_palette::PaletteAction::CopyDebugInfo => {
+                    self.copy_local_diagnostic_report_action(window, cx);
+                }
                 command_palette::PaletteAction::ShowShortcuts => {
                     self.toggle_shortcuts_modal(window, cx)
                 }

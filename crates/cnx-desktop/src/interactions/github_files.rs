@@ -310,12 +310,89 @@ impl PiDesktopApp {
         suggestion: String,
         cx: &mut Context<Self>,
     ) {
+        let Some(pr_num) = self.gh.active_pr_diff_number else {
+            self.gh.gh_error = self
+                .tr(
+                    "请先在 PR / MR 工作台加载并核对差异后再应用建议。",
+                    "Load and review the PR / MR diff before applying a suggestion.",
+                )
+                .to_string();
+            cx.notify();
+            return;
+        };
+        let Some(revision) = self.gh.active_pr_diff_revision.clone() else {
+            self.gh.gh_error = self
+                .tr(
+                    "缺少远程版本标识，已阻止应用建议；请刷新 PR / MR 后重试。",
+                    "Missing remote revision; refresh the PR / MR before applying the suggestion.",
+                )
+                .to_string();
+            cx.notify();
+            return;
+        };
+        let expected = self.extract_pr_diff_original_lines(&path, line, line);
+        if expected.is_empty() {
+            self.gh.gh_error = self
+                .tr(
+                    "无法从当前远程 Diff 校验原始代码行，已阻止应用建议。",
+                    "Could not verify the original diff line; suggestion apply was blocked.",
+                )
+                .to_string();
+            cx.notify();
+            return;
+        }
+        let host = self.gh.code_review_host;
+        self.apply_pr_comment_suggestion_verified_action(
+            host, pr_num, revision, path, line, expected, suggestion, cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn apply_pr_comment_suggestion_verified_action(
+        &mut self,
+        host: github::CodeReviewHost,
+        pr_number: u64,
+        expected_revision: String,
+        path: String,
+        start_line: usize,
+        expected_original: Vec<String>,
+        suggestion: String,
+        cx: &mut Context<Self>,
+    ) {
         let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
         let path_for_notice = path.clone();
+        let end_line = start_line.saturating_add(expected_original.len().saturating_sub(1));
         self.gh.gh_loading = true;
         self.gh.gh_error.clear();
-        let worker = self.runtime.spawn_blocking(move || {
-            github::apply_pr_suggestion_to_file(&ws, &path, line, &suggestion)
+        let worker = self.runtime.spawn_blocking(move || -> anyhow::Result<()> {
+            let current_revision = match host {
+                github::CodeReviewHost::GitHub => {
+                    github::fetch_pr_head_sha(&ws, pr_number, &proxy)?
+                }
+                github::CodeReviewHost::GitLab => {
+                    github::fetch_gitlab_mr_head_sha(&ws, pr_number, &proxy)?
+                }
+            };
+            anyhow::ensure!(
+                !expected_revision.trim().is_empty(),
+                "Missing loaded PR/MR revision; reload the diff before applying suggestions"
+            );
+            if !current_revision.eq_ignore_ascii_case(expected_revision.trim()) {
+                anyhow::bail!(
+                    "Remote PR/MR changed (current {}, loaded {}); reload the diff before applying this suggestion",
+                    current_revision,
+                    expected_revision.trim()
+                );
+            }
+            github::apply_pr_suggestion_to_file_verified(
+                &ws,
+                &path,
+                start_line,
+                end_line,
+                &suggestion,
+                &expected_original,
+            )
         });
         cx.spawn(async move |this, cx| {
             let res = worker.await;
@@ -323,8 +400,16 @@ impl PiDesktopApp {
                 this.gh.gh_loading = false;
                 match res {
                     Ok(Ok(())) => {
-                        this.review_ui.review_action_notice =
-                            format!("Applied PR suggestion at {path_for_notice}:{line}");
+                        this.review_ui.review_action_notice = format!(
+                            "Applied verified suggestion at {path_for_notice}:{start_line}"
+                        );
+                        this.status_message = if this.language == Language::Chinese {
+                            format!("已校验远程版本并应用建议：{path_for_notice}:{start_line}")
+                        } else {
+                            format!(
+                                "Applied revision-checked suggestion at {path_for_notice}:{start_line}"
+                            )
+                        };
                         this.refresh_review(cx);
                     }
                     Ok(Err(err)) => this.gh.gh_error = err.to_string(),

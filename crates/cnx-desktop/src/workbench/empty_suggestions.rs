@@ -251,24 +251,25 @@ impl PiDesktopApp {
             ));
         }
 
-        // Fallback starter cards when workspace has fewer than 2 live signals
-        if cards.len() < 2 {
+        // Remote PR/MR workbench shortcut only when the workspace actually has
+        // a recognizable GitHub/GitLab remote; local changes live in /review.
+        if cards.len() < 2 && self.gh.code_review_remote_available {
             cards.push(self.build_empty_context_card(
                 "ctx-card-code-review",
                 Glyph::GitPullRequest,
                 colors.text_muted,
                 if is_zh {
-                    "打开 Code Review 评审工作台".into()
+                    "处理当前工作区的 PR / MR".into()
                 } else {
-                    "Open Code Review Workbench".into()
+                    "Triage this workspace's PR / MR".into()
                 },
                 if is_zh {
-                    "集中处理 GitHub PR / GitLab MR 收件箱、逐文件已读进度与建议补丁".into()
+                    "查看与当前工作区关联的 GitHub PR / GitLab MR、讨论与差异".into()
                 } else {
-                    "Triage GitHub PRs & GitLab MRs with per-file viewed state and suggestion diffs"
+                    "Inspect GitHub PRs / GitLab MRs tied to this workspace, with diffs and comments"
                         .into()
                 },
-                if is_zh { "进入评审" } else { "Open" },
+                if is_zh { "打开 PR / MR" } else { "Open PR / MR" },
                 cx,
                 |this, window, cx| {
                     this.open_code_review_workbench_action(window, cx);

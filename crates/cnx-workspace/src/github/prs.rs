@@ -34,6 +34,8 @@ pub struct GhPrReviewComment {
     pub thread_id: Option<String>,
     #[serde(default)]
     pub resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
 }
 
 pub fn parse_gh_pr_list_json(raw: &str) -> Result<Vec<GhPrSummary>> {
@@ -198,6 +200,12 @@ pub fn parse_gh_review_comments_json(raw: &str) -> Result<Vec<GhPrReviewComment>
             .or_else(|| item.get("original_line"))
             .and_then(|v| v.as_u64())
             .map(|n| n as usize);
+        let start_line = item
+            .get("start_line")
+            .or_else(|| item.get("original_start_line"))
+            .and_then(|v| v.as_u64())
+            .map(|n| n as usize)
+            .filter(|n| *n > 0);
         let body = item
             .get("body")
             .and_then(|v| v.as_str())
@@ -221,6 +229,7 @@ pub fn parse_gh_review_comments_json(raw: &str) -> Result<Vec<GhPrReviewComment>
             node_id,
             thread_id: None,
             resolved: false,
+            start_line,
         });
     }
     Ok(out)
@@ -435,7 +444,8 @@ pub fn fetch_failed_ci_logs(
         ],
         proxy,
     )?;
-    let runs: Vec<serde_json::Value> = serde_json::from_str(&runs_raw).unwrap_or_default();
+    let runs: Vec<serde_json::Value> =
+        serde_json::from_str(&runs_raw).context("Invalid gh run list JSON")?;
     let Some(run_id) = runs
         .first()
         .and_then(|r| r.get("databaseId"))
@@ -761,6 +771,31 @@ pub fn fetch_pr_diff(
 ) -> Result<String> {
     let num = pr_number.to_string();
     run_gh(workspace, &["pr", "diff", &num], proxy)
+}
+
+/// Returns the current head commit SHA so review artifacts can be bound to a revision.
+pub fn fetch_pr_head_sha(
+    workspace: &Path,
+    pr_number: u64,
+    proxy: &cnx_providers::ProxyConfig,
+) -> Result<String> {
+    let num = pr_number.to_string();
+    let raw = run_gh(
+        workspace,
+        &[
+            "pr",
+            "view",
+            &num,
+            "--json",
+            "headRefOid",
+            "--jq",
+            ".headRefOid",
+        ],
+        proxy,
+    )?;
+    let sha = raw.trim().trim_matches('"').to_string();
+    anyhow::ensure!(!sha.is_empty(), "PR head SHA was empty");
+    Ok(sha)
 }
 
 pub fn build_pr_review_payload(
@@ -1222,14 +1257,60 @@ pub fn extract_pr_suggestion_block(body: &str) -> Option<String> {
 }
 
 /// Applies a 1-based line suggestion replacement into a workspace-relative file safely.
+///
+/// Legacy helper without revision binding. Prefer `apply_pr_suggestion_to_file_verified`
+/// when applying suggestions sourced from a remote PR/MR.
 pub fn apply_pr_suggestion_to_file(
     workspace: &Path,
     rel_path: &str,
     line: usize,
     suggestion: &str,
 ) -> Result<()> {
-    use std::io::Write as _;
     anyhow::ensure!(line > 0, "Suggestion line must be >= 1");
+    apply_pr_suggestion_range(workspace, rel_path, line, line, suggestion, None)
+}
+
+/// Applies a suggestion only if the local file still contains the exact lines
+/// captured from the remote diff at `start_line..=end_line`.
+///
+/// This prevents applying a remote suggestion against a different branch,
+/// a stale local file, or a shifted line range.
+pub fn apply_pr_suggestion_to_file_verified(
+    workspace: &Path,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+    suggestion: &str,
+    expected_original: &[String],
+) -> Result<()> {
+    anyhow::ensure!(start_line > 0, "Suggestion start line must be >= 1");
+    anyhow::ensure!(
+        end_line >= start_line,
+        "Suggestion line range is invalid: {start_line}..={end_line}"
+    );
+    anyhow::ensure!(
+        expected_original.len() == end_line.saturating_sub(start_line) + 1,
+        "Suggestion original-line snapshot does not match range {start_line}..={end_line}"
+    );
+    apply_pr_suggestion_range(
+        workspace,
+        rel_path,
+        start_line,
+        end_line,
+        suggestion,
+        Some(expected_original),
+    )
+}
+
+fn apply_pr_suggestion_range(
+    workspace: &Path,
+    rel_path: &str,
+    start_line: usize,
+    end_line: usize,
+    suggestion: &str,
+    expected_original: Option<&[String]>,
+) -> Result<()> {
+    use std::io::Write as _;
     let target = crate::file_browser::resolve_safe_workspace_existing_path(workspace, rel_path)
         .with_context(|| format!("Unsafe suggestion target path: {rel_path}"))?;
     let meta = std::fs::symlink_metadata(&target)?;
@@ -1245,18 +1326,34 @@ pub fn apply_pr_suggestion_to_file(
         .with_context(|| format!("Failed reading {} for suggestion apply", target.display()))?;
     let trailing_nl = raw.ends_with('\n');
     let mut file_lines: Vec<String> = raw.lines().map(str::to_string).collect();
-    let idx = line.saturating_sub(1);
+    let start_idx = start_line.saturating_sub(1);
+    let end_idx = end_line.saturating_sub(1);
     anyhow::ensure!(
-        idx < file_lines.len(),
-        "Suggestion line {line} out of bounds ({} lines)",
+        end_idx < file_lines.len(),
+        "Suggestion range {start_line}..={end_line} out of bounds ({} lines)",
         file_lines.len()
     );
+    if let Some(expected) = expected_original {
+        let actual = file_lines
+            .get(start_idx..=end_idx)
+            .context("Suggestion range out of bounds")?;
+        if actual.len() != expected.len()
+            || actual
+                .iter()
+                .zip(expected.iter())
+                .any(|(left, right)| left != right)
+        {
+            bail!(
+                "Local file `{rel_path}` no longer matches the remote diff at lines {start_line}..={end_line}; reload the PR/MR diff or switch to the matching branch before applying this suggestion"
+            );
+        }
+    }
     let repl_lines: Vec<String> = if suggestion.is_empty() {
         Vec::new()
     } else {
         suggestion.lines().map(str::to_string).collect()
     };
-    file_lines.splice(idx..=idx, repl_lines);
+    file_lines.splice(start_idx..=end_idx, repl_lines);
     let mut updated = file_lines.join("\n");
     if trailing_nl && !updated.ends_with('\n') {
         updated.push('\n');

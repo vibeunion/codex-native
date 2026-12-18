@@ -456,7 +456,7 @@ impl PiDesktopApp {
                             nav.child(
                                 sidebar_action(
                                     "code-review-nav",
-                                    self.tr("代码评审", "Code Review"),
+                                    self.tr("PR / MR 评审", "PR / MR"),
                                     Glyph::GitPullRequest,
                                 )
                                 .w_full()

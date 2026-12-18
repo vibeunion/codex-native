@@ -354,6 +354,19 @@ fn handle_cli_args_with(args: &[String]) -> Result<bool> {
             print_status()?;
             Ok(true)
         }
+        "--debug-info" | "--diagnostics" => {
+            attach_console_if_windows();
+            let workspace = std::env::current_dir().ok();
+            let report = crate::diagnostics::collect_debug_info(
+                workspace.as_deref(),
+                "",
+                None,
+                None,
+                crate::diagnostics::performance_hud_visible(false),
+            );
+            println!("{report}");
+            Ok(true)
+        }
         "--help" | "-h" | "/?" => {
             attach_console_if_windows();
             print_help();
@@ -384,6 +397,7 @@ fn print_help() {
     println!("  --uninstall, -u        Cleanly uninstall {app_name} from Windows");
     println!("  --portable, -p         Run in portable mode");
     println!("  --install-status       Show current installation status");
+    println!("  --debug-info           Print redacted app, renderer, display, and log diagnostics");
     println!("  --help, -h             Show this help message");
 }
 

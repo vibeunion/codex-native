@@ -171,7 +171,7 @@ impl PiDesktopApp {
             self.t().settings.into()
         } else {
             match self.sidebar.selected_nav {
-                "code_review" => self.tr("代码评审", "Code Review").into(),
+                "code_review" => self.tr("PR / MR 评审", "PR / MR").into(),
                 "skills" => self.t().skills_tools.into(),
                 "automations" => self.t().automations.into(),
                 _ => {
@@ -441,6 +441,30 @@ impl PiDesktopApp {
                                                             .child(branch),
                                                     ),
                                             ),
+                                        )
+                                    },
+                                )
+                                .when(
+                                    self.gh.code_review_remote_available
+                                        && chrome.context_pills
+                                        && self.sidebar.selected_nav != "code_review",
+                                    |row| {
+                                        row.child(
+                                            Button::new("header-pr-mr-entry")
+                                                .ghost()
+                                                .xsmall()
+                                                .h(px(22.))
+                                                .px(px(7.))
+                                                .rounded_full()
+                                                .icon(Glyph::GitPullRequest)
+                                                .child(self.tr("PR / MR", "PR / MR"))
+                                                .on_click(cx.listener(
+                                                    |this, _, window, cx| {
+                                                        this.open_code_review_workbench_action(
+                                                            window, cx,
+                                                        );
+                                                    },
+                                                )),
                                         )
                                     },
                                 )

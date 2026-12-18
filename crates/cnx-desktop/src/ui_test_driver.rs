@@ -1331,6 +1331,7 @@ fn build_ui_snapshot(app: &PiDesktopApp) -> Value {
         "is_executing": app.is_executing,
         "any_executing": app.any_session_executing(),
         "status_message": app.status_message,
+        "performance_hud_enabled": app.preferences.performance_hud_enabled,
         "run_error": app.run_error,
         "provider_registry": {
             "active_model_key": app.provider_ui.provider_registry.active_model_key,

@@ -23,6 +23,7 @@ mod bootstrap;
 pub(crate) mod brand_icons;
 mod cdp_canvas;
 mod command_palette;
+mod diagnostics;
 mod execution;
 mod file_summary;
 mod floating_hud;
@@ -297,7 +298,7 @@ fn main() {
         }
     }
     installer::windows_tools::prepend_bundled_coreutils_to_process_path();
-    tracing_subscriber::fmt::init();
+    diagnostics::init_logging();
     let cli_payload = single_instance::parse_cli_launch_args(std::env::args().skip(1));
     let ipc_sock = single_instance::default_ipc_socket_path();
     if single_instance::try_forward_to_running_instance(&ipc_sock, &cli_payload) {

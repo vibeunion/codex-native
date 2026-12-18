@@ -807,8 +807,10 @@ impl PiDesktopApp {
                                                 .xsmall()
                                                 .tooltip(self.tr("复制脱敏本地环境诊断报告", "Copy redacted local environment diagnostic report"))
                                                 .child(self.tr("诊断报告", "Bug Report"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.copy_local_diagnostic_report_action(cx);
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.copy_local_diagnostic_report_action(
+                                                        window, cx,
+                                                    );
                                                 })),
                                         )
                                         .child(

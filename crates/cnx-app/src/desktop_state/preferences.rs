@@ -33,6 +33,9 @@ pub struct Preferences {
     pub language: Language,
     pub theme: ThemePreference,
     pub reduced_motion: bool,
+    /// Optional live performance HUD (FPS, frame time, dropped frames, CPU/GPU/memory).
+    #[serde(default)]
+    pub performance_hud_enabled: bool,
     pub settings_section: Option<String>,
     /// Interface text size in px. Icons, spacing, and fixed workflow geometry stay unscaled.
     #[serde(default = "default_ui_font_size")]
@@ -441,7 +444,7 @@ const fn default_terminal_height_px() -> u16 {
 }
 
 fn default_pinned_nav_items() -> Vec<String> {
-    vec!["code_review".into()]
+    Vec::new()
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -739,6 +742,7 @@ impl Default for Preferences {
             language: Language::Chinese,
             theme: ThemePreference::default(),
             reduced_motion: false,
+            performance_hud_enabled: false,
             settings_section: None,
             ui_font_size_px: default_ui_font_size(),
             code_font_size_px: default_code_font_size(),

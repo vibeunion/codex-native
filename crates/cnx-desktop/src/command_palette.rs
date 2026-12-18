@@ -23,6 +23,8 @@ pub enum PaletteAction {
     SetReasoning(cnx_runtime::ReasoningEffort),
     ToggleFastMode,
     RunDoctor,
+    TogglePerformanceHud,
+    CopyDebugInfo,
     ShowShortcuts,
     ZoomIn,
     ZoomOut,
@@ -340,6 +342,32 @@ pub fn builtin_palette_actions(is_zh: bool) -> Vec<PaletteItem> {
             .into(),
             badge: tr("诊断", "Doctor").into(),
             kind: PaletteItemKind::Action(PaletteAction::RunDoctor),
+        },
+        PaletteItem {
+            id: "act-toggle-perf-hud".into(),
+            title: tr(
+                "切换性能调试浮层 (FPS / 帧耗时 / 掉帧率)",
+                "Toggle Performance HUD (FPS / Frame Time / Drops)",
+            )
+            .into(),
+            subtitle: tr(
+                "排查卡顿时查看实时帧耗时、P95 与 GPU/CPU/内存",
+                "Inspect live frame time, P95, drops, and GPU/CPU/memory",
+            )
+            .into(),
+            badge: tr("调试", "Debug").into(),
+            kind: PaletteItemKind::Action(PaletteAction::TogglePerformanceHud),
+        },
+        PaletteItem {
+            id: "act-copy-debug-info".into(),
+            title: tr("复制调试信息到剪贴板", "Copy Debug Info to Clipboard").into(),
+            subtitle: tr(
+                "应用版本、渲染后端、显示器刷新率、最近日志与脱敏环境报告",
+                "App version, renderer, display refresh, log tail, and redacted env report",
+            )
+            .into(),
+            badge: tr("调试", "Debug").into(),
+            kind: PaletteItemKind::Action(PaletteAction::CopyDebugInfo),
         },
         PaletteItem {
             id: "act-settings".into(),

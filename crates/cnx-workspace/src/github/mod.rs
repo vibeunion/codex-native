@@ -6,10 +6,12 @@ mod prs;
 mod security;
 
 pub use gitlab::{
-    detect_code_review_host, fetch_gitlab_mr_diff, fetch_gitlab_mr_notes,
-    list_github_prs_for_inbox, list_gitlab_open_mrs, parse_glab_mr_list_json,
-    parse_glab_mr_notes_json, split_unified_diff_by_file, submit_gitlab_mr_note,
-    toggle_gitlab_mr_label, viewed_pr_revision_key, CodeReviewHost, PrInboxSection,
+    detect_code_review_host, detect_code_review_host_opt, fetch_gitlab_mr_diff,
+    fetch_gitlab_mr_head_sha, fetch_gitlab_mr_notes, list_github_prs_for_inbox,
+    list_gitlab_open_mrs, parse_glab_mr_head_sha_json, parse_glab_mr_list_json,
+    parse_glab_mr_notes_json, split_unified_diff_by_file, submit_gitlab_mr_line_note,
+    submit_gitlab_mr_note, toggle_gitlab_mr_label, viewed_pr_revision_key, CodeReviewHost,
+    PrInboxSection,
 };
 
 pub use actions::{
@@ -44,19 +46,19 @@ pub use issues::{
     GhRepoLabel, GhTimelineEvent,
 };
 pub use prs::{
-    apply_pr_suggestion_to_file, build_ai_pr_draft_prompt, build_pr_auto_merge_args,
-    build_pr_edit_args, build_pr_review_payload, build_stacked_pr_tree, cascade_update_stacked_prs,
-    checkout_pr_into_worktree, checkout_pr_locally, clone_github_repo_with_proxy,
-    collect_branch_pr_context, convert_pr_to_draft, detect_github_clone_url, discover_pr_template,
-    edit_pr_metadata, extract_pr_suggestion_block, fetch_failed_ci_logs, fetch_pr_commits,
-    fetch_pr_diff, fetch_pr_review_comments, fetch_pr_review_thread_map,
-    format_pr_ai_review_prompt, list_open_prs, mark_pr_ready, merge_pr, normalize_github_clone_url,
-    parse_gh_pr_list_json, parse_gh_review_comments_json, parse_pr_commits_json,
-    poll_github_automation_event, post_pr_inline_line_comment, post_pr_review_comment,
-    push_and_create_pr, push_worktree_branch, remove_pr_label, reply_to_pr_review_comment,
-    set_pr_auto_merge, set_pr_review_thread_resolved, set_pr_state, submit_pr_review,
-    update_pr_branch, DraftPrReviewComment, GhPrCommitItem, GhPrReviewComment, GhPrSummary,
-    PrMergeStrategy, PrReviewEvent, StackedPrNode,
+    apply_pr_suggestion_to_file, apply_pr_suggestion_to_file_verified, build_ai_pr_draft_prompt,
+    build_pr_auto_merge_args, build_pr_edit_args, build_pr_review_payload, build_stacked_pr_tree,
+    cascade_update_stacked_prs, checkout_pr_into_worktree, checkout_pr_locally,
+    clone_github_repo_with_proxy, collect_branch_pr_context, convert_pr_to_draft,
+    detect_github_clone_url, discover_pr_template, edit_pr_metadata, extract_pr_suggestion_block,
+    fetch_failed_ci_logs, fetch_pr_commits, fetch_pr_diff, fetch_pr_head_sha,
+    fetch_pr_review_comments, fetch_pr_review_thread_map, format_pr_ai_review_prompt,
+    list_open_prs, mark_pr_ready, merge_pr, normalize_github_clone_url, parse_gh_pr_list_json,
+    parse_gh_review_comments_json, parse_pr_commits_json, poll_github_automation_event,
+    post_pr_inline_line_comment, post_pr_review_comment, push_and_create_pr, push_worktree_branch,
+    remove_pr_label, reply_to_pr_review_comment, set_pr_auto_merge, set_pr_review_thread_resolved,
+    set_pr_state, submit_pr_review, update_pr_branch, DraftPrReviewComment, GhPrCommitItem,
+    GhPrReviewComment, GhPrSummary, PrMergeStrategy, PrReviewEvent, StackedPrNode,
 };
 pub use security::{
     create_github_gist, create_github_release, delete_github_gist, discover_and_parse_codeowners,
@@ -374,6 +376,57 @@ mod tests {
         let after = std::fs::read_to_string(dir.path().join("main.rs")).unwrap();
         assert!(after.contains("    let answer = 42;"));
         assert!(apply_pr_suggestion_to_file(dir.path(), "../evil.rs", 1, "x").is_err());
+    }
+
+    #[test]
+    fn verified_pr_suggestion_requires_matching_original_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.rs"),
+            "fn main() {
+    let a = 1;
+    let b = 2;
+}
+",
+        )
+        .unwrap();
+        let expected = vec!["    let a = 1;".to_string(), "    let b = 2;".to_string()];
+        apply_pr_suggestion_to_file_verified(
+            dir.path(),
+            "main.rs",
+            2,
+            3,
+            "    let a = 10;\n    let b = 20;\n    let c = 30;",
+            &expected,
+        )
+        .unwrap();
+        let after = std::fs::read_to_string(dir.path().join("main.rs")).unwrap();
+        assert!(after.contains("let c = 30;"));
+        assert!(after.ends_with('\n'));
+
+        // Stale snapshot must not overwrite the now-changed file.
+        let err = apply_pr_suggestion_to_file_verified(
+            dir.path(),
+            "main.rs",
+            2,
+            3,
+            "    let a = 99;",
+            &expected,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no longer matches"), "unexpected err: {err}");
+
+        // Snapshot length must match the declared line range.
+        assert!(apply_pr_suggestion_to_file_verified(
+            dir.path(),
+            "main.rs",
+            2,
+            3,
+            "    let a = 99;",
+            &expected[..1],
+        )
+        .is_err());
     }
 
     #[test]

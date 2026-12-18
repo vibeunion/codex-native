@@ -352,7 +352,8 @@ pub(super) fn init_project_nav_state(
     }
 }
 
-pub(super) fn init_github_state() -> app_state::GitHubState {
+pub(super) fn init_github_state(workspace_dir: &std::path::Path) -> app_state::GitHubState {
+    let detected_host = github::detect_code_review_host_opt(workspace_dir);
     app_state::GitHubState {
         gh_prs: Vec::new(),
         gh_issues: Vec::new(),
@@ -375,6 +376,7 @@ pub(super) fn init_github_state() -> app_state::GitHubState {
         active_pr_diff_number: None,
         active_pr_diff_files: Vec::new(),
         active_pr_diff_selected: None,
+        active_pr_diff_revision: None,
         gh_pr_meta_target: None,
         gh_security_open: false,
         gh_security_alerts: Vec::new(),
@@ -457,7 +459,8 @@ pub(super) fn init_github_state() -> app_state::GitHubState {
         gh_timeline_busy: false,
         gh_timeline_events: Vec::new(),
         gh_recents_open: true,
-        code_review_host: github::CodeReviewHost::GitHub,
+        code_review_host: detected_host.unwrap_or_default(),
+        code_review_remote_available: detected_host.is_some(),
         code_review_inbox_section: github::PrInboxSection::Assigned,
         gitlab_mrs: Vec::new(),
         code_review_selected_pr: None,
@@ -467,6 +470,9 @@ pub(super) fn init_github_state() -> app_state::GitHubState {
         cr_label_filter_input: None,
         cr_label_popover_open: false,
         cr_show_collapsed_tests: false,
+        cr_more_popover_open: false,
+        cr_inbox_more_open: false,
+        cr_ai_loading: false,
     }
 }
 

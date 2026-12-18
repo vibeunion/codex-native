@@ -1,6 +1,6 @@
 //! Action Handlers for Official Codex Desktop `26.1209` Pure-GPUI Workflows (Zero WebView):
 //! - Pure-GPUI Rich File & Artifact Viewer loaders (`.pdf` non-WebKit rasterizer, `.pptx`, `.docx`, `.xlsx`, `.zip/.tar`, `.tex` LaTeX, `.html/.svg`)
-//! - First-Class `Code Review` Workbench (GitHub `gh` + GitLab `glab` Inbox, `Mark as viewed`, Pin PR/MR, `@Capture` window demo)
+//! - Workspace-scoped `PR / MR` Workbench (GitHub `gh` + GitLab `glab` review context, verified suggestions, AI analysis)
 //! - Persistent `Summary` Tab (inline `Memories` pin/scope/delete, auto-saved review comment drafts)
 //! - Pure-GPUI Browser Canvas (`Take over / Return control` & remembered download directory)
 //! - Native `Record & Replay` Skill Recorder (`LiveSkillRecorder` -> secret-redacted `SKILL.md`)
@@ -11,6 +11,17 @@ use cnx_app::file_browser::ArchiveMemberPreview;
 use cnx_app::github::{CodeReviewHost, GhPrReviewComment, GhPrSummary, PrInboxSection};
 
 type PrDiffAndComments = (Vec<(String, String)>, Vec<GhPrReviewComment>);
+
+struct CodeReviewAiContext {
+    changed_list: String,
+    diff_snippet: String,
+    comments_block: String,
+    comments_count: usize,
+    ci_logs: String,
+    ci_note: Option<String>,
+    revision: String,
+    file_count: usize,
+}
 
 fn decode_png_or_jpeg_bytes(bytes: Vec<u8>) -> Option<Arc<gpui_kit::Image>> {
     if bytes.len() < 8 {
@@ -413,7 +424,18 @@ impl PiDesktopApp {
     ) {
         self.settings_ui.show_settings = false;
         self.sidebar.selected_nav = "code_review";
-        self.gh.code_review_host = github::detect_code_review_host(&self.workspace_dir);
+        let detected = github::detect_code_review_host_opt(&self.workspace_dir);
+        self.gh.code_review_remote_available = detected.is_some();
+        self.gh.code_review_host = detected.unwrap_or_default();
+        if detected.is_none() {
+            self.gh.gh_error.clear();
+            self.gh.gh_prs.clear();
+            self.gh.gh_review_requested_prs.clear();
+            self.gh.gitlab_mrs.clear();
+            self.gh.code_review_selected_pr = None;
+            cx.notify();
+            return;
+        }
         self.refresh_code_review_inbox_action(cx);
         cx.notify();
     }
@@ -447,6 +469,12 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn refresh_code_review_inbox_action(&mut self, cx: &mut Context<Self>) {
+        if !self.gh.code_review_remote_available {
+            self.gh.gh_loading = false;
+            self.gh.gh_error.clear();
+            cx.notify();
+            return;
+        }
         if self.gh.gh_loading {
             return;
         }
@@ -456,6 +484,13 @@ impl PiDesktopApp {
         let host = self.gh.code_review_host;
         let sec = self.gh.code_review_inbox_section;
         let proxy = self.preferences.proxy.clone();
+        match host {
+            CodeReviewHost::GitHub if sec == PrInboxSection::TeamReview => {
+                self.gh.gh_review_requested_prs.clear();
+            }
+            CodeReviewHost::GitHub => self.gh.gh_prs.clear(),
+            CodeReviewHost::GitLab => self.gh.gitlab_mrs.clear(),
+        }
 
         let worker = self.runtime.spawn_blocking(move || match host {
             CodeReviewHost::GitHub => github::list_github_prs_for_inbox(&ws, sec, &proxy),
@@ -469,6 +504,10 @@ impl PiDesktopApp {
                 match res {
                     Ok(Ok(list)) => {
                         let first_num = list.first().map(|p| p.number);
+                        let selected_in_list = this
+                            .gh
+                            .code_review_selected_pr
+                            .is_some_and(|num| list.iter().any(|p| p.number == num));
                         match host {
                             CodeReviewHost::GitHub => {
                                 if sec == PrInboxSection::TeamReview {
@@ -481,7 +520,8 @@ impl PiDesktopApp {
                                 this.gh.gitlab_mrs = list;
                             }
                         }
-                        if this.gh.code_review_selected_pr.is_none() {
+                        if !selected_in_list {
+                            this.gh.code_review_selected_pr = None;
                             if let Some(num) = first_num {
                                 this.select_code_review_pr_action(num, cx);
                             }
@@ -536,24 +576,27 @@ impl PiDesktopApp {
         let need_repo_labels = host == CodeReviewHost::GitHub && self.gh.gh_labels.is_empty();
         let worker = self.runtime.spawn(async move {
             tokio::task::spawn_blocking(
-                move || -> anyhow::Result<(PrDiffAndComments, Option<Vec<github::GhRepoLabel>>)> {
+                move || -> anyhow::Result<(PrDiffAndComments, Option<Vec<github::GhRepoLabel>>, String)> {
                     match host {
                         CodeReviewHost::GitHub => {
                             let raw_diff = github::fetch_pr_diff(&ws, pr_number, &proxy)?;
                             let files = github::split_unified_diff_by_file(&raw_diff);
-                            let comments = github::fetch_pr_review_comments(&ws, pr_number, &proxy)
-                                .unwrap_or_default();
+                            let comments =
+                                github::fetch_pr_review_comments(&ws, pr_number, &proxy)?;
+                            let revision =
+                                github::fetch_pr_head_sha(&ws, pr_number, &proxy)?;
                             let repo_labels = need_repo_labels
                                 .then(|| github::list_repo_labels(&ws, &proxy).ok())
                                 .flatten();
-                            Ok(((files, comments), repo_labels))
+                            Ok(((files, comments), repo_labels, revision))
                         }
                         CodeReviewHost::GitLab => {
                             let raw_diff = github::fetch_gitlab_mr_diff(&ws, pr_number, &proxy)?;
                             let files = github::split_unified_diff_by_file(&raw_diff);
-                            let notes = github::fetch_gitlab_mr_notes(&ws, pr_number, &proxy)
-                                .unwrap_or_default();
-                            Ok(((files, notes), None))
+                            let notes = github::fetch_gitlab_mr_notes(&ws, pr_number, &proxy)?;
+                            let revision =
+                                github::fetch_gitlab_mr_head_sha(&ws, pr_number, &proxy)?;
+                            Ok(((files, notes), None, revision))
                         }
                     }
                 },
@@ -563,7 +606,7 @@ impl PiDesktopApp {
 
         cx.spawn(async move |this, cx| {
             match worker.await {
-                Ok(Ok(Ok(((files, comments), repo_labels)))) => {
+                Ok(Ok(Ok(((files, comments), repo_labels, revision)))) => {
                     let _ = this.update(cx, |this, cx| {
                         this.gh.gh_error.clear();
                         if let Some(lbls) = repo_labels {
@@ -577,6 +620,7 @@ impl PiDesktopApp {
                             .filter(|prev| files.iter().any(|(p, _)| p == *prev))
                             .cloned();
                         this.gh.active_pr_diff_number = Some(pr_number);
+                        this.gh.active_pr_diff_revision = Some(revision);
                         this.gh.active_pr_diff_selected =
                             keep_prev.or_else(|| files.first().map(|(p, _)| p.clone()));
                         this.gh.active_pr_diff_files = files;
@@ -594,9 +638,11 @@ impl PiDesktopApp {
                             && !this.gh.active_pr_diff_files.is_empty()
                         {
                             if this.language == Language::Chinese {
-                                format!("刷新 Diff 失败（已保留上一版变更快照）：{err}")
+                                format!("加载 PR / MR 变更与评论失败（已保留上一版快照）：{err}")
                             } else {
-                                format!("Diff refresh failed (kept previous diff): {err}")
+                                format!(
+                                    "Failed to load PR/MR changes and comments (kept previous snapshot): {err}"
+                                )
                             }
                         } else {
                             err.to_string()
@@ -606,6 +652,300 @@ impl PiDesktopApp {
                 }
                 _ => {}
             }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn code_review_pr_summary(&self, pr_number: u64) -> Option<GhPrSummary> {
+        self.gh
+            .gh_prs
+            .iter()
+            .chain(self.gh.gh_review_requested_prs.iter())
+            .chain(self.gh.gitlab_mrs.iter())
+            .find(|p| p.number == pr_number)
+            .cloned()
+            .or_else(|| {
+                if let Some(entry) = self
+                    .preferences
+                    .pinned_prs
+                    .iter()
+                    .find(|p| p.number == pr_number)
+                    .or_else(|| {
+                        self.preferences
+                            .recent_reviewed_prs
+                            .iter()
+                            .find(|p| p.number == pr_number)
+                    })
+                {
+                    return Some(GhPrSummary {
+                        number: entry.number,
+                        title: entry.title.clone(),
+                        author: "cached".into(),
+                        head_ref: entry.head_ref.clone(),
+                        base_ref: entry.base_ref.clone(),
+                        state: "OPEN".into(),
+                        is_draft: false,
+                        url: entry.url.clone(),
+                        review_decision: String::new(),
+                        checks_summary: String::new(),
+                        labels: Vec::new(),
+                    });
+                }
+                None
+            })
+    }
+
+    /// Returns the exact original lines from the loaded remote diff for a
+    /// 1-based line range, or empty when the snapshot cannot be trusted.
+    pub(crate) fn extract_pr_diff_original_lines(
+        &self,
+        path: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Vec<String> {
+        if path.is_empty() || start_line == 0 || end_line < start_line {
+            return Vec::new();
+        }
+        let Some((_, patch)) = self
+            .gh
+            .active_pr_diff_files
+            .iter()
+            .find(|(candidate, _)| candidate == path)
+        else {
+            return Vec::new();
+        };
+        let expected_len = end_line - start_line + 1;
+        let mut hits: Vec<(usize, String)> = Vec::new();
+        for hunk in crate::review::parse_unified_diff(patch) {
+            for line in hunk.lines {
+                if let Some(new_line) = line.new_line {
+                    if new_line >= start_line && new_line <= end_line {
+                        hits.push((new_line, line.text));
+                    }
+                }
+            }
+        }
+        hits.sort_by_key(|(line, _)| *line);
+        if hits.len() != expected_len {
+            return Vec::new();
+        }
+        if hits
+            .iter()
+            .enumerate()
+            .any(|(idx, (line, _))| *line != start_line + idx)
+        {
+            return Vec::new();
+        }
+        hits.into_iter().map(|(_, text)| text).collect()
+    }
+
+    pub(crate) fn start_code_review_ai_analysis_action(
+        &mut self,
+        pr_number: u64,
+        include_ci_logs: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.gh.cr_ai_loading {
+            return;
+        }
+        let Some(pr) = self.code_review_pr_summary(pr_number) else {
+            self.gh.gh_error = self
+                .tr(
+                    "未找到该 PR / MR 的当前条目，请刷新后重试。",
+                    "The selected PR / MR is no longer available; refresh and try again.",
+                )
+                .to_string();
+            cx.notify();
+            return;
+        };
+        let host = self.gh.code_review_host;
+        let ws = self.active_workspace_dir();
+        let proxy = self.preferences.proxy.clone();
+        let win = window.window_handle();
+        self.gh.cr_ai_loading = true;
+        self.gh.gh_error.clear();
+        let branch = pr.head_ref.clone();
+        let worker = self.runtime.spawn(async move {
+            tokio::task::spawn_blocking(move || -> anyhow::Result<CodeReviewAiContext> {
+                let (files, comments, revision) = match host {
+                    CodeReviewHost::GitHub => {
+                        let raw = github::fetch_pr_diff(&ws, pr_number, &proxy)?;
+                        let files = github::split_unified_diff_by_file(&raw);
+                        let comments =
+                            github::fetch_pr_review_comments(&ws, pr_number, &proxy)?;
+                        let revision = github::fetch_pr_head_sha(&ws, pr_number, &proxy)?;
+                        (files, comments, revision)
+                    }
+                    CodeReviewHost::GitLab => {
+                        let raw = github::fetch_gitlab_mr_diff(&ws, pr_number, &proxy)?;
+                        let files = github::split_unified_diff_by_file(&raw);
+                        let comments = github::fetch_gitlab_mr_notes(&ws, pr_number, &proxy)?;
+                        let revision = github::fetch_gitlab_mr_head_sha(&ws, pr_number, &proxy)?;
+                        (files, comments, revision)
+                    }
+                };
+                let mut ci_logs = String::new();
+                let mut ci_note = None;
+                if include_ci_logs {
+                    if host.supports_ci_logs() {
+                        let logs = github::fetch_failed_ci_logs(&ws, &branch, &proxy)?;
+                        if logs.trim().is_empty() {
+                            ci_note = Some(
+                                "No failed workflow run logs were returned by the CLI.".to_string(),
+                            );
+                        } else {
+                            ci_logs = logs.chars().take(12_000).collect();
+                        }
+                    } else {
+                        ci_note = Some(
+                            "GitLab pipeline failure logs are not fetched by this build; inspect the MR pipeline page and use the diff/comment context below."
+                                .to_string(),
+                        );
+                    }
+                }
+                let changed_list = files
+                    .iter()
+                    .take(50)
+                    .map(|(path, _)| path.clone())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let diff_snippet: String = files
+                    .iter()
+                    .map(|(path, patch)| format!("--- {path} ---\n{patch}"))
+                    .collect::<String>()
+                    .chars()
+                    .take(16_000)
+                    .collect();
+                let comments_block = comments
+                    .iter()
+                    .take(20)
+                    .map(|c| {
+                        let loc = match c.line {
+                            Some(line) => format!("{}:L{line}", c.path),
+                            None => c.path.clone(),
+                        };
+                        format!("- `{loc}` (@{}): {}", c.author, c.body)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                Ok(CodeReviewAiContext {
+                    changed_list,
+                    diff_snippet,
+                    comments_block,
+                    comments_count: comments.len(),
+                    ci_logs,
+                    ci_note,
+                    revision,
+                    file_count: files.len(),
+                })
+            })
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let res = worker.await;
+            let _ = cx.update_window(win, |_, window, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.gh.cr_ai_loading = false;
+                    match res {
+                        Ok(Ok(Ok(ctx_data))) => {
+                            let prefix = host.item_prefix();
+                            let item = format!("{prefix}{pr_number}");
+                            let zh = this.language == Language::Chinese;
+                            let mut prompt = String::new();
+                            if include_ci_logs {
+                                if zh {
+                                    prompt.push_str(&format!(
+                                        "请分析 {item}（{}，分支 `{}`）失败的 CI 流水线，定位根因并给出最小修复方案。\n",
+                                        pr.title, pr.head_ref
+                                    ));
+                                    prompt.push_str("请先检查当前工作区代码与本地测试；如需修改代码，请说明计划并在本地验证。未经我确认，不要向远程推送、合并或提交评论。\n");
+                                } else {
+                                    prompt.push_str(&format!(
+                                        "Analyze the failing CI checks for {item} ({}, branch `{}`), identify the root cause, and propose a minimal fix.\n",
+                                        pr.title, pr.head_ref
+                                    ));
+                                    prompt.push_str("Inspect the current workspace code and run local tests first. Explain the plan and verify locally before changing code; do not push, merge, or post comments remotely without my confirmation.\n");
+                                }
+                            } else if zh {
+                                prompt.push_str(&format!(
+                                    "请对 {item}（{}）进行深度代码评审，聚焦正确性、回归风险、可维护性与测试缺口。\n",
+                                    pr.title
+                                ));
+                                prompt.push_str("请结合当前工作区代码核验变更；如需修改代码，请说明计划并在本地验证。未经我确认，不要向远程推送、合并或提交评论。\n");
+                            } else {
+                                prompt.push_str(&format!(
+                                    "Perform a thorough code review of {item} ({}), focusing on correctness, regression risk, maintainability, and test coverage.\n",
+                                    pr.title
+                                ));
+                                prompt.push_str("Verify findings against the current workspace code. Explain the plan and verify locally before changing code; do not push, merge, or post comments remotely without my confirmation.\n");
+                            }
+                            prompt.push_str(&format!(
+                                "\nBranch: {} -> {}   Revision: {}\nURL: {}\nChecks: {}\n",
+                                pr.head_ref,
+                                pr.base_ref,
+                                ctx_data.revision,
+                                pr.url,
+                                if pr.checks_summary.is_empty() {
+                                    "unknown"
+                                } else {
+                                    &pr.checks_summary
+                                }
+                            ));
+                            prompt.push_str(&format!(
+                                "\nChanged files ({})：
+
+{}\n",
+                                ctx_data.file_count, ctx_data.changed_list
+                            ));
+                            if ctx_data.comments_count > 0 {
+                                prompt.push_str(&format!(
+                                    "\nReview comments ({} total, first 20):
+
+{}\n",
+                                    ctx_data.comments_count, ctx_data.comments_block
+                                ));
+                            }
+                            if let Some(note) = ctx_data.ci_note.as_deref() {
+                                prompt.push_str(&format!("\nCI log note: {note}\n"));
+                            }
+                            if !ctx_data.ci_logs.trim().is_empty() {
+                                prompt.push_str("\nFailed CI logs:\n```text\n");
+                                prompt.push_str(ctx_data.ci_logs.trim());
+                                prompt.push_str("\n```\n");
+                            }
+                            prompt.push_str("\nDiff excerpt:\n```diff\n");
+                            prompt.push_str(&ctx_data.diff_snippet);
+                            prompt.push_str("\n```\n");
+                            this.sidebar.selected_nav = "chat";
+                            this.prefill_composer_draft(prompt, window, cx);
+                            this.status_message = if zh {
+                                format!("已收集 PR / MR 上下文并填入对话框（{} 个文件）", ctx_data.file_count)
+                            } else {
+                                format!(
+                                    "Loaded PR/MR context into composer ({} file(s))",
+                                    ctx_data.file_count
+                                )
+                            };
+                        }
+                        Ok(Ok(Err(err))) => {
+                            this.gh.gh_error = if this.language == Language::Chinese {
+                                format!("收集 PR / MR 上下文失败：{err:#}")
+                            } else {
+                                format!("Failed to collect PR/MR context: {err:#}")
+                            };
+                        }
+                        Ok(Err(err)) => {
+                            this.gh.gh_error = format!("Task error: {err}");
+                        }
+                        Err(err) => {
+                            this.gh.gh_error = format!("Task error: {err}");
+                        }
+                    }
+                    cx.notify();
+                });
+            });
         })
         .detach();
         cx.notify();
@@ -722,8 +1062,7 @@ impl PiDesktopApp {
                 github::post_pr_inline_line_comment(&ws, pr_num, &path_bg, line, &body_bg, &proxy)
             }
             CodeReviewHost::GitLab => {
-                let note = format!("**`{path_bg}:{line}`**\n\n{body_bg}");
-                github::submit_gitlab_mr_note(&ws, pr_num, &note, &proxy)
+                github::submit_gitlab_mr_line_note(&ws, pr_num, &path_bg, line, &body_bg, &proxy)
             }
         });
         cx.spawn(async move |this, cx| {
@@ -736,10 +1075,20 @@ impl PiDesktopApp {
                             this.persist_active_session();
                             input.update(cx, |inp, cx| inp.clean(window, cx));
                             this.gh.cr_inline_comment_target = None;
-                            this.status_message = if this.language == Language::Chinese {
-                                format!("已提交行内评论 ({path}:{line})")
+                            this.status_message = if host.supports_native_inline_comments() {
+                                if this.language == Language::Chinese {
+                                    format!("已提交行内评论 ({path}:{line})")
+                                } else {
+                                    format!("Posted inline comment on {path}:{line}")
+                                }
+                            } else if this.language == Language::Chinese {
+                                format!(
+                                    "已提交 GitLab 普通评论（附带 {path}:{line} 引用；GitLab 不支持原生行内评论）"
+                                )
                             } else {
-                                format!("Posted inline comment on {path}:{line}")
+                                format!(
+                                    "Posted a regular GitLab note referencing {path}:{line} (GitLab has no native inline review comments here)"
+                                )
                             };
                             this.select_code_review_pr_action(pr_num, cx);
                         }
@@ -841,6 +1190,7 @@ impl PiDesktopApp {
         let ws = self.active_workspace_dir();
         let proxy = self.preferences.proxy.clone();
         let lbl_bg = clean.clone();
+        let clean_rollback = clean.clone();
         let worker = self.runtime.spawn_blocking(move || match host {
             CodeReviewHost::GitHub => {
                 if add {
@@ -858,13 +1208,34 @@ impl PiDesktopApp {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(Ok(_)) => {
+                        let item = format!("{}{pr_num}", host.item_prefix());
                         this.status_message = if add {
-                            format!("Added label `{clean}` to #{pr_num}")
+                            format!("Added label `{clean}` to {item}")
                         } else {
-                            format!("Removed label `{clean}` from #{pr_num}")
+                            format!("Removed label `{clean}` from {item}")
                         };
                     }
-                    Ok(Err(err)) => this.gh.gh_error = format!("Label update failed: {err:#}"),
+                    Ok(Err(err)) => {
+                        for list in [
+                            &mut this.gh.gh_prs,
+                            &mut this.gh.gh_review_requested_prs,
+                            &mut this.gh.gitlab_mrs,
+                        ] {
+                            if let Some(pr) = list.iter_mut().find(|p| p.number == pr_num) {
+                                if add {
+                                    pr.labels
+                                        .retain(|l| !l.eq_ignore_ascii_case(&clean_rollback));
+                                } else if !pr
+                                    .labels
+                                    .iter()
+                                    .any(|l| l.eq_ignore_ascii_case(&clean_rollback))
+                                {
+                                    pr.labels.push(clean_rollback.clone());
+                                }
+                            }
+                        }
+                        this.gh.gh_error = format!("Label update failed: {err:#}");
+                    }
                     Err(err) => this.gh.gh_error = format!("Task error: {err}"),
                 }
                 cx.notify();
@@ -907,42 +1278,6 @@ impl PiDesktopApp {
         }
         self.persist_active_session();
         cx.notify();
-    }
-
-    pub(crate) fn capture_window_appshot_to_draft_action(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let sid = self.session.id.clone();
-        let win_handle = window.window_handle();
-        let worker = self.runtime.spawn(async move {
-            tokio::task::spawn_blocking(crate::screenshot_capture::capture_window_appshot).await
-        });
-        cx.spawn(async move |this, cx| {
-            if let Ok(Ok(Ok(Some(shot)))) = worker.await {
-                let _ = cx.update_window(win_handle, |_, window, cx| {
-                    let _ = this.update(cx, |this, cx| {
-                        this.draft_state
-                            .draft_images
-                            .entry(sid.clone())
-                            .or_default()
-                            .push(shot.image.clone());
-                        if let Some(badge) = shot.context_badge() {
-                            let cur = this.input_state.read(cx).value().to_string();
-                            let next = if cur.trim().is_empty() {
-                                format!("{badge} ")
-                            } else {
-                                format!("{cur} {badge} ")
-                            };
-                            this.prefill_composer_draft(next, window, cx);
-                        }
-                        cx.notify();
-                    });
-                });
-            }
-        })
-        .detach();
     }
 
     // ========================================================================

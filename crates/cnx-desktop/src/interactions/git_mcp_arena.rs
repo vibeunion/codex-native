@@ -202,15 +202,17 @@ impl PiDesktopApp {
         let proxy = self.preferences.proxy.clone();
         self.gh.gh_loading = true;
         self.gh.gh_error.clear();
-        let worker = self
-            .runtime
-            .spawn_blocking(move || github::fetch_pr_diff(&ws, pr_number, &proxy));
+        let worker = self.runtime.spawn_blocking(move || {
+            let diff = github::fetch_pr_diff(&ws, pr_number, &proxy);
+            let revision = github::fetch_pr_head_sha(&ws, pr_number, &proxy).ok();
+            (diff, revision)
+        });
         cx.spawn(async move |this, cx| {
             let res = worker.await;
             let _ = this.update(cx, |this, cx| {
                 this.gh.gh_loading = false;
                 match res {
-                    Ok(Ok(diff)) => {
+                    Ok((Ok(diff), revision)) => {
                         let files = crate::review::parse_pr_diff_files(&diff);
                         let first = files.first().map(|(p, _)| p.clone());
                         if let Some((_, first_diff)) = files.first() {
@@ -220,6 +222,8 @@ impl PiDesktopApp {
                             this.review.selected = Some(p.clone());
                         }
                         this.gh.active_pr_diff_number = Some(pr_number);
+                        this.gh.active_pr_diff_revision =
+                            revision.filter(|rev| !rev.trim().is_empty());
                         this.gh.active_pr_diff_files = files;
                         this.gh.active_pr_diff_selected = first;
                         this.record_recent_pr_number_visit(pr_number);
@@ -227,7 +231,7 @@ impl PiDesktopApp {
                         this.overlay_ui.right_panel_tab = RightPanelTab::Diff;
                         this.review_ui.review_visible = true;
                     }
-                    Ok(Err(err)) => this.gh.gh_error = err.to_string(),
+                    Ok((Err(err), _)) => this.gh.gh_error = err.to_string(),
                     Err(err) => this.gh.gh_error = err.to_string(),
                 }
                 cx.notify();
@@ -254,6 +258,7 @@ impl PiDesktopApp {
 
     pub fn close_active_pr_diff(&mut self, cx: &mut Context<Self>) {
         self.gh.active_pr_diff_number = None;
+        self.gh.active_pr_diff_revision = None;
         self.gh.active_pr_diff_files.clear();
         self.gh.active_pr_diff_selected = None;
         self.refresh_review(cx);

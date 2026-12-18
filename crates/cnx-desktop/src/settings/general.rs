@@ -185,18 +185,18 @@ impl PiDesktopApp {
             .child(div().h(px(1.)).bg(rgba(c.settings_border)))
             .child(setting_row(
                 self.tr(
-                    "固定 Code Review 至左侧导航栏",
-                    "Pin Code Review to Left Sidebar",
+                    "固定 PR / MR 评审至左侧导航栏",
+                    "Pin PR / MR Review to Left Sidebar",
                 ),
                 self.tr(
-                    "在左侧主导航显示独立 Code Review 评审工作台（支持 GitHub PR / GitLab MR 收件箱）。",
-                    "Show the dedicated Code Review workbench in the primary left navigation bar.",
+                    "在左侧主导航显示工作区 PR / MR 评审入口（默认仅在需要时从工作区上下文打开）。",
+                    "Show the workspace PR / MR review entry in the primary left navigation bar.",
                 ),
                 SettingsSwitch::new(
                     "pin-code-review-nav",
                     self.is_code_review_nav_pinned(),
                     self.preferences.reduced_motion,
-                    self.tr("固定代码评审", "Pin Code Review").into(),
+                    self.tr("固定 PR / MR 评审", "Pin PR / MR Review").into(),
                     cx.listener(|this, _, _, cx| {
                         this.toggle_pin_code_review_nav(cx);
                     }),
@@ -2990,6 +2990,58 @@ impl PiDesktopApp {
                                 this.persist_active_session();
                                 cx.notify();
                             }),
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr(
+                            "性能调试浮层 (Performance HUD)",
+                            "Performance HUD",
+                        ),
+                        self.tr(
+                            "显示实时帧耗时、P95、掉帧率和 GPU/CPU/内存占用；也可用环境变量 CODEX_NATIVE_PERF_HUD=1 或 CODEX_NATIVE_DEBUG=1 临时开启。",
+                            "Show live frame time, P95, dropped frames, and GPU/CPU/memory. Can also be enabled with CODEX_NATIVE_PERF_HUD=1 or CODEX_NATIVE_DEBUG=1.",
+                        ),
+                        SettingsSwitch::new(
+                            "performance-hud-enabled",
+                            self.preferences.performance_hud_enabled,
+                            self.preferences.reduced_motion,
+                            self.tr("性能调试浮层", "Performance HUD").into(),
+                            cx.listener(|this, checked: &bool, _, cx| {
+                                this.preferences.performance_hud_enabled = *checked;
+                                this.settings_ui.settings_saved = true;
+                                this.persist_active_session();
+                                cx.notify();
+                            }),
+                        )
+                        .into_any_element(),
+                        false,
+                        c,
+                    ))
+                    .child(div().h(px(1.)).bg(rgba(c.settings_border)))
+                    .child(setting_row(
+                        self.tr("调试信息", "Debug Info"),
+                        self.tr(
+                            "复制脱敏的应用版本、渲染后端、显示器刷新率、最近日志与环境诊断报告。",
+                            "Copy redacted app version, renderer backend, display refresh, recent log tail, and environment diagnostics.",
+                        ),
+                        SettingsCommand::new(
+                            "copy-debug-info",
+                            settings_secondary_button(
+                                "copy-debug-info",
+                                self.tr("复制调试信息", "Copy Debug Info"),
+                                Glyph::Copy,
+                                self.ui_text(14.),
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.copy_local_diagnostic_report_action(window, cx);
+                            })),
+                            CommandKind::Neutral,
+                            c,
+                            self.preferences.reduced_motion,
                         )
                         .into_any_element(),
                         false,

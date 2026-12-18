@@ -1928,6 +1928,12 @@ impl Render for PiDesktopApp {
             .when(!self.overlay_ui.toast_stack.is_empty(), |root| {
                 root.child(self.toast_stack_overlay(&colors, dark, cx))
             })
+            .when(
+                diagnostics::performance_hud_visible(self.preferences.performance_hud_enabled),
+                |root| {
+                    root.child(gpui_fps::fps_monitor(window, cx).anchor(gpui::Anchor::BottomLeft))
+                },
+            )
     }
 }
 
@@ -1989,7 +1995,6 @@ pub(crate) use thread_outline::{
     build_thread_outline_items, generate_local_session_title, message_matches_thread_filter,
     ThreadOutlineItem,
 };
-
 #[cfg(test)]
 mod tests {
     use super::{

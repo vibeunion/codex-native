@@ -33,12 +33,25 @@ impl PiDesktopApp {
         cx.notify();
     }
 
-    pub fn copy_local_diagnostic_report_action(&mut self, cx: &mut Context<Self>) {
+    pub fn copy_local_diagnostic_report_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let ws = self.active_workspace_dir();
         let branch = self.review.active_branch.clone();
         let last_err = self.run_error.clone();
+        let runtime = crate::diagnostics::RuntimeDebugSnapshot::capture(window, cx);
+        let hud =
+            crate::diagnostics::performance_hud_visible(self.preferences.performance_hud_enabled);
         let worker = self.runtime.spawn_blocking(move || {
-            file_browser::collect_local_environment_report(&ws, &branch, last_err.as_deref())
+            crate::diagnostics::collect_debug_info(
+                Some(&ws),
+                &branch,
+                last_err.as_deref(),
+                Some(&runtime),
+                hud,
+            )
         });
         cx.spawn(async move |this, cx| {
             if let Ok(md) = worker.await {
@@ -65,9 +78,18 @@ impl PiDesktopApp {
         let ws = self.active_workspace_dir();
         let branch = self.review.active_branch.clone();
         let last_err = self.run_error.clone();
+        let runtime = crate::diagnostics::RuntimeDebugSnapshot::capture(window, cx);
+        let hud =
+            crate::diagnostics::performance_hud_visible(self.preferences.performance_hud_enabled);
         let win = window.window_handle();
         let worker = self.runtime.spawn_blocking(move || {
-            file_browser::collect_local_environment_report(&ws, &branch, last_err.as_deref())
+            crate::diagnostics::collect_debug_info(
+                Some(&ws),
+                &branch,
+                last_err.as_deref(),
+                Some(&runtime),
+                hud,
+            )
         });
         cx.spawn(async move |this, cx| {
             if let Ok(md) = worker.await {

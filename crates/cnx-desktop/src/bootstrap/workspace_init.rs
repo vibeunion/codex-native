@@ -358,7 +358,7 @@ impl PiDesktopApp {
             activity_filter: 0,
             activity_status_filter: 0,
         };
-        let gh = state_init::init_github_state();
+        let gh = state_init::init_github_state(&workspace_dir);
         let git_tools = state_init::init_git_tools_state(t, window, cx);
         let dev_tools = state_init::init_dev_tools_state(&preferences, window, cx);
         let agentconfig =

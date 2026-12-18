@@ -1,13 +1,13 @@
-//! First-Class Pinnable `Code Review` Primary Workbench (`selected_nav == "code_review"`).
+//! Workspace-scoped `PR / MR` review workbench (`selected_nav == "code_review"`).
 //!
-//! Unifies GitHub PR (`gh`) and GitLab MR (`glab`) review workflows in pure GPUI:
-//! - Left Inbox: `Assigned`, `Team / Review`, `Authored`, `Pinned`, `Stack`, `Recents`, plus Local `/review`
-//! - Right Workbench: `Summary` & `Changes` tabs, PR/MR Label pills & quick label editor,
-//!   structured unified diff hunks (`review::parse_unified_diff`) with collapse-test-files toggle,
-//!   inline diff-row comments & auto-saved drafts (`preferences.pr_comment_drafts`),
-//!   revision-scoped `Mark as viewed` (`preferences.viewed_pr_files`),
-//!   highlighted ```` ```suggestion ```` cards (1-click Apply to File / Apply via Agent / Copy),
-//!   1-click `Fix CI` on failing checks, and `@Capture` window demo snapshot.
+//! Keeps GitHub PR (`gh`) and GitLab MR (`glab`) review flows tied to the active
+//! workspace and turns remote review context into actionable local AI tasks:
+//! - Left context list: `Assigned`, `Team / Review`, `Authored`, plus secondary
+//!   `Pinned`, `Stack`, and `Recents` views.
+//! - Right workbench: `Summary` and `Changes` tabs, revision-bound viewed state,
+//!   truthful host-specific comment semantics, verified suggestion apply, and
+//!   AI analysis actions that gather diff/comments/CI logs into the composer.
+//! - Labels, security scanning, and architecture hotspots are secondary actions.
 
 use super::*;
 use cnx_app::github::{CodeReviewHost, GhPrReviewComment, GhPrSummary, PrInboxSection};
@@ -68,9 +68,7 @@ impl PiDesktopApp {
 
         let source_list: &[GhPrSummary] = match host {
             CodeReviewHost::GitHub => {
-                if section == PrInboxSection::TeamReview
-                    && !self.gh.gh_review_requested_prs.is_empty()
-                {
+                if section == PrInboxSection::TeamReview {
                     &self.gh.gh_review_requested_prs
                 } else {
                     &self.gh.gh_prs
@@ -217,9 +215,9 @@ impl PiDesktopApp {
                             .font_semibold()
                             .text_color(colors.text)
                             .child(if is_zh {
-                                "Code Review 代码评审工作台"
+                                "PR / MR 评审"
                             } else {
-                                "Code Review Workbench"
+                                "PR / MR Review"
                             }),
                     )
                     .child(
@@ -265,30 +263,15 @@ impl PiDesktopApp {
                             .xsmall()
                             .icon(Glyph::Sparkles)
                             .child(if is_zh {
-                                "本地 /review"
+                                "本地更改 (/review)"
                             } else {
-                                "Local /review"
+                                "Local Changes (/review)"
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.sidebar.selected_nav = "chat";
                                 this.review_ui.review_visible = true;
                                 this.overlay_ui.right_panel_tab = RightPanelTab::Diff;
                                 this.prefill_composer_draft("/review".into(), window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("cr-capture-window-demo")
-                            .ghost()
-                            .xsmall()
-                            .icon(Glyph::Camera)
-                            .child(if is_zh {
-                                "@Capture 窗口截图"
-                            } else {
-                                "@Capture Window"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.sidebar.selected_nav = "chat";
-                                this.capture_window_appshot_to_draft_action(window, cx);
                             })),
                     )
                     .child(
@@ -342,7 +325,7 @@ impl PiDesktopApp {
         section: PrInboxSection,
         items: &[GhPrSummary],
         selected_num: Option<u64>,
-        ws_key: &str,
+        _ws_key: &str,
         is_zh: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -362,21 +345,134 @@ impl PiDesktopApp {
                     .p_2()
                     .border_b_1()
                     .border_color(colors.border_subtle)
-                    .h_flex()
-                    .flex_wrap()
+                    .v_flex()
                     .gap_1()
-                    .children(PrInboxSection::ALL.into_iter().enumerate().map(|(idx, sec)| {
-                        let (zh, en) = sec.label_zh_en();
-                        Button::new(("cr-inbox-sec", idx))
-                            .ghost()
-                            .xsmall()
-                            .selected(section == sec)
-                            .child(if is_zh { zh } else { en })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.select_code_review_inbox_section_action(sec, cx);
-                            }))
-                    })),
+                    .child(
+                        div()
+                            .h_flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(
+                                [
+                                    PrInboxSection::Assigned,
+                                    PrInboxSection::TeamReview,
+                                    PrInboxSection::Authored,
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, sec)| {
+                                    let (zh, en) = sec.label_zh_en();
+                                    Button::new(("cr-inbox-sec", idx))
+                                        .ghost()
+                                        .xsmall()
+                                        .selected(section == sec)
+                                        .child(if is_zh { zh } else { en })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.gh.cr_inbox_more_open = false;
+                                            this.select_code_review_inbox_section_action(sec, cx);
+                                        }))
+                                }),
+                            )
+                            .child(
+                                Button::new("cr-inbox-more")
+                                    .ghost()
+                                    .xsmall()
+                                    .selected(matches!(
+                                        section,
+                                        PrInboxSection::Pinned
+                                            | PrInboxSection::Stack
+                                            | PrInboxSection::Recents
+                                    ) || self.gh.cr_inbox_more_open)
+                                    .child(if is_zh { "更多 ▾" } else { "More ▾" })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.gh.cr_inbox_more_open =
+                                            !this.gh.cr_inbox_more_open;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(
+                        self.gh.cr_inbox_more_open
+                            || matches!(
+                                section,
+                                PrInboxSection::Pinned
+                                    | PrInboxSection::Stack
+                                    | PrInboxSection::Recents
+                            ),
+                        |bar| {
+                            bar.child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .children(
+                                        [
+                                            PrInboxSection::Pinned,
+                                            PrInboxSection::Stack,
+                                            PrInboxSection::Recents,
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(idx, sec)| {
+                                            let (zh, en) = sec.label_zh_en();
+                                            Button::new(("cr-inbox-more-sec", idx))
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(section == sec)
+                                                .child(if is_zh { zh } else { en })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.gh.cr_inbox_more_open = false;
+                                                    this.select_code_review_inbox_section_action(
+                                                        sec, cx,
+                                                    );
+                                                }))
+                                        }),
+                                    ),
+                            )
+                        },
+                    ),
             )
+            .when(
+                host == CodeReviewHost::GitLab && self.gh.code_review_remote_available,
+                |col| {
+                    col.child(
+                        div()
+                            .mx_2p5()
+                            .mt_2()
+                            .p_2()
+                            .rounded(px(8.))
+                            .bg(colors.panel_surface)
+                            .border_1()
+                            .border_color(colors.border_subtle)
+                            .text_size(self.ui_px(11.))
+                            .text_color(colors.text_muted)
+                            .child(if is_zh {
+                                "GitLab 能力：MR 列表、Diff、普通评论（带路径/行号引用）、标签。不提供原生行内评论讨论，也不自动抓取 GitLab CI 失败日志。"
+                            } else {
+                                "GitLab capabilities: MR list, diff, regular notes with path/line references, and labels. Native inline discussions and automatic GitLab CI failure log fetching are not available."
+                            }),
+                    )
+                },
+            )
+            .when(!self.gh.code_review_remote_available, |col| {
+                col.child(
+                    div()
+                        .mx_2p5()
+                        .mt_2()
+                        .p_2()
+                        .rounded(px(8.))
+                        .bg(colors.panel_surface)
+                        .border_1()
+                        .border_color(colors.border_subtle)
+                        .text_size(self.ui_px(11.5))
+                        .text_color(colors.text_muted)
+                        .child(if is_zh {
+                            "当前工作区未检测到 GitHub / GitLab 远程仓库；可先从左上角「本地更改 (/review)」审查本地改动。"
+                        } else {
+                            "No GitHub / GitLab remote detected for this workspace. Start with Local Changes (/review) instead."
+                        }),
+                )
+            })
             .when(!self.gh.gh_error.is_empty(), |col| {
                 col.child(
                     div()
@@ -402,12 +498,25 @@ impl PiDesktopApp {
                     .v_flex()
                     .gap_1p5()
                     .when(items.is_empty(), |col| {
+                        let has_error = !self.gh.gh_error.is_empty();
                         col.child(
                             div()
                                 .p_4()
                                 .text_size(self.ui_px(12.))
                                 .text_color(colors.text_muted)
-                                .child(if is_zh {
+                                .child(if has_error {
+                                    if is_zh {
+                                        format!(
+                                            "加载 {} 失败，当前不显示空列表结论；请查看上方错误并重试。",
+                                            host.label()
+                                        )
+                                    } else {
+                                        format!(
+                                            "Failed to load {}. The empty state is not treated as no work; see the error above and retry.",
+                                            host.label()
+                                        )
+                                    }
+                                } else if is_zh {
                                     format!(
                                         "当前分组暂无 {} 条目；点击右上角「刷新」拉取 `{}` 最新列表。",
                                         host.label(),
@@ -425,13 +534,7 @@ impl PiDesktopApp {
                     .children(items.iter().enumerate().map(|(idx, pr)| {
                         let num = pr.number;
                         let selected = selected_num == Some(num);
-                        let is_pinned = self
-                            .preferences
-                            .pinned_prs
-                            .iter()
-                            .any(|p| p.workspace_key == ws_key && p.number == num);
                         let ci_failed = pr.checks_summary.contains("fail");
-                        let pr_for_pin = pr.clone();
                         div()
                             .id(("cr-inbox-row", idx))
                             .cursor_pointer()
@@ -470,16 +573,6 @@ impl PiDesktopApp {
                                             .font_semibold()
                                             .text_color(colors.text)
                                             .child(format!("{prefix}{num} {}", pr.title)),
-                                    )
-                                    .child(
-                                        Button::new(("cr-pin-pr", idx))
-                                            .ghost()
-                                            .xsmall()
-                                            .child(if is_pinned { "★" } else { "☆" })
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_pin_pr_item_action(&pr_for_pin, cx);
-                                            })),
                                     ),
                             )
                             .child(
@@ -573,7 +666,15 @@ impl PiDesktopApp {
         } else {
             &[]
         };
-        let rev_token = format!("{}:{}", pr.head_ref, diff_files.len());
+        let rev_token = if self.gh.active_pr_diff_number == Some(pr_num) {
+            self.gh
+                .active_pr_diff_revision
+                .clone()
+                .filter(|rev| !rev.trim().is_empty())
+                .unwrap_or_else(|| format!("{}:{}", pr.head_ref, diff_files.len()))
+        } else {
+            format!("{}:{}", pr.head_ref, 0)
+        };
         let viewed_count = diff_files
             .iter()
             .filter(|(path, _)| {
@@ -582,8 +683,7 @@ impl PiDesktopApp {
             })
             .count();
         let ci_failed = pr.checks_summary.contains("fail");
-        let pr_title_for_fix = pr.title.clone();
-        let pr_head_for_fix = pr.head_ref.clone();
+        let pr_for_pin = pr.clone();
 
         let comments: &[GhPrReviewComment] = self
             .gh
@@ -657,42 +757,13 @@ impl PiDesktopApp {
                                                     &pr.checks_summary
                                                 }
                                             ))
-                                            .children(pr.labels.iter().enumerate().map(
-                                                |(l_idx, lbl)| {
-                                                    let lbl_rm = lbl.clone();
-                                                    Button::new(("cr-pr-lbl-chip", l_idx))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .child(format!("{lbl} ×"))
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.toggle_cr_pr_label_action(
-                                                                    pr_num,
-                                                                    lbl_rm.clone(),
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                },
-                                            ))
-                                            .child(
-                                                Button::new("cr-toggle-label-popover")
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .selected(self.gh.cr_label_popover_open)
-                                                    .child(if is_zh {
-                                                        "+ 标签"
-                                                    } else {
-                                                        "+ Label"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.toggle_cr_label_popover_action(
-                                                                window, cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            ),
+                                            .when(!pr.labels.is_empty(), |row| {
+                                                row.child(if is_zh {
+                                                    format!("标签: {}", pr.labels.join(", "))
+                                                } else {
+                                                    format!("Labels: {}", pr.labels.join(", "))
+                                                })
+                                            }),
                                     ),
                             )
                             .child(
@@ -703,30 +774,26 @@ impl PiDesktopApp {
                                     .gap_1p5()
                                     .when(ci_failed, |row| {
                                         row.child(
-                                            Button::new("cr-one-click-fix-ci")
+                                            Button::new("cr-ai-analyze-ci")
                                                 .ghost()
                                                 .xsmall()
+                                                .disabled(self.gh.cr_ai_loading)
                                                 .icon(Glyph::Wrench)
-                                                .child(if is_zh { "一键修复 CI" } else { "Fix CI" })
+                                                .child(if self.gh.cr_ai_loading {
+                                                    if is_zh {
+                                                        "正在收集 CI 失败…"
+                                                    } else {
+                                                        "Collecting CI logs…"
+                                                    }
+                                                } else if is_zh {
+                                                    "交给 AI 分析 CI 失败"
+                                                } else {
+                                                    "Ask AI about CI failure"
+                                                })
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
-                                                        this.sidebar.selected_nav = "chat";
-                                                        let prompt =
-                                                            if this.language == Language::Chinese {
-                                                                format!(
-                                                                    "请检查 {prefix}{pr_num}（{}，分支 `{}`）失败的 CI 流水线日志，定位根因并给出最小修复。",
-                                                                    pr_title_for_fix,
-                                                                    pr_head_for_fix
-                                                                )
-                                                            } else {
-                                                                format!(
-                                                                    "Inspect the failing CI checks on {prefix}{pr_num} ({}, branch `{}`), identify the root cause, and apply a minimal fix.",
-                                                                    pr_title_for_fix,
-                                                                    pr_head_for_fix
-                                                                )
-                                                            };
-                                                        this.prefill_composer_draft(
-                                                            prompt, window, cx,
+                                                        this.start_code_review_ai_analysis_action(
+                                                            pr_num, true, window, cx,
                                                         );
                                                     },
                                                 )),
@@ -762,35 +829,18 @@ impl PiDesktopApp {
                                                 cx.notify();
                                             })),
                                     )
-                                    .child({
-                                        let sec_cnt =
-                                            review::audit_diff_security_impact(diff_files).len();
-                                        Button::new("cr-tab-security")
-                                            .ghost()
-                                            .xsmall()
-                                            .selected(right_tab == 2)
-                                            .child(format!(
-                                                "{} ({})",
-                                                if is_zh { "安全审查" } else { "Security" },
-                                                sec_cnt
-                                            ))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.gh.code_review_right_tab = 2;
-                                                cx.notify();
-                                            }))
-                                    })
                                     .child(
-                                        Button::new("cr-tab-hotspots")
+                                        Button::new("cr-tab-more")
                                             .ghost()
                                             .xsmall()
-                                            .selected(right_tab == 3)
-                                            .child(if is_zh {
-                                                "架构与热点"
-                                            } else {
-                                                "Hotspots"
-                                            })
+                                            .selected(
+                                                right_tab >= 2 || self.gh.cr_more_popover_open,
+                                            )
+                                            .child(if is_zh { "更多 ▾" } else { "More ▾" })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.gh.code_review_right_tab = 3;
+                                                this.gh.cr_more_popover_open =
+                                                    !this.gh.cr_more_popover_open;
+                                                this.gh.cr_label_popover_open = false;
                                                 cx.notify();
                                             })),
                                     ),
@@ -868,7 +918,7 @@ impl PiDesktopApp {
                                                 .take(18)
                                                 .enumerate()
                                                 .map(|(r_idx, repo_lbl)| {
-                                                    let active = pr.labels.iter().any(| existing| {
+                                                    let active = pr.labels.iter().any(|existing| {
                                                         existing
                                                             .eq_ignore_ascii_case(&repo_lbl.name)
                                                     });
@@ -896,24 +946,108 @@ impl PiDesktopApp {
                                     )
                                 }),
                         )
+                    })
+                    .when(self.gh.cr_more_popover_open, |hdr| {
+                        let is_pinned = self.preferences.pinned_prs.iter().any(|pinned| {
+                            pinned.workspace_key == ws_key && pinned.number == pr_num
+                        });
+                        hdr.child(
+                            div()
+                                .p_2()
+                                .rounded(px(8.))
+                                .bg(colors.panel_surface)
+                                .border_1()
+                                .border_color(colors.border_subtle)
+                                .v_flex()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .h_flex()
+                                        .flex_wrap()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("cr-more-manage-labels")
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(self.gh.cr_label_popover_open)
+                                                .child(if is_zh {
+                                                    "管理标签"
+                                                } else {
+                                                    "Manage labels"
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.gh.cr_more_popover_open = false;
+                                                    this.toggle_cr_label_popover_action(window, cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cr-more-security")
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(right_tab == 2)
+                                                .child(if is_zh {
+                                                    "安全影响扫描"
+                                                } else {
+                                                    "Security scan"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.gh.code_review_right_tab = 2;
+                                                    this.gh.cr_more_popover_open = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cr-more-hotspots")
+                                                .ghost()
+                                                .xsmall()
+                                                .selected(right_tab == 3)
+                                                .child(if is_zh {
+                                                    "架构与热点"
+                                                } else {
+                                                    "Architecture & hotspots"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.gh.code_review_right_tab = 3;
+                                                    this.gh.cr_more_popover_open = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cr-more-pin")
+                                                .ghost()
+                                                .xsmall()
+                                                .child(if is_zh {
+                                                    if is_pinned {
+                                                        "取消置顶"
+                                                    } else {
+                                                        "置顶此条"
+                                                    }
+                                                } else if is_pinned {
+                                                    "Unpin"
+                                                } else {
+                                                    "Pin"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.toggle_pin_pr_item_action(&pr_for_pin, cx);
+                                                    this.gh.cr_more_popover_open = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        )
                     }),
             )
             .child(if right_tab == 0 {
-                self.render_code_review_summary_tab(pr, comments, is_zh, cx)
+                self.render_code_review_summary_tab(
+                    host, pr_num, &rev_token, pr, comments, ws_key, is_zh, cx,
+                )
             } else if right_tab == 2 {
                 self.render_code_review_security_tab(pr, diff_files, is_zh, cx)
             } else if right_tab == 3 {
                 self.render_code_review_hotspots_tab(pr, diff_files, is_zh, cx)
             } else {
                 self.render_code_review_changes_tab(
-                    host,
-                    pr_num,
-                    &rev_token,
-                    diff_files,
-                    comments,
-                    ws_key,
-                    is_zh,
-                    cx,
+                    host, pr_num, &rev_token, diff_files, comments, ws_key, is_zh, cx,
                 )
             })
             .into_any_element()
@@ -1122,27 +1256,26 @@ impl PiDesktopApp {
     fn extract_replaced_lines_for_cr_suggestion(
         &self,
         path: &str,
-        target_line: usize,
-        sug_line_count: usize,
+        start_line: usize,
+        end_line: usize,
     ) -> Vec<String> {
-        if path.is_empty() || target_line == 0 {
+        if path.is_empty() || start_line == 0 || end_line < start_line {
             return Vec::new();
         }
-        let span = sug_line_count.clamp(1, 24);
-        let end_line = target_line.saturating_add(span.saturating_sub(1));
         if let Some((_, patch)) = self.gh.active_pr_diff_files.iter().find(|(p, _)| p == path) {
-            let mut hits = Vec::new();
+            let mut hits: Vec<(usize, String)> = Vec::new();
             for hunk in review::parse_unified_diff(patch) {
                 for dl in hunk.lines {
                     if let Some(nl) = dl.new_line {
-                        if nl >= target_line && nl <= end_line {
-                            hits.push(dl.text);
+                        if nl >= start_line && nl <= end_line {
+                            hits.push((nl, dl.text));
                         }
                     }
                 }
             }
             if !hits.is_empty() {
-                return hits;
+                hits.sort_by_key(|(line, _)| *line);
+                return hits.into_iter().map(|(_, text)| text).collect();
             }
         }
         if let Ok(raw) =
@@ -1150,17 +1283,21 @@ impl PiDesktopApp {
         {
             return raw
                 .lines()
-                .skip(target_line.saturating_sub(1))
-                .take(span)
+                .skip(start_line.saturating_sub(1))
+                .take(end_line - start_line + 1)
                 .map(str::to_string)
                 .collect();
         }
         Vec::new()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_cr_comment_card(
         &self,
         id_seed: usize,
+        host: CodeReviewHost,
+        pr_num: u64,
+        rev_token: &str,
         comment: &GhPrReviewComment,
         is_zh: bool,
         cx: &mut Context<Self>,
@@ -1169,6 +1306,13 @@ impl PiDesktopApp {
         let suggestions = extract_markdown_suggestions(&comment.body);
         let file_path = comment.path.clone();
         let target_line = comment.line.unwrap_or(1);
+        let range_start = comment
+            .start_line
+            .filter(|start| *start > 0 && *start <= target_line)
+            .unwrap_or(target_line);
+        let expected_original =
+            self.extract_pr_diff_original_lines(&file_path, range_start, target_line);
+        let expected_for_apply = expected_original.clone();
 
         div()
             .id(("cr-comment-card", id_seed))
@@ -1214,12 +1358,51 @@ impl PiDesktopApp {
                     .text_color(colors.text)
                     .child(comment.body.clone()),
             )
+            .child({
+                let body_for_ai = comment.body.clone();
+                let path_for_ai = file_path.clone();
+                let line_for_ai = comment.line;
+                let prefix_for_ai = host.item_prefix();
+                div().h_flex().items_center().gap_1().child(
+                    Button::new(("cr-comment-ai", id_seed))
+                        .ghost()
+                        .xsmall()
+                        .icon(Glyph::Sparkles)
+                        .child(if is_zh {
+                            "交给 AI 分析此讨论"
+                        } else {
+                            "Ask AI about this comment"
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.sidebar.selected_nav = "chat";
+                            let loc = if path_for_ai.is_empty() {
+                                "general".to_string()
+                            } else if let Some(line_no) = line_for_ai {
+                                format!("{path_for_ai}:{line_no}")
+                            } else {
+                                path_for_ai.clone()
+                            };
+                            let prompt = if this.language == Language::Chinese {
+                                format!(
+                                    "请分析 {prefix_for_ai}{pr_num} 中 `{loc}` 的评审讨论，并给出处理方案：\n\n> {body_for_ai}\n\n请先核对当前工作区代码与远程 PR/MR 差异；如需修改，请先说明计划，在隔离 worktree 或当前工作区完成最小修改并运行相关本地验证。未经我确认，不要 push、合并或回帖；本地验证完成后提醒我刷新 PR/MR 状态。"
+                                )
+                            } else {
+                                format!(
+                                    "Analyze this review discussion on `{loc}` in {prefix_for_ai}{pr_num} and propose a fix:\n\n> {body_for_ai}\n\nVerify against the current workspace code and remote PR/MR diff first. If code changes are needed, explain the plan, make the minimal change in an isolated worktree or the current workspace, and run local verification. Do not push, merge, or post replies without my confirmation; remind me to refresh the PR/MR after local verification."
+                                )
+                            };
+                            this.prefill_composer_draft(prompt, window, cx);
+                        })),
+                )
+            })
             .children(suggestions.into_iter().enumerate().map(|(s_idx, sug)| {
                 let sug_for_copy = sug.clone();
                 let sug_for_direct = sug.clone();
                 let sug_for_apply = sug.clone();
                 let path_for_direct = file_path.clone();
                 let path_for_apply = file_path.clone();
+                let expected_for_direct = expected_for_apply.clone();
+                let rev_for_direct = rev_token.to_string();
                 let btn_seed = id_seed.saturating_mul(16).saturating_add(s_idx);
                 div()
                     .p_2p5()
@@ -1267,26 +1450,38 @@ impl PiDesktopApp {
                                                 cx.notify();
                                             })),
                                     )
-                                    .when(!path_for_direct.is_empty(), |row| {
-                                        row.child(
-                                            Button::new(("cr-direct-apply-sug", btn_seed))
-                                                .secondary()
-                                                .xsmall()
-                                                .child(if is_zh {
-                                                    "直接应用到文件"
-                                                } else {
-                                                    "Apply to File"
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.apply_pr_comment_suggestion_action(
-                                                        path_for_direct.clone(),
-                                                        target_line,
-                                                        sug_for_direct.clone(),
-                                                        cx,
-                                                    );
-                                                })),
-                                        )
-                                    })
+                                    .when(
+                                        !path_for_direct.is_empty()
+                                            && !expected_for_direct.is_empty()
+                                            && !rev_for_direct.trim().is_empty(),
+                                        |row| {
+                                            row.child(
+                                                Button::new(("cr-direct-apply-sug", btn_seed))
+                                                    .secondary()
+                                                    .xsmall()
+                                                    .disabled(self.gh.gh_loading)
+                                                    .child(if is_zh {
+                                                        "校验后应用到文件"
+                                                    } else {
+                                                        "Apply to File (verified)"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.apply_pr_comment_suggestion_verified_action(
+                                                                host,
+                                                                pr_num,
+                                                                rev_for_direct.clone(),
+                                                                path_for_direct.clone(),
+                                                                range_start,
+                                                                expected_for_direct.clone(),
+                                                                sug_for_direct.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                            )
+                                        },
+                                    )
                                     .when(!path_for_apply.is_empty(), |row| {
                                         row.child(
                                             Button::new(("cr-apply-sug", btn_seed))
@@ -1318,8 +1513,8 @@ impl PiDesktopApp {
                             sug.lines().map(str::to_string).collect();
                         let replaced = self.extract_replaced_lines_for_cr_suggestion(
                             &file_path,
+                            range_start,
                             target_line,
-                            sug_lines.len().max(1),
                         );
                         div()
                             .v_flex()
@@ -1333,7 +1528,7 @@ impl PiDesktopApp {
                                     .rounded(px(3.))
                                     .bg(colors.danger_surface)
                                     .text_color(colors.danger_text)
-                                    .child(format!("- {:>4} | {old_ln}", target_line + idx))
+                                    .child(format!("- {:>4} | {old_ln}", range_start + idx))
                             }))
                             .children(sug_lines.into_iter().enumerate().map(|(idx, new_ln)| {
                                 div()
@@ -1342,23 +1537,34 @@ impl PiDesktopApp {
                                     .rounded(px(3.))
                                     .bg(colors.success_surface)
                                     .text_color(colors.success_text)
-                                    .child(format!("+ {:>4} | {new_ln}", target_line + idx))
+                                    .child(format!("+ {:>4} | {new_ln}", range_start + idx))
                             }))
                     })
             }))
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_code_review_summary_tab(
         &self,
+        host: CodeReviewHost,
+        pr_num: u64,
+        rev_token: &str,
         pr: &GhPrSummary,
         comments: &[GhPrReviewComment],
+        ws_key: &str,
         is_zh: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = self.colors(cx);
-        let pr_num = pr.number;
-        let pr_title = pr.title.clone();
+        let pr_for_pin = pr.clone();
+        let is_pinned = self
+            .preferences
+            .pinned_prs
+            .iter()
+            .any(|pinned| pinned.workspace_key == ws_key && pinned.number == pr_num);
+        let item_prefix = host.item_prefix();
+        let native_inline = host.supports_native_inline_comments();
         div()
             .id("cr-summary-tab-scroll")
             .flex_1()
@@ -1411,24 +1617,48 @@ impl PiDesktopApp {
                             }),
                     )
                     .child(
-                        Button::new("cr-ai-summarize-pr")
-                            .ghost()
-                            .xsmall()
-                            .icon(Glyph::Sparkles)
-                            .child(if is_zh { "AI 深度评审此 PR" } else { "AI Review PR" })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.sidebar.selected_nav = "chat";
-                                let prompt = if this.language == Language::Chinese {
-                                    format!(
-                                        "请对 #{pr_num}（{pr_title}）进行深度代码评审，聚焦正确性、回归风险与可维护性。"
-                                    )
-                                } else {
-                                    format!(
-                                        "Perform a thorough code review of #{pr_num} ({pr_title}), focusing on correctness, regression risk, and maintainability."
-                                    )
-                                };
-                                this.prefill_composer_draft(prompt, window, cx);
-                            })),
+                        div()
+                            .h_flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Button::new("cr-ai-analyze-pr")
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(self.gh.cr_ai_loading)
+                                    .icon(Glyph::Sparkles)
+                                    .child(if self.gh.cr_ai_loading {
+                                        if is_zh {
+                                            "正在收集 PR / MR 上下文…".to_string()
+                                        } else {
+                                            "Collecting PR/MR context…".to_string()
+                                        }
+                                    } else if is_zh {
+                                        format!("交给 AI 分析此 {item_prefix}{pr_num}")
+                                    } else {
+                                        format!("Ask AI about {item_prefix}{pr_num}")
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_code_review_ai_analysis_action(
+                                            pr_num, false, window, cx,
+                                        );
+                                    })),
+                            )
+                            .child(
+                                Button::new("cr-toggle-pin")
+                                    .ghost()
+                                    .xsmall()
+                                    .child(if is_zh {
+                                        if is_pinned { "取消置顶" } else { "置顶" }
+                                    } else if is_pinned {
+                                        "Unpin"
+                                    } else {
+                                        "Pin"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_pin_pr_item_action(&pr_for_pin, cx);
+                                    })),
+                            ),
                     ),
             )
             .when(comments.is_empty(), |col| {
@@ -1438,18 +1668,23 @@ impl PiDesktopApp {
                         .text_size(self.ui_px(12.))
                         .text_color(colors.text_muted)
                         .child(if is_zh {
-                            "暂无评审评论。切换到「文件变更」可点击任意代码行撰写行内评论并自动保存草稿。"
-                        } else {
+                            if native_inline {
+                                "暂无评审评论。切换到「文件变更」可点击任意代码行撰写行内评论并自动保存草稿。"
+                            } else {
+                                "暂无评审评论。GitLab 在此不提供原生行内讨论；切换到「文件变更」后提交的评审意见会作为带路径与行号的普通评论发布。"
+                            }
+                        } else if native_inline {
                             "No review comments yet. Switch to Changes to click any diff line and post inline comments."
+                        } else {
+                            "No review comments yet. GitLab does not expose native inline discussions here; comments from Changes are posted as regular notes that reference the path and line."
                         }),
                 )
             })
-            .children(
-                comments
-                    .iter()
-                    .enumerate()
-                    .map(|(c_idx, comment)| self.render_cr_comment_card(c_idx, comment, is_zh, cx)),
-            )
+            .children(comments.iter().enumerate().map(|(c_idx, comment)| {
+                self.render_cr_comment_card(
+                    c_idx, host, pr_num, rev_token, comment, is_zh, cx,
+                )
+            }))
             .into_any_element()
     }
 
@@ -1655,6 +1890,9 @@ impl PiDesktopApp {
                                         .py_1p5()
                                         .child(self.render_cr_comment_card(
                                             10_000 + c_idx,
+                                            host,
+                                            pr_num,
+                                            rev_token,
                                             comment,
                                             is_zh,
                                             cx,
@@ -1690,14 +1928,26 @@ impl PiDesktopApp {
                                                 .justify_between()
                                                 .text_size(self.ui_px(11.))
                                                 .text_color(colors.text_muted)
-                                                .child(if is_zh {
+                                                .child(if host.supports_native_inline_comments() {
+                                                    if is_zh {
+                                                        format!(
+                                                            "行内评审评论 · {selected_path}:{anchor_line}{}",
+                                                            if has_draft { "（已保存草稿）" } else { "" }
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "Inline comment · {selected_path}:{anchor_line}{}",
+                                                            if has_draft { " (draft saved)" } else { "" }
+                                                        )
+                                                    }
+                                                } else if is_zh {
                                                     format!(
-                                                        "行内评审评论 · {selected_path}:{anchor_line}{}",
+                                                        "评审评论 · {selected_path}:{anchor_line}（将作为带路径行号的普通评论提交）{}",
                                                         if has_draft { "（已保存草稿）" } else { "" }
                                                     )
                                                 } else {
                                                     format!(
-                                                        "Inline comment · {selected_path}:{anchor_line}{}",
+                                                        "Review note · {selected_path}:{anchor_line} (posted as a regular note with path:line){}",
                                                         if has_draft { " (draft saved)" } else { "" }
                                                     )
                                                 }),
@@ -1824,10 +2074,16 @@ impl PiDesktopApp {
                                                             ))
                                                             .primary()
                                                             .xsmall()
-                                                            .child(if is_zh {
-                                                                "提交行内评论"
+                                                            .child(if host.supports_native_inline_comments() {
+                                                                if is_zh {
+                                                                    "提交行内评论"
+                                                                } else {
+                                                                    "Post Inline Comment"
+                                                                }
+                                                            } else if is_zh {
+                                                                "提交普通评论"
                                                             } else {
-                                                                "Post Comment"
+                                                                "Post Regular Note"
                                                             })
                                                             .on_click(cx.listener(
                                                                 move |this, _, window, cx| {
@@ -1852,7 +2108,15 @@ impl PiDesktopApp {
                     div()
                         .w_full()
                         .mt_2()
-                        .child(self.render_cr_comment_card(20_000 + c_idx, comment, is_zh, cx))
+                        .child(self.render_cr_comment_card(
+                            20_000 + c_idx,
+                            host,
+                            pr_num,
+                            rev_token,
+                            comment,
+                            is_zh,
+                            cx,
+                        ))
                         .into_any_element(),
                 );
             }
@@ -2027,6 +2291,33 @@ impl PiDesktopApp {
                     .gap(px(1.))
                     .font_family(crate::theme::MONO_FONT_FAMILY)
                     .text_size(self.ui_px(11.5))
+                    .child(
+                        div()
+                            .w_full()
+                            .mb_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(px(6.))
+                            .bg(colors.panel_surface)
+                            .border_1()
+                            .border_color(colors.border_subtle)
+                            .font_family(crate::theme::UI_FONT_FAMILY)
+                            .text_size(self.ui_px(11.))
+                            .text_color(colors.text_muted)
+                            .child(if is_zh {
+                                format!(
+                                    "远程 {} 差异快照（revision {}）；应用建议前会校验远程版本与本地原始行。本地改动请使用顶栏「本地更改 (/review)」。",
+                                    host.label(),
+                                    rev_token.chars().take(12).collect::<String>()
+                                )
+                            } else {
+                                format!(
+                                    "Remote {} diff snapshot (revision {}); suggestion apply verifies both remote revision and local original lines. Use Local Changes (/review) for local edits.",
+                                    host.label(),
+                                    rev_token.chars().take(12).collect::<String>()
+                                )
+                            }),
+                    )
                     .children(diff_rows),
             )
             .into_any_element()

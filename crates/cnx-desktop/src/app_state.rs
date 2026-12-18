@@ -49,6 +49,7 @@ pub(crate) struct GitHubState {
     pub(crate) active_pr_diff_number: Option<u64>,
     pub(crate) active_pr_diff_files: Vec<(String, String)>,
     pub(crate) active_pr_diff_selected: Option<String>,
+    pub(crate) active_pr_diff_revision: Option<String>,
     pub(crate) gh_pr_meta_target: Option<u64>,
     pub(crate) gh_security_open: bool,
     pub(crate) gh_security_alerts: Vec<github::GhSecurityAlert>,
@@ -132,6 +133,7 @@ pub(crate) struct GitHubState {
     pub(crate) gh_timeline_events: Vec<github::GhTimelineEvent>,
     pub(crate) gh_recents_open: bool,
     pub(crate) code_review_host: github::CodeReviewHost,
+    pub(crate) code_review_remote_available: bool,
     pub(crate) code_review_inbox_section: github::PrInboxSection,
     pub(crate) gitlab_mrs: Vec<github::GhPrSummary>,
     pub(crate) code_review_selected_pr: Option<u64>,
@@ -141,6 +143,9 @@ pub(crate) struct GitHubState {
     pub(crate) cr_label_filter_input: Option<Entity<InputState>>,
     pub(crate) cr_label_popover_open: bool,
     pub(crate) cr_show_collapsed_tests: bool,
+    pub(crate) cr_more_popover_open: bool,
+    pub(crate) cr_inbox_more_open: bool,
+    pub(crate) cr_ai_loading: bool,
 }
 
 pub(crate) struct GitToolsState {
