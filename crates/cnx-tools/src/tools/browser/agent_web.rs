@@ -127,7 +127,7 @@ pub async fn discover_site_capabilities(
               try {{ return {{ provider: 'document.modelContext', tools: await docCtx.getTools() }}; }} catch {{}}
             }}
             if (docCtx && typeof docCtx.listTools === 'function') {{
-              try {{ return {{ provider: 'document.modelContext', tools: docCtx.listTools() }}; }} catch {{}}
+              try {{ return {{ provider: 'document.modelContext', tools: await docCtx.listTools() }}; }} catch {{}}
             }}
             return {{ provider: null, tools: [] }};
           }};
