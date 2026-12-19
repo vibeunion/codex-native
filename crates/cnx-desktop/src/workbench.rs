@@ -37,6 +37,7 @@ mod message_actions;
 mod message_content;
 mod message_parts;
 mod parity_v12_views;
+mod parity_v14_views;
 mod presentation;
 mod recovery;
 pub(crate) mod run_notice;

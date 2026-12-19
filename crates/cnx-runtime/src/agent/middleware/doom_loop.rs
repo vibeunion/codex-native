@@ -326,10 +326,7 @@ mod tests {
         let ev = rx.recv().await.unwrap();
         assert!(matches!(
             ev,
-            AgentEvent::LoopGuardTriggered {
-                repeat_count: 4,
-                ..
-            }
+            AgentEvent::LoopGuardTriggered(ev) if ev.repeat_count == 4
         ));
     }
 
