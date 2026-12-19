@@ -1238,9 +1238,14 @@ jobs:
               if ($installProc.ExitCode -ne 0) {
                 throw "Inno Setup silent installation failed with exit code $($installProc.ExitCode)"
               }
-              $installedIscc = Join-Path $innoCacheDir "ISCC.exe"
-              if (-not (Test-InnoSetup7Compiler -Path $installedIscc -RequiredVersion $env:INNO_SETUP_VERSION)) {
-                throw "Installed ISCC.exe missing or version mismatch at $installedIscc"
+              # The Inno Setup bootstrapper may place ISCC.exe under a versioned
+              # subdirectory when /DIR points at a cache root. Discover it recursively
+              # instead of assuming the installer flattens the target directory.
+              $installedIscc = Get-ChildItem -LiteralPath $innoCacheDir -Filter "ISCC.exe" -File -Recurse -ErrorAction SilentlyContinue |
+                Where-Object { Test-InnoSetup7Compiler -Path $_.FullName -RequiredVersion $env:INNO_SETUP_VERSION } |
+                Select-Object -First 1 -ExpandProperty FullName
+              if (-not $installedIscc) {
+                throw "Installed ISCC.exe missing or version mismatch below $innoCacheDir"
               }
               $iscc = $installedIscc
             } finally {
