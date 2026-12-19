@@ -1,0 +1,47 @@
+name: Inno Setup Smoke Temp
+on:
+  workflow_dispatch:
+jobs:
+  inno:
+    runs-on: windows-latest
+    steps:
+      - name: Install Inno Setup 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "7.1.1"
+          $url = "https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe"
+          $sha = "8a5a6711c3766a6e5fb74f280ba0e3551e719ce94538d901fdbd1f8f9920b3f0"
+          $innoCacheDir = Join-Path $env:RUNNER_TEMP "inno-setup"
+          $tempInnoExe = Join-Path $env:RUNNER_TEMP "innosetup-$version-x64.exe"
+          $innoLog = Join-Path $env:RUNNER_TEMP "innosetup-install.log"
+          if (Test-Path -LiteralPath $innoCacheDir) { Remove-Item -LiteralPath $innoCacheDir -Recurse -Force }
+          New-Item -ItemType Directory -Path $innoCacheDir -Force | Out-Null
+          & curl.exe --fail --location --retry 4 --retry-delay 2 --retry-all-errors --connect-timeout 20 --output $tempInnoExe $url
+          if ($LASTEXITCODE -ne 0) { throw "download failed" }
+          $actual = (Get-FileHash -LiteralPath $tempInnoExe -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $sha) { throw "hash mismatch $actual" }
+          $installProc = Start-Process -FilePath $tempInnoExe -ArgumentList @("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/LOG=$innoLog", "/DIR=$innoCacheDir") -Wait -PassThru -NoNewWindow
+          Write-Host "exit=$($installProc.ExitCode)"
+          Write-Host "--- cache dir ---"
+          if (Test-Path $innoCacheDir) { Get-ChildItem -LiteralPath $innoCacheDir -Recurse -Depth 2 | ForEach-Object { $_.FullName } }
+          Write-Host "--- candidates ---"
+          $candidates = @(
+            (Join-Path $innoCacheDir "ISCC.exe"),
+            (Join-Path $env:ProgramFiles "Inno Setup 7\ISCC.exe"),
+            (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 7\ISCC.exe"),
+            (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 7\ISCC.exe")
+          )
+          foreach ($c in $candidates) {
+            $exists = Test-Path -LiteralPath $c -PathType Leaf
+            $v = ""
+            if ($exists) {
+              $vi = (Get-Item -LiteralPath $c).VersionInfo
+              $v = "prod=$($vi.ProductVersion) file=$($vi.FileVersion)"
+            }
+            Write-Host "$c exists=$exists $v"
+          }
+          Write-Host "--- log tail ---"
+          if (Test-Path $innoLog) { Get-Content -LiteralPath $innoLog -Tail 40 }
+          Write-Host "--- recursive search ---"
+          Get-ChildItem -Path @($env:ProgramFiles, ${env:ProgramFiles(x86)}, (Join-Path $env:LOCALAPPDATA "Programs"), $env:RUNNER_TEMP) -Filter ISCC.exe -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
