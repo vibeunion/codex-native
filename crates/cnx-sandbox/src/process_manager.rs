@@ -996,9 +996,13 @@ mod tests {
         let pm = ProcessManager::new();
         let cwd = std::env::temp_dir();
         let cmd = if cfg!(windows) { "exit 0" } else { "true" };
+        // Windows shells can take longer to report a freshly exited cmd.exe
+        // process on hosted runners; keep the assertion deterministic without
+        // weakening the running-state contract.
+        let yield_time_ms = if cfg!(windows) { 2_000 } else { 500 };
         for _ in 0..25 {
             let out = pm
-                .exec_command(&cwd, cmd, false, false, Some(500), None, None)
+                .exec_command(&cwd, cmd, false, false, Some(yield_time_ms), None, None)
                 .await
                 .expect("exec");
             assert!(!out.running);
