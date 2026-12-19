@@ -501,6 +501,13 @@ impl PiDesktopApp {
                             )),
                     )
                 })
+                .when(
+                    !is_remote
+                        && [".png", ".jpg", ".jpeg", ".webp"]
+                            .iter()
+                            .any(|ext| rel_file.to_ascii_lowercase().ends_with(ext)),
+                    |col| col.child(self.render_image_annotation_toolbar(&rel_file, cx)),
+                )
                 .when(!is_remote && self.dev_tools.file_more_tools_open, |col| {
                     let copy_rel = rel_file.clone();
                     col.child(

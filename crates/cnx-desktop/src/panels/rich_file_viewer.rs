@@ -159,11 +159,36 @@ impl PiDesktopApp {
                                         cx.notify();
                                     }))
                             }))
+                            .when(
+                                total_pages > cnx_runtime::office_region::PAGED_PDF_THRESHOLD_PAGES,
+                                |bar| {
+                                    bar.child(
+                                        div()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded(px(4.))
+                                            .bg(colors.panel_surface)
+                                            .text_size(px(10.))
+                                            .text_color(colors.link)
+                                            .child(if is_zh {
+                                                "分页按需索引"
+                                            } else {
+                                                "Paged Index"
+                                            }),
+                                    )
+                                },
+                            )
                             .child(
                                 Button::new("pdf-quote-page-btn")
                                     .ghost()
                                     .xsmall()
-                                    .child(if is_zh { "引用此页" } else { "Pin Page" })
+                                    .flex_shrink_0()
+                                    .tooltip(if is_zh {
+                                        "引用当前 PDF 页到输入框"
+                                    } else {
+                                        "Pin current PDF page to composer"
+                                    })
+                                    .child(if is_zh { "引用" } else { "Pin" })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.quote_pdf_page_to_composer_action(
                                             &rel_pin, cur_page, window, cx,
@@ -289,8 +314,10 @@ impl PiDesktopApp {
                     .border_color(colors.border_subtle)
                     .bg(colors.panel_surface)
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .h_flex()
@@ -330,6 +357,7 @@ impl PiDesktopApp {
                     .child(
                         div()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_1()
                             .children([55u16, 100].into_iter().map(|pct| {
@@ -347,11 +375,13 @@ impl PiDesktopApp {
                                 Button::new("pptx-quote-slide")
                                     .ghost()
                                     .xsmall()
-                                    .child(if is_zh {
-                                        "引用幻灯片"
+                                    .flex_shrink_0()
+                                    .tooltip(if is_zh {
+                                        "引用当前幻灯片到输入框"
                                     } else {
-                                        "Quote Slide"
+                                        "Quote current slide to composer"
                                     })
+                                    .child(if is_zh { "引用" } else { "Quote" })
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let msg =
                                             format!("@{} (Slide {}/{})", rel_quote, idx + 1, total);
@@ -456,7 +486,7 @@ impl PiDesktopApp {
             .p_4()
             .v_flex()
             .gap_2p5()
-            .children(blocks.iter().map(|blk| {
+            .children(blocks.iter().enumerate().map(|(sec_idx, blk)| {
                 match blk {
                     DocxPreviewBlock::Heading { level, text } => {
                         let sz = match level {
@@ -464,12 +494,45 @@ impl PiDesktopApp {
                             2 => 15.5,
                             _ => 13.8,
                         };
+                        let rel_doc = self.ws_ops.selected_preview_file.clone().unwrap_or_default();
+                        let heading_clone = text.clone();
+                        let is_zh = self.language == Language::Chinese;
                         div()
                             .pt_1()
-                            .text_size(self.ui_px(sz))
-                            .font_semibold()
-                            .text_color(colors.text)
-                            .child(text.clone())
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .text_size(self.ui_px(sz))
+                                    .font_semibold()
+                                    .text_color(colors.text)
+                                    .child(text.clone()),
+                            )
+                            .child(
+                                Button::new(("docx-quote-sec", sec_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .tooltip(if is_zh {
+                                        "引用此章节到输入框"
+                                    } else {
+                                        "Quote section to composer"
+                                    })
+                                    .child(if is_zh { "引用" } else { "Quote" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let tok = cnx_runtime::office_region::OfficeRegionRef::DocumentSection {
+                                            rel_path: rel_doc.clone(),
+                                            section_index: sec_idx + 1,
+                                            heading: Some(heading_clone.clone()),
+                                        }
+                                        .format_composer_token();
+                                        this.prefill_composer_draft(format!("{tok} "), window, cx);
+                                    })),
+                            )
                             .into_any_element()
                     }
                     DocxPreviewBlock::BulletItem(text) => div()
@@ -556,27 +619,61 @@ impl PiDesktopApp {
                     .border_b_1()
                     .border_color(colors.border_subtle)
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_2()
                     .child(
                         div()
                             .flex_1()
+                            .min_w(px(120.))
                             .child(Input::new(&self.dev_tools.file_tabular_filter_input).xsmall()),
                     )
                     .child(
                         div()
                             .h_flex()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .items_center()
                             .gap_1p5()
                             .text_size(self.ui_px(11.))
                             .text_color(colors.text_muted)
                             .child(format!("{}/{} rows", matched.len(), tab.total_rows))
+                            .child({
+                                let rel_q = rel_path.to_string();
+                                let sheet_q = self
+                                    .dev_tools
+                                    .file_preview_xlsx
+                                    .as_ref()
+                                    .map(|wb| wb.active_sheet.clone())
+                                    .unwrap_or_else(|| "Sheet1".to_string());
+                                let row_cap = matched.len().clamp(1, 50);
+                                Button::new("tabular-quote-range-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .flex_shrink_0()
+                                    .tooltip(if is_zh {
+                                        "引用当前工作表范围到输入框"
+                                    } else {
+                                        "Quote active sheet range to composer"
+                                    })
+                                    .child(if is_zh { "引用" } else { "Quote" })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let tok = cnx_runtime::office_region::OfficeRegionRef::SpreadsheetRange {
+                                            rel_path: rel_q.clone(),
+                                            sheet_name: sheet_q.clone(),
+                                            cell_range: Some(format!("A1:Z{row_cap}")),
+                                        }
+                                        .format_composer_token();
+                                        this.prefill_composer_draft(format!("{tok} "), window, cx);
+                                    }))
+                            })
                             .when(!file_browser::is_xlsx_path(rel_path), |d| {
                                 d.child(
                                     Button::new("tabular-toggle-raw")
                                         .ghost()
                                         .xsmall()
+                                        .flex_shrink_0()
                                         .child(if is_zh { "源码" } else { "Source" })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.dev_tools.file_tabular_raw_mode = true;

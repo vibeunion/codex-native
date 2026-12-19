@@ -445,9 +445,15 @@ impl PiDesktopApp {
         host: CodeReviewHost,
         cx: &mut Context<Self>,
     ) {
-        if self.gh.code_review_host != host {
-            self.gh.code_review_host = host;
-            self.gh.code_review_selected_pr = None;
+        let changed = self.with_review_host(None, cx, |_, _, gh, review_host| {
+            cnx_desktop_review::dispatch_switch_code_review_host(
+                &mut gh.code_review_host,
+                &mut gh.code_review_selected_pr,
+                host,
+                review_host,
+            )
+        });
+        if changed {
             self.refresh_code_review_inbox_action(cx);
             cx.notify();
         }
@@ -458,11 +464,14 @@ impl PiDesktopApp {
         sec: PrInboxSection,
         cx: &mut Context<Self>,
     ) {
-        self.gh.code_review_inbox_section = sec;
-        if matches!(
-            sec,
-            PrInboxSection::Assigned | PrInboxSection::TeamReview | PrInboxSection::Authored
-        ) {
+        let should_refresh = self.with_review_host(None, cx, |_, _, gh, review_host| {
+            cnx_desktop_review::dispatch_select_code_review_inbox_section(
+                &mut gh.code_review_inbox_section,
+                sec,
+                review_host,
+            )
+        });
+        if should_refresh {
             self.refresh_code_review_inbox_action(cx);
         }
         cx.notify();
@@ -958,11 +967,7 @@ impl PiDesktopApp {
         path: &str,
         line: usize,
     ) -> String {
-        let h = match host {
-            CodeReviewHost::GitHub => "gh",
-            CodeReviewHost::GitLab => "gl",
-        };
-        format!("{h}:{}:{pr_num}:{}:{line}", ws_key.trim(), path.trim())
+        cnx_desktop_review::pr_comment_draft_key(host, ws_key, pr_num, path, line)
     }
 
     pub(crate) fn open_cr_inline_line_comment_action(

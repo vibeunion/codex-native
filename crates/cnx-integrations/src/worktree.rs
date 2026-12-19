@@ -1045,6 +1045,99 @@ pub fn worktree_has_changes(worktree_dir: &Path) -> Result<bool> {
     Ok(!status.is_empty())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ArenaApplyOutcome {
+    pub clean_applied: bool,
+    pub applied_files: usize,
+    pub conflicted_files: Vec<String>,
+    pub summary: String,
+}
+
+/// Converts a detached-HEAD or auto-slugged worktree checkout into a named local branch
+/// after validating `git check-ref-format --branch`, preserving all uncommitted working edits.
+pub fn promote_detached_worktree_to_branch(
+    worktree_dir: &Path,
+    branch_name: &str,
+) -> Result<String> {
+    let clean = branch_name.trim();
+    if clean.is_empty() || clean.starts_with('-') {
+        bail!("Invalid target branch name");
+    }
+    if !worktree_dir.exists() {
+        bail!(
+            "Worktree directory does not exist: {}",
+            worktree_dir.display()
+        );
+    }
+    run_git(worktree_dir, &["check-ref-format", "--branch", clean])
+        .with_context(|| format!("Invalid Git branch name `{clean}`"))?;
+    run_git(worktree_dir, &["checkout", "-b", clean])
+        .with_context(|| format!("Failed to promote worktree to branch `{clean}`"))?;
+    Ok(clean.to_string())
+}
+
+/// Applies a candidate worktree's changes onto `base_dir`, falling back to 3-way conflict
+/// detection so conflicted file paths can be routed directly into the Review Conflict Resolver.
+pub fn apply_worktree_with_conflict_detection(
+    worktree_dir: &Path,
+    base_dir: &Path,
+    base_branch: &str,
+) -> Result<ArenaApplyOutcome> {
+    match apply_worktree_to_base(worktree_dir, base_dir, base_branch) {
+        Ok(res) => Ok(ArenaApplyOutcome {
+            clean_applied: true,
+            applied_files: res.applied_files,
+            conflicted_files: Vec::new(),
+            summary: format!("Cleanly applied {} file(s)", res.applied_files),
+        }),
+        Err(first_err) => {
+            let patch = run_git_raw(worktree_dir, &["diff", "--binary", base_branch])
+                .unwrap_or_default();
+            if !patch.is_empty() {
+                let mut cmd3 = Command::new("git");
+                cmd3.args(["apply", "--3way", "--whitespace=nowarn", "-"])
+                    .current_dir(base_dir)
+                    .env("GIT_TERMINAL_PROMPT", "0");
+                let _ = run_cmd_bounded(
+                    &mut cmd3,
+                    "git apply --3way (arena conflict handoff)",
+                    Some(&patch),
+                    std::time::Duration::from_secs(30),
+                    64 * 1024,
+                    128 * 1024,
+                );
+            }
+            let status_out = run_git(base_dir, &["diff", "--name-only", "--diff-filter=U"])
+                .unwrap_or_default();
+            let mut conflicted_files: Vec<String> = status_out
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .map(str::to_string)
+                .collect();
+            if conflicted_files.is_empty() {
+                let changed = run_git(worktree_dir, &["diff", "--name-only", base_branch])
+                    .unwrap_or_default();
+                conflicted_files = changed
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(str::to_string)
+                    .collect();
+            }
+            Ok(ArenaApplyOutcome {
+                clean_applied: false,
+                applied_files: 0,
+                summary: format!(
+                    "Patch conflicted across {} file(s): {first_err:#}",
+                    conflicted_files.len()
+                ),
+                conflicted_files,
+            })
+        }
+    }
+}
+
 pub fn apply_worktree_to_base(
     worktree_dir: &Path,
     base_dir: &Path,

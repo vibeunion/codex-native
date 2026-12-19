@@ -852,6 +852,20 @@ pub fn compact_conversation(
 /// Attempts an LLM-powered 5-section semantic handoff compaction of folded turns,
 /// preserving pinned messages and the most recent turns. Falls back automatically to
 /// rule-based [`compact_conversation`] on network error, timeout, or empty summary.
+/// Clamps reasoning effort down to `Low` and caps `max_tokens` (`<= 4096`) and `temperature`
+/// (`<= 0.2`) so manual or automatic compaction never inherits `High`/`XHigh` thinking pauses.
+pub fn build_low_latency_compaction_request(
+    client: &crate::provider::LlmClient,
+    model_config: &crate::types::ModelConfig,
+) -> (crate::provider::LlmClient, crate::types::ModelConfig) {
+    let clamped_effort = cnx_protocol::types::ReasoningEffort::Low;
+    let fast_client = client.clone().with_reasoning_effort(clamped_effort);
+    let mut fast_cfg = model_config.clone();
+    fast_cfg.temperature = fast_cfg.temperature.min(0.2);
+    fast_cfg.max_tokens = Some(fast_cfg.max_tokens.unwrap_or(4096).clamp(1024, 4096));
+    (fast_client, fast_cfg)
+}
+
 pub async fn compact_conversation_with_llm(
     client: &crate::provider::LlmClient,
     model_config: &crate::types::ModelConfig,
@@ -970,9 +984,11 @@ pub async fn compact_conversation_with_llm(
         Message::user(prompt),
     ];
 
+    let (fast_client, fast_model_cfg) =
+        build_low_latency_compaction_request(client, model_config);
     let llm_result = tokio::time::timeout(
         std::time::Duration::from_secs(25),
-        client.stream_chat(model_config, &llm_req, None, tx),
+        fast_client.stream_chat(&fast_model_cfg, &llm_req, None, tx),
     )
     .await;
     drain_task.abort();

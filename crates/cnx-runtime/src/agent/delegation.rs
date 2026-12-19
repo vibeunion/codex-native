@@ -134,15 +134,13 @@ fn clamp_child_capabilities_to_parent(
     child: &mut PiAgent,
     mode: DelegationMode,
 ) {
-    if mode == DelegationMode::ReadOnly
-        || sandbox_mode_permissiveness_rank(child.sandbox_config.mode)
-            > sandbox_mode_permissiveness_rank(parent.sandbox_config.mode)
+    child.plan_mode |= parent.plan_mode;
+    if parent.plan_mode || mode == DelegationMode::ReadOnly {
+        child.sandbox_config.mode = crate::sandbox::SandboxMode::ReadOnly;
+    } else if sandbox_mode_permissiveness_rank(child.sandbox_config.mode)
+        > sandbox_mode_permissiveness_rank(parent.sandbox_config.mode)
     {
-        child.sandbox_config.mode = if mode == DelegationMode::ReadOnly {
-            crate::sandbox::SandboxMode::ReadOnly
-        } else {
-            parent.sandbox_config.mode
-        };
+        child.sandbox_config.mode = parent.sandbox_config.mode;
     }
     child.sandbox_config.allow_network &= parent.sandbox_config.allow_network;
     child.desktop_control_enabled &= parent.desktop_control_enabled;
@@ -592,7 +590,9 @@ async fn run_worker_wave(
         .amendment(workflow_id)
         .unwrap_or_default();
     let concurrency_sem = Arc::new(tokio::sync::Semaphore::new(
-        initial_amendment.max_concurrency.clamp(1, 5),
+        initial_amendment
+            .max_concurrency
+            .clamp(1, crate::workflow_control::MAX_WORKFLOW_CONCURRENCY),
     ));
     let (updates_tx, mut updates_rx) = mpsc::channel(64);
     for (index, spec) in task_data.iter().enumerate() {
@@ -609,9 +609,12 @@ async fn run_worker_wave(
         child.tool_checkpoints = None;
         clamp_child_capabilities_to_parent(parent, &mut child, mode);
         child.steer_queue = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
-        let effective_tier = initial_amendment
-            .model_tier_override
-            .as_deref()
+        let stage_override = initial_amendment
+            .stage_model_overrides
+            .get(&spec.stage)
+            .map(String::as_str);
+        let effective_tier = stage_override
+            .or(initial_amendment.model_tier_override.as_deref())
             .unwrap_or(spec.model_tier.as_str());
         child.model_config = match effective_tier {
             "fast" => parent
@@ -624,7 +627,11 @@ async fn run_worker_wave(
                 .unwrap_or_else(|| parent.model_config.clone()),
             _ => parent.model_config.clone(),
         };
-        if let Some(profile_model) = profile.and_then(|p| p.model.as_deref()) {
+        if let Some(explicit_stage_model) =
+            stage_override.filter(|m| !matches!(*m, "fast" | "strong" | "default"))
+        {
+            child.model_config.model = explicit_stage_model.to_string();
+        } else if let Some(profile_model) = profile.and_then(|p| p.model.as_deref()) {
             child.model_config.model = profile_model.to_string();
         }
         let worker_id = spec

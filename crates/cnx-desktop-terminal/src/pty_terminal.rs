@@ -591,6 +591,8 @@ pub struct PtyTab {
     last_command: Arc<Mutex<Option<String>>>,
     exit_seq: Arc<AtomicU64>,
     dismissed_exit_seq: AtomicU64,
+    detected_preview_url: Arc<Mutex<Option<String>>>,
+    dismissed_preview_url: Mutex<Option<String>>,
     buffer: Arc<Mutex<String>>,
     buffer_epoch: Arc<AtomicU64>,
     output_version: Arc<AtomicU64>,
@@ -784,6 +786,8 @@ impl PtyTab {
             last_command: Arc::new(Mutex::new(None)),
             exit_seq: Arc::new(AtomicU64::new(0)),
             dismissed_exit_seq: AtomicU64::new(0),
+            detected_preview_url: Arc::new(Mutex::new(None)),
+            dismissed_preview_url: Mutex::new(None),
             buffer: Arc::new(Mutex::new(String::new())),
             buffer_epoch: Arc::new(AtomicU64::new(0)),
             output_version: Arc::new(AtomicU64::new(0)),
@@ -837,6 +841,7 @@ impl PtyTab {
             let last_exit_code = Arc::new(Mutex::new(None));
             let last_command = Arc::new(Mutex::new(None));
             let exit_seq = Arc::new(AtomicU64::new(0));
+            let detected_preview_url = Arc::new(Mutex::new(None));
             let shell = resolve_preferred_shell(preferred_shell);
 
             let mut master_fd: libc::c_int = -1;
@@ -920,6 +925,7 @@ impl PtyTab {
             let cwd_clone = tracked_cwd.clone();
             let code_clone = last_exit_code.clone();
             let exit_seq_clone = exit_seq.clone();
+            let preview_url_clone = detected_preview_url.clone();
             std::thread::Builder::new()
                 .name(format!("pty-read-{id}"))
                 .spawn(move || {
@@ -932,6 +938,11 @@ impl PtyTab {
                             Ok(0) | Err(_) => break,
                             Ok(n) => {
                                 decoder.push(&chunk[..n], &mut decoded);
+                                if let Some(local_url) = extract_listening_localhost_url(&decoded) {
+                                    if let Ok(mut g) = preview_url_clone.lock() {
+                                        *g = Some(local_url);
+                                    }
+                                }
                                 for sig in scan_osc_signals(&decoded) {
                                     match sig {
                                         OscSignal::Cwd(p) => {
@@ -970,6 +981,8 @@ impl PtyTab {
                 last_command,
                 exit_seq,
                 dismissed_exit_seq: AtomicU64::new(0),
+                detected_preview_url,
+                dismissed_preview_url: Mutex::new(None),
                 buffer,
                 buffer_epoch,
                 output_version,
@@ -1019,6 +1032,31 @@ impl PtyTab {
             return None;
         }
         Some((code, self.last_command()))
+    }
+
+    pub fn record_detected_preview_url(&self, url: impl Into<String>) {
+        let clean = url.into().trim().to_string();
+        if !clean.is_empty() {
+            if let Ok(mut g) = self.detected_preview_url.lock() {
+                *g = Some(clean);
+            }
+        }
+    }
+
+    pub fn active_detected_preview_url(&self) -> Option<String> {
+        let cur = self.detected_preview_url.lock().ok()?.clone()?;
+        let dismissed = self.dismissed_preview_url.lock().ok().and_then(|g| g.clone());
+        if dismissed.as_deref() == Some(cur.as_str()) {
+            return None;
+        }
+        Some(cur)
+    }
+
+    pub fn dismiss_detected_preview_url(&self) {
+        let cur = self.detected_preview_url.lock().ok().and_then(|g| g.clone());
+        if let Ok(mut g) = self.dismissed_preview_url.lock() {
+            *g = cur;
+        }
     }
 
     pub fn dismiss_failure_banner(&self) {
@@ -1567,6 +1605,36 @@ pub fn format_cd_command(dir: &Path) -> String {
     }
 }
 
+/// Extracts and normalizes a local dev-server URL (`localhost`, `127.0.0.1`, or `0.0.0.0`)
+/// emitted in PTY output so the workbench can offer a 1-click live preview pill.
+pub fn extract_listening_localhost_url(text: &str) -> Option<String> {
+    let plain = format_plain_text_from_raw(text, 64);
+    for line in plain.lines().rev() {
+        let Some(url) = extract_http_url(line) else {
+            continue;
+        };
+        let normalized = url
+            .replace("://0.0.0.0:", "://localhost:")
+            .replace("://127.0.0.1:", "://localhost:")
+            .replace("://[::1]:", "://localhost:");
+        if let Some(after_host) = normalized
+            .strip_prefix("http://localhost:")
+            .or_else(|| normalized.strip_prefix("https://localhost:"))
+        {
+            let port_digits: String = after_host
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if let Ok(port) = port_digits.parse::<u16>() {
+                if port >= 80 {
+                    return Some(normalized);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub fn extract_http_url(line: &str) -> Option<String> {
     let start = line.find("https://").or_else(|| line.find("http://"))?;
     let rest = &line[start..];
@@ -1740,6 +1808,8 @@ mod tests {
             last_command: Arc::new(Mutex::new(None)),
             exit_seq: Arc::new(AtomicU64::new(0)),
             dismissed_exit_seq: AtomicU64::new(0),
+            detected_preview_url: Arc::new(Mutex::new(None)),
+            dismissed_preview_url: Mutex::new(None),
             buffer: Arc::new(Mutex::new(String::new())),
             buffer_epoch: Arc::new(AtomicU64::new(0)),
             output_version: Arc::new(AtomicU64::new(0)),
@@ -1862,5 +1932,23 @@ mod tests {
 
         tab.dismiss_failure_banner();
         assert!(tab.active_failure_banner().is_none());
+    }
+
+    #[test]
+    fn sniffs_and_normalizes_localhost_preview_urls_from_ansi_pty_output() {
+        assert_eq!(
+            extract_listening_localhost_url(
+                "\x1b[32mVITE v6.1\x1b[0m ready\n  Local: http://127.0.0.1:5173/dashboard\n"
+            ),
+            Some("http://localhost:5173/dashboard".to_string())
+        );
+        assert_eq!(
+            extract_listening_localhost_url("Binding 0.0.0.0 -> http://0.0.0.0:8080/health"),
+            Some("http://localhost:8080/health".to_string())
+        );
+        assert_eq!(
+            extract_listening_localhost_url("Fetching https://example.com:8443/api"),
+            None
+        );
     }
 }

@@ -1,4 +1,6 @@
-use crate::theme::ThemeColors;
+//! Pure-leaf settings dropdown select menu item delegates and border hover motion.
+
+use cnx_desktop_kernel::theme::ThemeColors;
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::base::{transition, Transition};
 use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableListItem};
@@ -19,14 +21,14 @@ const REFERENCE_MENU_CHECK_SIZE: Pixels = px(16.);
 const REFERENCE_MENU_CHECK_RIGHT: Pixels = px(0.);
 
 #[derive(Clone)]
-pub(crate) struct SettingsChoice {
+pub struct SettingsChoice {
     label: SharedString,
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct SettingsChoices(Vec<SettingsChoice>);
+pub struct SettingsChoices(Vec<SettingsChoice>);
 
-pub(crate) fn settings_choices(labels: Vec<SharedString>) -> SettingsChoices {
+pub fn settings_choices(labels: Vec<SharedString>) -> SettingsChoices {
     SettingsChoices(
         labels
             .into_iter()
@@ -164,7 +166,7 @@ fn select_indicator() -> Icon {
 }
 
 #[derive(IntoElement)]
-pub(super) struct SettingsSelect<D: SearchableListDelegate + 'static> {
+pub struct SettingsSelect<D: SearchableListDelegate + 'static> {
     id: SharedString,
     shell: Div,
     select: Select<D>,
@@ -173,7 +175,7 @@ pub(super) struct SettingsSelect<D: SearchableListDelegate + 'static> {
 }
 
 impl<D: SearchableListDelegate + 'static> SettingsSelect<D> {
-    pub(super) fn new(
+    pub fn new(
         id: &'static str,
         select: Select<D>,
         colors: &ThemeColors,
@@ -229,7 +231,7 @@ mod tests {
         select_indicator, select_shell, settings_choices, REFERENCE_MENU_CHECK_RIGHT,
         REFERENCE_MENU_ROW_GAP,
     };
-    use crate::theme::ThemeColors;
+    use cnx_desktop_kernel::theme::ThemeColors;
     use gpui_kit::base::Interpolate;
     use gpui_kit::component::searchable_list::{SearchableListDelegate, SearchableListItem};
     use gpui_kit::component::{IndexPath, Sizable};

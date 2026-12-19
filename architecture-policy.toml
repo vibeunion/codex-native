@@ -27,6 +27,10 @@ l2_apps = [
     "cnx-cli",
     "cnx-desktop-kernel",
     "cnx-desktop-terminal",
+    "cnx-desktop-settings",
+    "cnx-desktop-review",
+    "cnx-desktop-workspace-tools",
+    "cnx-desktop-workflows",
     "cnx-desktop",
     "cnx-sandboxd",
     "cnx-relayd",
@@ -36,13 +40,25 @@ l2_apps = [
 [ui_boundary]
 # Pure-GPUI desktop client must communicate exclusively via protocol/runtime/app facades,
 # never reaching directly into L0 driver crates, SQLite persistence, or harness transports.
-ui_crates = ["cnx-desktop-kernel", "cnx-desktop-terminal", "cnx-desktop"]
+ui_crates = [
+    "cnx-desktop-kernel",
+    "cnx-desktop-terminal",
+    "cnx-desktop-settings",
+    "cnx-desktop-review",
+    "cnx-desktop-workspace-tools",
+    "cnx-desktop-workflows",
+    "cnx-desktop",
+]
 allowed_internal_deps = [
     "cnx-protocol",
     "cnx-runtime",
     "cnx-app",
     "cnx-desktop-kernel",
     "cnx-desktop-terminal",
+    "cnx-desktop-settings",
+    "cnx-desktop-review",
+    "cnx-desktop-workspace-tools",
+    "cnx-desktop-workflows",
 ]
 forbidden_direct_deps = [
     "cnx-providers",

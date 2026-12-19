@@ -4,7 +4,7 @@
 //! - Streams headless/debug Chrome frames via persistent CDP sessions into `gpui_kit::Image`
 //! - Forwards mouse clicks, right-clicks, hover, wheel scroll, and keyboard input over CDP in `Interact` mode
 //! - Inspects DOM bounding boxes and `window.__codexAnnotation` payloads in `Annotate` mode
-//! - Coordinates explicit `Take over` (人工接管) / `Return control` (交还控制) with agent browser tools
+//! - Coordinates explicit `Take over` / `Return control` with agent browser tools
 //! - Remembers per-site download permissions (`Allow` / `Ask` / `Block`) and download directory via `Browser.setDownloadBehavior`
 
 use std::collections::VecDeque;
@@ -556,7 +556,7 @@ mod tests {
             r#"{"method":"Network.responseReceived","params":{"response":{"url":"http://localhost:5173/api/orders","status":502}}}"#
         ));
         assert!(ctrl.ingest_cdp_json_frame(
-            r##"{"method":"Runtime.bindingCalled","params":{"name":"__cnxPickElement","payload":"{"selector":"button#checkout-submit.primary-cta","tag":"BUTTON","text":"Complete Purchase","x_pct":42.0,"y_pct":68.0}"}}"##
+            r##"{"method":"Runtime.bindingCalled","params":{"name":"__cnxPickElement","payload":"{\"selector\":\"button#checkout-submit.primary-cta\",\"tag\":\"BUTTON\",\"text\":\"Complete Purchase\",\"x_pct\":42.0,\"y_pct\":68.0}"}}"##
         ));
 
         let drained = ctrl.drain_events();

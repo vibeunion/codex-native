@@ -49,125 +49,7 @@ pub(super) fn init_settings_ui_state(
     window: &mut Window,
     cx: &mut Context<PiDesktopApp>,
 ) -> ui_state::SettingsUiState {
-    let language = preferences.language;
-    let settings_general_language = cx.new(|cx| {
-        SelectState::new(
-            settings::settings_choices(vec!["中文".into(), "English".into()]),
-            Some(IndexPath::new(if language == Language::Chinese {
-                0
-            } else {
-                1
-            })),
-            window,
-            cx,
-        )
-    });
-    let settings_appearance_theme = cx.new(|cx| {
-        SelectState::new(
-            settings::settings_choices(settings::theme_labels(language)),
-            Some(IndexPath::new(settings::theme_index(preferences.theme))),
-            window,
-            cx,
-        )
-    });
-    let settings_engine = cx.new(|cx| {
-        SelectState::new(
-            settings::settings_choices(settings::engine_labels(language)),
-            Some(IndexPath::new(settings::engine_index(preferences.engine))),
-            window,
-            cx,
-        )
-    });
-    let settings_auth_provider = cx.new(|cx| {
-        SelectState::new(
-            settings::settings_choices(settings::auth_provider_labels(language)),
-            Some(IndexPath::new(settings::auth_provider_index(
-                preferences.auth_provider,
-            ))),
-            window,
-            cx,
-        )
-    });
-    let settings_footer_language = cx.new(|cx| {
-        SelectState::new(
-            settings::settings_choices(vec!["中文".into(), "English".into()]),
-            Some(IndexPath::new(if language == Language::Chinese {
-                0
-            } else {
-                1
-            })),
-            window,
-            cx,
-        )
-    });
-    let settings_footer_theme = cx.new(|cx| {
-        SelectState::new(
-            settings::settings_choices(settings::theme_labels(language)),
-            Some(IndexPath::new(settings::theme_index(preferences.theme))),
-            window,
-            cx,
-        )
-    });
-    let settings_search_ph = match language {
-        Language::Chinese => "搜索所有设置项...",
-        Language::English => "Search settings...",
-    };
-    let settings_search_input = new_input(settings_search_ph, window, cx);
-    let settings_base_input = new_prefilled_input(
-        "https://api.example.com/v1",
-        Some(api_base.to_string()),
-        window,
-        cx,
-    );
-    let settings_key_input = new_masked_input(language.text().api_key_placeholder, window, cx);
-    let settings_model_input =
-        new_prefilled_input("", Some(model_identifier.to_string()), window, cx);
-    let font_val = desktop_state::commit_ui_font_size(&preferences.ui_font_size_px.to_string(), 14)
-        .to_string();
-    let settings_font_input = new_prefilled_input("", Some(font_val), window, cx);
-    let code_font_val =
-        desktop_state::commit_code_font_size(&preferences.code_font_size_px.to_string(), 13)
-            .to_string();
-    let settings_code_font_input = new_prefilled_input("", Some(code_font_val), window, cx);
-    let term_font_val = desktop_state::commit_terminal_font_size(
-        &preferences.terminal_font_size_px.to_string(),
-        13,
-    )
-    .to_string();
-    let settings_terminal_font_input = new_prefilled_input("", Some(term_font_val), window, cx);
-
-    ui_state::SettingsUiState {
-        settings_general_language,
-        settings_engine,
-        settings_auth_provider,
-        settings_appearance_theme,
-        settings_footer_language,
-        settings_footer_theme,
-        settings_search_input,
-        settings_base_input,
-        settings_key_input,
-        settings_model_input,
-        settings_font_input,
-        settings_code_font_input,
-        settings_terminal_font_input,
-        usage_activity_mode: crate::usage_stats_model::UsageActivityMode::Daily,
-        usage_trend_range: crate::usage_stats_model::UsageTrendRange::Days30,
-        usage_hovered_cell: None,
-        usage_hovered_trend_day: None,
-        show_settings: false,
-        settings_section: settings::section_from_key(preferences.settings_section.as_deref()),
-        settings_expanded_cards: HashSet::new(),
-        settings_saved: false,
-        settings_error: String::new(),
-        extensions_tab: 0,
-        usage_tab: 0,
-        subagent_form_open: false,
-        custom_prompt_form_open: false,
-        rule_form_open: false,
-        hook_form_open: false,
-        shortcut_editor_open: false,
-        update_repo_editor_open: false,
-    }
+    cnx_desktop_settings::SettingsUiState::new(preferences, api_base, model_identifier, window, cx)
 }
 
 pub(super) fn init_provider_ui_state(
@@ -177,131 +59,13 @@ pub(super) fn init_provider_ui_state(
     window: &mut Window,
     cx: &mut Context<PiDesktopApp>,
 ) -> ui_state::ProviderUiState {
-    let t = language.text();
-    let selected_node = provider_registry
-        .active_model()
-        .and_then(|m| match &m.source {
-            cnx_runtime::provider_registry::ModelSource::Channel { channel_id } => {
-                Some(settings::ProviderNavSelection::Channel(channel_id.clone()))
-            }
-            cnx_runtime::provider_registry::ModelSource::Account { account_id } => {
-                provider_registry
-                    .accounts
-                    .iter()
-                    .find(|a| a.id == *account_id)
-                    .map(|a| settings::ProviderNavSelection::OAuthPool(a.provider))
-            }
-            cnx_runtime::provider_registry::ModelSource::ProviderPool { provider } => {
-                Some(settings::ProviderNavSelection::OAuthPool(*provider))
-            }
-        })
-        .or_else(|| {
-            provider_registry
-                .channels
-                .first()
-                .map(|c| settings::ProviderNavSelection::Channel(c.id.clone()))
-        })
-        .or_else(|| {
-            provider_registry
-                .accounts
-                .first()
-                .map(|a| settings::ProviderNavSelection::OAuthPool(a.provider))
-        })
-        .unwrap_or(settings::ProviderNavSelection::AddTemplatePicker);
-
-    let (loaded_channel_id, init_name, init_base, init_wire, init_key) =
-        if let settings::ProviderNavSelection::Channel(ref ch_id) = selected_node {
-            if let Some(ch) = provider_registry.channels.iter().find(|c| c.id == *ch_id) {
-                let creds = CredentialStore::new(CredentialStore::default_path());
-                let saved_key = creds
-                    .get_channel_key(&ch.id)
-                    .ok()
-                    .flatten()
-                    .map(|k| k.api_key);
-                (
-                    Some(ch.id.clone()),
-                    Some(ch.name.clone()),
-                    Some(ch.base_url.clone()),
-                    ch.wire_api,
-                    saved_key,
-                )
-            } else {
-                (
-                    None,
-                    None,
-                    None,
-                    cnx_runtime::provider_registry::WireApi::ChatCompletions,
-                    None,
-                )
-            }
-        } else {
-            (
-                None,
-                None,
-                None,
-                cnx_runtime::provider_registry::WireApi::ChatCompletions,
-                None,
-            )
-        };
-
-    let channel_name_input = new_prefilled_input(t.ph_channel_name, init_name, window, cx);
-    let channel_base_input =
-        new_prefilled_input("https://api.example.com/v1", init_base, window, cx);
-    let channel_key_input = new_masked_input(t.api_key_placeholder, window, cx);
-    if let Some(secret) = init_key.filter(|s| !s.trim().is_empty()) {
-        channel_key_input.update(cx, |inp, cx| inp.set_value(secret, window, cx));
-    }
-
-    let account_oauth_provider = cx.new(|cx| {
-        SelectState::new(
-            settings::settings_choices(settings::oauth_only_provider_labels(language)),
-            Some(IndexPath::new(0)),
-            window,
-            cx,
-        )
-    });
-    let discovery_search_ph = match language {
-        Language::Chinese => "搜索远程模型 ID / 厂商（如 claude、gpt-5、deepseek）...",
-        Language::English => "Filter remote models by ID or vendor...",
-    };
-    ui_state::ProviderUiState {
+    cnx_desktop_settings::ProviderUiState::new(
+        language,
         provider_registry_store,
         provider_registry,
-        selected_node,
-        loaded_channel_id,
-        account_label_input: new_input(t.ph_account_label, window, cx),
-        account_oauth_provider,
-        channel_name_input,
-        channel_base_input,
-        channel_key_input,
-        channel_wire_api: init_wire,
-        channel_fetching_id: None,
-        model_search_input: new_input(t.ph_model_search, window, cx),
-        model_status_filter: settings::ModelStatusFilter::All,
-        custom_model_input: new_input(t.ph_custom_model, window, cx),
-        discovery_open: false,
-        discovery_channel_id: None,
-        discovered_models: Vec::new(),
-        discovery_selected_ids: HashSet::new(),
-        discovery_search_input: new_input(discovery_search_ph, window, cx),
-        discovery_vendor_filter: None,
-        discovery_unadded_only: false,
-        probing_model_key: None,
-        model_probe_results: HashMap::new(),
-        editing_metadata_model_key: None,
-        meta_display_name_input: new_input("Display Name", window, cx),
-        meta_context_window_input: new_input("128000", window, cx),
-        meta_max_output_input: new_input("16384", window, cx),
-        meta_vision_override: None,
-        ccswitch_link_input: new_masked_input(
-            "ccswitch://v1/import?resource=provider&app=codex&...",
-            window,
-            cx,
-        ),
-        ccswitch_preview: None,
-        ccswitch_activate: false,
-        ccswitch_error: String::new(),
-    }
+        window,
+        cx,
+    )
 }
 
 pub(super) fn init_sidebar_state(
@@ -689,98 +453,15 @@ pub(super) fn init_agentconfig_state(
     window: &mut Window,
     cx: &mut Context<PiDesktopApp>,
 ) -> app_state::AgentConfigState {
-    app_state::AgentConfigState {
-        agentconfig_password_input: cx.new(|cx| InputState::new(window, cx).masked(true)),
-        agentconfig_backup_password_input: cx.new(|cx| InputState::new(window, cx).masked(true)),
-        agentconfig_url_input: new_input("https://example.com/team.acfg", window, cx),
-        agentconfig_model_select: cx
-            .new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx)),
-        agentconfig_pending_raw: None,
-        agentconfig_pending_preview: None,
-        agentconfig_resolved_import: None,
-        agentconfig_status: String::new(),
-        agentconfig_utility_status: String::new(),
-        agentconfig_backup_expanded: false,
-        agentconfig_configurations,
-        agentconfig_pending_source: None,
-        agentconfig_source_checked_at: None,
-        agentconfig_pending_target: None,
-        agentconfig_pending_original: None,
-        agentconfig_fetch_generation: 0,
-        agentconfig_fetching: false,
-        agentconfig_fetch_abort: None,
-        agentconfig_remove_target: None,
-    }
+    cnx_desktop_settings::AgentConfigState::new(agentconfig_configurations, window, cx)
 }
 
 pub(super) fn init_codex_import_state() -> app_state::CodexImportState {
-    app_state::CodexImportState {
-        codex_import_discovery: None,
-        codex_import_selected_projects: HashSet::new(),
-        codex_import_relocations: HashMap::new(),
-        codex_import_include_archived: false,
-        codex_import_include_exec: false,
-        codex_import_update_existing: false,
-        codex_import_full_migration: true,
-        codex_import_scanning: false,
-        codex_import_running: false,
-        codex_import_status: String::new(),
-        codex_import_error: String::new(),
-        codex_import_candidate: None,
-    }
+    cnx_desktop_settings::CodexImportState::new()
 }
 
 pub(super) fn init_sync_remote_state() -> app_state::SyncRemoteState {
-    app_state::SyncRemoteState {
-        inputs: None,
-        proxy_notice: String::new(),
-        proxy_probing: false,
-        gist_sync_busy: false,
-        gist_sync_status: String::new(),
-        gist_poll_task: None,
-        gist_sync_dirty_at: None,
-        remote_sandboxes: Vec::new(),
-        remote_busy: false,
-        remote_notice: String::new(),
-        remote_files_cache: Vec::new(),
-        remote_full_diff_cache: String::new(),
-        remote_file_preview_loading: false,
-        direct_remote_busy: false,
-        direct_remote_notice: String::new(),
-        update_checking: false,
-        update_downloading: false,
-        update_info: None,
-        update_notice: String::new(),
-        update_downloaded_path: None,
-        multi_root_statuses: Vec::new(),
-        multi_root_busy: bool::default(),
-        multi_root_notice: String::new(),
-        cached_docs: Vec::new(),
-        doc_cache_busy: false,
-        doc_scope_workspace: true,
-        doc_cache_notice: String::new(),
-        marketplace_kind_filter: None,
-        marketplace_index: None,
-        marketplace_loading: false,
-        marketplace_notice: String::new(),
-        marketplace_installing_id: None,
-        mcp_catalog_category: "All".into(),
-        mcp_registry_results: Vec::new(),
-        mcp_registry_loading: false,
-        mcp_registry_notice: String::new(),
-        browser_cdp_probe: None,
-        browser_cdp_notice: String::new(),
-        browser_bridge_status: None,
-        browser_native_debug: None,
-        browser_bridge_busy: false,
-        local_memories: Vec::new(),
-        memory_editing_id: None,
-        memory_scope_workspace: true,
-        memory_notice: String::new(),
-        memory_consolidating: false,
-        remote_ctrl_notice: String::new(),
-        ssh_discovered_hosts: Vec::new(),
-    }
+    cnx_desktop_settings::SyncRemoteState::new()
 }
 
 pub(super) fn init_review_ui_state(
@@ -872,18 +553,7 @@ pub(super) fn init_automation_state(
 }
 
 pub(super) fn init_mcp_ui_state() -> app_state::McpUiState {
-    app_state::McpUiState {
-        selected_mcp_nav: String::new(),
-        mcp_form_open: false,
-        mcp_transport: cnx_runtime::mcp::McpTransport::StreamableHttp,
-        mcp_notice: String::new(),
-        mcp_inspector_server_id: None,
-        mcp_inspector_output: String::new(),
-        mcp_resource_preview: None,
-        mcp_logs_expanded: HashSet::new(),
-        mcp_logs_snapshot: HashMap::new(),
-        inputs: None,
-    }
+    cnx_desktop_settings::McpUiState::new()
 }
 
 pub(super) fn init_skill_prompt_state(
@@ -923,24 +593,11 @@ pub(super) fn init_policy_hooks_state(
     project_approval_rules: Vec<cnx_runtime::ApprovalRule>,
     lifecycle_hooks: Vec<cnx_runtime::HookConfig>,
 ) -> app_state::PolicyHooksState {
-    app_state::PolicyHooksState {
+    cnx_desktop_settings::PolicyHooksState::new(
         approval_rules,
         project_approval_rules,
-        rule_action: cnx_runtime::ApprovalRuleAction::Allow,
-        rule_scope: cnx_runtime::ApprovalRuleScope::Project,
         lifecycle_hooks,
-        hook_event: cnx_runtime::HookEvent::Stop,
-        hook_block_on_failure: false,
-        codex_approval_rules: Vec::new(),
-        rule_sim_result: String::new(),
-        rule_add_decision: cnx_runtime::codex_rules::CodexRuleDecision::Allow,
-        dlp_redacted_count: 0,
-        budget_notice: String::new(),
-        audit_entries: Vec::new(),
-        audit_notice: String::new(),
-        dlp_test_result: String::new(),
-        inputs: None,
-    }
+    )
 }
 
 pub(super) fn init_workspace_ops_state(
@@ -1074,199 +731,9 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.sync_remote.inputs.is_some() {
-            return;
-        }
         let t = self.t();
-        let preferences = &self.preferences;
-        let gist_passphrase_input = new_masked_input(t.ph_gist_passphrase, window, cx);
-        let gist_token_input = new_masked_input(t.ph_gist_token, window, cx);
-        let remote_token_input = new_masked_input("SANDBOX_BEARER_TOKEN", window, cx);
-        let remote_ctrl_relay_key_input = new_masked_input("cnxp_<key_id>_<secret>", window, cx);
-        self.sync_remote.inputs = Some(app_state::SyncRemoteInputs {
-            proxy_http_input: new_prefilled_input(
-                "http://127.0.0.1:7890",
-                Some(preferences.proxy.http_proxy.clone()),
-                window,
-                cx,
-            ),
-            proxy_https_input: new_prefilled_input(
-                "http://127.0.0.1:7890",
-                Some(preferences.proxy.https_proxy.clone()),
-                window,
-                cx,
-            ),
-            proxy_all_input: new_prefilled_input(
-                "socks5://127.0.0.1:1080",
-                Some(preferences.proxy.all_proxy.clone()),
-                window,
-                cx,
-            ),
-            proxy_gh_clone_input: new_prefilled_input(
-                "https://gh-proxy.com/",
-                Some(preferences.proxy.gh_clone_proxy.clone()),
-                window,
-                cx,
-            ),
-            proxy_gh_api_input: new_prefilled_input(
-                "https://api.github.com",
-                Some(preferences.proxy.github_api_proxy.clone()),
-                window,
-                cx,
-            ),
-            gist_id_input: new_prefilled_input(
-                t.ph_gist_id,
-                Some(preferences.gist_sync.gist_id.clone()),
-                window,
-                cx,
-            ),
-            gist_passphrase_input: gist_passphrase_input.clone(),
-            gist_token_input: gist_token_input.clone(),
-            remote_endpoint_input: new_prefilled_input(
-                "http://127.0.0.1:7433",
-                Some(preferences.remote_sandbox.endpoint_url.clone()),
-                window,
-                cx,
-            ),
-            remote_token_input: remote_token_input.clone(),
-            remote_image_input: new_prefilled_input(
-                "ubuntu:24.04",
-                Some(preferences.remote_sandbox.default_image.clone()),
-                window,
-                cx,
-            ),
-            remote_repo_input: new_input(t.ph_remote_repo, window, cx),
-            direct_remote_target_input: new_prefilled_input(
-                t.ph_direct_remote_target,
-                non_empty(&preferences.direct_remote.target),
-                window,
-                cx,
-            ),
-            direct_remote_dir_input: new_prefilled_input(
-                "/workspace",
-                Some(preferences.direct_remote.remote_workdir.clone()),
-                window,
-                cx,
-            ),
-            direct_remote_port_input: new_prefilled_input(
-                "22",
-                Some(preferences.direct_remote.ssh_port.to_string()),
-                window,
-                cx,
-            ),
-            direct_remote_key_input: new_prefilled_input(
-                t.ph_direct_remote_key,
-                non_empty(&preferences.direct_remote.identity_file),
-                window,
-                cx,
-            ),
-            update_repo_input: new_prefilled_input(
-                t.ph_update_repo,
-                non_empty(&preferences.update_repo),
-                window,
-                cx,
-            ),
-            extra_repo_input: new_input(t.ph_extra_repo, window, cx),
-            doc_url_input: new_input("https://docs.example.com/guide", window, cx),
-            doc_slug_input: new_input(t.ph_doc_slug, window, cx),
-            marketplace_repo_input: new_prefilled_input(
-                t.market_repo_placeholder,
-                non_empty(&preferences.marketplace_repo),
-                window,
-                cx,
-            ),
-            marketplace_search_input: new_input(t.market_search_placeholder, window, cx),
-            mcp_registry_search_input: new_input(t.ph_mcp_registry_search, window, cx),
-            browser_cdp_url_input: new_prefilled_input(
-                "http://127.0.0.1:9222",
-                non_empty(&preferences.browser_cdp_url),
-                window,
-                cx,
-            ),
-            memory_title_input: new_input(t.ph_memory_title, window, cx),
-            memory_content_input: new_input(t.ph_memory_content, window, cx),
-            memory_search_input: new_input("Filter memories...", window, cx),
-            memory_edit_title_input: new_input(t.ph_memory_title, window, cx),
-            memory_edit_content_input: new_input(t.ph_memory_content, window, cx),
-            remote_ctrl_port_input: new_prefilled_input(
-                "8788",
-                Some(preferences.remote_control.bind_port.to_string()),
-                window,
-                cx,
-            ),
-            remote_ctrl_host_input: new_prefilled_input(
-                "Optional LAN / Mesh Hostname",
-                non_empty(&preferences.remote_control.advertise_host),
-                window,
-                cx,
-            ),
-            remote_ctrl_webhook_input: new_prefilled_input(
-                "Optional Notification Endpoint",
-                non_empty(&preferences.remote_control.push_webhook_url),
-                window,
-                cx,
-            ),
-            remote_ctrl_relay_url_input: new_prefilled_input(
-                "wss://<your-relay-node>:8790",
-                non_empty(&preferences.remote_control.relay_endpoint),
-                window,
-                cx,
-            ),
-            remote_ctrl_relay_key_input: remote_ctrl_relay_key_input.clone(),
-            remote_ctrl_relay_upgrade_input: new_prefilled_input(
-                "Optional Renewal / Billing Page URL",
-                non_empty(&preferences.remote_control.relay_upgrade_url),
-                window,
-                cx,
-            ),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let secrets = cx
-                .background_executor()
-                .spawn(async move {
-                    let store = CredentialStore::new(CredentialStore::default_path());
-                    (
-                        store
-                            .get_named_secret("gist_sync_passphrase")
-                            .ok()
-                            .flatten(),
-                        store.get_named_secret("gist_sync_token").ok().flatten(),
-                        store
-                            .get_named_secret("remote_sandbox_token")
-                            .ok()
-                            .flatten(),
-                        store
-                            .get_named_secret("remote_relay_license_key")
-                            .ok()
-                            .flatten(),
-                    )
-                })
-                .await;
-            let _ = this.update_in(cx, |_, window, cx| {
-                if let Some(val) = secrets.0 {
-                    if gist_passphrase_input.read(cx).value().is_empty() {
-                        gist_passphrase_input.update(cx, |s, cx| s.set_value(val, window, cx));
-                    }
-                }
-                if let Some(val) = secrets.1 {
-                    if gist_token_input.read(cx).value().is_empty() {
-                        gist_token_input.update(cx, |s, cx| s.set_value(val, window, cx));
-                    }
-                }
-                if let Some(val) = secrets.2 {
-                    if remote_token_input.read(cx).value().is_empty() {
-                        remote_token_input.update(cx, |s, cx| s.set_value(val, window, cx));
-                    }
-                }
-                if let Some(val) = secrets.3 {
-                    if remote_ctrl_relay_key_input.read(cx).value().is_empty() {
-                        remote_ctrl_relay_key_input
-                            .update(cx, |s, cx| s.set_value(val, window, cx));
-                    }
-                }
-            });
-        })
-        .detach();
+        self.sync_remote
+            .ensure_inputs(t, &self.preferences, window, cx);
     }
 
     pub(crate) fn ensure_policy_hooks_inputs(
@@ -1274,93 +741,9 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.policy_hooks.inputs.is_some() {
-            return;
-        }
         let t = self.t();
-        let preferences = &self.preferences;
-        let domains_val = (!preferences.sandbox_allowed_domains.is_empty())
-            .then(|| preferences.sandbox_allowed_domains.join(", "));
-        let session_budget_val = preferences
-            .session_budget_usd
-            .filter(|v| *v > 0.0)
-            .map(|limit| format!("{limit:.2}"));
-        let budget_fmt = |limit: f64| (limit > 0.0).then(|| format!("{limit:.2}"));
-        let fallback_val = (!preferences.model_routing.fallback_models.is_empty())
-            .then(|| preferences.model_routing.fallback_models.join(", "));
-
-        self.policy_hooks.inputs = Some(app_state::PolicyHooksInputs {
-            rule_tool_input: new_input("bash / *", window, cx),
-            rule_pattern_input: new_input("cargo test * / re:...", window, cx),
-            hook_name_input: new_input(t.ph_hook_name, window, cx),
-            hook_command_input: new_input("cargo check --quiet", window, cx),
-            hook_matcher_input: new_input("write_file|edit_file / *", window, cx),
-            sandbox_domains_input: new_prefilled_input(
-                "github.com, *.npmjs.org, crates.io",
-                domains_val,
-                window,
-                cx,
-            ),
-            session_budget_input: new_prefilled_input(
-                "e.g. 0.50 (empty = unlimited)",
-                session_budget_val,
-                window,
-                cx,
-            ),
-            rule_sim_input: new_input("e.g. git push --force", window, cx),
-            rule_add_pattern_input: new_input("e.g. cargo test", window, cx),
-            budget_daily_input: new_prefilled_input(
-                t.ph_budget_unlimited,
-                budget_fmt(preferences.budget.daily_usd_limit),
-                window,
-                cx,
-            ),
-            budget_session_input: new_prefilled_input(
-                t.ph_budget_unlimited,
-                budget_fmt(preferences.budget.session_usd_limit),
-                window,
-                cx,
-            ),
-            budget_auto_input: new_prefilled_input(
-                t.ph_budget_unlimited,
-                budget_fmt(preferences.budget.automation_usd_limit),
-                window,
-                cx,
-            ),
-            route_subagent_input: new_prefilled_input(
-                t.ph_route_subagent,
-                non_empty(&preferences.model_routing.subagent_model),
-                window,
-                cx,
-            ),
-            route_compact_input: new_prefilled_input(
-                t.ph_route_compact,
-                non_empty(&preferences.model_routing.compact_model),
-                window,
-                cx,
-            ),
-            route_summary_input: new_prefilled_input(
-                t.ph_route_summary,
-                non_empty(&preferences.model_routing.summary_model),
-                window,
-                cx,
-            ),
-            route_review_input: new_prefilled_input(
-                "留空跟随主模型 / Leave blank for active model",
-                non_empty(&preferences.model_routing.review_model),
-                window,
-                cx,
-            ),
-            route_fallback_input: new_prefilled_input(
-                "gpt-5,claude-sonnet-4-5,deepseek-chat",
-                fallback_val,
-                window,
-                cx,
-            ),
-            audit_filter_input: new_input("搜索工具名 / 命令 / 决策...", window, cx),
-            dlp_pattern_input: new_input("Custom secret regex / literal...", window, cx),
-            dlp_test_input: new_input("Paste sample text to test DLP...", window, cx),
-        });
+        self.policy_hooks
+            .ensure_inputs(t, &self.preferences, window, cx);
     }
 
     pub(crate) fn ensure_github_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1395,31 +778,8 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn ensure_mcp_ui_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.mcp_ui.inputs.is_some() {
-            return;
-        }
         let t = self.t();
-        self.mcp_ui.inputs = Some(app_state::McpUiInputs {
-            mcp_name_input: new_input("GitHub MCP", window, cx),
-            mcp_command_or_url_input: new_input(t.ph_mcp_command_or_url, window, cx),
-            mcp_args_input: new_input("-y @modelcontextprotocol/...", window, cx),
-            mcp_header_input: new_input("Authorization=Bearer ...", window, cx),
-            mcp_inspector_tool_input: new_input(t.ph_mcp_inspector_tool, window, cx),
-            mcp_inspector_args_input: cx.new(|cx| {
-                let mut s = TextareaState::new(window, cx)
-                    .auto_grow(2, 6)
-                    .placeholder("{\"key\": \"value\"}");
-                s.set_value("{}", window, cx);
-                s
-            }),
-            mcp_secret_env_key_input: new_input(t.ph_mcp_secret_env, window, cx),
-            mcp_secret_name_input: new_input(t.ph_mcp_secret_name, window, cx),
-            mcp_elicitation_input: new_input(
-                "输入参数 JSON 或纯文本响应 / JSON or text response...",
-                window,
-                cx,
-            ),
-        });
+        self.mcp_ui.ensure_inputs(t, window, cx);
     }
 
     pub(crate) fn ensure_skill_prompt_inputs(
@@ -1565,76 +925,7 @@ pub(super) fn init_codex_ecosystem_state(
     window: &mut Window,
     cx: &mut Context<PiDesktopApp>,
 ) -> app_state::CodexEcosystemState {
-    let (codex_shell_env_policy, codex_shell_env_from_managed) =
-        match preferences.managed_shell_env_policy.as_ref() {
-            Some(managed_policy) if !managed_policy.is_default() => (managed_policy.clone(), true),
-            _ => (cnx_runtime::CodexShellEnvPolicy::default(), false),
-        };
-    let (codex_model_catalog, codex_model_catalog_from_managed) =
-        if !preferences.managed_model_catalog.is_empty() {
-            (preferences.managed_model_catalog.clone(), true)
-        } else {
-            (Vec::new(), false)
-        };
-    let context_overrides: Vec<(String, usize)> = codex_model_catalog
-        .iter()
-        .filter_map(|m| m.context_window.map(|w| (m.slug.clone(), w)))
-        .collect();
-    if !context_overrides.is_empty() {
-        cnx_runtime::compact::register_model_context_windows(&context_overrides);
-    }
-
-    app_state::CodexEcosystemState {
-        codex_plugins: None,
-        codex_plugin_notice: String::new(),
-        codex_plugin_busy: false,
-        codex_ecosystem_refreshing: false,
-        has_external_codex_dir: false,
-        codex_marketplace_url_input: new_input(t.ph_codex_marketplace_url, window, cx),
-        codex_shell_env_policy,
-        codex_shell_env_from_managed,
-        codex_model_catalog,
-        codex_model_catalog_from_managed,
-        codex_memory_overview: None,
-        codex_candidate_homes: Vec::new(),
-        codex_profiles: Vec::new(),
-        active_codex_profile: None,
-        codex_workspace_unimported: 0,
-        codex_auto_sync_dismissed: false,
-        codex_last_fingerprint: 0,
-        codex_last_sync_at: None,
-        _codex_sync_watcher: None,
-        project_codex_toml_input: cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(5, 14)
-                .placeholder("model = \"...\"\nreasoning_effort = \"high\"\n")
-        }),
-        project_codex_toml_notice: String::new(),
-        agents_md_override_mode: false,
-        agents_md_editor_input: cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(5, 14)
-                .placeholder("# AGENTS.md\n...")
-        }),
-        agents_md_notice: String::new(),
-        team_config_notice: String::new(),
-        personality_note_input: new_prefilled_input(
-            t.ph_personality_note,
-            non_empty(&preferences.custom_personality_note),
-            window,
-            cx,
-        ),
-        local_llm_providers: Vec::new(),
-        local_llm_scanning: false,
-        local_llm_notice: String::new(),
-        cross_import_notice: String::new(),
-        cross_import_busy: false,
-        ide_context: None,
-        ide_context_attached: false,
-        ide_bridge_notice: String::new(),
-        ide_ext_statuses: Vec::new(),
-        cli_handoff_notice: String::new(),
-    }
+    cnx_desktop_settings::CodexEcosystemState::new(t, preferences, window, cx)
 }
 
 pub(super) fn init_aux_ui_state(
@@ -1903,5 +1194,8 @@ pub(super) fn init_overlay_ui_state(
         last_design_audit: None,
         background_close_banner_visible: preferences.bg_automation_daemon_enabled
             && !preferences.background_close_notice_shown,
+        active_side_chat: None,
+        ci_autofix_loop: None,
+        memory_page_index: 0,
     }
 }

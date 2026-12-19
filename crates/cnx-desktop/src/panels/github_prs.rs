@@ -21,21 +21,43 @@ impl PiDesktopApp {
             .child(
                 div()
                     .h_flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.))
+                    .gap(px(4.))
                     .child(
                         div()
                             .text_size(px(12.))
                             .font_medium()
                             .text_color(rgba(colors.foreground_subtle))
-                            .child(format!("Open Pull Requests ({})", self.gh.gh_prs.len())),
+                            .child(format!("PR ({})", self.gh.gh_prs.len())),
                     )
                     .child(
                         div()
                             .h_flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(4.))
+                            .child(
+                                Button::new("gh-pr-noise-preset-btn")
+                                    .ghost()
+                                    .xsmall()
+                                    .tooltip(self.tr(
+                                        "循环切换 PR 审查降噪级别（低噪 P0/P1 阻断项 / 标准 / 全量）",
+                                        "Cycle PR review noise preset (P0/P1 blockers / Standard / Full)",
+                                    ))
+                                    .child(
+                                        self.preferences
+                                            .pr_review_noise_preset
+                                            .label(self.language == Language::Chinese),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.preferences.pr_review_noise_preset =
+                                            this.preferences.pr_review_noise_preset.next();
+                                        this.persist_active_session();
+                                        this.notify_review(cx);
+                                    })),
+                            )
                             .when(has_recents, |r| {
                                 r.child(
                                     Button::new("gh-recents-toggle-btn")
@@ -44,7 +66,7 @@ impl PiDesktopApp {
                                         .selected(self.gh.gh_recents_open)
                                         .child(format!(
                                             "{} ({})",
-                                            self.tr("最近访问", "Recents"),
+                                            self.tr("最近", "Recents"),
                                             recent_prs.len()
                                         ))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -59,7 +81,7 @@ impl PiDesktopApp {
                                         .ghost()
                                         .xsmall()
                                         .selected(self.gh.gh_stack_tree_open)
-                                        .child(self.tr("PR 依赖树", "Stack Tree"))
+                                        .child(self.tr("依赖树", "Stack"))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.gh.gh_stack_tree_open =
                                                 !this.gh.gh_stack_tree_open;
@@ -69,6 +91,53 @@ impl PiDesktopApp {
                             }),
                     ),
             )
+            .when_some(self.overlay_ui.ci_autofix_loop.as_ref(), |col, loop_state| {
+                let run_id = loop_state.workflow_run_id;
+                let cur_r = loop_state.current_round;
+                let max_r = loop_state.max_rounds;
+                let terminal = loop_state.is_terminal();
+                col.child(
+                    div()
+                        .id("gh-ci-autofix-loop-banner")
+                        .px_2()
+                        .py_0p5()
+                        .rounded(px(6.))
+                        .border_1()
+                        .border_color(rgba(colors.card_border))
+                        .bg(rgba(colors.card_user_bg))
+                        .h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(colors.text_primary))
+                                .truncate()
+                                .child(if self.language == Language::Chinese {
+                                    format!(
+                                        "CI 自愈 #{run_id} · {cur_r}/{max_r}{}",
+                                        if terminal { " · 已收敛" } else { " · 运行中" }
+                                    )
+                                } else {
+                                    format!(
+                                        "CI Autofix #{run_id} · {cur_r}/{max_r}{}",
+                                        if terminal { " · halted" } else { " · active" }
+                                    )
+                                }),
+                        )
+                        .child(
+                            Button::new("gh-ci-autofix-loop-clear")
+                                .ghost()
+                                .xsmall()
+                                .child("×")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.overlay_ui.ci_autofix_loop = None;
+                                    this.notify_review(cx);
+                                })),
+                        ),
+                )
+            })
             .when(self.gh.gh_recents_open && has_recents, |col| {
                 col.child(
                     div()
@@ -355,6 +424,13 @@ impl PiDesktopApp {
                                     .disabled(self.is_executing)
                                     .child(self.tr("修批注与 CI 报错", "Fix Feedback + CI"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.overlay_ui.ci_autofix_loop = Some(
+                                            cnx_app::github::CiAutofixLoopState::start(
+                                                pr_fix.number,
+                                                3,
+                                                &pr_fix.checks_summary,
+                                            ),
+                                        );
                                         this.fix_pr_with_comments_and_ci(pr_fix.clone(), cx);
                                     })),
                             )

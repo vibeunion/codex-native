@@ -1,0 +1,40 @@
+[package]
+name = "cnx-desktop-workspace-tools"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Pure-GPUI desktop file browser, workspace search/ops, and CDP browser canvas state slots and host-decoupled dispatchers"
+
+[features]
+default = ["codex-harness", "cnx-native", "elygate"]
+codex-harness = [
+    "cnx-app/codex-harness",
+    "cnx-desktop-kernel/codex-harness",
+    "cnx-protocol/codex-harness",
+    "cnx-runtime/codex-harness",
+]
+cnx-native = [
+    "cnx-app/cnx-native",
+    "cnx-desktop-kernel/cnx-native",
+    "cnx-protocol/cnx-native",
+    "cnx-runtime/cnx-native",
+]
+elygate = [
+    "cnx-app/elygate",
+    "cnx-desktop-kernel/elygate",
+    "cnx-protocol/elygate",
+    "cnx-runtime/elygate",
+]
+
+[dependencies]
+anyhow = { workspace = true }
+cnx-app = { path = "../cnx-app", default-features = false }
+cnx-desktop-kernel = { path = "../cnx-desktop-kernel", default-features = false }
+cnx-protocol = { path = "../cnx-protocol", default-features = false }
+cnx-runtime = { path = "../cnx-runtime", default-features = false }
+gpui-kit = { version = "1.0.0", default-features = false, features = ["gpui-fast", "component", "assets", "x11", "web-threads"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

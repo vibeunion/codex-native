@@ -1272,6 +1272,32 @@ export async function runDesktopFeatureChecks({
   );
 
   await recordCheck(
+    "08f-desktop-wave13-product-capabilities",
+    "Wave 13 产品能力回归：可编辑执行蓝图、赛马计分板、细粒度上下文钉选剔除与配置溯源、60秒窗口快照路由与旁路侧聊、终端端口嗅探、办公分区引用及超长PDF分页索引、记忆防污染护栏与受控CI自愈",
+    async () => {
+      const w13 = await driver.call("ui/wave13_probe", {});
+      assert.equal(w13.blueprint_enabled_steps, 2);
+      assert.equal(w13.blueprint_has_exclusions, true);
+      assert.ok(w13.fresh_context_recommend_pct >= 75);
+      assert.equal(w13.arena_scorecard, "4f +64/-19 · Verify PASS");
+      assert.equal(w13.pinned_item, true);
+      assert.equal(w13.dropped_item, true);
+      assert.ok(w13.config_layer_count >= 3);
+      assert.equal(w13.compaction_max_tokens, 4096);
+      assert.equal(w13.appshot_attached_active, true);
+      assert.equal(w13.side_chat_has_quote, true);
+      assert.equal(w13.sniffed_localhost_url, "http://localhost:4173/app");
+      assert.equal(w13.office_region_token, "@budget.xlsx#Q4!A1:E20");
+      assert.equal(w13.paged_pdf_active, true);
+      assert.equal(w13.csv_exported, true);
+      assert.equal(w13.untrusted_memory_skipped, true);
+      assert.equal(w13.pr_viewed_invalidated_on_new_sha, true);
+      assert.equal(w13.ci_halted_on_repeat_error, true);
+      return w13;
+    },
+  );
+
+  await recordCheck(
     "09-desktop-remote-4tab-qr",
     "设置页远程控制四通道二维码一键切换与 Pro 盲中继 cnxp_ 握手校验",
     async () => {

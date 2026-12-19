@@ -358,6 +358,31 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnProvenance {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_rules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_memories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_occupancy_pct: Option<u8>,
+}
+
+impl TurnProvenance {
+    pub fn is_empty(&self) -> bool {
+        self.active_rules.is_empty()
+            && self.active_skills.is_empty()
+            && self.active_memories.is_empty()
+            && self.context_occupancy_pct.is_none()
+    }
+
+    pub fn total_items(&self) -> usize {
+        self.active_rules.len() + self.active_skills.len() + self.active_memories.len()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -383,6 +408,8 @@ pub struct Message {
     pub encrypted_reasoning: Option<Vec<serde_json::Value>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<TurnProvenance>,
     pub timestamp: i64,
 }
 
@@ -402,6 +429,7 @@ impl Message {
             reasoning_signature: None,
             encrypted_reasoning: None,
             reasoning_duration_ms: None,
+            provenance: None,
             timestamp: now_ms(),
         }
     }
@@ -421,6 +449,7 @@ impl Message {
             reasoning_signature: None,
             encrypted_reasoning: None,
             reasoning_duration_ms: None,
+            provenance: None,
             timestamp: now_ms(),
         }
     }
@@ -470,6 +499,7 @@ impl Message {
             reasoning_signature: None,
             encrypted_reasoning: None,
             reasoning_duration_ms: None,
+            provenance: None,
             timestamp: now_ms(),
         }
     }
@@ -489,6 +519,7 @@ impl Message {
             reasoning_signature: None,
             encrypted_reasoning: None,
             reasoning_duration_ms: None,
+            provenance: None,
             timestamp: now_ms(),
         }
     }
@@ -530,6 +561,7 @@ impl Message {
             reasoning_signature: None,
             encrypted_reasoning: None,
             reasoning_duration_ms: None,
+            provenance: None,
             timestamp: now_ms(),
         }
     }

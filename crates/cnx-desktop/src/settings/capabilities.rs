@@ -2717,11 +2717,12 @@ impl PiDesktopApp {
                     .cmp(&a.pinned)
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
             };
-            if filtered.len() > 24 {
-                filtered.select_nth_unstable_by(24, cmp_mem);
-                filtered.truncate(24);
-            }
             filtered.sort_by(cmp_mem);
+            let total_pages = filtered.len().max(1).div_ceil(24);
+            let cur_page = self.overlay_ui.memory_page_index.min(total_pages - 1);
+            let page_start = cur_page * 24;
+            let page_end = (page_start + 24).min(filtered.len());
+            let filtered: Vec<&cnx_runtime::MemoryItem> = filtered[page_start..page_end].to_vec();
             body =
                 body.child(div().h(px(1.)).bg(rgba(c.settings_border)))
                     .child(
@@ -2743,13 +2744,67 @@ impl PiDesktopApp {
                                     })
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(rgba(c.foreground_subtle))
-                                            .child(format!(
-                                                "{} / {}",
-                                                total_matched,
-                                                self.sync_remote.local_memories.len()
-                                            )),
+                                            .h_flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .when(total_pages > 1, |pager| {
+                                                pager
+                                                    .child(
+                                                        Button::new("mem-page-prev-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .disabled(cur_page == 0)
+                                                            .child("◀")
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.overlay_ui.memory_page_index =
+                                                                    this.overlay_ui
+                                                                        .memory_page_index
+                                                                        .saturating_sub(1);
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(10.5))
+                                                            .text_color(rgba(c.foreground_subtle))
+                                                            .child(format!(
+                                                                "{}/{}",
+                                                                cur_page + 1,
+                                                                total_pages
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        Button::new("mem-page-next-btn")
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .disabled(cur_page + 1 >= total_pages)
+                                                            .child("▶")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if this
+                                                                        .overlay_ui
+                                                                        .memory_page_index
+                                                                        + 1
+                                                                        < total_pages
+                                                                    {
+                                                                        this.overlay_ui
+                                                                            .memory_page_index += 1;
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            )),
+                                                    )
+                                            })
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgba(c.foreground_subtle))
+                                                    .child(format!(
+                                                        "{} / {}",
+                                                        total_matched,
+                                                        self.sync_remote.local_memories.len()
+                                                    )),
+                                            ),
                                     ),
                             )
                             .children(filtered.into_iter().map(|item| {

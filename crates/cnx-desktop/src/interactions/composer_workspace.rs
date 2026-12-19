@@ -901,15 +901,16 @@ impl PiDesktopApp {
             .approved_plan = Some(plan.clone());
         self.plan_mode_sessions.remove(&self.session.id);
         self.persist_active_session();
+        let compiled_plan = plan.compiled_implementation_plan();
         let prompt = if self.language == Language::Chinese {
             format!(
-                "已批准以下计划（版本 v{}，消息 `{}`）。请严格按照该计划执行并验证：\n\n{}",
-                plan.revision, plan.message_id, plan.content
+                "已批准以下计划（版本 v{}，消息 `{}`）。请严格按照该可执行蓝图实施并验证：\n\n{}",
+                plan.revision, plan.message_id, compiled_plan
             )
         } else {
             format!(
-                "Approved plan (revision v{}, message `{}`). Execute and verify it strictly:\n\n{}",
-                plan.revision, plan.message_id, plan.content
+                "Approved plan (revision v{}, message `{}`). Execute and verify this blueprint strictly:\n\n{}",
+                plan.revision, plan.message_id, compiled_plan
             )
         };
         self.submit_prompt(prompt, cx);
@@ -937,7 +938,7 @@ impl PiDesktopApp {
             cx.notify();
             return;
         };
-        let plan_text = plan.content.clone();
+        let plan_text = plan.compiled_implementation_plan();
         let parent_id = self.session.id.clone();
         let approved_plan = Some(plan);
         let parent_title = self.session.title.clone();
@@ -2906,6 +2907,22 @@ impl PiDesktopApp {
                     "Toggle Sidebar"
                 },
                 active("toggle_sidebar", primary_key!("b")),
+            ),
+            (
+                if is_zh {
+                    "导航与面板"
+                } else {
+                    "Navigation & Panels"
+                },
+                if is_zh {
+                    "切换研发 / 办公研究模式"
+                } else {
+                    "Toggle Coding / Office & Research Mode"
+                },
+                active(
+                    "toggle_workbench_mode",
+                    crate::ui_primitives::default_toggle_workbench_mode_combo(),
+                ),
             ),
             (
                 if is_zh {

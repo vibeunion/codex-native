@@ -2,11 +2,14 @@
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
 pub mod agent;
+pub mod approval_overrides;
 #[cfg(feature = "codex-harness")]
 pub mod codex_app_server;
 pub mod compact;
 pub mod identity;
+pub mod review_resilience;
 pub mod session_runtime;
+pub mod subagent_tree;
 pub mod swarm_bench;
 pub mod turn_runner;
 pub mod types;
@@ -37,12 +40,12 @@ pub use codex_app_server::{
 };
 
 pub use cnx_integrations::{
-    agent_config, bg_scheduler, cli_handoff, codex_automations, codex_import, codex_plugins,
+    agent_config, automation_draft, bg_scheduler, cli_handoff, codex_automations, codex_import, codex_plugins,
     cross_import, custom_prompts, dev_server, doc_cache, doctor, gist_sync, git_hooks,
-    github_actions, ide_context, im_bot, keep_awake, local_memory, marketplace, monorepo,
+    github_actions, ide_context, im_bot, im_steering, keep_awake, local_memory, marketplace, monorepo,
     multi_root, project_tasks, remote_control, rewind, scratchpad, skill_crystallizer, skill_eval,
     team_config, transcript_search,
-    updater, voice_models, worktree,
+    updater, voice_models, worktree, worktree_radar,
 };
 pub use cnx_mcp as mcp;
 pub use cnx_policy::{audit_log, codex_rules, dlp, hook_trust, hooks, output_spool, runtime};
@@ -59,7 +62,7 @@ pub use cnx_sandbox::{
     ssh_bridge, windows_sandbox, DirectCommandSpec, ShellOrDirectCommand, WINDOWS_BRUSH_SHELL_ARG,
 };
 pub use cnx_tools::{
-    codebase_index, codex_memories, lsp, multicall, skill_recorder, skills, tools,
+    codebase_index, codex_memories, lsp, multicall, office_region, skill_recorder, skills, tools, visual_verify,
     workspace_context, workspace_search,
 };
 pub use swarm_bench::{

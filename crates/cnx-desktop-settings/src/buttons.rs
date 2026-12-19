@@ -1,5 +1,7 @@
-use crate::theme::ThemeColors;
-use crate::Language;
+//! Pure-leaf settings action buttons, navigation row frames, and API-key visibility toggles.
+
+use cnx_app::i18n::Language;
+use cnx_desktop_kernel::theme::ThemeColors;
 use gpui_kit::assets::IconName as Glyph;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::tooltip::Tooltip;
@@ -30,8 +32,7 @@ fn action_frame(button: Button, radius: Pixels) -> Button {
 }
 
 /// Form actions size to their content; navigation rows deliberately fill theirs.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(super) fn save_button(label: &'static str, font_size: Pixels) -> Button {
+pub fn save_button(label: &'static str, font_size: Pixels) -> Button {
     action_frame(
         Button::new("save-settings")
             .primary()
@@ -45,7 +46,7 @@ pub(super) fn save_button(label: &'static str, font_size: Pixels) -> Button {
     .accessibility_label(label)
 }
 
-pub(super) fn secondary_button(
+pub fn secondary_button(
     id: impl Into<ElementId>,
     label: &'static str,
     icon: Glyph,
@@ -76,7 +77,7 @@ fn native_tooltip(mut button: Button, label: &'static str) -> Button {
     button
 }
 
-pub(super) fn api_key_visibility_button(masked: bool, language: Language) -> Button {
+pub fn api_key_visibility_button(masked: bool, language: Language) -> Button {
     let label = api_key_visibility_label(masked, language);
     let button = action_frame(
         Button::new("settings-key-visibility")
@@ -96,7 +97,7 @@ pub(super) fn api_key_visibility_button(masked: bool, language: Language) -> But
     native_tooltip(button, label)
 }
 
-pub(super) fn nav_content(
+pub fn nav_content(
     label: &'static str,
     icon: Glyph,
     compact: bool,
@@ -118,7 +119,7 @@ pub(super) fn nav_content(
         })
 }
 
-pub(super) fn nav_button(
+pub fn nav_button(
     id: impl Into<ElementId>,
     label: &'static str,
     compact: bool,
@@ -154,7 +155,7 @@ fn back_frame(button: Button, compact: bool, colors: &ThemeColors) -> Button {
         .m(px(4.))
 }
 
-pub(super) fn section_button(
+pub fn section_button(
     id: impl Into<ElementId>,
     label: &'static str,
     compact: bool,
@@ -169,7 +170,7 @@ pub(super) fn section_button(
         .toggled(selected)
 }
 
-pub(super) fn back_button(
+pub fn back_button(
     label: &'static str,
     compact: bool,
     font_size: Pixels,
@@ -199,8 +200,8 @@ mod tests {
         action_content, api_key_visibility_button, api_key_visibility_label, back_frame,
         save_button, secondary_button,
     };
-    use crate::theme::ThemeColors;
-    use crate::Language;
+    use cnx_app::i18n::Language;
+    use cnx_desktop_kernel::theme::ThemeColors;
     use gpui_kit::assets::IconName as Glyph;
     use gpui_kit::component::button::Button;
     use gpui_kit::{

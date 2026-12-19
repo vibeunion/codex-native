@@ -1,4 +1,6 @@
 use super::*;
+#[path = "plan_card.rs"]
+mod plan_card;
 
 impl PiDesktopApp {
     pub(super) fn composer_user_question_card(
@@ -1221,6 +1223,60 @@ impl PiDesktopApp {
                                 .text_color(rgba(c.foreground_subtle))
                                 .child(summary_line),
                         )
+                        .when(!self.active_draft_files().is_empty(), |card| {
+                            let files = self.active_draft_files();
+                            card.child(
+                                div()
+                                    .h_flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(files.into_iter().enumerate().map(|(f_idx, rel)| {
+                                        let key = format!("@{rel}");
+                                        let pinned = self.session.is_context_item_pinned(&key);
+                                        let pin_key = key.clone();
+                                        let drop_rel = rel.clone();
+                                        div()
+                                            .h_flex()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgba(c.card_border))
+                                            .child(
+                                                Button::new(("ctx-item-pin", f_idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .selected(pinned)
+                                                    .child(format!(
+                                                        "{} {rel}",
+                                                        if pinned { "📌" } else { "@" }
+                                                    ))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.session
+                                                            .toggle_pin_context_item(&pin_key);
+                                                        this.persist_active_session();
+                                                        this.notify_composer(cx);
+                                                    })),
+                                            )
+                                            .child(
+                                                Button::new(("ctx-item-drop", f_idx))
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .child("×")
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        let drop_key = format!("@{drop_rel}");
+                                                        this.session
+                                                            .toggle_drop_context_item(&drop_key);
+                                                        this.detach_draft_file(&drop_rel, cx);
+                                                        this.persist_active_session();
+                                                        this.notify_composer(cx);
+                                                    })),
+                                            )
+                                    })),
+                            )
+                        })
                         .when(!xray.instruction_items.is_empty(), |card| {
                             card.child(
                                 div()
@@ -1687,11 +1743,16 @@ impl PiDesktopApp {
                         .border_1()
                         .border_color(rgb(c.link))
                         .bg(rgb(c.card_bg))
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
+                        .v_flex()
+                        .gap(px(8.))
                         .child(
+                            div()
+                                .w_full()
+                                .h_flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
                             div()
                                 .h_flex()
                                 .items_center()
@@ -1778,6 +1839,11 @@ impl PiDesktopApp {
                                             this.approve_plan_and_execute(cx);
                                         })),
                                 ),
+                                ),
+                        )
+                        .when_some(
+                            self.render_editable_blueprint_steps_list(*c, cx),
+                            |card, bp_el| card.child(bp_el),
                         ),
                 )
             })

@@ -29,6 +29,7 @@ mod review_toolbar;
 mod review_view;
 mod rich_file_viewer;
 mod summary_pane;
+mod visual_verify;
 pub(crate) mod trajectory_pane;
 mod workspace_panels;
 
@@ -104,78 +105,15 @@ enum FlatReviewRow {
     CommentComposer { hunk_idx: usize, line_idx: usize },
 }
 
-#[derive(Clone, Debug)]
-pub(crate) enum AllFilesDiffRow {
-    FileHeader {
-        path: String,
-        collapsed: bool,
-    },
-    EmptyNotice,
-    HunkHeader(SharedString),
-    Line {
-        bg_rgba: u32,
-        prefix: &'static str,
-        text: SharedString,
-    },
-}
+pub(crate) use cnx_desktop_review::{
+    compute_flat_review_rows_sig, matches_hash_number_query, review_panel_state, AllFilesDiffRow,
+    ReviewPanelState,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct CachedFlatReviewRows {
     sig: u64,
     rows: std::sync::Arc<Vec<FlatReviewRow>>,
-}
-
-fn compute_flat_review_rows_sig(
-    diff_hash: u64,
-    selected_file: &str,
-    comments: &[review::ReviewComment],
-    comment_target: Option<&(String, usize)>,
-) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    diff_hash.hash(&mut hasher);
-    selected_file.hash(&mut hasher);
-    comment_target.hash(&mut hasher);
-    for comment in comments {
-        if comment.file_path == selected_file {
-            comment.id.hash(&mut hasher);
-            comment.line_number.hash(&mut hasher);
-            comment.line_content.hash(&mut hasher);
-            comment.body.hash(&mut hasher);
-        }
-    }
-    hasher.finish()
-}
-
-fn matches_hash_number_query(num: u64, q: &str) -> bool {
-    let trimmed = q.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let q_digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
-    if !q_digits.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let mut buf = [0u8; 24];
-    let mut pos = buf.len();
-    let mut n = num;
-    loop {
-        pos -= 1;
-        buf[pos] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    pos -= 1;
-    buf[pos] = b'#';
-    let s = std::str::from_utf8(&buf[pos..]).unwrap_or("");
-    let q_check = if trimmed.starts_with('#') {
-        trimmed
-    } else {
-        q_digits
-    };
-    s.contains(q_check)
 }
 
 #[derive(Clone, Debug)]
@@ -310,34 +248,10 @@ fn render_cached_styled_line(line: &CachedStyledLine, text_primary: u32, wrap: b
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ReviewPanelState {
-    Loading,
-    Error,
-    Empty,
-    Ready,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CommandDrawerState {
     Empty,
     Running,
     Ready,
-}
-
-pub(super) fn review_panel_state(
-    loading: bool,
-    has_error: bool,
-    visible_file_count: usize,
-) -> ReviewPanelState {
-    if loading {
-        ReviewPanelState::Loading
-    } else if has_error {
-        ReviewPanelState::Error
-    } else if visible_file_count == 0 {
-        ReviewPanelState::Empty
-    } else {
-        ReviewPanelState::Ready
-    }
 }
 
 pub(super) fn command_drawer_state(has_output: bool, running: bool) -> CommandDrawerState {
@@ -983,13 +897,15 @@ impl PiDesktopApp {
     }
 
     pub(crate) fn send_review_comments_to_agent(&mut self, cx: &mut Context<Self>) {
-        if self.review.comments.is_empty() || self.is_executing {
-            return;
+        let sent = self.with_review_host(None, cx, |review_state, _, _, host| {
+            cnx_desktop_review::dispatch_send_review_comments_to_agent(
+                &mut review_state.comments,
+                host,
+            )
+        });
+        if sent {
+            cx.notify();
         }
-        let prompt = review::format_review_comments_prompt(&self.review.comments);
-        self.review.comments.clear();
-        self.submit_prompt(prompt, cx);
-        cx.notify();
     }
 
 

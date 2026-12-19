@@ -148,18 +148,21 @@ impl PiDesktopApp {
 
     pub(crate) fn init_sub_views(&mut self, cx: &mut Context<Self>) {
         let app_entity = cx.entity();
+        let shell_kernel = self.kernel_bridge.shell_kernel.clone();
         self.sub_views.composer_view =
             Some(cx.new(|cx| sub_views::ComposerView::new(app_entity.clone(), cx)));
-        let shell_kernel = self.kernel_bridge.shell_kernel.clone();
         self.sub_views.terminal_view = Some(cx.new(|cx| {
-            sub_views::TerminalDrawerView::new(app_entity.clone(), shell_kernel, cx)
+            sub_views::TerminalDrawerView::new(app_entity.clone(), shell_kernel.clone(), cx)
         }));
-        self.sub_views.review_pane_view =
-            Some(cx.new(|cx| sub_views::ReviewPaneView::new(app_entity.clone(), cx)));
+        self.sub_views.review_pane_view = Some(cx.new(|cx| {
+            sub_views::ReviewPaneView::new(app_entity.clone(), shell_kernel.clone(), cx)
+        }));
         self.sub_views.sidebar_view =
             Some(cx.new(|cx| sub_views::SidebarView::new(app_entity.clone(), cx)));
         self.sub_views.transcript_view =
-            Some(cx.new(|cx| sub_views::TranscriptView::new(app_entity, cx)));
+            Some(cx.new(|cx| sub_views::TranscriptView::new(app_entity.clone(), cx)));
+        self.sub_views.settings_view =
+            Some(cx.new(|cx| sub_views::SettingsPaneView::new(app_entity, shell_kernel, cx)));
     }
 
     pub(crate) fn notify_domains(&self, mask: u8, cx: &mut Context<Self>) {
@@ -228,6 +231,17 @@ impl PiDesktopApp {
                 routed = true;
             }
         }
+        if let Some(view) = &self.sub_views.settings_view {
+            record_routed(
+                crate::ui_state::DOMAIN_SETTINGS,
+                SubViewKind::SettingsPane,
+                true,
+            );
+            if mask & crate::ui_state::DOMAIN_SETTINGS != 0 {
+                view.update(cx, |_, cx| cx.notify());
+                routed = true;
+            }
+        }
         if !routed {
             self.sub_views.domain_gate_active.set(true);
             cx.notify();
@@ -253,6 +267,11 @@ impl PiDesktopApp {
 
     pub(crate) fn notify_sidebar(&self, cx: &mut Context<Self>) {
         self.notify_domains(crate::ui_state::DOMAIN_SIDEBAR, cx);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn notify_settings(&self, cx: &mut Context<Self>) {
+        self.notify_domains(crate::ui_state::DOMAIN_SETTINGS, cx);
     }
 
     pub(crate) fn now_unix_ms() -> i64 {

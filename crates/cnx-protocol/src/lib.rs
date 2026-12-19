@@ -38,7 +38,7 @@ pub use types::{
     HookExecutedEvent, ImageAttachment, LoopGuardTriggeredEvent, Message, ModelConfig,
     ProviderRateLimitInfo, ProviderRetryEvent, ReasoningEffort, ReplyLanguage, Role,
     SessionSource, ThemePreference, ToolCall, ToolCallFinishedEvent, ToolCallStartedEvent,
-    ToolOutputDeltaEvent, ToolResult, WireApi, WorkbenchMode,
+    ToolOutputDeltaEvent, ToolResult, TurnProvenance, WireApi, WorkbenchMode,
 };
 pub use util::{
     clean_session_title_text, contains_ignore_case, new_task_id, unix_timestamp_now,

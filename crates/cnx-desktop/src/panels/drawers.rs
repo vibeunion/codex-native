@@ -572,6 +572,91 @@ impl PiDesktopApp {
                     .then(|| {
                         self.pty_manager
                             .active_tab()
+                            .and_then(|t| t.active_detected_preview_url().map(|u| (t.id.clone(), u)))
+                    })
+                    .flatten(),
+                |col, (tab_id, detected_url)| {
+                    let open_url = detected_url.clone();
+                    let tab_dismiss = tab_id;
+                    col.child(
+                        div()
+                            .id("pty-detected-port-preview-pill")
+                            .mx_3()
+                            .mt_1()
+                            .px_2p5()
+                            .py(px(2.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgba(colors.card_border))
+                            .bg(rgba(colors.card_user_bg))
+                            .h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(colors.text_primary))
+                                    .child(if self.language == Language::Chinese {
+                                        format!("监听中：{detected_url}")
+                                    } else {
+                                        format!("Listening: {detected_url}")
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        Button::new("pty-open-detected-preview-btn")
+                                            .secondary()
+                                            .xsmall()
+                                            .tooltip(format!(
+                                                "{}: {detected_url}",
+                                                self.tr("打开内置实时预览", "Open in live preview")
+                                            ))
+                                            .child(self.tr("预览 ↗", "Preview ↗"))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.record_browser_url_history(&open_url);
+                                                let _ = this
+                                                    .native_ui
+                                                    .browser_canvas
+                                                    .open_or_navigate(&open_url, false);
+                                                this.review_ui.review_visible = true;
+                                                this.notify_review(cx);
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("pty-dismiss-detected-preview-btn")
+                                            .ghost()
+                                            .xsmall()
+                                            .child("×")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(t) = this
+                                                    .pty_manager
+                                                    .tabs
+                                                    .iter()
+                                                    .find(|t| t.id == tab_dismiss)
+                                                {
+                                                    t.dismiss_detected_preview_url();
+                                                }
+                                                this.notify_terminal(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
+            .when_some(
+                (!show_logs)
+                    .then(|| {
+                        self.pty_manager
+                            .active_tab()
                             .and_then(|t| t.active_failure_banner().map(|(code, cmd)| (t.id.clone(), code, cmd)))
                     })
                     .flatten(),
@@ -629,25 +714,19 @@ impl PiDesktopApp {
                                             .xsmall()
                                             .child(self.tr("一键交给智能体排障", "Diagnose with Agent"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                let is_zh = this.language == Language::Chinese;
-                                                let prompt_opt = this
-                                                    .pty_manager
-                                                    .tabs
-                                                    .iter()
-                                                    .find(|t| t.id == tab_id_fix)
-                                                    .map(|t| {
-                                                        t.dismiss_failure_banner();
-                                                        t.build_redacted_terminal_triage_prompt(80, is_zh)
-                                                    });
-                                                if let Some(prompt) = prompt_opt {
-                                                    this.draft_state
-                                                        .drafts
-                                                        .insert(this.session.id.clone(), prompt.clone());
-                                                    this.input_state.update(cx, |inp, cx| {
-                                                        inp.set_value(prompt, window, cx);
-                                                    });
-                                                    this.focus_composer(window, cx);
-                                                    this.notify_terminal(cx);
+                                                let dispatched = this.with_terminal_host(
+                                                    Some(window),
+                                                    cx,
+                                                    |_, pty_mgr, host| {
+                                                        cnx_desktop_terminal::dispatch_nonzero_exit_triage(
+                                                            pty_mgr,
+                                                            &tab_id_fix,
+                                                            80,
+                                                            host,
+                                                        )
+                                                    },
+                                                );
+                                                if dispatched {
                                                     cx.notify();
                                                 }
                                             })),
@@ -1138,11 +1217,13 @@ impl PiDesktopApp {
                                     .child(format!("↗ :{fline}"))
                                     .on_click(move |_, _, cx| {
                                         app_jump.update(cx, |this, cx| {
-                                            this.open_file_preview_at_line(
-                                                fpath.clone(),
-                                                fline,
-                                                cx,
-                                            );
+                                            this.with_terminal_host(None, cx, |_, _, host| {
+                                                cnx_desktop_terminal::dispatch_compiler_file_jump(
+                                                    fpath.clone(),
+                                                    fline,
+                                                    host,
+                                                );
+                                            });
                                         });
                                     }),
                             )
@@ -1748,7 +1829,13 @@ impl PiDesktopApp {
                             .xsmall()
                             .child(rf.label.clone())
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_file_preview_at_line(p.clone(), ln, cx);
+                                this.with_terminal_host(None, cx, |_, _, host| {
+                                    cnx_desktop_terminal::dispatch_compiler_file_jump(
+                                        p.clone(),
+                                        ln,
+                                        host,
+                                    );
+                                });
                             }))
                     })),
             )

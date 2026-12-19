@@ -2844,6 +2844,128 @@ fn dispatch_foreground_rpc(
                 "sentinel": app.overlay_ui.crash_sentinel,
             }))
         }
+        "ui/wave13_probe" => {
+            // R1: Editable blueprint + >=75% fresh-context handoff + live workflow concurrency (1..=16)
+            let mut bp = cnx_app::plan_blueprint::parse_plan_markdown_into_blueprint(
+                "msg-w13",
+                1,
+                "1. Inspect schema\n2. Apply patch\n3. Remove temp file\n",
+            );
+            bp.toggle_step(2);
+            bp.move_step(1, -1);
+            let compiled_bp = bp.compile_execution_markdown();
+            let fresh_pct =
+                cnx_app::plan_blueprint::should_recommend_fresh_context_handoff(108_000, 128_000);
+
+            // R2: Multi-variant scorecard summary
+            let scorecard = cnx_app::desktop_state::ArenaCandidate {
+                label: "Variant A".into(),
+                model_id: "gpt-6.3-astra".into(),
+                files_changed: 4,
+                additions: 64,
+                deletions: 19,
+                verification_passed: Some(true),
+                ..cnx_app::desktop_state::ArenaCandidate::default()
+            }
+            .scorecard_summary();
+
+            // R3: Context pin/drop + layered `/debug-config` + low-latency compaction effort clamp
+            app.session.toggle_pin_context_item("@Cargo.toml");
+            app.session.toggle_drop_context_item("mcp__heavy_tool");
+            let ws = app.active_workspace_dir();
+            let cfg_layers = cnx_app::config_inspector::inspect_effective_config_layers(
+                &ws,
+                &app.session,
+                &app.preferences,
+                false,
+                false,
+            );
+            let hi_client = cnx_runtime::provider::LlmClient::new()
+                .with_reasoning_effort(cnx_runtime::ReasoningEffort::XHigh);
+            let (_, clamped_cfg) = cnx_runtime::compact::build_low_latency_compaction_request(
+                &hi_client,
+                &cnx_runtime::ModelConfig::default(),
+            );
+
+            // R4: 60-second Appshot continuity routing + ephemeral side-chat context inheritance
+            let route_60s = cnx_app::companion_routing::resolve_appshot_destination(
+                cnx_app::companion_routing::AppshotRoutePolicy::Automatic,
+                Some(&app.session.id),
+                Some(100_000),
+                142_000,
+                false,
+                true,
+            );
+            let side_chat = cnx_app::companion_routing::build_ephemeral_side_chat(
+                &app.session,
+                Some("selected code line"),
+                12,
+            );
+
+            // R5: PTY localhost port sniffer
+            let sniffed_url =
+                cnx_desktop_terminal::pty_terminal::extract_listening_localhost_url(
+                    "Server listening on http://127.0.0.1:4173/app\n",
+                );
+
+            // R6: Office region token + >10-page PDF paged index + Markdown table CSV export
+            let region_tok = cnx_runtime::office_region::OfficeRegionRef::SpreadsheetRange {
+                rel_path: "budget.xlsx".into(),
+                sheet_name: "Q4".into(),
+                cell_range: Some("A1:E20".into()),
+            }
+            .format_composer_token();
+            let pdf_pages: Vec<String> = (1..=12).map(|p| format!("Page {p} Title\nBody")).collect();
+            let paged_pdf =
+                cnx_runtime::office_region::build_pdf_attachment_index("handbook.pdf", &pdf_pages);
+            let csv_out = cnx_runtime::office_region::markdown_table_to_csv(
+                "| ColA | ColB |\n| --- | --- |\n| 1 | 2 |\n",
+            );
+
+            // R7: Safe memory gate + commit-bound PR viewed ledger + bounded CI autofix state machine
+            let mem_gate = cnx_runtime::local_memory::evaluate_memory_write_gate(
+                &cnx_runtime::local_memory::MemoryConsolidationGate {
+                    session_idle: true,
+                    has_untrusted_external_context: true,
+                    disable_on_external_context: true,
+                    remaining_quota_pct: Some(80),
+                    min_quota_pct: 15,
+                    require_write_confirmation: false,
+                    session_write_allowed: true,
+                },
+            );
+            let mut pr_viewed = cnx_app::github::PrViewedLedger::default();
+            pr_viewed.mark_viewed(12, "src/main.rs", "sha-1");
+            let viewed_same = pr_viewed.is_viewed_at(12, "src/main.rs", "sha-1");
+            let viewed_new_sha = pr_viewed.is_viewed_at(12, "src/main.rs", "sha-2");
+            let mut ci_loop =
+                cnx_app::github::CiAutofixLoopState::start(88, 3, "error: E0308");
+            ci_loop.mark_pushed_waiting_checks();
+            ci_loop.advance_on_check_result(false, "error: E0308");
+
+            Ok(json!({
+                "blueprint_enabled_steps": bp.enabled_count(),
+                "blueprint_has_exclusions": compiled_bp.contains("Explicitly Excluded Steps"),
+                "fresh_context_recommend_pct": fresh_pct,
+                "arena_scorecard": scorecard,
+                "pinned_item": app.session.is_context_item_pinned("@Cargo.toml"),
+                "dropped_item": app.session.is_context_item_dropped("mcp__heavy_tool"),
+                "config_layer_count": cfg_layers.entries.len(),
+                "compaction_max_tokens": clamped_cfg.max_tokens,
+                "appshot_attached_active": matches!(
+                    route_60s,
+                    cnx_app::companion_routing::AppshotRouteTarget::AttachToSession(_)
+                ),
+                "side_chat_has_quote": side_chat.quoted_selection.is_some(),
+                "sniffed_localhost_url": sniffed_url,
+                "office_region_token": region_tok,
+                "paged_pdf_active": paged_pdf.paged_mode_active,
+                "csv_exported": csv_out.is_some(),
+                "untrusted_memory_skipped": mem_gate == cnx_runtime::local_memory::MemoryWriteDecision::SkipUntrustedExternalContext,
+                "pr_viewed_invalidated_on_new_sha": viewed_same && !viewed_new_sha,
+                "ci_halted_on_repeat_error": ci_loop.phase == cnx_app::github::CiAutofixPhase::HaltedSameError,
+            }))
+        }
         "ui/project_cleanup" => {
             let paths: Vec<std::path::PathBuf> = params
                 .get("paths")

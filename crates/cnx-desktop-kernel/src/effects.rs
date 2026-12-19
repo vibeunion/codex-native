@@ -5,7 +5,7 @@ use crate::epochs::DomainRenderEpochs;
 use crate::theme::{SemanticColors, ThemeColors, ThemePreference, TypeScale};
 use crate::toast_stack::ToastKind;
 use crate::widget_state_model::ComposerQuoteChip;
-use gpui_kit::gpui::{px, App, Context, Pixels, Window};
+use gpui_kit::gpui::{px, App, Context, Pixels};
 use std::path::{Path, PathBuf};
 
 /// Read-only reactive snapshot of top-level shell state shared across all desktop sub-crates
@@ -136,6 +136,14 @@ pub enum KernelEffect {
         rel_path: String,
         line: Option<usize>,
     },
+    CloseSettingsAndFocusComposer,
+    ReloadMcpServers {
+        server_id: Option<String>,
+    },
+    RecordRecentPr {
+        repo_slug: String,
+        pr_number: u64,
+    },
     FocusComposer,
     PersistPreferences,
     PersistActiveSession,
@@ -196,8 +204,31 @@ pub trait TerminalHost: DesktopHost {
 
 /// Narrow host capability contract for the extracted diff review & PR workbench crate.
 pub trait ReviewHost: DesktopHost {
-    fn record_recent_pr(&mut self, repo_slug: &str, pr_number: u64);
-    fn dispatch_ai_review(&mut self, diff_scope: String, window: &mut Window, cx: &mut App);
+    fn record_recent_pr(&mut self, repo_slug: &str, pr_number: u64) {
+        self.emit(KernelEffect::RecordRecentPr {
+            repo_slug: repo_slug.to_string(),
+            pr_number,
+        });
+    }
+
+    fn dispatch_ai_review(&mut self, diff_scope: String) {
+        self.emit(KernelEffect::SubmitPrompt {
+            prompt: diff_scope,
+            focus_composer: true,
+        });
+    }
+
+    fn open_review_file_preview(&mut self, rel_path: String, line: Option<usize>) {
+        self.emit(KernelEffect::OpenWorkspaceFile { rel_path, line });
+    }
+
+    fn persist_preferences(&mut self) {
+        self.emit(KernelEffect::PersistPreferences);
+    }
+
+    fn persist_active_session(&mut self) {
+        self.emit(KernelEffect::PersistActiveSession);
+    }
 }
 
 /// Narrow host capability contract for the extracted file browser, search & CDP preview crate.
@@ -205,12 +236,67 @@ pub trait WorkspaceToolsHost: DesktopHost {
     fn attach_dom_source_location(&mut self, rel_path: String, line: Option<usize>) {
         self.emit(KernelEffect::AttachFileLocation { rel_path, line });
     }
+
+    fn open_workspace_file_preview(&mut self, rel_path: String, line: Option<usize>) {
+        self.emit(KernelEffect::OpenWorkspaceFile { rel_path, line });
+    }
+
+    fn stage_workspace_prompt(&mut self, text: String) {
+        self.emit(KernelEffect::StageComposerDraft {
+            text,
+            focus_composer: true,
+        });
+    }
+
+    fn persist_active_session(&mut self) {
+        self.emit(KernelEffect::PersistActiveSession);
+    }
 }
 
 /// Narrow host capability contract for the extracted settings & guardrails crate.
 pub trait SettingsHost: DesktopHost {
-    fn close_settings_and_focus_composer(&mut self);
-    fn reload_mcp_servers(&mut self, cx: &mut App);
+    fn close_settings_and_focus_composer(&mut self) {
+        self.emit(KernelEffect::CloseSettingsAndFocusComposer);
+    }
+
+    fn reload_mcp_servers(&mut self) {
+        self.emit(KernelEffect::ReloadMcpServers { server_id: None });
+    }
+
+    fn reload_mcp_server(&mut self, server_id: String) {
+        self.emit(KernelEffect::ReloadMcpServers {
+            server_id: Some(server_id),
+        });
+    }
+
+    fn persist_preferences(&mut self) {
+        self.emit(KernelEffect::PersistPreferences);
+    }
+
+    fn persist_active_session(&mut self) {
+        self.emit(KernelEffect::PersistActiveSession);
+    }
+}
+
+/// Narrow host capability contract for the extracted automations, skills & prompt templates crate.
+pub trait WorkflowsHost: DesktopHost {
+    fn stage_workflow_prompt(&mut self, text: String) {
+        self.emit(KernelEffect::StageComposerDraft {
+            text,
+            focus_composer: true,
+        });
+    }
+
+    fn submit_workflow_prompt(&mut self, prompt: String) {
+        self.emit(KernelEffect::SubmitPrompt {
+            prompt,
+            focus_composer: true,
+        });
+    }
+
+    fn persist_active_session(&mut self) {
+        self.emit(KernelEffect::PersistActiveSession);
+    }
 }
 
 /// Narrow host capability contract for the extracted sidebar, transcript & composer workbench crate.
@@ -243,6 +329,7 @@ mod tests {
 
     impl TerminalHost for RecordingHost {}
     impl WorkspaceToolsHost for RecordingHost {}
+    impl SettingsHost for RecordingHost {}
 
     #[test]
     fn narrow_host_traits_buffer_effects_and_compute_shell_typography() {
@@ -262,7 +349,7 @@ mod tests {
             snap,
             effects: Vec::new(),
         };
-        { 
+        {
             let dyn_host: &mut dyn DesktopHost = &mut host;
             assert_eq!(dyn_host.active_workspace(), Path::new("/tmp/demo-ws"));
             dyn_host.bump_epochs(DOMAIN_REVIEW | DOMAIN_COMPOSER);
@@ -278,8 +365,10 @@ mod tests {
             line_range: Some((10, 20)),
             body: "fn demo() {}".into(),
         })));
+        host.close_settings_and_focus_composer();
+        host.reload_mcp_server("github-mcp".into());
 
-        assert_eq!(host.effects.len(), 5);
+        assert_eq!(host.effects.len(), 7);
         assert_eq!(
             host.effects[0],
             KernelEffect::BumpEpochs(DOMAIN_REVIEW | DOMAIN_COMPOSER)
@@ -292,5 +381,12 @@ mod tests {
             &host.effects[3],
             KernelEffect::AttachFileLocation { rel_path, line: Some(42) } if rel_path == "src/App.tsx"
         ));
+        assert_eq!(host.effects[5], KernelEffect::CloseSettingsAndFocusComposer);
+        assert_eq!(
+            host.effects[6],
+            KernelEffect::ReloadMcpServers {
+                server_id: Some("github-mcp".into())
+            }
+        );
     }
 }

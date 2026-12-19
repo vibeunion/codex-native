@@ -355,6 +355,16 @@ impl PiDesktopApp {
     }
 
     pub fn restart_mcp_server(&mut self, server_id: &str, cx: &mut Context<Self>) {
+        self.with_settings_host(None, cx, |_, _, mcp_ui, host| {
+            cnx_desktop_settings::dispatch_reload_mcp_server(
+                &mut mcp_ui.mcp_notice,
+                Some(server_id.to_string()),
+                host,
+            );
+        });
+    }
+
+    pub(crate) fn restart_mcp_server_inner(&mut self, server_id: &str, cx: &mut Context<Self>) {
         let Some(cfg) = self
             .preferences
             .mcp_servers
@@ -1228,6 +1238,11 @@ impl PiDesktopApp {
                 diff_summary: String::new(),
                 tokens: 0,
                 elapsed_secs: 0,
+                files_changed: 0,
+                additions: 0,
+                deletions: 0,
+                verification_passed: None,
+                verification_badge: None,
             });
             self.submit_prompt_for_session(
                 sid,
@@ -1244,6 +1259,8 @@ impl PiDesktopApp {
             prompt,
             started_at,
             candidates,
+            keep_runner_ups: false,
+            conflict_files: Vec::new(),
         });
         self.persist_active_session();
         cx.emit(projects::ProjectEvent::RefreshTree);
@@ -1256,34 +1273,48 @@ impl PiDesktopApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(arena) = self.aux_ui.active_arena.take() else {
+        let Some(mut arena) = self.aux_ui.active_arena.take() else {
             return;
         };
         let ws = self.active_workspace_dir();
         let mut applied_msg = String::new();
+        let mut encountered_conflicts: Vec<String> = Vec::new();
         for cand in &arena.candidates {
             if cand.session_id == winner_sid {
                 if let (Some(wt), Some(base)) = (&cand.worktree_path, &cand.base_branch) {
-                    match cnx_runtime::worktree::apply_worktree_to_base(wt, &ws, base) {
-                        Ok(res) => {
+                    match cnx_runtime::worktree::apply_worktree_with_conflict_detection(
+                        wt, &ws, base,
+                    ) {
+                        Ok(outcome) if outcome.clean_applied => {
                             applied_msg = format!(
                                 "Applied winner {} ({} file(s)) to {base}",
-                                cand.label, res.applied_files
+                                cand.label, outcome.applied_files
                             );
+                        }
+                        Ok(outcome) => {
+                            encountered_conflicts = outcome.conflicted_files;
+                            applied_msg = outcome.summary;
                         }
                         Err(err) => {
                             applied_msg = format!("Winner selected, apply warning: {err:#}");
                         }
                     }
                 }
-            } else if let Some(wt) = &cand.worktree_path {
-                let _ = cnx_runtime::worktree::remove_thread_worktree(
-                    &ws,
-                    wt,
-                    cand.worktree_branch.as_deref(),
-                    true,
-                );
+            } else if !arena.keep_runner_ups {
+                if let Some(wt) = &cand.worktree_path {
+                    let _ = cnx_runtime::worktree::remove_thread_worktree(
+                        &ws,
+                        wt,
+                        cand.worktree_branch.as_deref(),
+                        true,
+                    );
+                }
             }
+        }
+        if !encountered_conflicts.is_empty() {
+            arena.conflict_files = encountered_conflicts;
+            self.aux_ui.active_arena = Some(arena);
+            self.review_ui.review_visible = true;
         }
         if !applied_msg.is_empty() {
             self.status_message = applied_msg;

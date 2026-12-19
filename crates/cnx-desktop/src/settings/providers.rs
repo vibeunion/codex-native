@@ -7,56 +7,7 @@ use cnx_runtime::provider_registry::{
 use cnx_runtime::{format_token_count_badge, ModelProbeErrorKind};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
-pub(crate) enum ProviderNavSelection {
-    #[default]
-    AddTemplatePicker,
-    Channel(String),
-    OAuthPool(AuthProvider),
-    LocalDiscovery,
-    CodexSync,
-}
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub(crate) enum ModelStatusFilter {
-    #[default]
-    All,
-    EnabledOnly,
-    DisabledOnly,
-}
-
-pub(crate) fn oauth_only_provider_labels(language: Language) -> Vec<SharedString> {
-    match language {
-        Language::Chinese => vec![
-            "ChatGPT OAuth".into(),
-            "DeepSeek OAuth".into(),
-            ACCOUNT_OAUTH_LABEL.into(),
-            "Native OAuth".into(),
-            "自定义 OAuth".into(),
-        ],
-        Language::English => vec![
-            "ChatGPT OAuth".into(),
-            "DeepSeek OAuth".into(),
-            ACCOUNT_OAUTH_LABEL.into(),
-            "Native OAuth".into(),
-            "Custom OAuth".into(),
-        ],
-    }
-}
-
-pub(crate) fn provider_display_name(provider: AuthProvider) -> &'static str {
-    match provider {
-        AuthProvider::ChatGpt => "ChatGPT",
-        AuthProvider::DeepSeek => "DeepSeek",
-        AuthProvider::Anthropic => "Anthropic",
-        AuthProvider::Gemini => "Gemini",
-        AuthProvider::AzureOpenAi => "Azure OpenAI",
-        AuthProvider::AwsBedrock => "AWS Bedrock",
-        AuthProvider::Provider => "Provider",
-        AuthProvider::Pi => "Native OAuth",
-        AuthProvider::Custom => "Custom OAuth",
-    }
-}
 
 fn wire_api_short_badge(wire_api: WireApi) -> &'static str {
     match wire_api {

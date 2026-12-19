@@ -9,7 +9,8 @@ use cnx_desktop_kernel::{
 };
 use gpui_kit::component::input::InputState;
 use gpui_kit::gpui::{
-    Context, Entity, FocusHandle, ScrollHandle, SharedString, Task, UniformListScrollHandle, Window,
+    AppContext, Context, Entity, FocusHandle, ScrollHandle, SharedString, Task,
+    UniformListScrollHandle, Window,
 };
 use std::cell::Cell;
 use std::collections::HashSet;

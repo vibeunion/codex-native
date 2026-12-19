@@ -7,10 +7,13 @@ use tokio::sync::{mpsc, watch};
 
 type NodeControlEntry = (watch::Sender<bool>, mpsc::UnboundedSender<String>);
 
+pub const MAX_WORKFLOW_CONCURRENCY: usize = 16;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowRuntimeAmendment {
     pub max_concurrency: usize,
     pub model_tier_override: Option<String>,
+    pub stage_model_overrides: HashMap<u32, String>,
 }
 
 impl Default for WorkflowRuntimeAmendment {
@@ -18,6 +21,7 @@ impl Default for WorkflowRuntimeAmendment {
         Self {
             max_concurrency: 5,
             model_tier_override: None,
+            stage_model_overrides: HashMap::new(),
         }
     }
 }
@@ -125,11 +129,14 @@ impl WorkflowControls {
     }
 
     pub fn amend(&self, id: &str, mut amendment: WorkflowRuntimeAmendment) -> bool {
-        amendment.max_concurrency = amendment.max_concurrency.clamp(1, 5);
+        amendment.max_concurrency = amendment.max_concurrency.clamp(1, MAX_WORKFLOW_CONCURRENCY);
         amendment.model_tier_override = amendment
             .model_tier_override
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| matches!(s.as_str(), "fast" | "strong"));
+        amendment
+            .stage_model_overrides
+            .retain(|_, v| !v.trim().is_empty());
         let amendments = self.amendments.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tx) = amendments.get(id) else {
             return false;
@@ -138,7 +145,35 @@ impl WorkflowControls {
         true
     }
 
-    pub(crate) fn register(&self, id: String) -> (Registration, watch::Receiver<bool>) {
+    /// Live-adjusts `max_concurrency` (`1..=16`) for an in-flight workflow without dropping stage overrides.
+    /// Returns the active concurrency ceiling for an in-flight workflow, if registered.
+    pub fn current_max_concurrency(&self, id: &str) -> Option<usize> {
+        self.amendment(id).map(|a| a.max_concurrency)
+    }
+
+    pub fn amend_concurrency(&self, id: &str, max_concurrency: usize) -> bool {
+        let Some(mut cur) = self.amendment(id) else {
+            return false;
+        };
+        cur.max_concurrency = max_concurrency.clamp(1, MAX_WORKFLOW_CONCURRENCY);
+        self.amend(id, cur)
+    }
+
+    /// Sets or updates a model override for an unstarted downstream stage while preserving completed stages.
+    pub fn amend_stage_model(&self, id: &str, stage: u32, model_or_tier: impl Into<String>) -> bool {
+        let Some(mut cur) = self.amendment(id) else {
+            return false;
+        };
+        let clean = model_or_tier.into().trim().to_string();
+        if clean.is_empty() {
+            cur.stage_model_overrides.remove(&stage);
+        } else {
+            cur.stage_model_overrides.insert(stage, clean);
+        }
+        self.amend(id, cur)
+    }
+
+    pub fn register(&self, id: String) -> (Registration, watch::Receiver<bool>) {
         let (sender, receiver) = watch::channel(false);
         let (amend_tx, _amend_rx) = watch::channel(WorkflowRuntimeAmendment::default());
         self.workflows
@@ -185,7 +220,7 @@ impl WorkflowControls {
     }
 }
 
-pub(crate) struct Registration {
+pub struct Registration {
     id: String,
     controls: WorkflowControls,
 }
@@ -261,6 +296,7 @@ mod tests {
             WorkflowRuntimeAmendment {
                 max_concurrency: 2,
                 model_tier_override: Some("strong".into()),
+                stage_model_overrides: HashMap::new(),
             }
         ));
         assert_eq!(
@@ -268,9 +304,81 @@ mod tests {
             Some(WorkflowRuntimeAmendment {
                 max_concurrency: 2,
                 model_tier_override: Some("strong".into()),
+                stage_model_overrides: HashMap::new(),
             })
         );
         drop(reg);
         assert_eq!(controls.amendment("wf-amend"), None);
+    }
+}
+
+/// Summary of completed workflow nodes that can be reused across a restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkflowNodeReusePlan {
+    pub reused_nodes: Vec<String>,
+    pub invalidated_nodes: Vec<String>,
+}
+
+impl WorkflowNodeReusePlan {
+    pub fn reuse_ratio(&self) -> f32 {
+        let total = self.reused_nodes.len() + self.invalidated_nodes.len();
+        if total == 0 {
+            0.0
+        } else {
+            self.reused_nodes.len() as f32 / total as f32
+        }
+    }
+}
+
+/// Computes which completed nodes remain reusable when restarting with updated node specs.
+pub fn compute_workflow_node_reuse(
+    completed_hashes: &HashMap<String, String>,
+    next_hashes: &[(String, String)],
+) -> WorkflowNodeReusePlan {
+    let mut plan = WorkflowNodeReusePlan::default();
+    let mut invalidated = false;
+    for (node_id, next_hash) in next_hashes {
+        if !invalidated && completed_hashes.get(node_id).map(String::as_str) == Some(next_hash.as_str()) {
+            plan.reused_nodes.push(node_id.clone());
+        } else {
+            invalidated = true;
+            plan.invalidated_nodes.push(node_id.clone());
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod wave14_workflow_control_tests {
+    use super::*;
+
+    #[test]
+    fn live_concurrency_hot_adjust_and_node_reuse() {
+        let controls = WorkflowControls::default();
+        let (_reg, _stop_rx) = controls.register("wf-1".into());
+        assert_eq!(controls.current_max_concurrency("wf-1"), Some(5));
+        assert!(controls.amend_concurrency("wf-1", 99));
+        assert_eq!(
+            controls.current_max_concurrency("wf-1"),
+            Some(MAX_WORKFLOW_CONCURRENCY)
+        );
+        assert!(controls.amend_concurrency("wf-1", 0));
+        assert_eq!(controls.current_max_concurrency("wf-1"), Some(1));
+
+        let mut prev = HashMap::new();
+        prev.insert("fetch".into(), "h1".into());
+        prev.insert("plan".into(), "h2".into());
+        prev.insert("apply".into(), "h3".into());
+        let next = vec![
+            ("fetch".into(), "h1".into()),
+            ("plan".into(), "h2-new".into()),
+            ("apply".into(), "h3".into()),
+        ];
+        let plan = compute_workflow_node_reuse(&prev, &next);
+        assert_eq!(plan.reused_nodes, vec!["fetch".to_string()]);
+        assert_eq!(
+            plan.invalidated_nodes,
+            vec!["plan".to_string(), "apply".to_string()]
+        );
     }
 }

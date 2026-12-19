@@ -20,7 +20,10 @@ pub const DEFAULT_MODELS: &[(&str, &str)] = &[
 pub mod agentconfig_links;
 pub mod agentconfig_sources;
 pub mod codex_import;
+pub mod companion_routing;
+pub mod config_inspector;
 pub mod crash_sentinel;
+pub mod plan_blueprint;
 pub mod deployment;
 pub mod desktop_state;
 pub mod file_summary;

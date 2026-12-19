@@ -74,6 +74,18 @@ pub struct Session {
     /// Optional per-thread approvals reviewer override (`"user"` | `"auto_review"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approvals_reviewer_override: Option<String>,
+    /// Per-item pinned context identifiers preserved across compaction (`@file`, `rule:...`, `mem:...`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_context_items: Vec<String>,
+    /// Per-item explicitly dropped context identifiers omitted from turn prompt construction.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_context_items: Vec<String>,
+    /// Per-session 2D memory control: whether existing workspace/global memories are injected (`None` = inherit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_read_enabled: Option<bool>,
+    /// Per-session 2D memory control: whether this session may contribute new memories (`None` = inherit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_write_enabled: Option<bool>,
 }
 
 impl Default for Session {
@@ -117,7 +129,51 @@ impl Session {
             policy_profile_override: None,
             package_scope: None,
             approvals_reviewer_override: None,
+            pinned_context_items: Vec::new(),
+            dropped_context_items: Vec::new(),
+            memory_read_enabled: None,
+            memory_write_enabled: None,
         }
+    }
+
+    pub fn toggle_pin_context_item(&mut self, item_key: &str) -> bool {
+        let clean = item_key.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.dropped_context_items.retain(|k| k != clean);
+        if let Some(pos) = self.pinned_context_items.iter().position(|k| k == clean) {
+            self.pinned_context_items.remove(pos);
+            false
+        } else {
+            self.pinned_context_items.push(clean.to_string());
+            true
+        }
+    }
+
+    pub fn toggle_drop_context_item(&mut self, item_key: &str) -> bool {
+        let clean = item_key.trim();
+        if clean.is_empty() {
+            return false;
+        }
+        self.pinned_context_items.retain(|k| k != clean);
+        if let Some(pos) = self.dropped_context_items.iter().position(|k| k == clean) {
+            self.dropped_context_items.remove(pos);
+            false
+        } else {
+            self.dropped_context_items.push(clean.to_string());
+            true
+        }
+    }
+
+    pub fn is_context_item_dropped(&self, item_key: &str) -> bool {
+        let clean = item_key.trim();
+        self.dropped_context_items.iter().any(|k| k == clean)
+    }
+
+    pub fn is_context_item_pinned(&self, item_key: &str) -> bool {
+        let clean = item_key.trim();
+        self.pinned_context_items.iter().any(|k| k == clean)
     }
 
     pub fn effective_workspace(&self, project_root: &Path) -> std::path::PathBuf {

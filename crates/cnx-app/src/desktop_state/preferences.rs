@@ -300,6 +300,20 @@ pub struct Preferences {
     pub install_updates_on_quit: bool,
     #[serde(default)]
     pub background_close_notice_shown: bool,
+    #[serde(default = "default_true")]
+    pub memory_disable_on_external_context: bool,
+    #[serde(default)]
+    pub memory_confirm_before_write: bool,
+    #[serde(default = "default_min_memory_quota_pct")]
+    pub memory_min_quota_remaining_pct: u8,
+    #[serde(default)]
+    pub pr_review_noise_preset: cnx_workspace::github::ReviewNoisePreset,
+    #[serde(default)]
+    pub pr_viewed_ledger: cnx_workspace::github::PrViewedLedger,
+}
+
+fn default_min_memory_quota_pct() -> u8 {
+    15
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -757,7 +771,7 @@ where
 {
     use serde::Deserialize as _;
     let raw = usize::deserialize(deserializer)?;
-    // `0` represents "Unlimited" (Codex Desktop default); migrate legacy `15` default to `0`.
+    // `0` represents "Unlimited" (desktop default); migrate legacy `15` default to `0`.
     if raw == 0 || raw == 15 {
         Ok(0)
     } else {
@@ -945,6 +959,11 @@ impl Default for Preferences {
             reply_language: cnx_runtime::ReplyLanguage::FollowUi,
             install_updates_on_quit: false,
             background_close_notice_shown: false,
+            memory_disable_on_external_context: true,
+            memory_confirm_before_write: false,
+            memory_min_quota_remaining_pct: 15,
+            pr_review_noise_preset: cnx_workspace::github::ReviewNoisePreset::BlockerP0P1Only,
+            pr_viewed_ledger: cnx_workspace::github::PrViewedLedger::default(),
         }
     }
 }

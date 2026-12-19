@@ -301,6 +301,7 @@ impl PiDesktopApp {
                 cnx_runtime::WorkflowRuntimeAmendment {
                     max_concurrency: clamped_cap,
                     model_tier_override: normalized_tier.clone(),
+                    ..Default::default()
                 },
             );
         }

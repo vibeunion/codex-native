@@ -14,6 +14,7 @@ gpui_kit::actions!(
         Dismiss,
         FocusComposer,
         ToggleConversationOnly,
+        ToggleWorkbenchMode,
         ToggleReview,
         ToggleBrowserPreview,
         ToggleTerminal,
@@ -86,6 +87,14 @@ pub(crate) const fn default_focus_prev_island_combo() -> &'static str {
     }
 }
 
+pub(crate) const fn default_toggle_workbench_mode_combo() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "cmd-shift-e"
+    } else {
+        "ctrl-shift-e"
+    }
+}
+
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(primary_key!("n"), NewTask, Some("Desktop")),
@@ -96,6 +105,11 @@ pub(crate) fn bind_keys(cx: &mut App) {
             Some("Desktop"),
         ),
         KeyBinding::new("ctrl-x o", ToggleConversationOnly, Some("Desktop")),
+        KeyBinding::new(
+            default_toggle_workbench_mode_combo(),
+            ToggleWorkbenchMode,
+            Some("Desktop"),
+        ),
         KeyBinding::new(primary_key!("k"), ToggleSearch, Some("Desktop")),
         KeyBinding::new(primary_key!(","), Settings, Some("Desktop")),
         KeyBinding::new(primary_key!("l"), FocusComposer, Some("Desktop")),
@@ -172,11 +186,12 @@ pub(crate) fn bind_keys(cx: &mut App) {
     ]);
 }
 
-pub(crate) fn shortcut_action_choices(chinese: bool) -> [(&'static str, &'static str); 13] {
+pub(crate) fn shortcut_action_choices(chinese: bool) -> [(&'static str, &'static str); 14] {
     if chinese {
         [
             ("new_task", "新任务"),
             ("toggle_sidebar", "显示/隐藏侧栏"),
+            ("toggle_workbench_mode", "切换研发/办公研究模式"),
             ("toggle_search", "搜索任务"),
             ("settings", "设置"),
             ("focus_composer", "聚焦输入框"),
@@ -193,6 +208,7 @@ pub(crate) fn shortcut_action_choices(chinese: bool) -> [(&'static str, &'static
         [
             ("new_task", "New Task"),
             ("toggle_sidebar", "Toggle Sidebar"),
+            ("toggle_workbench_mode", "Toggle Coding / Office Mode"),
             ("toggle_search", "Toggle Search"),
             ("settings", "Settings"),
             ("focus_composer", "Focus Composer"),
@@ -229,6 +245,11 @@ pub(crate) fn apply_custom_keybindings(
             "toggle_conversation_only" => bindings.push(KeyBinding::new(
                 static_combo,
                 ToggleConversationOnly,
+                Some("Desktop"),
+            )),
+            "toggle_workbench_mode" => bindings.push(KeyBinding::new(
+                static_combo,
+                ToggleWorkbenchMode,
                 Some("Desktop"),
             )),
             "toggle_search" => {
@@ -293,9 +314,10 @@ pub(crate) fn detect_shortcut_conflict(
     if normalized.is_empty() {
         return None;
     }
-    let defaults: [(&str, &str); 15] = [
+    let defaults: [(&str, &str); 16] = [
         ("new_task", primary_key!("n")),
         ("toggle_sidebar", primary_key!("b")),
+        ("toggle_workbench_mode", default_toggle_workbench_mode_combo()),
         ("toggle_search", primary_key!("k")),
         ("settings", primary_key!(",")),
         ("focus_composer", primary_key!("l")),
@@ -485,111 +507,7 @@ pub(crate) fn session_change_sig(s: &Session) -> u64 {
     h.finish()
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
-pub(crate) enum SettingsSection {
-    #[default]
-    General,
-    Appearance,
-    Providers,
-    AgentConfig,
-    AgentCapabilities,
-    Subagents,
-    Skills,
-    Shortcuts,
-    Activity,
-}
-
-impl SettingsSection {
-    pub(crate) fn key(self) -> &'static str {
-        match self {
-            Self::General => "general",
-            Self::Appearance => "appearance",
-            Self::Providers => "providers",
-            Self::AgentConfig => "agentconfig",
-            Self::AgentCapabilities => "agent-capabilities",
-            Self::Subagents => "subagents",
-            Self::Skills => "skills",
-            Self::Shortcuts => "shortcuts",
-            Self::Activity => "activity",
-        }
-    }
-
-    pub(crate) fn label(self, language: Language) -> &'static str {
-        match (self, language) {
-            (Self::General, Language::Chinese) => "常规与外观",
-            (Self::Appearance, Language::Chinese) => "外观",
-            (Self::Providers, Language::Chinese) => "模型与账号",
-            (Self::AgentConfig, Language::Chinese) => "高级与同步",
-            (Self::AgentCapabilities, Language::Chinese) => "环境与扩展",
-            (Self::Subagents, Language::Chinese) => "多代理与指令",
-            (Self::Skills, Language::Chinese) => "技能",
-            (Self::Shortcuts, Language::Chinese) => "快捷键",
-            (Self::Activity, Language::Chinese) => "用量与同步",
-            (Self::General, _) => "General",
-            (Self::Appearance, _) => "Appearance",
-            (Self::Providers, _) => "Models & Accounts",
-            (Self::AgentConfig, _) => "Advanced & Sync",
-            (Self::AgentCapabilities, _) => "Environments & MCP",
-            (Self::Subagents, _) => "Agents & Prompts",
-            (Self::Skills, _) => "Skills",
-            (Self::Shortcuts, _) => "Shortcuts",
-            (Self::Activity, _) => "Usage & Sync",
-        }
-    }
-
-    pub(crate) fn icon(self) -> Glyph {
-        match self {
-            Self::General => Glyph::Settings2,
-            Self::Appearance => Glyph::Palette,
-            Self::Providers => Glyph::Package,
-            Self::AgentConfig => Glyph::FileKey,
-            Self::AgentCapabilities => Glyph::Package,
-            Self::Subagents => Glyph::Bot,
-            Self::Skills => Glyph::WandSparkles,
-            Self::Shortcuts => Glyph::Keyboard,
-            Self::Activity => Glyph::ChartColumn,
-        }
-    }
-}
-
-/// Consolidated 6-item official Codex Desktop settings navigation.
-pub(crate) fn settings_nav_groups() -> [(&'static str, &'static [SettingsSection]); 3] {
-    [
-        (
-            "basics",
-            &[
-                SettingsSection::General,
-                SettingsSection::Providers,
-                SettingsSection::Shortcuts,
-            ],
-        ),
-        (
-            "agent-capabilities",
-            &[
-                SettingsSection::AgentCapabilities,
-                SettingsSection::Subagents,
-            ],
-        ),
-        ("data-and-stats", &[SettingsSection::Activity]),
-    ]
-}
-
-pub(crate) fn section_from_key(key: Option<&str>) -> SettingsSection {
-    match key {
-        Some("appearance") => SettingsSection::Appearance,
-        Some("providers") => SettingsSection::Providers,
-        Some("agentconfig") => SettingsSection::AgentConfig,
-        Some("agent-capabilities") => SettingsSection::AgentCapabilities,
-        Some("subagents") => SettingsSection::Subagents,
-        Some("skills") => SettingsSection::Skills,
-        // Automations is a primary workbench surface in native desktop, not a settings tab.
-        // Migrate older persisted selections to the capabilities landing page.
-        Some("automations") => SettingsSection::AgentCapabilities,
-        Some("shortcuts") => SettingsSection::Shortcuts,
-        Some("activity") => SettingsSection::Activity,
-        _ => SettingsSection::General,
-    }
-}
+pub(crate) use cnx_desktop_settings::{section_from_key, SettingsSection};
 
 #[allow(dead_code)]
 pub(crate) const REVIEW_SIDE_PANE_WIDTH: Pixels = px(420.);
@@ -717,7 +635,8 @@ pub(crate) fn window_drag_spacer() -> Div {
 mod keymap_and_layout_persistence_tests {
     use super::{
         default_detach_review_combo, default_detach_terminal_combo,
-        default_focus_next_island_combo, default_focus_prev_island_combo, detect_shortcut_conflict,
+        default_focus_next_island_combo, default_focus_prev_island_combo,
+        default_toggle_workbench_mode_combo, detect_shortcut_conflict,
         shortcut_action_choices,
     };
     use crate::ui_state::{
@@ -742,6 +661,7 @@ mod keymap_and_layout_persistence_tests {
             "detach_review",
             "focus_next_island",
             "focus_prev_island",
+            "toggle_workbench_mode",
         ] {
             assert!(zh_keys.contains(&required), "missing {required}");
         }
@@ -762,6 +682,10 @@ mod keymap_and_layout_persistence_tests {
         assert_eq!(
             detect_shortcut_conflict("new_task", default_focus_prev_island_combo(), &overrides),
             Some("focus_prev_island".to_string())
+        );
+        assert_eq!(
+            detect_shortcut_conflict("new_task", default_toggle_workbench_mode_combo(), &overrides),
+            Some("toggle_workbench_mode".to_string())
         );
         assert_eq!(
             detect_shortcut_conflict(

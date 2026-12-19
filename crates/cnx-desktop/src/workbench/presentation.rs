@@ -1965,6 +1965,58 @@ pub(super) fn composer_input_surface(colors: &ThemeColors) -> Div {
         .border_color(rgba(colors.dock_border))
 }
 
+/// palette as the application-owned GPUI surfaces. Without this projection,
+/// those controls silently retain gpui-kit defaults even when the surrounding
+/// page has switched theme.
+pub(super) fn sync_component_theme(colors: &ThemeColors, font_size: Pixels, cx: &mut Context<PiDesktopApp>) {
+    let mut palette = Theme::global(cx).colors;
+    let dark = Theme::global(cx).is_dark();
+    let primary = rgb(if dark { 0xffffff } else { 0x000000 });
+    let inverse = rgb(if dark { 0x000000 } else { 0xffffff });
+    palette.background = rgb(colors.root_bg).into();
+    palette.foreground = rgb(colors.text_primary).into();
+    palette.border = rgba(colors.settings_border).into();
+    palette.input = rgba(colors.settings_border).into();
+    palette.sidebar = rgb(colors.sidebar_bg).into();
+    palette.sidebar_foreground = palette.foreground;
+    palette.primary = primary.into();
+    palette.primary_foreground = inverse.into();
+    palette.primary_hover = primary.alpha(0.8).into();
+    palette.primary_active = palette.primary_hover;
+    palette.button_primary = palette.primary;
+    palette.button_primary_foreground = palette.primary_foreground;
+    palette.button_primary_hover = palette.primary_hover;
+    palette.button_primary_active = palette.primary_active;
+    palette.button = rgb(colors.card_bg).into();
+    palette.button_foreground = palette.foreground;
+    palette.button_hover = rgba(colors.hover).into();
+    palette.button_active = rgba(colors.selected).into();
+    // Ghost buttons use the secondary interaction tokens; keep hover one step
+    palette.secondary_hover = rgba(colors.hover).into();
+    palette.secondary_active = rgba(colors.selected).into();
+    palette.button_secondary_hover = palette.secondary_hover;
+    palette.button_secondary_active = palette.secondary_active;
+    palette.switch = primary.alpha(0.3).into();
+    palette.switch_thumb = inverse.into();
+    palette.muted_foreground = rgba(colors.foreground_subtle).into();
+    palette.popover = rgb(colors.card_bg).into();
+    palette.popover_foreground = palette.foreground;
+    palette.ring = rgba(colors.dock_border_active).into();
+    palette.list = palette.popover;
+    palette.accent = rgba(colors.menu_hover).into();
+    palette.accent_foreground = palette.foreground;
+    palette.list_hover = rgba(colors.hover).into();
+    palette.list_active = palette.list_hover;
+    if Theme::global(cx).colors == palette && Theme::global(cx).font_size == font_size {
+        return;
+    }
+    // update reconciles component tokens and the Base theme, unlike global_mut.
+    Theme::update(cx, |theme| {
+        theme.colors = palette;
+        theme.font_size = font_size;
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{px, SharedString, TextWidthCache, MAX_TEXT_WIDTH_CACHE_ENTRIES};

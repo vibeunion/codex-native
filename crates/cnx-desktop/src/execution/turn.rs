@@ -500,8 +500,12 @@ impl PiDesktopApp {
             active_ctx_paths.push(PathBuf::from(ide_file));
         }
 
+        let session_allows_mem_read = self
+            .session_ref(&session_id)
+            .and_then(|s| s.memory_read_enabled)
+            .unwrap_or(self.preferences.use_local_memories);
         let local_memory_appendix =
-            if self.preferences.use_local_memories && self.aux_ui.context_include_memories {
+            if session_allows_mem_read && self.aux_ui.context_include_memories {
                 let ws_key = run_workspace.display().to_string();
                 let app_mem = cnx_runtime::format_memories_appendix(
                     &self.sync_remote.local_memories,
@@ -658,8 +662,16 @@ impl PiDesktopApp {
         spec.prompt_options.knowledge_appendix = knowledge_appendix;
         spec.prompt_options.include_skills_in_prompt = Some(self.aux_ui.context_include_skills);
         spec.prompt_options.disabled_skills = self.skill_prompt.disabled_skills.clone();
-        spec.prompt_options.disabled_instruction_labels =
-            self.aux_ui.disabled_instruction_labels.clone();
+        let mut merged_disabled_labels = self.aux_ui.disabled_instruction_labels.clone();
+        if let Some(sess_dropped) = self
+            .session_ref(&session_id)
+            .map(|s| s.dropped_context_items.clone())
+        {
+            for dropped in sess_dropped {
+                merged_disabled_labels.insert(dropped);
+            }
+        }
+        spec.prompt_options.disabled_instruction_labels = merged_disabled_labels;
         spec.prompt_options.additional_workspaces = self
             .project_overrides
             .additional_workspaces

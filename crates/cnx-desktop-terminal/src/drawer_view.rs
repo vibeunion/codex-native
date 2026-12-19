@@ -7,7 +7,7 @@ use cnx_desktop_kernel::{
     theme::ThemeColors,
     ShellKernel,
 };
-use gpui_kit::component::{ActiveTheme, Theme};
+use gpui_kit::component::Theme;
 use gpui_kit::gpui::{AnyElement, App, Context, Entity, IntoElement, Pixels, Render, Window};
 use std::time::{Duration, Instant};
 

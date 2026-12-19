@@ -454,6 +454,14 @@ fn architecture_guardrails() {
         "crates/cnx-desktop/src/ui_action.rs",
         "crates/cnx-desktop/src/usage_stats_model.rs",
         "crates/cnx-desktop/src/widget_state_model.rs",
+        "crates/cnx-desktop/src/pty_terminal.rs",
+        "crates/cnx-desktop/src/terminal_split.rs",
+        "crates/cnx-desktop/src/settings/buttons.rs",
+        "crates/cnx-desktop/src/settings/command_motion.rs",
+        "crates/cnx-desktop/src/settings/field_motion.rs",
+        "crates/cnx-desktop/src/settings/search_index.rs",
+        "crates/cnx-desktop/src/settings/select_motion.rs",
+        "crates/cnx-desktop/src/cdp_canvas.rs",
     ] {
         if root.join(legacy_rel).exists() {
             failures.push(format!(
@@ -462,7 +470,7 @@ fn architecture_guardrails() {
         }
     }
 
-    // 3. cnx-desktop-kernel & cnx-desktop: 0 SCCs and strict UI/backend isolation
+    // 3. cnx-desktop-kernel, cnx-desktop-terminal, cnx-desktop-settings, cnx-desktop-review, cnx-desktop-workspace-tools, cnx-desktop-workflows & cnx-desktop: 0 SCCs and strict UI/backend isolation
     let desktop_kernel_sccs = check_crate_isolation(
         &root,
         "crates/cnx-desktop-kernel",
@@ -474,6 +482,91 @@ fn architecture_guardrails() {
             "cnx-runtime",
             "cnx-app",
             "cnx-harness",
+            "cnx-desktop-terminal",
+            "cnx-desktop-settings",
+            "cnx-desktop-review",
+            "cnx-desktop-workspace-tools",
+            "cnx-desktop-workflows",
+            "cnx-desktop",
+        ],
+        &mut failures,
+    );
+    let desktop_terminal_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-desktop-terminal",
+        "cnx-desktop-terminal",
+        &[
+            "rusqlite",
+            "reqwest",
+            "cnx-harness",
+            "cnx-desktop-settings",
+            "cnx-desktop-review",
+            "cnx-desktop-workspace-tools",
+            "cnx-desktop-workflows",
+            "cnx-desktop",
+        ],
+        &mut failures,
+    );
+    let desktop_settings_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-desktop-settings",
+        "cnx-desktop-settings",
+        &[
+            "rusqlite",
+            "reqwest",
+            "cnx-harness",
+            "cnx-desktop-terminal",
+            "cnx-desktop-review",
+            "cnx-desktop-workspace-tools",
+            "cnx-desktop-workflows",
+            "cnx-desktop",
+        ],
+        &mut failures,
+    );
+    let desktop_review_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-desktop-review",
+        "cnx-desktop-review",
+        &[
+            "rusqlite",
+            "reqwest",
+            "cnx-harness",
+            "cnx-desktop-terminal",
+            "cnx-desktop-settings",
+            "cnx-desktop-workspace-tools",
+            "cnx-desktop-workflows",
+            "cnx-desktop",
+        ],
+        &mut failures,
+    );
+    let desktop_workspace_tools_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-desktop-workspace-tools",
+        "cnx-desktop-workspace-tools",
+        &[
+            "rusqlite",
+            "reqwest",
+            "cnx-harness",
+            "cnx-desktop-terminal",
+            "cnx-desktop-settings",
+            "cnx-desktop-review",
+            "cnx-desktop-workflows",
+            "cnx-desktop",
+        ],
+        &mut failures,
+    );
+    let desktop_workflows_sccs = check_crate_isolation(
+        &root,
+        "crates/cnx-desktop-workflows",
+        "cnx-desktop-workflows",
+        &[
+            "rusqlite",
+            "reqwest",
+            "cnx-harness",
+            "cnx-desktop-terminal",
+            "cnx-desktop-settings",
+            "cnx-desktop-review",
+            "cnx-desktop-workspace-tools",
             "cnx-desktop",
         ],
         &mut failures,
@@ -1182,9 +1275,12 @@ fn architecture_guardrails() {
             "crates/cnx-desktop/src/native_webview.rs must not exist (Zero-WebView policy)".into(),
         );
     }
-    if !root.join("crates/cnx-desktop/src/cdp_canvas.rs").exists() {
+    if !root
+        .join("crates/cnx-desktop-workspace-tools/src/cdp_canvas.rs")
+        .exists()
+    {
         failures.push(
-            "crates/cnx-desktop/src/cdp_canvas.rs pure-GPUI CDP browser canvas is missing".into(),
+            "crates/cnx-desktop-workspace-tools/src/cdp_canvas.rs pure-GPUI CDP browser canvas is missing".into(),
         );
     }
     let mut all_crate_rs = Vec::new();
@@ -1312,6 +1408,179 @@ fn architecture_guardrails() {
         }
     }
 
+    // 22. Stage 2 desktop terminal sub-crate extraction: pty_terminal, terminal_split,
+    //     TerminalUiState slot, TerminalDrawerView, and TerminalHost decoupling
+    for rel in [
+        "crates/cnx-desktop-terminal/src/lib.rs",
+        "crates/cnx-desktop-terminal/src/pty_terminal.rs",
+        "crates/cnx-desktop-terminal/src/terminal_split.rs",
+        "crates/cnx-desktop-terminal/src/state.rs",
+        "crates/cnx-desktop-terminal/src/drawer_view.rs",
+    ] {
+        if !root.join(rel).exists() {
+            failures.push(format!("{rel} is missing"));
+        }
+    }
+    let term_state_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-terminal/src/state.rs"))
+            .unwrap_or_default();
+    for sym in [
+        "pub struct TerminalUiState",
+        "impl StateSlot for TerminalUiState",
+        "pub fn dispatch_nonzero_exit_triage",
+        "pub fn dispatch_terminal_fix_request",
+        "pub fn dispatch_compiler_file_jump",
+    ] {
+        if !term_state_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-terminal/src/state.rs missing `{sym}`"
+            ));
+        }
+    }
+    let term_drawer_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-terminal/src/drawer_view.rs"))
+            .unwrap_or_default();
+    for sym in ["pub trait TerminalDrawerHost", "pub struct TerminalDrawerView"] {
+        if !term_drawer_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-terminal/src/drawer_view.rs missing `{sym}`"
+            ));
+        }
+    }
+    for term_leaf in [
+        "crates/cnx-desktop-terminal/src/pty_terminal.rs",
+        "crates/cnx-desktop-terminal/src/terminal_split.rs",
+    ] {
+        let leaf_src = fs::read_to_string(root.join(term_leaf)).unwrap_or_default();
+        let refs = extract_crate_refs(&leaf_src);
+        if !refs.is_empty() {
+            failures.push(format!(
+                "pure-leaf {term_leaf} must contain 0 `crate::` references, found {refs:?}"
+            ));
+        }
+    }
+
+    // 23. Stage 3 desktop settings sub-crate extraction: 8 DOMAIN_SETTINGS StateSlot structs,
+    //     pure-leaf navigation & motion controls, SettingsPaneView, and SettingsHost decoupling
+    for rel in [
+        "crates/cnx-desktop-settings/src/lib.rs",
+        "crates/cnx-desktop-settings/src/navigation.rs",
+        "crates/cnx-desktop-settings/src/buttons.rs",
+        "crates/cnx-desktop-settings/src/field_motion.rs",
+        "crates/cnx-desktop-settings/src/select_motion.rs",
+        "crates/cnx-desktop-settings/src/command_motion.rs",
+        "crates/cnx-desktop-settings/src/search_index.rs",
+        "crates/cnx-desktop-settings/src/state.rs",
+        "crates/cnx-desktop-settings/src/pane_view.rs",
+    ] {
+        if !root.join(rel).exists() {
+            failures.push(format!("{rel} is missing"));
+        }
+    }
+    let settings_state_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-settings/src/state.rs"))
+            .unwrap_or_default();
+    for sym in [
+        "pub struct SettingsUiState",
+        "pub struct ProviderUiState",
+        "pub struct AgentConfigState",
+        "pub struct CodexImportState",
+        "pub struct SyncRemoteState",
+        "pub struct McpUiState",
+        "pub struct PolicyHooksState",
+        "pub struct CodexEcosystemState",
+        "pub fn dispatch_close_settings",
+        "pub fn dispatch_select_settings_section",
+        "pub fn dispatch_set_expert_mode",
+        "pub fn dispatch_jump_to_search_entry",
+        "pub fn dispatch_reload_mcp_server",
+    ] {
+        if !settings_state_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-settings/src/state.rs missing `{sym}`"
+            ));
+        }
+    }
+    let settings_pane_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-settings/src/pane_view.rs"))
+            .unwrap_or_default();
+    for sym in ["pub trait SettingsPaneHost", "pub struct SettingsPaneView"] {
+        if !settings_pane_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-settings/src/pane_view.rs missing `{sym}`"
+            ));
+        }
+    }
+    for settings_leaf in [
+        "crates/cnx-desktop-settings/src/navigation.rs",
+        "crates/cnx-desktop-settings/src/buttons.rs",
+        "crates/cnx-desktop-settings/src/field_motion.rs",
+        "crates/cnx-desktop-settings/src/select_motion.rs",
+    ] {
+        let leaf_src = fs::read_to_string(root.join(settings_leaf)).unwrap_or_default();
+        let refs = extract_crate_refs(&leaf_src);
+        if !refs.is_empty() {
+            failures.push(format!(
+                "pure-leaf {settings_leaf} must contain 0 `crate::` references, found {refs:?}"
+            ));
+        }
+    }
+
+
+    // 24. Stage 4a desktop review sub-crate extraction: DOMAIN_REVIEW StateSlot structs,
+    //     pure-leaf diff/PR helpers, ReviewPaneView, and ReviewHost decoupling
+    for rel in [
+        "crates/cnx-desktop-review/src/lib.rs",
+        "crates/cnx-desktop-review/src/diff_model.rs",
+        "crates/cnx-desktop-review/src/state.rs",
+        "crates/cnx-desktop-review/src/pane_view.rs",
+    ] {
+        if !root.join(rel).exists() {
+            failures.push(format!("{rel} is missing"));
+        }
+    }
+    let review_state_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-review/src/state.rs"))
+            .unwrap_or_default();
+    for sym in [
+        "pub struct GitHubInputs",
+        "pub struct GitHubState",
+        "pub struct GitToolsState",
+        "pub struct ReviewUiState",
+        "impl StateSlot for GitHubState",
+        "impl StateSlot for GitToolsState",
+        "impl StateSlot for ReviewUiState",
+        "pub fn dispatch_switch_code_review_host",
+        "pub fn dispatch_select_code_review_inbox_section",
+        "pub fn dispatch_send_review_comments_to_agent",
+        "pub fn dispatch_record_recent_pr",
+    ] {
+        if !review_state_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-review/src/state.rs missing `{sym}`"
+            ));
+        }
+    }
+    let review_pane_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-review/src/pane_view.rs"))
+            .unwrap_or_default();
+    for sym in ["pub trait ReviewPaneHost", "pub struct ReviewPaneView"] {
+        if !review_pane_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-review/src/pane_view.rs missing `{sym}`"
+            ));
+        }
+    }
+    let review_leaf_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-review/src/diff_model.rs"))
+            .unwrap_or_default();
+    let review_leaf_refs = extract_crate_refs(&review_leaf_src);
+    if !review_leaf_refs.is_empty() {
+        failures.push(format!(
+            "pure-leaf crates/cnx-desktop-review/src/diff_model.rs must contain 0 `crate::` references, found {review_leaf_refs:?}"
+        ));
+    }
+
     println!("cnx-protocol SCCs: {proto_sccs}");
     println!("cnx-providers SCCs: {providers_sccs}");
     println!("cnx-sandbox SCCs: {sandbox_sccs}");
@@ -1326,6 +1595,86 @@ fn architecture_guardrails() {
     println!("cnx-cli SCCs: {cli_sccs}");
     println!("cnx-oem SCCs: {oem_sccs}");
     println!("cnx-desktop-kernel SCCs: {desktop_kernel_sccs}");
+    println!("cnx-desktop-terminal SCCs: {desktop_terminal_sccs}");
+    println!("cnx-desktop-settings SCCs: {desktop_settings_sccs}");
+    // 25. Stage 4b desktop workspace-tools sub-crate extraction: cdp_canvas pure leaf,
+    //     DOMAIN_REVIEW FileDevToolsState/WorkspaceOpsState/DevPreviewState slots, and WorkspaceToolsHost decoupling
+    for rel in [
+        "crates/cnx-desktop-workspace-tools/src/lib.rs",
+        "crates/cnx-desktop-workspace-tools/src/cdp_canvas.rs",
+        "crates/cnx-desktop-workspace-tools/src/state.rs",
+    ] {
+        if !root.join(rel).exists() {
+            failures.push(format!("{rel} is missing"));
+        }
+    }
+    let ws_tools_state_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-workspace-tools/src/state.rs"))
+            .unwrap_or_default();
+    for sym in [
+        "pub struct FileDevToolsState",
+        "pub struct OpenFileTab",
+        "pub struct WorkspaceOpsState",
+        "pub struct DevPreviewInputs",
+        "pub struct DevPreviewState",
+        "impl StateSlot for FileDevToolsState",
+        "impl StateSlot for WorkspaceOpsState",
+        "impl StateSlot for DevPreviewState",
+        "pub fn dispatch_attach_dom_source",
+        "pub fn dispatch_open_or_focus_file_tab",
+        "pub fn dispatch_close_file_tab",
+        "pub fn dispatch_record_preview_pin_location",
+    ] {
+        if !ws_tools_state_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-workspace-tools/src/state.rs missing `{sym}`"
+            ));
+        }
+    }
+    let cdp_leaf_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-workspace-tools/src/cdp_canvas.rs"))
+            .unwrap_or_default();
+    let cdp_leaf_refs = extract_crate_refs(&cdp_leaf_src);
+    if !cdp_leaf_refs.is_empty() {
+        failures.push(format!(
+            "pure-leaf crates/cnx-desktop-workspace-tools/src/cdp_canvas.rs must contain 0 `crate::` references, found {cdp_leaf_refs:?}"
+        ));
+    }
+
+    // 26. Stage 5 desktop workflows sub-crate extraction: AutomationState and SkillPromptState
+    //     slots and WorkflowsHost-decoupled dispatchers
+    for rel in [
+        "crates/cnx-desktop-workflows/src/lib.rs",
+        "crates/cnx-desktop-workflows/src/state.rs",
+    ] {
+        if !root.join(rel).exists() {
+            failures.push(format!("{rel} is missing"));
+        }
+    }
+    let wf_state_src = fs::read_to_string(root.join("crates/cnx-desktop-workflows/src/state.rs"))
+        .unwrap_or_default();
+    for sym in [
+        "pub struct AutomationState",
+        "pub struct AutomationInputs",
+        "pub struct SkillPromptState",
+        "pub struct SkillPromptInputs",
+        "impl StateSlot for AutomationState",
+        "impl StateSlot for SkillPromptState",
+        "pub fn dispatch_select_automations_tab",
+        "pub fn dispatch_set_skills_tab",
+        "pub fn dispatch_toggle_skill_disabled",
+        "pub fn dispatch_stage_prompt_template",
+    ] {
+        if !wf_state_src.contains(sym) {
+            failures.push(format!(
+                "cnx-desktop-workflows/src/state.rs missing `{sym}`"
+            ));
+        }
+    }
+
+    println!("cnx-desktop-review SCCs: {desktop_review_sccs}");
+    println!("cnx-desktop-workspace-tools SCCs: {desktop_workspace_tools_sccs}");
+    println!("cnx-desktop-workflows SCCs: {desktop_workflows_sccs}");
     println!("cnx-desktop SCCs: {desktop_sccs}");
     println!("cnx-sandboxd SCCs: {daemon_sccs}");
     println!("cnx-relayd SCCs: {relayd_sccs}");

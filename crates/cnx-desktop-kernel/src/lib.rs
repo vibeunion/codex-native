@@ -22,7 +22,7 @@ pub mod widget_state_model;
 
 pub use effects::{
     DesktopHost, HostEffectSink, KernelEffect, ReviewHost, SettingsHost, ShellKernel,
-    ShellSnapshot, TerminalHost, WorkbenchHost, WorkspaceToolsHost,
+    ShellSnapshot, TerminalHost, WorkbenchHost, WorkflowsHost, WorkspaceToolsHost,
 };
 pub use epochs::{
     should_wake_sub_view, DomainRenderEpochs, DOMAIN_ALL, DOMAIN_COMPOSER, DOMAIN_OVERLAY,

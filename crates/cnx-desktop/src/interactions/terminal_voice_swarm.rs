@@ -88,12 +88,7 @@ impl PiDesktopApp {
     }
 
     pub fn ask_ai_to_fix_terminal_output(&mut self, cx: &mut Context<Self>) {
-        if self.is_executing {
-            return;
-        }
-        let tail = if let Some(tab) = self.pty_manager.active_tab() {
-            tab.tail_plain_text(120)
-        } else {
+        let fallback_bash = (self.pty_manager.active_tab().is_none()).then(|| {
             self.session
                 .messages
                 .iter()
@@ -102,32 +97,14 @@ impl PiDesktopApp {
                 .filter(|t| t.name == "bash")
                 .map(|t| t.output.clone())
                 .next()
-                .unwrap_or_default()
-        };
-        if tail.trim().is_empty() {
-            return;
-        }
-        let ws = self.active_workspace_dir();
-        let file_excerpt = tail
-            .lines()
-            .filter_map(crate::pty_terminal::extract_file_line_ref)
-            .find_map(|(rel, ln)| {
-                let safe = crate::review::workspace_relative_path(&ws, &rel)?;
-                let content = crate::file_browser::read_preview_file(&ws, &safe, 64 * 1024).ok()?;
-                let lo = ln.saturating_sub(6).max(1);
-                let hi = ln + 6;
-                let snippet =
-                    crate::file_browser::format_line_range_snippet(&safe, &content, lo, hi);
-                Some(format!(
-                    "\n\nRelevant source around `{safe}:{ln}`:\n```text\n{snippet}\n```"
-                ))
-            })
-            .unwrap_or_default();
-        let prompt = format!(
-            "Analyze and fix the errors in this terminal output:\n```text\n{}\n```{file_excerpt}",
-            tail.chars().take(8000).collect::<String>()
-        );
-        self.submit_prompt(prompt, cx);
+        }).flatten();
+        self.with_terminal_host(None, cx, |_, pty_mgr, host| {
+            cnx_desktop_terminal::dispatch_terminal_fix_request(
+                pty_mgr,
+                fallback_bash.as_deref(),
+                host,
+            );
+        });
     }
 
     pub fn refresh_project_tasks(&mut self, cx: &mut Context<Self>) {
@@ -156,93 +133,8 @@ impl PiDesktopApp {
     /// - Adopts any newly opened `PtyTab` into its own top-level `TerminalWorkspaceTab`
     /// - Repairs `active_workspace_group_id`, `focused_pane_id`, and `pty_manager.active_tab_id`
     pub(crate) fn sync_terminal_workspaces(&mut self, cx: &mut Context<Self>) {
-        use std::collections::HashSet;
-        let alive_ids: Vec<String> = self.pty_manager.tabs.iter().map(|t| t.id.clone()).collect();
-        let alive_ref: HashSet<&str> = alive_ids.iter().map(String::as_str).collect();
-
-        let prev_workspaces = std::mem::take(&mut self.terminal_ui.terminal_workspaces);
-        let mut kept = Vec::with_capacity(prev_workspaces.len());
-        for mut ws in prev_workspaces {
-            if let Some(pruned_root) = ws.root.prune_missing_tabs(&alive_ref) {
-                ws.root = pruned_root;
-                ws.ensure_valid_focus();
-                kept.push(ws);
-            }
-        }
-
-        let mut covered: HashSet<String> = HashSet::new();
-        for ws in &kept {
-            let mut ids = Vec::new();
-            ws.root.collect_pty_tab_ids(&mut ids);
-            for id in ids {
-                covered.insert(id);
-            }
-        }
-
-        for tab_id in &alive_ids {
-            if !covered.contains(tab_id) {
-                let seq = self.terminal_ui.next_terminal_seq;
-                self.terminal_ui.next_terminal_seq = seq.saturating_add(1);
-                let group_id = format!("term-ws-{seq}");
-                let pane_id = format!("term-pane-{seq}");
-                let pane = crate::terminal_split::TerminalPaneRuntime::new(
-                    pane_id,
-                    tab_id.clone(),
-                    cx.focus_handle(),
-                );
-                kept.push(crate::terminal_split::TerminalWorkspaceTab::new_single(
-                    group_id, pane,
-                ));
-            }
-        }
-
-        self.terminal_ui.terminal_workspaces = kept;
-
-        if self.terminal_ui.terminal_workspaces.is_empty() {
-            self.terminal_ui.active_workspace_group_id = None;
-            return;
-        }
-
-        let valid_active = self
-            .terminal_ui
-            .active_workspace_group_id
-            .as_deref()
-            .is_some_and(|gid| {
-                self.terminal_ui
-                    .terminal_workspaces
-                    .iter()
-                    .any(|w| w.group_id == gid)
-            });
-
-        if !valid_active {
-            let preferred = self
-                .pty_manager
-                .active_tab_id
-                .as_deref()
-                .and_then(|tid| {
-                    self.terminal_ui
-                        .terminal_workspaces
-                        .iter()
-                        .find(|w| w.root.contains_pty_tab(tid))
-                        .map(|w| w.group_id.clone())
-                })
-                .unwrap_or_else(|| self.terminal_ui.terminal_workspaces[0].group_id.clone());
-            self.terminal_ui.active_workspace_group_id = Some(preferred);
-        }
-
-        if let Some(active_gid) = self.terminal_ui.active_workspace_group_id.as_deref() {
-            if let Some(ws) = self
-                .terminal_ui
-                .terminal_workspaces
-                .iter()
-                .find(|w| w.group_id == active_gid)
-            {
-                let focused_tab = ws.focused_pane().pty_tab_id.clone();
-                if self.pty_manager.active_tab_id.as_deref() != Some(focused_tab.as_str()) {
-                    self.pty_manager.active_tab_id = Some(focused_tab);
-                }
-            }
-        }
+        self.terminal_ui
+            .sync_workspaces_with(&mut self.pty_manager, || Some(cx.focus_handle()));
     }
 
     pub fn open_new_terminal_workspace_tab(

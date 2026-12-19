@@ -1,6 +1,5 @@
 use cnx_app::{desktop_state, file_browser, fts_index, workspace_trust};
 use gpui_kit::component::input::InputState;
-use gpui_kit::component::select::SelectState;
 use gpui_kit::gpui::{Entity, FocusHandle, Pixels, Task, WindowHandle};
 use gpui_kit::{gpui, Image, ScrollHandle};
 use std::collections::{HashMap, HashSet};
@@ -278,73 +277,7 @@ pub(crate) struct RenderCaches {
     pub(crate) cross_tool_rules_cache: CrossToolRulesCache,
 }
 
-pub(crate) struct SettingsUiState {
-    pub(crate) settings_general_language: Entity<SelectState<settings::SettingsChoices>>,
-    pub(crate) settings_engine: Entity<SelectState<settings::SettingsChoices>>,
-    pub(crate) settings_auth_provider: Entity<SelectState<settings::SettingsChoices>>,
-    pub(crate) settings_appearance_theme: Entity<SelectState<settings::SettingsChoices>>,
-    pub(crate) settings_footer_language: Entity<SelectState<settings::SettingsChoices>>,
-    pub(crate) settings_footer_theme: Entity<SelectState<settings::SettingsChoices>>,
-    pub(crate) settings_search_input: Entity<InputState>,
-    pub(crate) settings_base_input: Entity<InputState>,
-    pub(crate) settings_key_input: Entity<InputState>,
-    pub(crate) settings_model_input: Entity<InputState>,
-    pub(crate) settings_font_input: Entity<InputState>,
-    pub(crate) settings_code_font_input: Entity<InputState>,
-    pub(crate) settings_terminal_font_input: Entity<InputState>,
-    pub(crate) usage_activity_mode: crate::usage_stats_model::UsageActivityMode,
-    pub(crate) usage_trend_range: crate::usage_stats_model::UsageTrendRange,
-    pub(crate) usage_hovered_cell: Option<(usize, usize)>,
-    pub(crate) usage_hovered_trend_day: Option<usize>,
-    pub(crate) show_settings: bool,
-    pub(crate) settings_section: settings::Section,
-    pub(crate) settings_expanded_cards: HashSet<&'static str>,
-    pub(crate) settings_saved: bool,
-    pub(crate) settings_error: String,
-    pub(crate) extensions_tab: usize,
-    pub(crate) usage_tab: usize,
-    pub(crate) subagent_form_open: bool,
-    pub(crate) custom_prompt_form_open: bool,
-    pub(crate) rule_form_open: bool,
-    pub(crate) hook_form_open: bool,
-    pub(crate) shortcut_editor_open: bool,
-    pub(crate) update_repo_editor_open: bool,
-}
-
-pub(crate) struct ProviderUiState {
-    pub(crate) provider_registry_store: cnx_runtime::provider_registry::ProviderRegistryStore,
-    pub(crate) provider_registry: cnx_runtime::provider_registry::ProviderRegistry,
-    pub(crate) selected_node: settings::ProviderNavSelection,
-    pub(crate) loaded_channel_id: Option<String>,
-    pub(crate) account_label_input: Entity<InputState>,
-    pub(crate) account_oauth_provider: Entity<SelectState<settings::SettingsChoices>>,
-    pub(crate) channel_name_input: Entity<InputState>,
-    pub(crate) channel_base_input: Entity<InputState>,
-    pub(crate) channel_key_input: Entity<InputState>,
-    pub(crate) channel_wire_api: cnx_runtime::provider_registry::WireApi,
-    pub(crate) channel_fetching_id: Option<String>,
-    pub(crate) model_search_input: Entity<InputState>,
-    pub(crate) model_status_filter: settings::ModelStatusFilter,
-    pub(crate) custom_model_input: Entity<InputState>,
-    pub(crate) discovery_open: bool,
-    pub(crate) discovery_channel_id: Option<String>,
-    pub(crate) discovered_models: Vec<cnx_runtime::FetchedModelInfo>,
-    pub(crate) discovery_selected_ids: HashSet<String>,
-    pub(crate) discovery_search_input: Entity<InputState>,
-    pub(crate) discovery_vendor_filter: Option<String>,
-    pub(crate) discovery_unadded_only: bool,
-    pub(crate) probing_model_key: Option<String>,
-    pub(crate) model_probe_results: HashMap<String, cnx_runtime::ModelProbeResult>,
-    pub(crate) editing_metadata_model_key: Option<String>,
-    pub(crate) meta_display_name_input: Entity<InputState>,
-    pub(crate) meta_context_window_input: Entity<InputState>,
-    pub(crate) meta_max_output_input: Entity<InputState>,
-    pub(crate) meta_vision_override: Option<bool>,
-    pub(crate) ccswitch_link_input: Entity<InputState>,
-    pub(crate) ccswitch_preview: Option<cnx_runtime::ccswitch::CcswitchCodexProvider>,
-    pub(crate) ccswitch_activate: bool,
-    pub(crate) ccswitch_error: String,
-}
+pub(crate) use cnx_desktop_settings::{ProviderUiState, SettingsUiState};
 
 pub(crate) struct SidebarState {
     pub(crate) sidebar_visible: bool,
@@ -426,6 +359,7 @@ pub(crate) struct SubViews {
     pub(crate) review_pane_view: Option<Entity<sub_views::ReviewPaneView>>,
     pub(crate) sidebar_view: Option<Entity<sub_views::SidebarView>>,
     pub(crate) transcript_view: Option<Entity<sub_views::TranscriptView>>,
+    pub(crate) settings_view: Option<Entity<sub_views::SettingsPaneView>>,
     pub(crate) epochs: std::cell::Cell<DomainRenderEpochs>,
     pub(crate) domain_gate_active: std::cell::Cell<bool>,
 }
@@ -718,6 +652,9 @@ pub(crate) struct OverlayUiState {
     pub(crate) crash_sentinel: cnx_app::crash_sentinel::CrashSentinelState,
     pub(crate) last_design_audit: Option<cnx_runtime::design_audit::DesignAuditReport>,
     pub(crate) background_close_banner_visible: bool,
+    pub(crate) active_side_chat: Option<cnx_app::companion_routing::EphemeralSideChatSession>,
+    pub(crate) ci_autofix_loop: Option<cnx_app::github::CiAutofixLoopState>,
+    pub(crate) memory_page_index: usize,
 }
 
 pub(crate) struct TranscriptUiState {

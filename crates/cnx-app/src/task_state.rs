@@ -387,6 +387,26 @@ pub struct PlanCandidate {
     pub content: String,
     #[serde(default)]
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blueprint: Option<crate::plan_blueprint::EditablePlanBlueprint>,
+}
+
+impl PlanCandidate {
+    pub fn ensure_blueprint(&mut self) -> &mut crate::plan_blueprint::EditablePlanBlueprint {
+        let msg_id = self.message_id.clone();
+        let rev = self.revision;
+        let content = self.content.clone();
+        self.blueprint.get_or_insert_with(|| {
+            crate::plan_blueprint::parse_plan_markdown_into_blueprint(msg_id, rev, &content)
+        })
+    }
+
+    pub fn compiled_implementation_plan(&self) -> String {
+        match &self.blueprint {
+            Some(bp) if !bp.steps.is_empty() => bp.compile_execution_markdown(),
+            _ => self.content.clone(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

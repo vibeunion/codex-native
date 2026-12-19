@@ -79,7 +79,7 @@ pub use cnx_protocol::AutomationTriggerKind;
 
 pub use crate::task_state::{QueuedPromptItem, QueuedPromptMode};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ArenaCandidate {
     pub session_id: String,
     pub label: String,
@@ -91,6 +91,32 @@ pub struct ArenaCandidate {
     pub diff_summary: String,
     pub tokens: usize,
     pub elapsed_secs: u64,
+    pub files_changed: usize,
+    pub additions: usize,
+    pub deletions: usize,
+    pub verification_passed: Option<bool>,
+    pub verification_badge: Option<String>,
+}
+
+impl ArenaCandidate {
+    pub fn scorecard_summary(&self) -> String {
+        let diff_part = if self.files_changed > 0 || self.additions > 0 || self.deletions > 0 {
+            format!(
+                "{}f +{}/-{}",
+                self.files_changed, self.additions, self.deletions
+            )
+        } else if !self.diff_summary.trim().is_empty() {
+            self.diff_summary.trim().to_string()
+        } else {
+            "0f".to_string()
+        };
+        match (&self.verification_passed, &self.verification_badge) {
+            (_, Some(badge)) if !badge.trim().is_empty() => format!("{diff_part} · {badge}"),
+            (Some(true), _) => format!("{diff_part} · Verify PASS"),
+            (Some(false), _) => format!("{diff_part} · Verify FAIL"),
+            (None, _) => diff_part,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,6 +125,8 @@ pub struct ArenaRun {
     pub prompt: String,
     pub started_at: u64,
     pub candidates: Vec<ArenaCandidate>,
+    pub keep_runner_ups: bool,
+    pub conflict_files: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

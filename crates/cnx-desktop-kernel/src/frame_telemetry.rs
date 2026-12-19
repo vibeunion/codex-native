@@ -19,6 +19,7 @@ pub enum SubViewKind {
     Sidebar,
     ReviewPane,
     TerminalDrawer,
+    SettingsPane,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,6 +38,8 @@ pub struct SubViewWakeCounters {
     pub sidebar: SingleSubViewStats,
     pub review_pane: SingleSubViewStats,
     pub terminal_drawer: SingleSubViewStats,
+    #[serde(default)]
+    pub settings_pane: SingleSubViewStats,
 }
 
 impl SubViewWakeCounters {
@@ -47,6 +50,7 @@ impl SubViewWakeCounters {
             SubViewKind::Sidebar => &mut self.sidebar,
             SubViewKind::ReviewPane => &mut self.review_pane,
             SubViewKind::TerminalDrawer => &mut self.terminal_drawer,
+            SubViewKind::SettingsPane => &mut self.settings_pane,
         }
     }
 }
@@ -120,6 +124,7 @@ impl FrameTelemetrySnapshot {
                 "sidebar": self.sub_views.sidebar,
                 "review_pane": self.sub_views.review_pane,
                 "terminal_drawer": self.sub_views.terminal_drawer,
+                "settings_pane": self.sub_views.settings_pane,
             },
             "prefix_cache": {
                 "full_segment_hits": self.prefix_cache.full_segment_hits,
@@ -137,7 +142,7 @@ impl FrameTelemetrySnapshot {
              - Render Build Latency (P50 / P95 / P99 / Max): {} us / {} us / {} us / {} us\n\
              - Active Burst Frame Interval (P50 / P95 / Est. FPS): {} us / {} us / {:.1} FPS\n\
              - Jank Budget Exceeded (60Hz 16.7ms / 120Hz 8.3ms): {} ({:.2}%) / {} ({:.2}%)\n\
-             - Sub-View Renders [Skipped by Epoch Gate]: Transcript={} [{}], Composer={} [{}], Sidebar={} [{}], Review={} [{}], Terminal={} [{}]\n\
+             - Sub-View Renders [Skipped by Epoch Gate]: Transcript={} [{}], Composer={} [{}], Sidebar={} [{}], Review={} [{}], Terminal={} [{}], Settings={} [{}]\n\
              - Markdown Cache: full_hits={}, prefix_hits={}, cold_parses={}, hit_rate={:.1}%, frozen_prefix={} B\n",
             self.total_frames_recorded,
             self.render_samples,
@@ -163,6 +168,8 @@ impl FrameTelemetrySnapshot {
             self.sub_views.review_pane.skipped_by_epoch_gate,
             self.sub_views.terminal_drawer.renders,
             self.sub_views.terminal_drawer.skipped_by_epoch_gate,
+            self.sub_views.settings_pane.renders,
+            self.sub_views.settings_pane.skipped_by_epoch_gate,
             self.prefix_cache.full_segment_hits,
             self.prefix_cache.incremental_prefix_hits,
             self.prefix_cache.cold_parses,
@@ -240,6 +247,13 @@ impl FrameTelemetryStore {
                     max_render_us: 0,
                 },
                 terminal_drawer: SingleSubViewStats {
+                    wakes: 0,
+                    skipped_by_epoch_gate: 0,
+                    renders: 0,
+                    last_render_us: 0,
+                    max_render_us: 0,
+                },
+                settings_pane: SingleSubViewStats {
                     wakes: 0,
                     skipped_by_epoch_gate: 0,
                     renders: 0,
@@ -414,6 +428,7 @@ mod tests {
         store.record_wake_decision(SubViewKind::Transcript, true);
         store.record_wake_decision(SubViewKind::ReviewPane, false);
         store.record_wake_decision(SubViewKind::TerminalDrawer, false);
+        store.record_wake_decision(SubViewKind::SettingsPane, false);
         store.record_full_segment_cache_hit();
         store.record_incremental_prefix_hit(4096);
         store.record_cold_markdown_parse(1024);
@@ -427,10 +442,12 @@ mod tests {
         assert_eq!(snap.sub_views.review_pane.renders, 0);
         assert_eq!(snap.sub_views.review_pane.skipped_by_epoch_gate, 1);
         assert_eq!(snap.sub_views.terminal_drawer.skipped_by_epoch_gate, 1);
+        assert_eq!(snap.sub_views.settings_pane.skipped_by_epoch_gate, 1);
         assert!((snap.prefix_cache.hit_rate_pct() - 66.666).abs() < 0.5);
 
         let json = snap.to_json_value();
         assert_eq!(json["total_frames_recorded"], 301);
         assert_eq!(json["sub_views"]["review_pane"]["renders"], 0);
+        assert_eq!(json["sub_views"]["settings_pane"]["skipped_by_epoch_gate"], 1);
     }
 }

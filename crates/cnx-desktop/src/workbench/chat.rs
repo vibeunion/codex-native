@@ -1,4 +1,6 @@
 use super::*;
+#[path = "arena_scorecard.rs"]
+mod arena_scorecard;
 
 pub(super) fn awaiting_llm_first_token(
     is_executing: bool,
@@ -256,124 +258,7 @@ impl PiDesktopApp {
             .h_full()
             .children(self.goal_banner(c, cx))
             .when_some(self.aux_ui.active_arena.as_ref(), |col, arena| {
-                col.child(
-                    div()
-                        .w_full()
-                        .px_3()
-                        .py_2()
-                        .border_b_1()
-                        .border_color(rgba(c.card_border))
-                        .bg(rgba(c.card_user_bg))
-                        .v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .h_flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(self.ui_text(12.))
-                                        .font_semibold()
-                                        .text_color(rgb(c.text_primary))
-                                        .child(format!(
-                                            "{} ({} parallel worktrees)",
-                                            self.tr("Best-of-N 并行竞技场", "Best-of-N Parallel Arena"),
-                                            arena.candidates.len()
-                                        )),
-                                )
-                                .child(
-                                    Button::new("arena-dismiss-btn")
-                                        .ghost()
-                                        .xsmall()
-                                        .child("×")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.dismiss_active_arena(cx);
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .h_flex()
-                                .flex_wrap()
-                                .gap_2()
-                                .children(arena.candidates.iter().map(|cand| {
-                                    let view_id = cand.session_id.clone();
-                                    let pick_id = cand.session_id.clone();
-                                    let done = cand.status == "completed";
-                                    div()
-                                        .flex_1()
-                                        .min_w(px(190.))
-                                        .p_2()
-                                        .rounded(px(8.))
-                                        .border_1()
-                                        .border_color(rgba(c.card_border))
-                                        .bg(rgb(c.card_bg))
-                                        .v_flex()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .items_center()
-                                                .justify_between()
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.))
-                                                        .font_semibold()
-                                                        .child(cand.label.clone()),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(10.))
-                                                        .text_color(if done {
-                                                            rgb(c.accent_green)
-                                                        } else {
-                                                            rgb(c.link)
-                                                        })
-                                                        .child(cand.status.clone()),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .truncate()
-                                                .child(format!(
-                                                    "{} · {} tok · {}s",
-                                                    cand.model_id, cand.tokens, cand.elapsed_secs
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .h_flex()
-                                                .gap_1()
-                                                .child(
-                                                    Button::new(format!("arena-view-{}", cand.session_id))
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .child(self.tr("查看", "View"))
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.activate_conversation(&view_id, window, cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new(format!("arena-pick-{}", cand.session_id))
-                                                        .primary()
-                                                        .xsmall()
-                                                        .disabled(!done)
-                                                        .child(self.tr("采纳胜出", "Pick Winner"))
-                                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                                            this.select_arena_winner_action(
-                                                                pick_id.clone(),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        })),
-                                                ),
-                                        )
-                                })),
-                        ),
-                )
+                col.child(self.render_arena_scorecard_banner(arena, *c, cx))
             })
             .when_some(
                 {

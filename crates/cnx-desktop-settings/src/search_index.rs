@@ -1,11 +1,15 @@
-use super::*;
+//! Bilingual settings global search catalog, multi-term matcher, section hit counters,
+//! and progressive Essential / Expert navigation visibility filter.
 
-pub(super) struct SettingsSearchEntry {
+use crate::navigation::{settings_nav_groups, SettingsSection};
+use std::collections::HashMap;
+
+pub struct SettingsSearchEntry {
     pub id: &'static str,
     /// Top-level left-rail section badge owner.
-    pub nav_section: Section,
+    pub nav_section: SettingsSection,
     /// Actual destination section opened on click.
-    pub target_section: Section,
+    pub target_section: SettingsSection,
     pub extensions_tab: Option<usize>,
     pub usage_tab: Option<usize>,
     pub expand_card_id: Option<&'static str>,
@@ -18,11 +22,11 @@ pub(super) struct SettingsSearchEntry {
     pub keywords: &'static str,
 }
 
-pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
+pub const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     SettingsSearchEntry {
         id: "theme-mode",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -36,8 +40,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "language-locale",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -51,8 +55,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "ui-font-size",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -66,8 +70,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "code-diff-font-size",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -81,8 +85,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "terminal-font-size",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -96,8 +100,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "max-conversation-width",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -111,8 +115,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "reduced-motion",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -126,8 +130,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "performance-hud",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -141,8 +145,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "vim-composer",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -156,8 +160,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "voice-whisper",
-        nav_section: Section::General,
-        target_section: Section::General,
+        nav_section: SettingsSection::General,
+        target_section: SettingsSection::General,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: Some("voice-settings-card"),
@@ -171,8 +175,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "providers-channels",
-        nav_section: Section::Providers,
-        target_section: Section::Providers,
+        nav_section: SettingsSection::Providers,
+        target_section: SettingsSection::Providers,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -186,8 +190,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "model-routing-fallback",
-        nav_section: Section::Providers,
-        target_section: Section::Providers,
+        nav_section: SettingsSection::Providers,
+        target_section: SettingsSection::Providers,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: Some("model-routing-card"),
@@ -201,8 +205,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "keyboard-shortcuts",
-        nav_section: Section::Shortcuts,
-        target_section: Section::Shortcuts,
+        nav_section: SettingsSection::Shortcuts,
+        target_section: SettingsSection::Shortcuts,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -216,8 +220,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "mcp-servers-trust",
-        nav_section: Section::AgentCapabilities,
-        target_section: Section::AgentCapabilities,
+        nav_section: SettingsSection::AgentCapabilities,
+        target_section: SettingsSection::AgentCapabilities,
         extensions_tab: Some(0),
         usage_tab: None,
         expand_card_id: None,
@@ -231,8 +235,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "skills-library",
-        nav_section: Section::AgentCapabilities,
-        target_section: Section::Skills,
+        nav_section: SettingsSection::AgentCapabilities,
+        target_section: SettingsSection::Skills,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -246,8 +250,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "hooks-sha256-trust",
-        nav_section: Section::AgentCapabilities,
-        target_section: Section::AgentCapabilities,
+        nav_section: SettingsSection::AgentCapabilities,
+        target_section: SettingsSection::AgentCapabilities,
         extensions_tab: Some(1),
         usage_tab: None,
         expand_card_id: Some("hooks-card"),
@@ -261,8 +265,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "approval-rules-dlp",
-        nav_section: Section::AgentCapabilities,
-        target_section: Section::AgentCapabilities,
+        nav_section: SettingsSection::AgentCapabilities,
+        target_section: SettingsSection::AgentCapabilities,
         extensions_tab: Some(1),
         usage_tab: None,
         expand_card_id: Some("dlp-card"),
@@ -276,8 +280,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "sandbox-network-remote",
-        nav_section: Section::AgentConfig,
-        target_section: Section::AgentConfig,
+        nav_section: SettingsSection::AgentConfig,
+        target_section: SettingsSection::AgentConfig,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: Some("advanced-remote"),
@@ -291,8 +295,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "network-proxy",
-        nav_section: Section::AgentConfig,
-        target_section: Section::AgentConfig,
+        nav_section: SettingsSection::AgentConfig,
+        target_section: SettingsSection::AgentConfig,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: Some("advanced-proxy"),
@@ -306,8 +310,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "subagents-personality",
-        nav_section: Section::Subagents,
-        target_section: Section::Subagents,
+        nav_section: SettingsSection::Subagents,
+        target_section: SettingsSection::Subagents,
         extensions_tab: None,
         usage_tab: None,
         expand_card_id: None,
@@ -321,8 +325,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "usage-heatmap-dashboard",
-        nav_section: Section::Activity,
-        target_section: Section::Activity,
+        nav_section: SettingsSection::Activity,
+        target_section: SettingsSection::Activity,
         extensions_tab: None,
         usage_tab: Some(0),
         expand_card_id: None,
@@ -336,8 +340,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "budget-caps-otlp",
-        nav_section: Section::Activity,
-        target_section: Section::Activity,
+        nav_section: SettingsSection::Activity,
+        target_section: SettingsSection::Activity,
         extensions_tab: None,
         usage_tab: Some(0),
         expand_card_id: Some("budget-card"),
@@ -351,8 +355,8 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
     SettingsSearchEntry {
         id: "gist-sync-backup-bundle",
-        nav_section: Section::Activity,
-        target_section: Section::Activity,
+        nav_section: SettingsSection::Activity,
+        target_section: SettingsSection::Activity,
         extensions_tab: None,
         usage_tab: Some(1),
         expand_card_id: None,
@@ -366,7 +370,7 @@ pub(super) const SETTINGS_SEARCH_CATALOG: &[SettingsSearchEntry] = &[
     },
 ];
 
-pub(super) fn filter_settings_search(query: &str) -> Vec<&'static SettingsSearchEntry> {
+pub fn filter_settings_search(query: &str) -> Vec<&'static SettingsSearchEntry> {
     let trimmed = query.trim();
     if trimmed.is_empty() {
         return Vec::new();
@@ -396,9 +400,9 @@ pub(super) fn filter_settings_search(query: &str) -> Vec<&'static SettingsSearch
         .collect()
 }
 
-pub(super) fn section_search_match_counts(
+pub fn section_search_match_counts(
     hits: &[&'static SettingsSearchEntry],
-) -> HashMap<Section, usize> {
+) -> HashMap<SettingsSection, usize> {
     let mut counts = HashMap::new();
     for hit in hits {
         *counts.entry(hit.nav_section).or_insert(0) += 1;
@@ -406,277 +410,41 @@ pub(super) fn section_search_match_counts(
     counts
 }
 
-impl PiDesktopApp {
-    pub(crate) fn active_settings_search_hit_count(&self, cx: &App) -> usize {
-        let query = self.settings_ui.settings_search_input.read(cx).value();
-        filter_settings_search(query.as_ref()).len()
-    }
-
-    pub(crate) fn visible_settings_nav_section_keys(&self, cx: &App) -> Vec<&'static str> {
-        let query = self.settings_ui.settings_search_input.read(cx).value();
-        let search_active = !query.trim().is_empty();
-        let mut visible = Vec::new();
-        for (_, sections) in settings_nav_groups() {
-            for &section in sections {
-                let is_essential = matches!(
-                    section,
-                    Section::General
-                        | Section::Appearance
-                        | Section::Providers
-                        | Section::Shortcuts
-                        | Section::Skills
-                );
-                let currently_active = self.settings_ui.settings_section == section;
-                if !self.preferences.settings_expert_mode
-                    && !search_active
-                    && !is_essential
-                    && !currently_active
-                {
-                    continue;
-                }
-                visible.push(section.key());
-            }
-        }
-        visible
-    }
-
-    pub(super) fn jump_to_settings_search_entry(
-        &mut self,
-        entry: &'static SettingsSearchEntry,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.settings_ui.settings_section = entry.target_section;
-        self.preferences.settings_section = Some(entry.target_section.key().into());
-        if let Some(ext_tab) = entry.extensions_tab {
-            self.settings_ui.extensions_tab = ext_tab;
-        }
-        if let Some(u_tab) = entry.usage_tab {
-            self.settings_ui.usage_tab = u_tab;
-        }
-        if let Some(card_id) = entry.expand_card_id {
-            self.settings_ui.settings_expanded_cards.insert(card_id);
-        }
-        self.settings_ui
-            .settings_search_input
-            .update(cx, |inp, cx| {
-                inp.set_value(String::new(), window, cx);
-            });
-        self.settings_ui.settings_error.clear();
-        self.persist_active_session();
-        cx.notify();
-    }
-
-    pub(super) fn render_settings_search_results(
-        &self,
-        query: &str,
-        hits: &[&'static SettingsSearchEntry],
-        c: &ThemeColors,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let is_zh = self.language == Language::Chinese;
-        let font_size = self.ui_text(14.);
-        let small_size = self.ui_text(12.);
-
-        let header_text = if is_zh {
-            format!("找到 {} 项与 “{}” 匹配的设置", hits.len(), query.trim())
-        } else {
-            format!("{} setting(s) matching \"{}\"", hits.len(), query.trim())
-        };
-
-        let mut container = div().v_flex().w_full().gap(px(16.)).child(
-            div()
-                .h_flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(small_size)
-                        .text_color(rgba(c.muted_foreground))
-                        .child(header_text),
-                )
-                .child(
-                    Button::new("settings-search-clear-btn")
-                        .ghost()
-                        .small()
-                        .h(px(28.))
-                        .rounded(px(6.))
-                        .child(self.tr("清除搜索", "Clear search"))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.settings_ui
-                                .settings_search_input
-                                .update(cx, |inp, cx| {
-                                    inp.set_value(String::new(), window, cx);
-                                });
-                            cx.notify();
-                        })),
-                ),
-        );
-
-        if hits.is_empty() {
-            return container
-                .child(
-                    card(c).child(
-                        div()
-                            .px(px(20.))
-                            .py(px(28.))
-                            .v_flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                Icon::new(Glyph::Search)
-                                    .size(px(20.))
-                                    .text_color(rgba(c.foreground_subtlest)),
-                            )
-                            .child(
-                                div()
-                                    .text_size(font_size)
-                                    .font_medium()
-                                    .text_color(rgb(c.text_primary))
-                                    .child(self.tr(
-                                        "未找到匹配的设置项",
-                                        "No matching settings found",
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(small_size)
-                                    .text_color(rgba(c.muted_foreground))
-                                    .child(self.tr(
-                                        "试试输入“字号”、“终端”、“热力图”、“MCP”、“Hook”或“代理”。",
-                                        "Try keywords like \"font\", \"terminal\", \"heatmap\", \"MCP\", \"hook\", or \"proxy\".",
-                                    )),
-                            ),
-                    ),
-                )
-                .into_any_element();
-        }
-
-        let ordered_sections = [
-            Section::General,
-            Section::Providers,
-            Section::Shortcuts,
-            Section::AgentCapabilities,
-            Section::Subagents,
-            Section::Activity,
-        ];
-
-        for sec in ordered_sections {
-            let group_hits: Vec<&'static SettingsSearchEntry> = hits
-                .iter()
-                .copied()
-                .filter(|e| e.nav_section == sec)
-                .collect();
-            if group_hits.is_empty() {
+pub fn visible_settings_nav_sections(
+    active_section: SettingsSection,
+    expert_mode: bool,
+    search_active: bool,
+) -> Vec<SettingsSection> {
+    let mut visible = Vec::new();
+    for (_, sections) in settings_nav_groups() {
+        for &section in sections {
+            let currently_active = active_section == section;
+            if !expert_mode && !search_active && !section.is_essential() && !currently_active {
                 continue;
             }
-
-            let mut group_card = card(c);
-            for (idx, entry) in group_hits.into_iter().enumerate() {
-                let title = if is_zh {
-                    entry.title_zh
-                } else {
-                    entry.title_en
-                };
-                let desc = if is_zh { entry.desc_zh } else { entry.desc_en };
-                let crumb = if is_zh {
-                    entry.breadcrumb_zh
-                } else {
-                    entry.breadcrumb_en
-                };
-                if idx > 0 {
-                    group_card =
-                        group_card.child(div().h(px(1.)).w_full().bg(rgba(c.settings_border)));
-                }
-                group_card = group_card.child(
-                    div()
-                        .id(SharedString::from(format!(
-                            "settings-search-hit-{}",
-                            entry.id
-                        )))
-                        .w_full()
-                        .px(px(16.))
-                        .py(px(12.))
-                        .h_flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgba(c.hover)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.jump_to_settings_search_entry(entry, window, cx);
-                        }))
-                        .child(
-                            div()
-                                .v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(3.))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .px(px(6.))
-                                                .py(px(1.))
-                                                .rounded(px(5.))
-                                                .bg(rgba(c.card_user_bg))
-                                                .text_size(px(11.))
-                                                .text_color(rgba(c.foreground_subtle))
-                                                .child(crumb),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(font_size)
-                                                .font_medium()
-                                                .text_color(rgb(c.text_primary))
-                                                .child(title),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(small_size)
-                                        .text_color(rgba(c.muted_foreground))
-                                        .child(desc),
-                                ),
-                        )
-                        .child(
-                            Icon::new(Glyph::ChevronRight)
-                                .size(px(15.))
-                                .flex_shrink_0()
-                                .text_color(rgba(c.foreground_subtlest)),
-                        ),
-                );
-            }
-
-            container = container.child(
-                div()
-                    .v_flex()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .text_size(small_size)
-                            .font_semibold()
-                            .text_color(rgba(c.foreground_subtle))
-                            .child(sec.label(self.language)),
-                    )
-                    .child(group_card),
-            );
+            visible.push(section);
         }
-
-        container.into_any_element()
     }
+    visible
+}
+
+pub fn visible_settings_nav_section_keys(
+    active_section: SettingsSection,
+    expert_mode: bool,
+    search_active: bool,
+) -> Vec<&'static str> {
+    visible_settings_nav_sections(active_section, expert_mode, search_active)
+        .into_iter()
+        .map(SettingsSection::key)
+        .collect()
 }
 
 #[cfg(test)]
-mod search_tests {
-    use super::{filter_settings_search, section_search_match_counts, Section};
+mod tests {
+    use super::{
+        filter_settings_search, section_search_match_counts, visible_settings_nav_section_keys,
+    };
+    use crate::navigation::SettingsSection;
 
     #[test]
     fn bilingual_multi_term_settings_search_finds_exact_destinations() {
@@ -685,17 +453,43 @@ mod search_tests {
 
         let zh_heatmap = filter_settings_search("热力图 token");
         assert_eq!(zh_heatmap.len(), 1);
-        assert_eq!(zh_heatmap[0].target_section, Section::Activity);
+        assert_eq!(zh_heatmap[0].target_section, SettingsSection::Activity);
         assert_eq!(zh_heatmap[0].usage_tab, Some(0));
 
         let mcp_hits = filter_settings_search(".mcp.json");
-        assert!(
-            mcp_hits
-                .iter()
-                .any(|e| e.target_section == Section::AgentCapabilities
-                    && e.extensions_tab == Some(0))
-        );
+        assert!(mcp_hits.iter().any(|e| {
+            e.target_section == SettingsSection::AgentCapabilities && e.extensions_tab == Some(0)
+        }));
         let counts = section_search_match_counts(&mcp_hits);
-        assert_eq!(counts.get(&Section::AgentCapabilities).copied(), Some(1));
+        assert_eq!(
+            counts.get(&SettingsSection::AgentCapabilities).copied(),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn essential_and_expert_nav_visibility_filters_cleanly() {
+        let essential = visible_settings_nav_section_keys(SettingsSection::General, false, false);
+        assert_eq!(essential, vec!["general", "providers", "shortcuts"]);
+
+        let active_expert =
+            visible_settings_nav_section_keys(SettingsSection::Activity, false, false);
+        assert_eq!(
+            active_expert,
+            vec!["general", "providers", "shortcuts", "activity"]
+        );
+
+        let all_expert = visible_settings_nav_section_keys(SettingsSection::General, true, false);
+        assert_eq!(
+            all_expert,
+            vec![
+                "general",
+                "providers",
+                "shortcuts",
+                "agent-capabilities",
+                "subagents",
+                "activity"
+            ]
+        );
     }
 }

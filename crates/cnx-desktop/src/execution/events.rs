@@ -797,10 +797,14 @@ impl PiDesktopApp {
                         .as_ref()
                         .map(|p| p.revision.saturating_add(1))
                         .unwrap_or(1);
+                    let bp = cnx_app::plan_blueprint::parse_plan_markdown_into_blueprint(
+                        &msg_id, revision, &content,
+                    );
                     state.plan_candidate = Some(crate::task_state::PlanCandidate {
                         message_id: msg_id,
                         content,
                         revision,
+                        blueprint: Some(bp),
                     });
                     state.approved_plan = None;
                 }
@@ -1196,7 +1200,66 @@ impl PiDesktopApp {
                     };
                     cand.tokens = session_tokens;
                     cand.elapsed_secs = now_s.saturating_sub(started);
+                    if let Some(fc) = self
+                        .task_states
+                        .get(session_id)
+                        .and_then(|ts| ts.file_changes.values().last())
+                    {
+                        cand.files_changed = fc.items.len();
+                        cand.additions = fc.total_additions().unwrap_or(0);
+                        cand.deletions = fc.total_deletions().unwrap_or(0);
+                    }
                     cand.diff_summary = session_diff_summary.clone();
+                }
+            }
+        }
+        if session_id == self.session.id {
+            let ws = self.active_workspace_dir();
+            let active_rules: Vec<String> =
+                cnx_runtime::workspace_context::discover_instructions_for_paths(&ws, None, &[])
+                    .into_iter()
+                    .map(|i| i.label)
+                    .filter(|l| !self.aux_ui.disabled_instruction_labels.contains(l))
+                    .collect();
+            let active_memories: Vec<String> = if self
+                .session
+                .memory_read_enabled
+                .unwrap_or(self.preferences.use_local_memories)
+                && self.aux_ui.context_include_memories
+            {
+                self.sync_remote
+                    .local_memories
+                    .iter()
+                    .take(4)
+                    .map(|m| m.title.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let active_skills: Vec<String> = self
+                .session
+                .messages
+                .iter()
+                .rev()
+                .find(|m| m.role == cnx_runtime::Role::User)
+                .and_then(|m| m.skills.clone())
+                .unwrap_or_default();
+            let occ_pct = ((session_tokens as u128 * 100) / 128_000u128).min(100) as u8;
+            if let Some(last_asst) = self
+                .session
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())
+            {
+                let prov = cnx_protocol::TurnProvenance {
+                    active_rules,
+                    active_skills,
+                    active_memories,
+                    context_occupancy_pct: Some(occ_pct),
+                };
+                if !prov.is_empty() {
+                    last_asst.provenance = Some(prov);
                 }
             }
         }

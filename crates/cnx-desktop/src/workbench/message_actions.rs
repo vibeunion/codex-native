@@ -152,13 +152,18 @@ impl PiDesktopApp {
             }
             if has_table {
                 let csv_src = text.clone();
+                let export_csv_src = text.clone();
+                let export_msg_id = id.clone();
                 let tsv_src = text;
                 row = row
                     .child(
                         Button::new(format!("copy-tbl-csv-{message_id}"))
                             .ghost()
                             .xsmall()
-                            .tooltip(self.tr("复制首个 Markdown 表格为 CSV", "Copy table as CSV"))
+                            .tooltip(self.tr(
+                                "复制首个 Markdown 表格为 CSV 到剪贴板",
+                                "Copy Markdown table as CSV to clipboard",
+                            ))
                             .child("CSV")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(csv_data) =
@@ -178,7 +183,10 @@ impl PiDesktopApp {
                         Button::new(format!("copy-tbl-tsv-{message_id}"))
                             .ghost()
                             .xsmall()
-                            .tooltip(self.tr("复制首个 Markdown 表格为 TSV", "Copy table as TSV"))
+                            .tooltip(self.tr(
+                                "复制首个 Markdown 表格为 TSV（可直接粘贴至电子表格）",
+                                "Copy Markdown table as TSV for spreadsheets",
+                            ))
                             .child("TSV")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(tsv_data) =
@@ -193,7 +201,80 @@ impl PiDesktopApp {
                                     cx.notify();
                                 }
                             })),
+                    )
+                    .child(
+                        Button::new(format!("export-tbl-csv-{message_id}"))
+                            .ghost()
+                            .xsmall()
+                            .tooltip(self.tr(
+                                "导出首个 Markdown 表格到工作区 .codex/exports/table-*.csv",
+                                "Save Markdown table to workspace .codex/exports/table-*.csv",
+                            ))
+                            .child(".csv ↗")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(csv_text) =
+                                    cnx_runtime::office_region::markdown_table_to_csv(&export_csv_src)
+                                        .or_else(|| {
+                                            extract_first_markdown_table_delimited(
+                                                &export_csv_src,
+                                                ',',
+                                            )
+                                        })
+                                {
+                                    let out_dir = this
+                                        .active_workspace_dir()
+                                        .join(".codex")
+                                        .join("exports");
+                                    let _ = std::fs::create_dir_all(&out_dir);
+                                    let short_id: String =
+                                        export_msg_id.chars().take(8).collect();
+                                    let out_path =
+                                        out_dir.join(format!("table-{short_id}.csv"));
+                                    if std::fs::write(&out_path, csv_text).is_ok() {
+                                        this.status_message = format!(
+                                            "{}: {}",
+                                            this.tr("已导出 CSV", "Exported CSV"),
+                                            out_path.display()
+                                        );
+                                        cx.notify();
+                                    }
+                                }
+                            })),
                     );
+            }
+            if let Some(prov) = self
+                .session
+                .messages
+                .iter()
+                .find(|m| m.id == message_id)
+                .and_then(|m| m.provenance.as_ref())
+                .filter(|p| !p.is_empty())
+            {
+                let badge = if self.language == Language::Chinese {
+                    format!(
+                        "溯源: {} 规则 · {} 技能 · {} 记忆",
+                        prov.active_rules.len(),
+                        prov.active_skills.len(),
+                        prov.active_memories.len()
+                    )
+                } else {
+                    format!(
+                        "Provenance: {}R · {}S · {}M",
+                        prov.active_rules.len(),
+                        prov.active_skills.len(),
+                        prov.active_memories.len()
+                    )
+                };
+                row = row.child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded(px(4.))
+                        .bg(rgba(c.card_user_bg))
+                        .text_size(px(10.))
+                        .text_color(rgba(c.foreground_subtle))
+                        .child(badge),
+                );
             }
             let regen_id = id.clone();
             let save_kb_id = id.clone();

@@ -1561,7 +1561,14 @@ impl PiDesktopApp {
                     cx.notify();
                     return;
                 }
-                crate::workbench::SlashCommand::OpenSideChat => {
+                crate::workbench::SlashCommand::OpenSideChat { quote } => {
+                    self.overlay_ui.active_side_chat = Some(
+                        cnx_app::companion_routing::build_ephemeral_side_chat(
+                            &self.session,
+                            quote.as_deref(),
+                            20,
+                        ),
+                    );
                     crate::popout_window::open_quick_ask_window(
                         cx.entity().downgrade(),
                         self.language,
@@ -1654,6 +1661,45 @@ impl PiDesktopApp {
                 }
                 crate::workbench::SlashCommand::RunDesignCheck { auto_fix } => {
                     self.run_workspace_design_audit_action(auto_fix, Some(window), cx);
+                    return;
+                }
+                crate::workbench::SlashCommand::ReloadWorkspace => {
+                    let ws = self.active_workspace_dir();
+                    let mem_path = cnx_runtime::local_memory::default_memory_store_path();
+                    self.sync_remote.local_memories =
+                        cnx_runtime::local_memory::load_memories(&mem_path);
+                    self.skill_registry =
+                        cnx_runtime::SkillRegistry::with_workspace_skills(&ws);
+                    let mcp_cnt = self.preferences.mcp_servers.len();
+                    let summary = cnx_app::config_inspector::reload_workspace_context_snapshot(
+                        &ws, &mem_path, mcp_cnt,
+                    );
+                    self.status_message =
+                        summary.format_notice(self.language == Language::Chinese);
+                    self.notify_composer(cx);
+                    cx.notify();
+                    return;
+                }
+                crate::workbench::SlashCommand::DebugConfig => {
+                    let ws = self.active_workspace_dir();
+                    let dep_policy = cnx_app::global_deployment_store().policy();
+                    let managed_active = dep_policy.managed;
+                    let disallow_full =
+                        dep_policy.managed && dep_policy.security.require_approval_for_high_risk;
+                    let report = cnx_app::config_inspector::inspect_effective_config_layers(
+                        &ws,
+                        &self.session,
+                        &self.preferences,
+                        managed_active,
+                        disallow_full,
+                    );
+                    let md = report.format_markdown(self.language == Language::Chinese);
+                    self.session
+                        .messages
+                        .push(cnx_runtime::Message::assistant(md));
+                    self.persist_active_session();
+                    self.notify_transcript(cx);
+                    cx.notify();
                     return;
                 }
                 crate::workbench::SlashCommand::SetWorkbenchMode { mode } => {
@@ -1810,6 +1856,36 @@ impl PiDesktopApp {
                         Some("consolidate" | "merge" | "llm") => {
                             let sid = self.session.id.clone();
                             self.consolidate_session_memories_llm_action(&sid, false, cx);
+                        }
+                        Some("read-only" | "readonly") => {
+                            self.session.memory_read_enabled = Some(true);
+                            self.session.memory_write_enabled = Some(false);
+                            self.persist_active_session();
+                            self.status_message = self
+                                .tr(
+                                    "本会话已切换为只读记忆模式（读取已有记忆，不写入新记忆）",
+                                    "Session memory set to read-only (uses existing memories, contributes none)",
+                                )
+                                .into();
+                            cx.notify();
+                        }
+                        Some("off" | "disable") => {
+                            self.session.memory_read_enabled = Some(false);
+                            self.session.memory_write_enabled = Some(false);
+                            self.persist_active_session();
+                            self.status_message = self
+                                .tr("已在本会话停用跨会话记忆读写", "Disabled memory read & write for this session")
+                                .into();
+                            cx.notify();
+                        }
+                        Some("on" | "enable" | "inherit") => {
+                            self.session.memory_read_enabled = Some(true);
+                            self.session.memory_write_enabled = Some(true);
+                            self.persist_active_session();
+                            self.status_message = self
+                                .tr("已在本会话启用跨会话记忆读写", "Enabled memory read & write for this session")
+                                .into();
+                            cx.notify();
                         }
                         Some("export") => {
                             self.export_workspace_memory_md_action(cx);

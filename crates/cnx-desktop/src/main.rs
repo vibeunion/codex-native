@@ -14,7 +14,7 @@ use cnx_runtime::{
     PolicyProfile, Session,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
-use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::select::SelectEvent;
 use gpui_kit::component::*;
 use gpui_kit::*;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,6 @@ mod app_state;
 mod automation_ui;
 mod bootstrap;
 pub(crate) mod brand_icons;
-mod cdp_canvas;
 mod command_palette;
 mod diagnostics;
 mod execution;
@@ -67,6 +66,7 @@ pub(crate) use cnx_desktop_kernel::{
     trajectory_model, transcript_scroll, ui_action, usage_stats_model, widget_state_model,
 };
 pub(crate) use cnx_desktop_terminal::{pty_terminal, terminal_split};
+pub(crate) use cnx_desktop_workspace_tools::cdp_canvas;
 pub(crate) use cnx_app::{
     agentconfig_links, agentconfig_sources, codex_import, desktop_state, file_browser, fts_index,
     github, i18n, review, session_store, task_state, workspace_trust, workspace_watch,

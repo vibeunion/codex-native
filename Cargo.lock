@@ -1480,6 +1480,11 @@ dependencies = [
  "base64 0.23.1",
  "cnx-app",
  "cnx-desktop-kernel",
+ "cnx-desktop-review",
+ "cnx-desktop-settings",
+ "cnx-desktop-terminal",
+ "cnx-desktop-workflows",
+ "cnx-desktop-workspace-tools",
  "cnx-protocol",
  "cnx-runtime",
  "cpal",
@@ -1514,6 +1519,69 @@ dependencies = [
  "gpui-kit",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "cnx-desktop-review"
+version = "0.4.26"
+dependencies = [
+ "cnx-app",
+ "cnx-desktop-kernel",
+ "cnx-protocol",
+ "cnx-runtime",
+ "gpui-kit",
+]
+
+[[package]]
+name = "cnx-desktop-settings"
+version = "0.4.26"
+dependencies = [
+ "cnx-app",
+ "cnx-desktop-kernel",
+ "cnx-protocol",
+ "cnx-runtime",
+ "gpui-kit",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "cnx-desktop-terminal"
+version = "0.4.26"
+dependencies = [
+ "anyhow",
+ "cnx-app",
+ "cnx-desktop-kernel",
+ "cnx-protocol",
+ "cnx-runtime",
+ "gpui-kit",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "cnx-desktop-workflows"
+version = "0.4.26"
+dependencies = [
+ "cnx-app",
+ "cnx-desktop-kernel",
+ "cnx-protocol",
+ "cnx-runtime",
+ "gpui-kit",
+]
+
+[[package]]
+name = "cnx-desktop-workspace-tools"
+version = "0.4.26"
+dependencies = [
+ "anyhow",
+ "cnx-app",
+ "cnx-desktop-kernel",
+ "cnx-protocol",
+ "cnx-runtime",
+ "gpui-kit",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

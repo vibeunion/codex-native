@@ -38,6 +38,97 @@ fn unix_secs() -> u64 {
         .as_secs()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryConsolidationGate {
+    pub session_idle: bool,
+    pub has_untrusted_external_context: bool,
+    pub disable_on_external_context: bool,
+    pub remaining_quota_pct: Option<u8>,
+    pub min_quota_pct: u8,
+    pub require_write_confirmation: bool,
+    pub session_write_allowed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryWriteDecision {
+    AllowAutoWrite,
+    RequireUserConfirmation,
+    SkipDisabledBySession,
+    SkipSessionActive,
+    SkipUntrustedExternalContext,
+    SkipLowQuota,
+}
+
+/// Evaluates whether background memory extraction/consolidation is safe and permitted to run.
+pub fn evaluate_memory_write_gate(gate: &MemoryConsolidationGate) -> MemoryWriteDecision {
+    if !gate.session_write_allowed {
+        return MemoryWriteDecision::SkipDisabledBySession;
+    }
+    if !gate.session_idle {
+        return MemoryWriteDecision::SkipSessionActive;
+    }
+    if gate.disable_on_external_context && gate.has_untrusted_external_context {
+        return MemoryWriteDecision::SkipUntrustedExternalContext;
+    }
+    if let Some(rem) = gate.remaining_quota_pct {
+        if rem < gate.min_quota_pct {
+            return MemoryWriteDecision::SkipLowQuota;
+        }
+    }
+    if gate.require_write_confirmation {
+        return MemoryWriteDecision::RequireUserConfirmation;
+    }
+    MemoryWriteDecision::AllowAutoWrite
+}
+
+/// Detects whether a session ingested untrusted external web pages, browser DOM snapshots,
+/// or third-party MCP tool outputs that could carry indirect prompt-injection payloads.
+pub fn session_contains_untrusted_external_context(session: &Session) -> bool {
+    const EXTERNAL_TOOLS: &[&str] = &[
+        "web_search",
+        "web_fetch",
+        "browse",
+        "browser",
+        "mcp_read_resource",
+    ];
+    for msg in &session.messages {
+        if let Some(calls) = &msg.tool_calls {
+            if calls.iter().any(|c| {
+                c.name.starts_with("mcp__")
+                    || EXTERNAL_TOOLS
+                        .iter()
+                        .any(|ext| c.name.eq_ignore_ascii_case(ext))
+            }) {
+                return true;
+            }
+        }
+        if let Some(res) = &msg.tool_result {
+            if res.name.starts_with("mcp__")
+                || EXTERNAL_TOOLS
+                    .iter()
+                    .any(|ext| res.name.eq_ignore_ascii_case(ext))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Paginates sorted memory items cleanly, returning `(page_slice, total_pages)` without a hard 24-item cap.
+pub fn paginate_memories(items: &[MemoryItem], page: usize, page_size: usize) -> (&[MemoryItem], usize) {
+    let per_page = page_size.max(1);
+    if items.is_empty() {
+        return (&[], 1);
+    }
+    let total_pages = items.len().div_ceil(per_page);
+    let clamped_page = page.min(total_pages - 1);
+    let start = clamped_page * per_page;
+    let end = (start + per_page).min(items.len());
+    (&items[start..end], total_pages)
+}
+
 pub fn default_memory_store_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

@@ -894,8 +894,8 @@ impl PiDesktopApp {
                                     .rounded(px(8.))
                                     .selected(is_office_wb)
                                     .tooltip(self.tr(
-                                        "切换研发模式 / 办公研究模式（自适应面板与首屏引导）",
-                                        "Toggle Coding vs. Office & Research workbench mode",
+                                        "切换研发模式 / 办公研究模式 (⌘⇧E / Ctrl+Shift+E)：自适应面板与首屏引导",
+                                        "Toggle Coding vs. Office & Research mode (⌘⇧E / Ctrl+Shift+E)",
                                     ))
                                     .child(
                                         div()

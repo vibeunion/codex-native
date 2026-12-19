@@ -1,4 +1,6 @@
-use crate::theme::ThemeColors;
+//! Pure-leaf settings input field border transition primitive respecting reduced motion.
+
+use cnx_desktop_kernel::theme::ThemeColors;
 use gpui_kit::base::{transition, Transition};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::StyledExt;
@@ -39,7 +41,7 @@ struct Interaction {
 }
 
 #[derive(IntoElement)]
-pub(super) struct SettingsField {
+pub struct SettingsField {
     state: Entity<InputState>,
     input: Input,
     colors: ThemeColors,
@@ -47,7 +49,7 @@ pub(super) struct SettingsField {
 }
 
 impl SettingsField {
-    pub(super) fn new(
+    pub fn new(
         state: &Entity<InputState>,
         input: Input,
         colors: &ThemeColors,
@@ -101,7 +103,7 @@ impl RenderOnce for SettingsField {
 #[cfg(test)]
 mod tests {
     use super::{border_target, duration, field_shell, BORDER_TRAVEL};
-    use crate::theme::ThemeColors;
+    use cnx_desktop_kernel::theme::ThemeColors;
     use gpui_kit::base::Interpolate;
     use gpui_kit::{px, relative, rgba, Hsla, Styled};
     use std::time::Duration;

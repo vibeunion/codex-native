@@ -210,9 +210,9 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
     SlashCommandSpec {
         name: "side",
         aliases: &["btw"],
-        usage: "/side",
-        summary_zh: "弹出独立侧聊浮窗（Quick Ask），不打断当前主线程上下文",
-        summary_en: "Open a floating side-chat window without polluting the active thread",
+        usage: "/side [quote]",
+        summary_zh: "基于当前主线程只读上下文弹出临时旁路侧聊浮窗（关闭即销毁，不污染主线历史）",
+        summary_en: "Open a read-only context-inheriting ephemeral side chat without polluting the main thread",
     },
     SlashCommandSpec {
         name: "ps",
@@ -340,6 +340,20 @@ pub const BUILTIN_SLASH_COMMANDS: &[SlashCommandSpec] = &[
         summary_zh: "切换本会话审批复核器（默认人工确认 user，或开启低风险自动复核 auto_review）",
         summary_en: "Switch approvals reviewer (`user` manual confirmation or `auto_review` low-risk auto-approver)",
     },
+    SlashCommandSpec {
+        name: "reload",
+        aliases: &["refresh-context"],
+        usage: "/reload",
+        summary_zh: "在当前会话内无损热重载磁盘规则文件 (AGENTS.md)、技能、本地记忆与 MCP 服务",
+        summary_en: "Hot-reload workspace rules (AGENTS.md), skills, memories, and MCP servers in place",
+    },
+    SlashCommandSpec {
+        name: "debug-config",
+        aliases: &["cfg-layers"],
+        usage: "/debug-config",
+        summary_zh: "按优先级顺序诊断当前生效配置层与规则合并链路",
+        summary_en: "Inspect effective configuration layers and merged instruction precedence",
+    },
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -379,7 +393,7 @@ pub enum SlashCommand {
     OpenDiff { scope: Option<String> },
     OpenSkills,
     OpenPlugins,
-    OpenSideChat,
+    OpenSideChat { quote: Option<String> },
     ShowBackgroundPs,
     StopActiveRun,
     ToggleVim { enabled: Option<bool> },
@@ -397,6 +411,8 @@ pub enum SlashCommand {
     SetWorkbenchMode { mode: Option<String> },
     SetReplyLanguage { lang: Option<String> },
     SetApprovalsReviewer { mode: Option<String> },
+    ReloadWorkspace,
+    DebugConfig,
     DetachWindow { target: Option<String> },
     SaveSessionSkill { arg: Option<String> },
 }
@@ -504,7 +520,7 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "diff" => Some(SlashCommand::OpenDiff { scope: opt_rest }),
         "skills" => Some(SlashCommand::OpenSkills),
         "plugins" => Some(SlashCommand::OpenPlugins),
-        "side" | "btw" => Some(SlashCommand::OpenSideChat),
+        "side" | "btw" => Some(SlashCommand::OpenSideChat { quote: opt_rest }),
         "ps" => Some(SlashCommand::ShowBackgroundPs),
         "stop" | "interrupt" => Some(SlashCommand::StopActiveRun),
         "vim" => {
@@ -550,6 +566,8 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "workbench" | "wb-mode" => Some(SlashCommand::SetWorkbenchMode { mode: opt_rest }),
         "reply-lang" => Some(SlashCommand::SetReplyLanguage { lang: opt_rest }),
         "reviewer" | "auto-review" => Some(SlashCommand::SetApprovalsReviewer { mode: opt_rest }),
+        "reload" | "refresh-context" => Some(SlashCommand::ReloadWorkspace),
+        "debug-config" | "cfg-layers" => Some(SlashCommand::DebugConfig),
         _ => None,
     }
 }
@@ -790,7 +808,15 @@ mod tests {
         );
         assert_eq!(
             parse_slash_command("/side"),
-            Some(SlashCommand::OpenSideChat)
+            Some(SlashCommand::OpenSideChat { quote: None })
+        );
+        assert_eq!(
+            parse_slash_command("/reload"),
+            Some(SlashCommand::ReloadWorkspace)
+        );
+        assert_eq!(
+            parse_slash_command("/debug-config"),
+            Some(SlashCommand::DebugConfig)
         );
         assert_eq!(
             parse_slash_command("/ps"),
