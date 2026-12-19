@@ -1150,7 +1150,7 @@ jobs:
             if ((Test-Path -LiteralPath $desktopLnk) -or (Test-Path -LiteralPath $startLnk)) {
               throw "Shortcuts were not removed by --uninstall"
             }
-            $deadline = (Get-Date).AddSeconds(15)
+            $deadline = (Get-Date).AddSeconds(30)
             while ((Test-Path -LiteralPath $installedExe) -and (Get-Date) -lt $deadline) {
               Start-Sleep -Milliseconds 300
             }

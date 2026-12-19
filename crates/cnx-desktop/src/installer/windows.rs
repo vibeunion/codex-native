@@ -643,9 +643,7 @@ pub(super) fn schedule_self_delete(dir: &Path, executable_name: &str) -> Result<
     // retries unlocking the exiting executable up to 25 times, and deletes only installed
     // files while leaving any user-added files intact (`rd` without `/s` on parent dirs).
     let cleanup_cmd = concat!(
-        r#"for /L %i in (1,1,25) do @(if exist "%CNX_UNINSTALL_DIR%\%CNX_UNINSTALL_EXE%" ("#,
-        r#"del /f /q "%CNX_UNINSTALL_DIR%\%CNX_UNINSTALL_EXE%" >NUL 2>&1 & "#,
-        r#"if exist "%CNX_UNINSTALL_DIR%\%CNX_UNINSTALL_EXE%" ping -n 2 127.0.0.1 >NUL 2>&1)) & "#,
+        r#"for /L %i in (1,1,25) do @(if exist "%CNX_UNINSTALL_DIR%\%CNX_UNINSTALL_EXE%" del /f /q "%CNX_UNINSTALL_DIR%\%CNX_UNINSTALL_EXE%" >NUL 2>&1 & if exist "%CNX_UNINSTALL_DIR%\%CNX_UNINSTALL_EXE%" ping -n 2 127.0.0.1 >NUL 2>&1) & "#,
         r#"del /f /q "%CNX_UNINSTALL_DIR%\office-cli.exe" "%CNX_UNINSTALL_DIR%\calc-cli.exe" "#,
         r#""%CNX_UNINSTALL_DIR%\codex-harness.zst" "%CNX_UNINSTALL_DIR%\models\ggml-base-q5_1.bin" >NUL 2>&1 & "#,
         r#"rd "%CNX_UNINSTALL_DIR%\models" >NUL 2>&1 & "#,
@@ -654,9 +652,10 @@ pub(super) fn schedule_self_delete(dir: &Path, executable_name: &str) -> Result<
     );
 
     hidden_command("cmd.exe")
-        .args(["/D", "/C", cleanup_cmd])
+        .stdin(std::process::Stdio::null())
         .env("CNX_UNINSTALL_DIR", dir)
         .env("CNX_UNINSTALL_EXE", executable_name)
+        .raw_arg(format!("/D /S /C \"{cleanup_cmd}\""))
         .spawn()
         .context("启动自删除任务失败")?;
     Ok(())
