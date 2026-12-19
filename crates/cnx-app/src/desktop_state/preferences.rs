@@ -297,6 +297,8 @@ pub struct Preferences {
     #[serde(default)]
     pub reply_language: cnx_runtime::ReplyLanguage,
     #[serde(default)]
+    pub model_prompt_profile_enabled: bool,
+    #[serde(default)]
     pub install_updates_on_quit: bool,
     #[serde(default)]
     pub background_close_notice_shown: bool,
@@ -957,6 +959,7 @@ impl Default for Preferences {
             approvals_reviewer: cnx_runtime::ApprovalsReviewerMode::User,
             workbench_mode: cnx_runtime::WorkbenchMode::Coding,
             reply_language: cnx_runtime::ReplyLanguage::FollowUi,
+            model_prompt_profile_enabled: false,
             install_updates_on_quit: false,
             background_close_notice_shown: false,
             memory_disable_on_external_context: true,

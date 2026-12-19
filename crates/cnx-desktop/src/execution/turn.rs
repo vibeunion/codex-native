@@ -463,6 +463,17 @@ impl PiDesktopApp {
             }
             custom_note.push_str(lang_dir);
         }
+        if let Some(profile_dir) = cnx_runtime::prompt_profile::prompt_profile_directive(
+            &model.model,
+            cnx_runtime::prompt_profile::PromptProfileConfig {
+                enabled: self.preferences.model_prompt_profile_enabled,
+            },
+        ) {
+            if !custom_note.is_empty() {
+                custom_note.push_str("\n\n");
+            }
+            custom_note.push_str(profile_dir);
+        }
         let session_pkg_scope = self
             .session_ref(&session_id)
             .and_then(|s| s.package_scope.as_deref())

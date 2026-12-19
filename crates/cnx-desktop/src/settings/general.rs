@@ -2732,6 +2732,31 @@ impl PiDesktopApp {
                                 })),
                         )
                         .child(
+                            Button::new("settings-model-prompt-profile-toggle")
+                                .secondary()
+                                .small()
+                                .selected(self.preferences.model_prompt_profile_enabled)
+                                .tooltip(self.tr(
+                                    "按模型家族（DeepSeek / GLM / Kimi / Qwen / MiniMax）追加精简工具调用与事实核查约束",
+                                    "Append concise model-family tool-calling guidance for DeepSeek / GLM / Kimi / Qwen / MiniMax",
+                                ))
+                                .child(format!(
+                                    "{}: {}",
+                                    self.tr("模型提示词适配", "Model Profile"),
+                                    if self.preferences.model_prompt_profile_enabled {
+                                        self.tr("开", "On")
+                                    } else {
+                                        self.tr("关", "Off")
+                                    }
+                                ))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.preferences.model_prompt_profile_enabled =
+                                        !this.preferences.model_prompt_profile_enabled;
+                                    this.persist_active_session();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
                             Button::new("settings-approvals-reviewer-toggle")
                                 .secondary()
                                 .small()

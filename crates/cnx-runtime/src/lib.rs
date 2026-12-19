@@ -1,17 +1,25 @@
 #[cfg(not(any(feature = "codex-harness", feature = "cnx-native")))]
 compile_error!("Enable at least one runtime feature: codex-harness or cnx-native");
 
+pub mod activity_grouping;
 pub mod agent;
 pub mod approval_overrides;
 #[cfg(feature = "codex-harness")]
 pub mod codex_app_server;
 pub mod compact;
+pub mod context_breakdown;
 pub mod identity;
+pub mod keyboard_nav;
+pub mod model_resilience;
+pub mod prompt_profile;
+pub mod review_comments;
 pub mod review_resilience;
+pub mod review_triage;
 pub mod session_runtime;
 pub mod subagent_tree;
 pub mod swarm_bench;
 pub mod turn_runner;
+pub mod ui_flow_prefs;
 pub mod types;
 pub mod usage_analytics;
 pub mod workflow;
@@ -42,8 +50,8 @@ pub use codex_app_server::{
 pub use cnx_integrations::{
     agent_config, automation_draft, bg_scheduler, cli_handoff, codex_automations, codex_import, codex_plugins,
     cross_import, custom_prompts, dev_server, doc_cache, doctor, gist_sync, git_hooks,
-    github_actions, ide_context, im_bot, im_steering, keep_awake, local_memory, marketplace, monorepo,
-    multi_root, project_tasks, remote_control, rewind, scratchpad, skill_crystallizer, skill_eval,
+    github_actions, ide_context, im_bot, im_steering, keep_awake, local_memory, managed_security, marketplace, monorepo,
+    multi_root, otel_contract, project_tasks, prompt_templates, remote_control, rewind, scratchpad, skill_crystallizer, skill_eval,
     team_config, transcript_search,
     updater, voice_models, worktree, worktree_radar,
 };
