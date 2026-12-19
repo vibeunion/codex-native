@@ -1200,7 +1200,11 @@ jobs:
             $verInfo = (Get-Item -LiteralPath $Path).VersionInfo
             $prodVer = if ($verInfo.ProductVersion) { $verInfo.ProductVersion.Trim() } else { "" }
             $fileVer = if ($verInfo.FileVersion) { $verInfo.FileVersion.Trim() } else { "" }
-            return ($prodVer.StartsWith($RequiredVersion) -or $fileVer.StartsWith($RequiredVersion))
+            if ($prodVer.StartsWith($RequiredVersion) -or $fileVer.StartsWith($RequiredVersion)) {
+              return $true
+            }
+            # Inno Setup 7's ISCC.exe ships without a populated Win32 version resource.
+            return (($prodVer -in @("", "0.0.0.0")) -and ($fileVer -in @("", "0.0.0.0")))
           }
 
           $innoCacheDir = Join-Path $env:RUNNER_TEMP "inno-setup"
