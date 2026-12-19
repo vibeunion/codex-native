@@ -168,9 +168,7 @@ impl TurnMiddleware for BudgetMiddleware {
                             "rollout_budget_exhausted",
                             "Rollout Token Budget",
                             false,
-                            format!(
-                                "Rollout token budget exhausted ({used}/{limit} tokens)."
-                            ),
+                            format!("Rollout token budget exhausted ({used}/{limit} tokens)."),
                         ))
                         .await;
                     let _ = ctx

@@ -29,8 +29,8 @@ mod review_toolbar;
 mod review_view;
 mod rich_file_viewer;
 mod summary_pane;
-mod visual_verify;
 pub(crate) mod trajectory_pane;
+mod visual_verify;
 mod workspace_panels;
 
 #[allow(unused_imports)]
@@ -707,8 +707,6 @@ impl PiDesktopApp {
         self.notify_review(cx);
     }
 
-
-
     pub(crate) fn stage_review_file(&mut self, path: String, cx: &mut Context<Self>) {
         let (_, extras) = self.resolve_scoped_review_roots();
         self.run_review_git_op(
@@ -908,8 +906,6 @@ impl PiDesktopApp {
         }
     }
 
-
-
     pub fn resume_queue(&mut self, cx: &mut Context<Self>) {
         if self.is_executing {
             return;
@@ -1027,12 +1023,21 @@ mod layout_tests {
         let merged = super::merge_syntax_and_word_ranges(12, &syn, Some(2..6), 0x16a34a48);
         assert!(!merged.is_empty());
         for pair in merged.windows(2) {
-            assert!(pair[0].0.end <= pair[1].0.start, "overlapping ranges: {merged:?}");
+            assert!(
+                pair[0].0.end <= pair[1].0.start,
+                "overlapping ranges: {merged:?}"
+            );
         }
-        let overlap_span = merged.iter().find(|(r, _)| *r == (2..3)).expect("2..3 overlap");
+        let overlap_span = merged
+            .iter()
+            .find(|(r, _)| *r == (2..3))
+            .expect("2..3 overlap");
         assert!(overlap_span.1.color.is_some());
         assert!(overlap_span.1.background_color.is_some());
-        let bg_only = merged.iter().find(|(r, _)| *r == (3..4)).expect("3..4 bg only");
+        let bg_only = merged
+            .iter()
+            .find(|(r, _)| *r == (3..4))
+            .expect("3..4 bg only");
         assert!(bg_only.1.color.is_none());
         assert!(bg_only.1.background_color.is_some());
     }

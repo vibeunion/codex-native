@@ -2755,13 +2755,16 @@ impl PiDesktopApp {
                                                             .xsmall()
                                                             .disabled(cur_page == 0)
                                                             .child("◀")
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.overlay_ui.memory_page_index =
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
                                                                     this.overlay_ui
+                                                                        .memory_page_index = this
+                                                                        .overlay_ui
                                                                         .memory_page_index
                                                                         .saturating_sub(1);
-                                                                cx.notify();
-                                                            })),
+                                                                    cx.notify();
+                                                                },
+                                                            )),
                                                     )
                                                     .child(
                                                         div()

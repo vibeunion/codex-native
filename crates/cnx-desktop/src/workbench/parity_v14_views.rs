@@ -57,7 +57,10 @@ impl PiDesktopApp {
         let subtitle = if is_zh {
             format!("建议频率：{} ({})", draft.schedule_kind, draft.cron_expr)
         } else {
-            format!("Suggested schedule: {} ({})", draft.schedule_kind, draft.cron_expr)
+            format!(
+                "Suggested schedule: {} ({})",
+                draft.schedule_kind, draft.cron_expr
+            )
         };
         div()
             .id("automation-draft-card")
@@ -141,7 +144,11 @@ impl PiDesktopApp {
             format!("Refresh failed; showing last good diff ({err})")
         };
         if quiet_active {
-            msg.push_str(if is_zh { " · 静默时段" } else { " · Quiet hours" });
+            msg.push_str(if is_zh {
+                " · 静默时段"
+            } else {
+                " · Quiet hours"
+            });
         }
         Some(
             div()
@@ -170,13 +177,25 @@ impl PiDesktopApp {
         let is_zh = self.language == Language::Chinese;
         let mcp_label = match mcp_decision {
             cnx_runtime::subagent_tree::McpStartupDecision::StartEagerly => {
-                if is_zh { "MCP 即时启动" } else { "MCP eager" }
+                if is_zh {
+                    "MCP 即时启动"
+                } else {
+                    "MCP eager"
+                }
             }
             cnx_runtime::subagent_tree::McpStartupDecision::DeferUntilFirstCall => {
-                if is_zh { "MCP 按需启动" } else { "MCP lazy" }
+                if is_zh {
+                    "MCP 按需启动"
+                } else {
+                    "MCP lazy"
+                }
             }
             cnx_runtime::subagent_tree::McpStartupDecision::RetryNextTurn => {
-                if is_zh { "MCP 下轮重试" } else { "MCP retry next turn" }
+                if is_zh {
+                    "MCP 下轮重试"
+                } else {
+                    "MCP retry next turn"
+                }
             }
         };
         div()

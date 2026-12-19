@@ -100,7 +100,7 @@ impl PiDesktopApp {
     #[allow(dead_code)]
     pub(crate) fn lease_extension_slot_with_host<S: StateSlot, R>(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
         f: impl FnOnce(&mut S, &mut dyn DesktopHost) -> R,
     ) -> Option<R> {
@@ -115,7 +115,7 @@ impl PiDesktopApp {
             f(slot_state, &mut host)
         });
         if !self.kernel_bridge.pending_effects.is_empty() {
-            self.flush_kernel_effects(window.as_deref_mut(), cx);
+            self.flush_kernel_effects(window, cx);
         }
         out
     }
@@ -124,7 +124,7 @@ impl PiDesktopApp {
     /// and flushes any buffered `KernelEffect` commands once the closure completes.
     pub(crate) fn with_terminal_host<R>(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
         f: impl FnOnce(
             &mut app_state::TerminalUiState,
@@ -139,7 +139,7 @@ impl PiDesktopApp {
             f(&mut self.terminal_ui, &mut self.pty_manager, &mut host)
         };
         if !self.kernel_bridge.pending_effects.is_empty() {
-            self.flush_kernel_effects(window.as_deref_mut(), cx);
+            self.flush_kernel_effects(window, cx);
         }
         out
     }
@@ -148,7 +148,7 @@ impl PiDesktopApp {
     /// `&mut dyn SettingsHost` and flushes any buffered `KernelEffect` commands atomically.
     pub(crate) fn with_settings_host<R>(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
         f: impl FnOnce(
             &mut ui_state::SettingsUiState,
@@ -169,7 +169,7 @@ impl PiDesktopApp {
             )
         };
         if !self.kernel_bridge.pending_effects.is_empty() {
-            self.flush_kernel_effects(window.as_deref_mut(), cx);
+            self.flush_kernel_effects(window, cx);
         }
         out
     }
@@ -178,7 +178,7 @@ impl PiDesktopApp {
     /// `&mut dyn ReviewHost` and flushes any buffered `KernelEffect` commands atomically.
     pub(crate) fn with_review_host<R>(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
         f: impl FnOnce(
             &mut review::ReviewState,
@@ -191,10 +191,15 @@ impl PiDesktopApp {
         let out = {
             let mut host =
                 SplitDesktopHost::new(&snapshot, &mut self.kernel_bridge.pending_effects);
-            f(&mut self.review, &mut self.review_ui, &mut self.gh, &mut host)
+            f(
+                &mut self.review,
+                &mut self.review_ui,
+                &mut self.gh,
+                &mut host,
+            )
         };
         if !self.kernel_bridge.pending_effects.is_empty() {
-            self.flush_kernel_effects(window.as_deref_mut(), cx);
+            self.flush_kernel_effects(window, cx);
         }
         out
     }
@@ -204,7 +209,7 @@ impl PiDesktopApp {
     #[allow(dead_code)]
     pub(crate) fn with_workspace_tools_host<R>(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
         f: impl FnOnce(
             &mut app_state::FileDevToolsState,
@@ -225,7 +230,7 @@ impl PiDesktopApp {
             )
         };
         if !self.kernel_bridge.pending_effects.is_empty() {
-            self.flush_kernel_effects(window.as_deref_mut(), cx);
+            self.flush_kernel_effects(window, cx);
         }
         out
     }
@@ -235,7 +240,7 @@ impl PiDesktopApp {
     #[allow(dead_code)]
     pub(crate) fn with_workflows_host<R>(
         &mut self,
-        mut window: Option<&mut Window>,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
         f: impl FnOnce(
             &mut app_state::AutomationState,
@@ -250,7 +255,7 @@ impl PiDesktopApp {
             f(&mut self.auto_state, &mut self.skill_prompt, &mut host)
         };
         if !self.kernel_bridge.pending_effects.is_empty() {
-            self.flush_kernel_effects(window.as_deref_mut(), cx);
+            self.flush_kernel_effects(window, cx);
         }
         out
     }
@@ -430,11 +435,7 @@ impl cnx_desktop_terminal::TerminalDrawerHost for PiDesktopApp {
             .record_wake_decision(crate::frame_telemetry::SubViewKind::TerminalDrawer, woke);
     }
 
-    fn record_terminal_render_sample(
-        &self,
-        elapsed: std::time::Duration,
-        now: std::time::Instant,
-    ) {
+    fn record_terminal_render_sample(&self, elapsed: std::time::Duration, now: std::time::Instant) {
         self.caches
             .frame_telemetry
             .borrow_mut()
@@ -482,11 +483,7 @@ impl cnx_desktop_settings::SettingsPaneHost for PiDesktopApp {
             .record_wake_decision(crate::frame_telemetry::SubViewKind::SettingsPane, woke);
     }
 
-    fn record_settings_render_sample(
-        &self,
-        elapsed: std::time::Duration,
-        now: std::time::Instant,
-    ) {
+    fn record_settings_render_sample(&self, elapsed: std::time::Duration, now: std::time::Instant) {
         self.caches
             .frame_telemetry
             .borrow_mut()
@@ -624,15 +621,15 @@ impl cnx_desktop_review::ReviewPaneHost for PiDesktopApp {
             .record_wake_decision(crate::frame_telemetry::SubViewKind::ReviewPane, woke);
     }
 
-    fn record_review_render_sample(
-        &self,
-        elapsed: std::time::Duration,
-        now: std::time::Instant,
-    ) {
+    fn record_review_render_sample(&self, elapsed: std::time::Duration, now: std::time::Instant) {
         self.caches
             .frame_telemetry
             .borrow_mut()
-            .record_sub_view_render(crate::frame_telemetry::SubViewKind::ReviewPane, elapsed, now);
+            .record_sub_view_render(
+                crate::frame_telemetry::SubViewKind::ReviewPane,
+                elapsed,
+                now,
+            );
     }
 
     fn prepare_review_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -737,11 +734,7 @@ mod tests {
             assert!(cnx_desktop_terminal::dispatch_nonzero_exit_triage(
                 &mgr, "pty-t1", 80, &mut host
             ));
-            cnx_desktop_terminal::dispatch_compiler_file_jump(
-                "src/lib.rs".into(),
-                21,
-                &mut host,
-            );
+            cnx_desktop_terminal::dispatch_compiler_file_jump("src/lib.rs".into(), 21, &mut host);
         }
 
         assert_eq!(effects.len(), 4);
@@ -859,11 +852,13 @@ mod tests {
                 cnx_app::github::CodeReviewHost::GitLab,
                 &mut host,
             ));
-            assert!(cnx_desktop_review::dispatch_select_code_review_inbox_section(
-                &mut section,
-                cnx_app::github::PrInboxSection::Authored,
-                &mut host,
-            ));
+            assert!(
+                cnx_desktop_review::dispatch_select_code_review_inbox_section(
+                    &mut section,
+                    cnx_app::github::PrInboxSection::Authored,
+                    &mut host,
+                )
+            );
             cnx_desktop_review::dispatch_record_recent_pr(
                 &mut selected_pr,
                 "/tmp/codex-native-review",
@@ -912,12 +907,14 @@ mod tests {
         let mut effects = Vec::new();
         {
             let mut host = SplitDesktopHost::new(&snap, &mut effects);
-            assert!(cnx_desktop_workspace_tools::dispatch_open_or_focus_file_tab(
-                &mut tabs,
-                "src/App.tsx",
-                Some(24),
-                &mut host,
-            ));
+            assert!(
+                cnx_desktop_workspace_tools::dispatch_open_or_focus_file_tab(
+                    &mut tabs,
+                    "src/App.tsx",
+                    Some(24),
+                    &mut host,
+                )
+            );
             cnx_desktop_workspace_tools::dispatch_attach_dom_source(
                 "src/App.tsx".into(),
                 Some(24),

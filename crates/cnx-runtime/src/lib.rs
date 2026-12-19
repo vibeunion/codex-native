@@ -19,8 +19,8 @@ pub mod session_runtime;
 pub mod subagent_tree;
 pub mod swarm_bench;
 pub mod turn_runner;
-pub mod ui_flow_prefs;
 pub mod types;
+pub mod ui_flow_prefs;
 pub mod usage_analytics;
 pub mod workflow;
 pub mod workflow_control;
@@ -48,12 +48,12 @@ pub use codex_app_server::{
 };
 
 pub use cnx_integrations::{
-    agent_config, automation_draft, bg_scheduler, cli_handoff, codex_automations, codex_import, codex_plugins,
-    cross_import, custom_prompts, dev_server, doc_cache, doctor, gist_sync, git_hooks,
-    github_actions, ide_context, im_bot, im_steering, keep_awake, local_memory, managed_security, marketplace, monorepo,
-    multi_root, otel_contract, project_tasks, prompt_templates, remote_control, rewind, scratchpad, skill_crystallizer, skill_eval,
-    team_config, transcript_search,
-    updater, voice_models, worktree, worktree_radar,
+    agent_config, automation_draft, bg_scheduler, cli_handoff, codex_automations, codex_import,
+    codex_plugins, cross_import, custom_prompts, dev_server, doc_cache, doctor, gist_sync,
+    git_hooks, github_actions, ide_context, im_bot, im_steering, keep_awake, local_memory,
+    managed_security, marketplace, monorepo, multi_root, otel_contract, project_tasks,
+    prompt_templates, remote_control, rewind, scratchpad, skill_crystallizer, skill_eval,
+    team_config, transcript_search, updater, voice_models, worktree, worktree_radar,
 };
 pub use cnx_mcp as mcp;
 pub use cnx_policy::{audit_log, codex_rules, dlp, hook_trust, hooks, output_spool, runtime};
@@ -70,8 +70,8 @@ pub use cnx_sandbox::{
     ssh_bridge, windows_sandbox, DirectCommandSpec, ShellOrDirectCommand, WINDOWS_BRUSH_SHELL_ARG,
 };
 pub use cnx_tools::{
-    codebase_index, codex_memories, lsp, multicall, office_region, skill_recorder, skills, tools, visual_verify,
-    workspace_context, workspace_search,
+    codebase_index, codex_memories, lsp, multicall, office_region, skill_recorder, skills, tools,
+    visual_verify, workspace_context, workspace_search,
 };
 pub use swarm_bench::{
     run_deterministic_swarm_stress_benchmark, SwarmBenchConfig, SwarmStressReport,
@@ -327,14 +327,18 @@ pub use workspace_search::{
 };
 
 pub use agent::middleware::policy::wrap_tool_approvals_with_auto_reviewer;
+pub use cnx_integrations::design_audit;
 pub use cnx_policy::{
     evaluate_auto_approval_review, ApprovalsReviewerMode, AutoReviewVerdict,
     AUTO_REVIEW_RECEIPT_BADGE,
 };
-pub use cnx_protocol::{next_numbered_fork_title, strip_fork_title_suffix, ReplyLanguage, WorkbenchMode};
-pub use cnx_providers::{build_quota_pause_schedule, parse_quota_reset_delay_secs, QuotaPauseSchedule};
+pub use cnx_protocol::{
+    next_numbered_fork_title, strip_fork_title_suffix, ReplyLanguage, WorkbenchMode,
+};
+pub use cnx_providers::{
+    build_quota_pause_schedule, parse_quota_reset_delay_secs, QuotaPauseSchedule,
+};
 pub use cnx_tools::tools::desktop::{
     clear_session_virtual_cursor, inspect_session_virtual_cursor, VirtualCursorState,
 };
 pub use cnx_tools::workspace_context::validate_subagent_profile_inline;
-pub use cnx_integrations::design_audit;

@@ -239,7 +239,8 @@ impl PiDesktopApp {
                                 for (m_idx, chunk) in math_chunks.into_iter().enumerate() {
                                     match chunk {
                                         math_render::ProseOrMathChunk::Prose(p_str) => {
-                                            let ann_key = format!("{message_id}:p:{idx}:{part_idx}:{m_idx}");
+                                            let ann_key =
+                                                format!("{message_id}:p:{idx}:{part_idx}:{m_idx}");
                                             let ann_num = self
                                                 .draft_state
                                                 .inline_annotations
@@ -273,11 +274,12 @@ impl PiDesktopApp {
                                                     None => self.tr("+ 批注", "+ Annotate").to_string(),
                                                 };
                                                 let key_click = ann_key.clone();
-                                                let title_click = if self.language == Language::Chinese {
-                                                    format!("回复段落 #{}", part_idx + 1)
-                                                } else {
-                                                    format!("Reply Paragraph #{}", part_idx + 1)
-                                                };
+                                                let title_click =
+                                                    if self.language == Language::Chinese {
+                                                        format!("回复段落 #{}", part_idx + 1)
+                                                    } else {
+                                                        format!("Reply Paragraph #{}", part_idx + 1)
+                                                    };
                                                 elements.push(
                                                     div()
                                                         .w_full()
@@ -877,8 +879,8 @@ pub(super) fn find_stable_markdown_prefix_boundary(text: &str) -> usize {
             continue;
         }
 
-        if trimmed.starts_with("$$") {
-            if trimmed == "$$" || !trimmed[2..].trim_end().ends_with("$$") {
+        if let Some(rest) = trimmed.strip_prefix("$$") {
+            if rest.is_empty() || !rest.trim_end().ends_with("$$") {
                 in_display_math = !in_display_math;
             }
             if !in_display_math && raw_line.ends_with('\n') {
@@ -917,6 +919,25 @@ fn hash_str_and_ws(slice: &str, ws: &std::path::Path) -> u64 {
     hasher.finish()
 }
 
+fn append_cached_segments(
+    dst: &mut Vec<crate::workbench::CachedAssistantSegment>,
+    src: Vec<crate::workbench::CachedAssistantSegment>,
+) {
+    use crate::workbench::CachedAssistantSegment;
+    for seg in src {
+        match seg {
+            CachedAssistantSegment::MarkdownParts(mut parts) => {
+                if let Some(CachedAssistantSegment::MarkdownParts(prev)) = dst.last_mut() {
+                    prev.append(&mut parts);
+                } else {
+                    dst.push(CachedAssistantSegment::MarkdownParts(parts));
+                }
+            }
+            other => dst.push(other),
+        }
+    }
+}
+
 pub(super) fn build_cached_assistant_content_incremental(
     message_id: &str,
     text: &str,
@@ -952,7 +973,7 @@ pub(super) fn build_cached_assistant_content_incremental(
         Some((false, mut partial_entry)) => {
             let newly_closed = &text[partial_entry.prefix_len..stable_end];
             let delta_built = build_cached_assistant_content(newly_closed, workspace_dir);
-            partial_entry.segments.extend(delta_built.segments);
+            append_cached_segments(&mut partial_entry.segments, delta_built.segments);
             partial_entry.has_table = partial_entry.has_table || delta_built.has_table;
             partial_entry.prefix_len = stable_end;
             partial_entry.prefix_hash = full_prefix_hash;
@@ -993,8 +1014,8 @@ pub(super) fn build_cached_assistant_content_incremental(
     }
     let tail_built = build_cached_assistant_content(tail_slice, workspace_dir);
     let mut combined = Vec::with_capacity(updated_entry.segments.len() + tail_built.segments.len());
-    combined.extend(updated_entry.segments);
-    combined.extend(tail_built.segments);
+    append_cached_segments(&mut combined, updated_entry.segments);
+    append_cached_segments(&mut combined, tail_built.segments);
     CachedAssistantContent {
         segments: combined,
         has_table: updated_entry.has_table || tail_built.has_table,

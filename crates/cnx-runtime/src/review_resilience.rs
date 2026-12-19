@@ -50,8 +50,16 @@ impl<T> ResilientDiffCache<T> {
 
 /// Computes `(labels_to_add, labels_to_remove)` between current and desired label sets.
 pub fn compute_label_delta(current: &[String], desired: &[String]) -> (Vec<String>, Vec<String>) {
-    let cur: BTreeSet<&str> = current.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
-    let des: BTreeSet<&str> = desired.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+    let cur: BTreeSet<&str> = current
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let des: BTreeSet<&str> = desired
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
     let to_add = des.difference(&cur).map(|s| (*s).to_string()).collect();
     let to_remove = cur.difference(&des).map(|s| (*s).to_string()).collect();
     (to_add, to_remove)

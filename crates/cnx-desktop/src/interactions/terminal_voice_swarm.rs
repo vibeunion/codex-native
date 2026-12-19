@@ -88,16 +88,18 @@ impl PiDesktopApp {
     }
 
     pub fn ask_ai_to_fix_terminal_output(&mut self, cx: &mut Context<Self>) {
-        let fallback_bash = (self.pty_manager.active_tab().is_none()).then(|| {
-            self.session
-                .messages
-                .iter()
-                .rev()
-                .filter_map(|m| m.tool_result.as_ref())
-                .filter(|t| t.name == "bash")
-                .map(|t| t.output.clone())
-                .next()
-        }).flatten();
+        let fallback_bash = (self.pty_manager.active_tab().is_none())
+            .then(|| {
+                self.session
+                    .messages
+                    .iter()
+                    .rev()
+                    .filter_map(|m| m.tool_result.as_ref())
+                    .filter(|t| t.name == "bash")
+                    .map(|t| t.output.clone())
+                    .next()
+            })
+            .flatten();
         self.with_terminal_host(None, cx, |_, pty_mgr, host| {
             cnx_desktop_terminal::dispatch_terminal_fix_request(
                 pty_mgr,

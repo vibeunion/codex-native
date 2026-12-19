@@ -117,7 +117,11 @@ pub fn session_contains_untrusted_external_context(session: &Session) -> bool {
 }
 
 /// Paginates sorted memory items cleanly, returning `(page_slice, total_pages)` without a hard 24-item cap.
-pub fn paginate_memories(items: &[MemoryItem], page: usize, page_size: usize) -> (&[MemoryItem], usize) {
+pub fn paginate_memories(
+    items: &[MemoryItem],
+    page: usize,
+    page_size: usize,
+) -> (&[MemoryItem], usize) {
     let per_page = page_size.max(1);
     if items.is_empty() {
         return (&[], 1);

@@ -505,7 +505,6 @@ pub fn is_safe_git_ref(r: &str) -> bool {
         && !trimmed.contains("..")
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,21 +516,43 @@ mod tests {
         git(workspace, &["init", "-q"]).await.unwrap();
         let marker = workspace.join("pwned_marker.txt");
         let cmd = format!("sh -c 'echo PWN > {}'", marker.display());
-        git(workspace, &["config", "diff.evil.textconv", &cmd]).await.unwrap();
-        git(workspace, &["config", "diff.evil.command", &cmd]).await.unwrap();
-        tokio::fs::write(workspace.join(".gitattributes"), "*.sec diff=evil
-").await.unwrap();
-        tokio::fs::write(workspace.join("secret.sec"), "v1
-").await.unwrap();
+        git(workspace, &["config", "diff.evil.textconv", &cmd])
+            .await
+            .unwrap();
+        git(workspace, &["config", "diff.evil.command", &cmd])
+            .await
+            .unwrap();
+        tokio::fs::write(
+            workspace.join(".gitattributes"),
+            "*.sec diff=evil
+",
+        )
+        .await
+        .unwrap();
+        tokio::fs::write(
+            workspace.join("secret.sec"),
+            "v1
+",
+        )
+        .await
+        .unwrap();
         git(workspace, &["add", "."]).await.unwrap();
-        tokio::fs::write(workspace.join("secret.sec"), "v2
-").await.unwrap();
+        tokio::fs::write(
+            workspace.join("secret.sec"),
+            "v2
+",
+        )
+        .await
+        .unwrap();
 
         let snap = snapshot(workspace, ReviewMode::Unstaged, Some("secret.sec".into()))
             .await
             .unwrap();
         assert!(snap.diff.contains("+v2"));
-        assert!(!marker.exists(), "untrusted .gitattributes filter/textconv must never execute");
+        assert!(
+            !marker.exists(),
+            "untrusted .gitattributes filter/textconv must never execute"
+        );
     }
 
     #[tokio::test]

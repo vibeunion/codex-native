@@ -9,9 +9,7 @@ use cnx_app::{
         inspect_effective_config_layers, reload_workspace_context_snapshot, ConfigLayerOrigin,
     },
     desktop_state::{ArenaCandidate, Preferences},
-    plan_blueprint::{
-        parse_plan_markdown_into_blueprint, should_recommend_fresh_context_handoff,
-    },
+    plan_blueprint::{parse_plan_markdown_into_blueprint, should_recommend_fresh_context_handoff},
     task_state::PlanCandidate,
 };
 use cnx_protocol::{
@@ -62,8 +60,8 @@ fn r1_r2_r3_editable_blueprint_live_workflow_arena_conflict_and_context_controls
         Some(81)
     );
 
-    let bp_diff = parse_plan_markdown_into_blueprint("msg-plan-1", 2, &compiled)
-        .diff_against(&initial_bp);
+    let bp_diff =
+        parse_plan_markdown_into_blueprint("msg-plan-1", 2, &compiled).diff_against(&initial_bp);
     assert!(!bp_diff.is_unchanged());
 
     // R1: Live workflow concurrency (1..=16) & per-stage model override.
@@ -115,14 +113,14 @@ fn r1_r2_r3_editable_blueprint_live_workflow_arena_conflict_and_context_controls
     // Diverge both base and worktree on the same line to verify conflict detection handoff
     std::fs::write(repo.join("src.txt"), "base-diverged\nline2\n").unwrap();
     std::fs::write(wt_info.path.join("src.txt"), "worktree-variant\nline2\n").unwrap();
-    let apply_outcome = cnx_runtime::worktree::apply_worktree_with_conflict_detection(
-        &wt_info.path,
-        &repo,
-        "main",
-    )
-    .unwrap();
+    let apply_outcome =
+        cnx_runtime::worktree::apply_worktree_with_conflict_detection(&wt_info.path, &repo, "main")
+            .unwrap();
     assert!(!apply_outcome.clean_applied);
-    assert!(apply_outcome.conflicted_files.iter().any(|f| f == "src.txt"));
+    assert!(apply_outcome
+        .conflicted_files
+        .iter()
+        .any(|f| f == "src.txt"));
 
     let cand_card = ArenaCandidate {
         session_id: "s-1".into(),
@@ -162,12 +160,11 @@ fn r1_r2_r3_editable_blueprint_live_workflow_arena_conflict_and_context_controls
         .iter()
         .any(|e| e.key == "sandbox_mode"
             && e.winning_layer == ConfigLayerOrigin::SessionThreadOverride));
-    let reload_summary =
-        reload_workspace_context_snapshot(&repo, &tmp.path().join("mem.json"), 2);
+    let reload_summary = reload_workspace_context_snapshot(&repo, &tmp.path().join("mem.json"), 2);
     assert!(reload_summary.instructions_loaded >= 1);
 
-    let high_client = cnx_runtime::provider::LlmClient::new()
-        .with_reasoning_effort(ReasoningEffort::XHigh);
+    let high_client =
+        cnx_runtime::provider::LlmClient::new().with_reasoning_effort(ReasoningEffort::XHigh);
     let raw_cfg = ModelConfig {
         temperature: 0.8,
         max_tokens: Some(32_000),
@@ -207,7 +204,9 @@ fn r4_r5_r6_r7_appshot_sidechat_visual_diff_office_regions_and_safe_memory_pr_cl
     );
 
     let mut parent = Session::new("parent-1", "Main Feature");
-    parent.messages.push(Message::user("Refactor state machine"));
+    parent
+        .messages
+        .push(Message::user("Refactor state machine"));
     parent
         .messages
         .push(Message::assistant("Updated transition table in state.rs."));
@@ -239,9 +238,12 @@ fn r4_r5_r6_r7_appshot_sidechat_visual_diff_office_regions_and_safe_memory_pr_cl
         }],
     )
     .unwrap();
-    let vdiff =
-        cnx_runtime::visual_verify::compute_before_after_visual_diff(&before_png, &annotated_png, 2)
-            .unwrap();
+    let vdiff = cnx_runtime::visual_verify::compute_before_after_visual_diff(
+        &before_png,
+        &annotated_png,
+        2,
+    )
+    .unwrap();
     assert!(vdiff.changed_pixels > 0);
     assert!(vdiff.diff_overlay_png_base64.is_some());
 
@@ -266,7 +268,8 @@ fn r4_r5_r6_r7_appshot_sidechat_visual_diff_office_regions_and_safe_memory_pr_cl
     let fourteen_pages: Vec<String> = (1..=14)
         .map(|p| format!("Section {p} Heading\nLong specification content for page {p}"))
         .collect();
-    let pdf_idx = cnx_runtime::office_region::build_pdf_attachment_index("spec.pdf", &fourteen_pages);
+    let pdf_idx =
+        cnx_runtime::office_region::build_pdf_attachment_index("spec.pdf", &fourteen_pages);
     assert!(pdf_idx.paged_mode_active);
     assert!(pdf_idx.prompt_payload.contains("p.12: Section 12 Heading"));
     assert!(!pdf_idx
@@ -343,7 +346,8 @@ fn r4_r5_r6_r7_appshot_sidechat_visual_diff_office_regions_and_safe_memory_pr_cl
     assert!(pr_ledger.is_viewed_at(77, "crates/lib.rs", "commit-111"));
     assert!(!pr_ledger.is_viewed_at(77, "crates/lib.rs", "commit-222"));
 
-    let mut ci_loop = cnx_workspace::github::CiAutofixLoopState::start(501, 3, "err: test_a failed");
+    let mut ci_loop =
+        cnx_workspace::github::CiAutofixLoopState::start(501, 3, "err: test_a failed");
     ci_loop.mark_pushed_waiting_checks();
     ci_loop.advance_on_check_result(false, "err: test_b failed");
     assert_eq!(ci_loop.current_round, 2);

@@ -29,9 +29,7 @@ pub fn suggest_automation_draft_from_prompt(
         || trimmed.contains("每小时")
     {
         ("interval", 60, "0 * * * *")
-    } else if lower.contains("every week")
-        || lower.contains("weekly")
-        || trimmed.contains("每周")
+    } else if lower.contains("every week") || lower.contains("weekly") || trimmed.contains("每周")
     {
         ("weekly", 10_080, "0 9 * * 1")
     } else if lower.contains("every day")

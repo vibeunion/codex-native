@@ -97,12 +97,7 @@ pub fn api_key_visibility_button(masked: bool, language: Language) -> Button {
     native_tooltip(button, label)
 }
 
-pub fn nav_content(
-    label: &'static str,
-    icon: Glyph,
-    compact: bool,
-    font_size: Pixels,
-) -> Div {
+pub fn nav_content(label: &'static str, icon: Glyph, compact: bool, font_size: Pixels) -> Div {
     div()
         .w_full()
         .min_w_0()

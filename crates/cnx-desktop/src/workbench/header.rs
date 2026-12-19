@@ -2282,7 +2282,10 @@ impl PiDesktopApp {
     pub(crate) fn import_shared_bundle_from_clipboard_action(&mut self, cx: &mut Context<Self>) {
         let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.status_message = self
-                .tr("剪贴板中未找到分享包 JSON", "No share bundle JSON in clipboard")
+                .tr(
+                    "剪贴板中未找到分享包 JSON",
+                    "No share bundle JSON in clipboard",
+                )
                 .into();
             cx.notify();
             return;

@@ -52,7 +52,7 @@ impl ContextBreakdown {
                 (self.referenced_doc_tokens as f32 / denom) * 100.0,
             ),
         ];
-        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1));
         rows
     }
 

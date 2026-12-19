@@ -459,7 +459,10 @@ async fn feishu_v2_challenge_group_mention_pairing_and_interactive_card_webhook_
         }
     });
 
-    let webhook_url = format!("http://127.0.0.1:{}/open-apis/bot/v2/hook/test", addr.port());
+    let webhook_url = format!(
+        "http://127.0.0.1:{}/open-apis/bot/v2/hook/test",
+        addr.port()
+    );
     let mut cfg = ImBotGatewayConfig {
         enabled: true,
         pending_bind_code: "739184".into(),
@@ -623,12 +626,13 @@ fn cross_platform_bg_scheduler_descriptors_and_due_automations_subprocess_closed
     assert_eq!(resolved_runner, sibling_cli);
 
     // 1. macOS LaunchAgent lifecycle
-    assert!(
-        !inspect_os_background_scheduler_status_in(&home, TargetSchedulerOs::MacOs).installed
-    );
-    let mac_installed =
-        write_os_background_scheduler_descriptors_in(&home, &resolved_runner, TargetSchedulerOs::MacOs)
-            .unwrap();
+    assert!(!inspect_os_background_scheduler_status_in(&home, TargetSchedulerOs::MacOs).installed);
+    let mac_installed = write_os_background_scheduler_descriptors_in(
+        &home,
+        &resolved_runner,
+        TargetSchedulerOs::MacOs,
+    )
+    .unwrap();
     assert!(mac_installed.installed);
     let plist_path = macos_plist_path_in(&home);
     assert!(plist_path.is_file());
@@ -638,12 +642,13 @@ fn cross_platform_bg_scheduler_descriptors_and_due_automations_subprocess_closed
     assert!(plist_xml.contains("<string>--run-due-automations</string>"));
 
     // 2. Linux systemd --user service + timer lifecycle
-    assert!(
-        !inspect_os_background_scheduler_status_in(&home, TargetSchedulerOs::Linux).installed
-    );
-    let linux_installed =
-        write_os_background_scheduler_descriptors_in(&home, &resolved_runner, TargetSchedulerOs::Linux)
-            .unwrap();
+    assert!(!inspect_os_background_scheduler_status_in(&home, TargetSchedulerOs::Linux).installed);
+    let linux_installed = write_os_background_scheduler_descriptors_in(
+        &home,
+        &resolved_runner,
+        TargetSchedulerOs::Linux,
+    )
+    .unwrap();
     assert!(linux_installed.installed);
     let (svc_path, timer_path) = linux_systemd_paths_in(&home);
     let svc_text = std::fs::read_to_string(&svc_path).unwrap();
@@ -678,9 +683,7 @@ fn cross_platform_bg_scheduler_descriptors_and_due_automations_subprocess_closed
             .lines()
             .find_map(|l| l.strip_prefix("ExecStart="))
             .expect("ExecStart line in systemd unit");
-        let (quoted_bin, flag) = exec_line
-            .rsplit_once(' ')
-            .expect("quoted binary and flag");
+        let (quoted_bin, flag) = exec_line.rsplit_once(' ').expect("quoted binary and flag");
         let unquoted_bin = PathBuf::from(quoted_bin.trim_matches('"'));
         assert_eq!(unquoted_bin, resolved_runner);
         assert_eq!(flag, "--run-due-automations");

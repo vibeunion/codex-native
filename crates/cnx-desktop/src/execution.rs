@@ -289,9 +289,9 @@ impl PiDesktopApp {
         &self,
         session_id: &str,
     ) -> cnx_runtime::PolicyProfile {
-        let sess_override = self
-            .session_ref(session_id)
-            .and_then(|s| parse_session_policy_profile_override(s.policy_profile_override.as_deref()));
+        let sess_override = self.session_ref(session_id).and_then(|s| {
+            parse_session_policy_profile_override(s.policy_profile_override.as_deref())
+        });
         resolve_effective_policy_profile(
             sess_override,
             self.project_overrides.policy_profile,

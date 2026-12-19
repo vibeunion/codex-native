@@ -349,20 +349,22 @@ impl PiDesktopApp {
                 }
                 let has_session_sb = self
                     .session_ref(&session_id)
-                    .and_then(|s| parse_session_sandbox_mode_override(s.sandbox_mode_override.as_deref()))
+                    .and_then(|s| {
+                        parse_session_sandbox_mode_override(s.sandbox_mode_override.as_deref())
+                    })
                     .is_some();
                 if !has_session_sb {
-                if let Some(sb) = proj_cfg.sandbox_mode.as_deref() {
-                    sandbox_cfg.mode = match sb.trim().to_ascii_lowercase().as_str() {
-                        "read-only" | "read_only" | "readonly" => {
-                            cnx_runtime::SandboxMode::ReadOnly
-                        }
-                        "danger-full-access" | "full_access" | "full" => {
-                            cnx_runtime::SandboxMode::FullAccess
-                        }
-                        _ => cnx_runtime::SandboxMode::WorkspaceWrite,
-                    };
-                }
+                    if let Some(sb) = proj_cfg.sandbox_mode.as_deref() {
+                        sandbox_cfg.mode = match sb.trim().to_ascii_lowercase().as_str() {
+                            "read-only" | "read_only" | "readonly" => {
+                                cnx_runtime::SandboxMode::ReadOnly
+                            }
+                            "danger-full-access" | "full_access" | "full" => {
+                                cnx_runtime::SandboxMode::FullAccess
+                            }
+                            _ => cnx_runtime::SandboxMode::WorkspaceWrite,
+                        };
+                    }
                 }
                 if let Some(pol) = proj_cfg.approval_policy.as_deref() {
                     profile = match pol.trim().to_ascii_lowercase().as_str() {
@@ -940,8 +942,11 @@ impl PiDesktopApp {
         #[cfg(feature = "codex-harness")]
         {
             let engine_run_status = if codex_primary_spec.is_some() {
-                self.tr("正在执行 · desktop app-Server", "Running · desktop app-Server")
-                    .to_string()
+                self.tr(
+                    "正在执行 · desktop app-Server",
+                    "Running · desktop app-Server",
+                )
+                .to_string()
             } else if session_engine == cnx_runtime::EngineKind::CodexCompatible {
                 self.tr(
                     "正在执行 · 内置运行时 (自动回退)",

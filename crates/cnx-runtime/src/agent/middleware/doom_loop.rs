@@ -50,7 +50,10 @@ impl DoomLoopTracker {
         h.finish()
     }
 
-    fn extract_edit_fingerprint(tool_name: &str, args: &serde_json::Value) -> Option<(String, u64)> {
+    fn extract_edit_fingerprint(
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Option<(String, u64)> {
         match tool_name {
             "write_file" => {
                 let path = args.get("path")?.as_str()?.trim().to_string();
@@ -353,25 +356,58 @@ mod tests {
 
         // Ping-pong A -> B -> A -> B -> A -> B -> A
         let mut ping_pong = DoomLoopTracker::default();
-        let state_a = serde_json::json!({"path": "src/lib.rs", "content": "pub fn v() -> i32 { 1 }"});
-        let state_b = serde_json::json!({"path": "src/lib.rs", "content": "pub fn v() -> i32 { 2 }"});
-        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::None);
-        assert_eq!(ping_pong.record_detailed("write_file", &state_b, false, "ok"), LoopStagnationSignal::None);
-        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::None);
-        assert_eq!(ping_pong.record_detailed("write_file", &state_b, false, "ok"), LoopStagnationSignal::None);
-        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::WarnPingPongEdit(3));
-        assert_eq!(ping_pong.record_detailed("write_file", &state_b, false, "ok"), LoopStagnationSignal::WarnPingPongEdit(3));
-        assert_eq!(ping_pong.record_detailed("write_file", &state_a, false, "ok"), LoopStagnationSignal::StopPingPongEdit(4));
+        let state_a =
+            serde_json::json!({"path": "src/lib.rs", "content": "pub fn v() -> i32 { 1 }"});
+        let state_b =
+            serde_json::json!({"path": "src/lib.rs", "content": "pub fn v() -> i32 { 2 }"});
+        assert_eq!(
+            ping_pong.record_detailed("write_file", &state_a, false, "ok"),
+            LoopStagnationSignal::None
+        );
+        assert_eq!(
+            ping_pong.record_detailed("write_file", &state_b, false, "ok"),
+            LoopStagnationSignal::None
+        );
+        assert_eq!(
+            ping_pong.record_detailed("write_file", &state_a, false, "ok"),
+            LoopStagnationSignal::None
+        );
+        assert_eq!(
+            ping_pong.record_detailed("write_file", &state_b, false, "ok"),
+            LoopStagnationSignal::None
+        );
+        assert_eq!(
+            ping_pong.record_detailed("write_file", &state_a, false, "ok"),
+            LoopStagnationSignal::WarnPingPongEdit(3)
+        );
+        assert_eq!(
+            ping_pong.record_detailed("write_file", &state_b, false, "ok"),
+            LoopStagnationSignal::WarnPingPongEdit(3)
+        );
+        assert_eq!(
+            ping_pong.record_detailed("write_file", &state_a, false, "ok"),
+            LoopStagnationSignal::StopPingPongEdit(4)
+        );
 
         // Explicit security policy block fast-fails on 2nd repeat
         let mut pol = DoomLoopTracker::default();
         let edit_args = serde_json::json!({"path": "a.rs"});
         assert_eq!(
-            pol.record_detailed("write_file", &edit_args, true, "Read-only sandbox forbids 'write_file'."),
+            pol.record_detailed(
+                "write_file",
+                &edit_args,
+                true,
+                "Read-only sandbox forbids 'write_file'."
+            ),
             LoopStagnationSignal::None
         );
         assert_eq!(
-            pol.record_detailed("write_file", &edit_args, true, "Read-only sandbox forbids 'write_file'."),
+            pol.record_detailed(
+                "write_file",
+                &edit_args,
+                true,
+                "Read-only sandbox forbids 'write_file'."
+            ),
             LoopStagnationSignal::StopExplicitPolicyBlock(2)
         );
     }

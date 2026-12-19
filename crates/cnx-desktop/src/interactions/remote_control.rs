@@ -1081,14 +1081,20 @@ impl PiDesktopApp {
         }
         if self.preferences.im_bots.enabled && self.preferences.im_bots.telegram.enabled {
             if let Some(cid) = self.preferences.im_bots.telegram.bound_chat_id {
-                let tok_opt = (!self.preferences.im_bots.telegram.bot_token.trim().is_empty())
-                    .then(|| self.preferences.im_bots.telegram.bot_token.clone())
-                    .or_else(|| {
-                        CredentialStore::new(CredentialStore::default_path())
-                            .get_named_secret("im_bot_telegram_token")
-                            .ok()
-                            .flatten()
-                    });
+                let tok_opt = (!self
+                    .preferences
+                    .im_bots
+                    .telegram
+                    .bot_token
+                    .trim()
+                    .is_empty())
+                .then(|| self.preferences.im_bots.telegram.bot_token.clone())
+                .or_else(|| {
+                    CredentialStore::new(CredentialStore::default_path())
+                        .get_named_secret("im_bot_telegram_token")
+                        .ok()
+                        .flatten()
+                });
                 if let Some(tg_token) = tok_opt {
                     let proxy = self.preferences.proxy.clone();
                     let msg_txt = format!("{title}\n\n{body}");
@@ -1137,8 +1143,14 @@ impl PiDesktopApp {
             .ok()
             .flatten()
             .or_else(|| {
-                (!self.preferences.im_bots.telegram.bot_token.trim().is_empty())
-                    .then(|| self.preferences.im_bots.telegram.bot_token.clone())
+                (!self
+                    .preferences
+                    .im_bots
+                    .telegram
+                    .bot_token
+                    .trim()
+                    .is_empty())
+                .then(|| self.preferences.im_bots.telegram.bot_token.clone())
             })
         {
             tg_inp.update(cx, |s, cx| s.set_value(tok, window, cx));
@@ -1148,8 +1160,14 @@ impl PiDesktopApp {
             .ok()
             .flatten()
             .or_else(|| {
-                (!self.preferences.im_bots.feishu.webhook_url.trim().is_empty())
-                    .then(|| self.preferences.im_bots.feishu.webhook_url.clone())
+                (!self
+                    .preferences
+                    .im_bots
+                    .feishu
+                    .webhook_url
+                    .trim()
+                    .is_empty())
+                .then(|| self.preferences.im_bots.feishu.webhook_url.clone())
             })
         {
             fs_inp.update(cx, |s, cx| s.set_value(wh, window, cx));
@@ -1228,8 +1246,14 @@ impl PiDesktopApp {
             .ok()
             .flatten()
             .or_else(|| {
-                (!self.preferences.im_bots.telegram.bot_token.trim().is_empty())
-                    .then(|| self.preferences.im_bots.telegram.bot_token.clone())
+                (!self
+                    .preferences
+                    .im_bots
+                    .telegram
+                    .bot_token
+                    .trim()
+                    .is_empty())
+                .then(|| self.preferences.im_bots.telegram.bot_token.clone())
             })
             .filter(|s| !s.trim().is_empty())
         else {
@@ -1277,15 +1301,14 @@ impl PiDesktopApp {
                                         let t = tok_reply.clone();
                                         let p = proxy_reply.clone();
                                         this.runtime.spawn(async move {
-                                            let _ =
-                                                cnx_runtime::im_bot::send_telegram_bot_message(
-                                                    &t,
-                                                    chat_id,
-                                                    &reply_text,
-                                                    &p,
-                                                    None,
-                                                )
-                                                .await;
+                                            let _ = cnx_runtime::im_bot::send_telegram_bot_message(
+                                                &t,
+                                                chat_id,
+                                                &reply_text,
+                                                &p,
+                                                None,
+                                            )
+                                            .await;
                                         });
                                     }
                                 }

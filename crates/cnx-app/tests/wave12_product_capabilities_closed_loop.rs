@@ -67,10 +67,7 @@ fn q1_q2_quota_pause_stagnation_breaker_and_auto_reviewer_closed_loop() {
     assert!(schedule.auto_resumable);
 
     task.pause_for_quota_limit(&schedule, true, 20_000);
-    assert_eq!(
-        task.goal.as_ref().unwrap().status,
-        "paused_quota_limit"
-    );
+    assert_eq!(task.goal.as_ref().unwrap().status, "paused_quota_limit");
     assert!(task.goal.as_ref().unwrap().is_paused());
     assert_eq!(
         task.quota_pause.as_ref().unwrap().remaining_secs(50_000),
@@ -104,18 +101,23 @@ fn q1_q2_quota_pause_stagnation_breaker_and_auto_reviewer_closed_loop() {
         &protected,
         Some("Verify test suite"),
     );
-    assert!(matches!(escalated, AutoReviewVerdict::EscalateToUser { .. }));
+    assert!(matches!(
+        escalated,
+        AutoReviewVerdict::EscalateToUser { .. }
+    ));
 
     assert!(validate_subagent_profile_inline(
         "security_auditor",
-        &["read_file".into(), "grep".into(), "mcp__gh__list_prs".into()]
+        &[
+            "read_file".into(),
+            "grep".into(),
+            "mcp__gh__list_prs".into()
+        ]
     )
     .is_empty());
-    assert!(!validate_subagent_profile_inline(
-        "bad name!",
-        &["nonexistent_tool".into()]
-    )
-    .is_empty());
+    assert!(
+        !validate_subagent_profile_inline("bad name!", &["nonexistent_tool".into()]).is_empty()
+    );
 }
 
 #[tokio::test]
@@ -148,7 +150,10 @@ async fn q2_q3_q4_auto_reviewer_channel_dual_mode_and_unified_tool_search_closed
         .await
         .unwrap();
     let auto_decision = dec_rx1.await.unwrap();
-    assert_eq!(auto_decision, cnx_policy::runtime::ToolApprovalDecision::AllowOnce);
+    assert_eq!(
+        auto_decision,
+        cnx_policy::runtime::ToolApprovalDecision::AllowOnce
+    );
     assert!(human_rx.try_recv().is_err());
 
     // Protected path write is escalated to human_rx
@@ -337,11 +342,8 @@ async fn q5_q6_q7_safe_git_hunk_rewind_design_audit_virtual_cursor_and_lifecycle
         "<div style=\"color: #aaaaaa; background-color: #ffffff; margin: 13px;\"><img src=\"a.png\" /></div>\n",
     )
     .unwrap();
-    let audit = design_audit::audit_workspace_design_system(
-        repo.path(),
-        &["Widget.tsx".to_string()],
-        &[],
-    );
+    let audit =
+        design_audit::audit_workspace_design_system(repo.path(), &["Widget.tsx".to_string()], &[]);
     assert!(audit.findings.len() >= 3);
     assert!(design_audit::build_design_fix_prompt(&audit).contains("Widget.tsx"));
 

@@ -51,7 +51,10 @@ impl QuotaPauseState {
     }
 
     pub fn is_ready_to_auto_resume(&self, now_ms: u64) -> bool {
-        self.auto_resumable && self.auto_resume_enabled && self.resume_at_ms > 0 && now_ms >= self.resume_at_ms
+        self.auto_resumable
+            && self.auto_resume_enabled
+            && self.resume_at_ms > 0
+            && now_ms >= self.resume_at_ms
     }
 }
 
@@ -78,7 +81,8 @@ pub struct GoalState {
 
 impl GoalState {
     pub fn is_paused(&self) -> bool {
-        self.status.eq_ignore_ascii_case("paused") || self.status.eq_ignore_ascii_case("paused_quota_limit")
+        self.status.eq_ignore_ascii_case("paused")
+            || self.status.eq_ignore_ascii_case("paused_quota_limit")
     }
 
     pub fn is_completed(&self) -> bool {
@@ -194,7 +198,9 @@ impl GoalState {
                 });
                 continue;
             }
-            if let Some(ms_body) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* "))
+            if let Some(ms_body) = trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
             {
                 if !objective_lines.is_empty() {
                     milestones.push(GoalMilestone {
@@ -312,12 +318,16 @@ impl GoalState {
         }
         if self.verification_status == GoalVerificationStatus::Failed {
             if let Some(ref out) = self.last_verification_output {
-                lines.push(format!("Latest Verification Gate Failure:
-{out}"));
+                lines.push(format!(
+                    "Latest Verification Gate Failure:
+{out}"
+                ));
             }
         }
-        lines.join("
-")
+        lines.join(
+            "
+",
+        )
     }
 
     pub fn build_auto_repair_prompt(&self) -> Option<String> {
@@ -507,10 +517,11 @@ impl TaskState {
         surviving_message_ids: &std::collections::HashSet<String>,
     ) -> usize {
         let before = self.queued_prompts.len() + self.queue.len();
-        self.queued_prompts.retain(|item| match &item.enqueued_after_message_id {
-            Some(anchor_id) => surviving_message_ids.contains(anchor_id),
-            None => false,
-        });
+        self.queued_prompts
+            .retain(|item| match &item.enqueued_after_message_id {
+                Some(anchor_id) => surviving_message_ids.contains(anchor_id),
+                None => false,
+            });
         let legacy_dropped = self.queue.len();
         self.queue.clear();
         let after = self.queued_prompts.len();
@@ -1016,7 +1027,11 @@ mod living_goal_contract_tests {
     #[test]
     fn parses_structured_goal_spec_milestones_gate_and_auto_repair_prompt() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
 
         let mut ts = TaskState::default();
         ts.set_goal_for_workspace(

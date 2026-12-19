@@ -204,7 +204,11 @@ async fn spawn_scripted_sse_llm_server(
         }
     });
 
-    (format!("http://127.0.0.1:{}/v1", addr.port()), state, stop_tx)
+    (
+        format!("http://127.0.0.1:{}/v1", addr.port()),
+        state,
+        stop_tx,
+    )
 }
 
 struct LoopbackImChannels {
@@ -626,7 +630,10 @@ async fn im_bot_bidirectional_router_drives_live_approval_steer_deny_stop_and_pe
     .await
     .unwrap()
     .unwrap();
-    assert!(matches!(finished_2, ImBotTurnPauseOrFinish::Completed { .. }));
+    assert!(matches!(
+        finished_2,
+        ImBotTurnPauseOrFinish::Completed { .. }
+    ));
     assert!(!ws_secondary.join("blocked_by_im.txt").exists());
 
     // Turn 3: start slow stream and send `/stop` via Feishu to verify live interruption.
@@ -676,9 +683,18 @@ async fn im_bot_bidirectional_router_drives_live_approval_steer_deny_stop_and_pe
 
     // Verify persisted `Store` state and bidirectional Telegram + Feishu deliveries.
     let persisted = store.load().unwrap();
-    assert_eq!(persisted.preferences.im_bots.telegram.bound_chat_id, Some(8080));
-    assert_eq!(persisted.preferences.im_bots.telegram.last_update_offset, 208);
-    assert_eq!(persisted.preferences.reasoning_effort, ReasoningEffort::High);
+    assert_eq!(
+        persisted.preferences.im_bots.telegram.bound_chat_id,
+        Some(8080)
+    );
+    assert_eq!(
+        persisted.preferences.im_bots.telegram.last_update_offset,
+        208
+    );
+    assert_eq!(
+        persisted.preferences.reasoning_effort,
+        ReasoningEffort::High
+    );
     let active_sess = &persisted.sessions[&persisted.active_id];
     assert_eq!(active_sess.model.as_deref(), Some("custom-routed-v2"));
     assert!(active_sess
@@ -716,7 +732,8 @@ async fn im_bot_bidirectional_router_drives_live_approval_steer_deny_stop_and_pe
 }
 
 #[tokio::test]
-async fn headless_due_automations_executes_live_git_worktree_turn_persists_memory_and_deduplicates_registry() {
+async fn headless_due_automations_executes_live_git_worktree_turn_persists_memory_and_deduplicates_registry(
+) {
     let temp = tempfile::tempdir().unwrap();
     let state_root = temp.path().join("state-root");
     let git_ws = temp.path().join("git-project");
@@ -730,7 +747,11 @@ async fn headless_due_automations_executes_live_git_worktree_turn_persists_memor
 
     let memory_file = temp.path().join("auto-memory").join("nightly.md");
     std::fs::create_dir_all(memory_file.parent().unwrap()).unwrap();
-    std::fs::write(&memory_file, "- [01-01 00:00 UTC] (completed) baseline seed note\n").unwrap();
+    std::fs::write(
+        &memory_file,
+        "- [01-01 00:00 UTC] (completed) baseline seed note\n",
+    )
+    .unwrap();
 
     let (llm_base, llm_state, stop_llm) = spawn_scripted_sse_llm_server(vec![
         MockSseScript::Text("Git worktree audit clean: 0 regressions detected.".into()),
@@ -742,8 +763,12 @@ async fn headless_due_automations_executes_live_git_worktree_turn_persists_memor
     let reg_store = ProjectRegistryStore::for_root(state_root.clone());
     let mut registry = reg_store.load().unwrap();
     let canon_git_ws = registry.upsert(git_ws.clone(), Some("Git Project".into()), None, 100);
-    let canon_scratch_ws =
-        registry.upsert(scratch_ws.clone(), Some("Scratch Project".into()), None, 200);
+    let canon_scratch_ws = registry.upsert(
+        scratch_ws.clone(),
+        Some("Scratch Project".into()),
+        None,
+        200,
+    );
     reg_store.save(&registry).unwrap();
 
     let now_secs = 1_750_000_000u64;
@@ -854,8 +879,7 @@ async fn headless_due_automations_executes_live_git_worktree_turn_persists_memor
     assert!(auto_sess_a
         .messages
         .iter()
-        .any(|m| m.role == Role::Assistant
-            && m.content.contains("Git worktree audit clean")));
+        .any(|m| m.role == Role::Assistant && m.content.contains("Git worktree audit clean")));
 
     // Clean up detached worktree created during test.
     let _ = cnx_runtime::worktree::remove_thread_worktree(

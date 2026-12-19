@@ -143,7 +143,11 @@ pub fn collect_cross_project_triage_inbox_in_root(
         let ws_label = workspace_display_label(&ws_path, reg_name.as_deref());
 
         // 2a. Unread / failed automation inbox items
-        for inbox in meta.automation_inbox.iter().filter(|i| !i.archived && i.unread) {
+        for inbox in meta
+            .automation_inbox
+            .iter()
+            .filter(|i| !i.archived && i.unread)
+        {
             let st_lower = inbox.status.to_ascii_lowercase();
             let urgency = if st_lower.contains("fail") || st_lower.contains("err") {
                 TriageUrgency::FailedRun
@@ -193,7 +197,9 @@ pub fn collect_cross_project_triage_inbox_in_root(
                 });
             } else if sum.has_changes || sum.has_worktree {
                 let detail = match sum.worktree_branch.as_deref() {
-                    Some(br) if !br.is_empty() => format!("Worktree branch `{br}` ready for review"),
+                    Some(br) if !br.is_empty() => {
+                        format!("Worktree branch `{br}` ready for review")
+                    }
                     _ => "Modified files ready for diff review".to_string(),
                 };
                 items.push(CrossProjectTriageItem {
@@ -236,7 +242,12 @@ pub fn collect_cross_project_triage_inbox(
     live_overlays: &[LiveRunTriageOverlay],
     max_items: usize,
 ) -> Vec<CrossProjectTriageItem> {
-    collect_cross_project_triage_inbox_in_root(&state_root(), extra_workspaces, live_overlays, max_items)
+    collect_cross_project_triage_inbox_in_root(
+        &state_root(),
+        extra_workspaces,
+        live_overlays,
+        max_items,
+    )
 }
 
 #[cfg(test)]

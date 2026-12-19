@@ -984,8 +984,7 @@ pub async fn compact_conversation_with_llm(
         Message::user(prompt),
     ];
 
-    let (fast_client, fast_model_cfg) =
-        build_low_latency_compaction_request(client, model_config);
+    let (fast_client, fast_model_cfg) = build_low_latency_compaction_request(client, model_config);
     let llm_result = tokio::time::timeout(
         std::time::Duration::from_secs(25),
         fast_client.stream_chat(&fast_model_cfg, &llm_req, None, tx),

@@ -179,7 +179,6 @@ pub fn classify_provider_quota_error(raw: &str) -> Option<ProviderQuotaDiagnosis
     })
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuotaPauseSchedule {
     pub kind: ProviderQuotaLimitKind,
@@ -207,7 +206,12 @@ pub fn parse_quota_reset_delay_secs(raw: &str) -> Option<u64> {
         }
     }
     let lower = raw.to_ascii_lowercase();
-    for hdr in ["retry-after:", "retry_after:", "x-ratelimit-reset-requests:", "x-ratelimit-reset:"] {
+    for hdr in [
+        "retry-after:",
+        "retry_after:",
+        "x-ratelimit-reset-requests:",
+        "x-ratelimit-reset:",
+    ] {
         if let Some(pos) = lower.find(hdr) {
             let after = lower[pos + hdr.len()..].trim_start();
             let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -294,7 +298,9 @@ pub fn build_quota_pause_schedule(raw: &str, now_epoch_ms: u64) -> Option<QuotaP
         ProviderQuotaLimitKind::GenericQuotaOrRate => 90,
     };
     let delay_secs = if auto_resumable {
-        parse_quota_reset_delay_secs(raw).unwrap_or(default_delay).clamp(5, 7 * 86_400)
+        parse_quota_reset_delay_secs(raw)
+            .unwrap_or(default_delay)
+            .clamp(5, 7 * 86_400)
     } else {
         0
     };

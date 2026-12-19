@@ -1230,7 +1230,7 @@ impl PiDesktopApp {
                                     .h_flex()
                                     .flex_wrap()
                                     .gap(px(4.))
-                                    .children(files.into_iter().enumerate().map(|(f_idx, rel)| {
+                                    .children(files.iter().enumerate().map(|(f_idx, rel)| {
                                         let key = format!("@{rel}");
                                         let pinned = self.session.is_context_item_pinned(&key);
                                         let pin_key = key.clone();
@@ -2077,76 +2077,68 @@ impl PiDesktopApp {
                 .bg(rgb(c.card_bg))
                 .v_flex()
                 .gap(px(6.))
-                .when_some(
-                    active_target,
-                    |card, (kind, _key, title, excerpt)| {
-                        let preview: String = excerpt.chars().take(72).collect();
-                        card.child(
-                            div()
-                                .v_flex()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .truncate()
-                                                .text_size(px(11.5))
-                                                .font_medium()
-                                                .text_color(rgb(c.link))
-                                                .child(format!(
-                                                    "{}: {} — {}",
-                                                    kind.label(is_zh),
-                                                    title,
-                                                    preview.replace('\n', " ")
-                                                )),
-                                        )
-                                        .child(
-                                            Button::new("ann-editor-cancel")
-                                                .ghost()
-                                                .xsmall()
-                                                .child("×")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.draft_state.active_annotation_target =
-                                                        None;
-                                                    this.focus_composer(window, cx);
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .h_flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .child(
-                                            div().flex_1().child(
-                                                Input::new(
-                                                    &self.overlay_ui.annotation_comment_input,
-                                                )
+                .when_some(active_target, |card, (kind, _key, title, excerpt)| {
+                    let preview: String = excerpt.chars().take(72).collect();
+                    card.child(
+                        div()
+                            .v_flex()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .truncate()
+                                            .text_size(px(11.5))
+                                            .font_medium()
+                                            .text_color(rgb(c.link))
+                                            .child(format!(
+                                                "{}: {} — {}",
+                                                kind.label(is_zh),
+                                                title,
+                                                preview.replace('\n', " ")
+                                            )),
+                                    )
+                                    .child(
+                                        Button::new("ann-editor-cancel")
+                                            .ghost()
+                                            .xsmall()
+                                            .child("×")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.draft_state.active_annotation_target = None;
+                                                this.focus_composer(window, cx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div().flex_1().child(
+                                            Input::new(&self.overlay_ui.annotation_comment_input)
                                                 .h(px(28.)),
-                                            ),
-                                        )
-                                        .child(
-                                            Button::new("ann-editor-save")
-                                                .primary()
-                                                .xsmall()
-                                                .child(self.tr("加入批注队列", "Queue Note"))
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.commit_active_inline_annotation(
-                                                        window, cx,
-                                                    );
-                                                })),
                                         ),
-                                ),
-                        )
-                    },
-                )
+                                    )
+                                    .child(
+                                        Button::new("ann-editor-save")
+                                            .primary()
+                                            .xsmall()
+                                            .child(self.tr("加入批注队列", "Queue Note"))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.commit_active_inline_annotation(window, cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                })
                 .when(!queued_items.is_empty(), |card| {
                     card.child(
                         div()

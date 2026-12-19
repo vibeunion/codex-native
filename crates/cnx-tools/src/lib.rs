@@ -8,14 +8,18 @@ pub mod lsp;
 pub mod multicall;
 pub mod office_region;
 pub mod skill_recorder;
-pub mod visual_verify;
 pub mod skills;
 pub mod tools;
+pub mod visual_verify;
 pub mod workspace_context;
 pub mod workspace_search;
 
 pub use codebase_index::{CodeSearchHit, CodebaseIndex, EmbeddingConfig, IndexSyncStats};
 pub use lsp::LspManager;
+pub use office_region::{
+    build_pdf_attachment_index, markdown_table_to_csv, OfficeRegionRef, PagedPdfOutline,
+    PAGED_PDF_THRESHOLD_PAGES,
+};
 pub use skill_recorder::{
     extract_steps_from_session, render_skill_markdown, sanitize_skill_slug, save_recorded_skill,
     RecordedStep, SkillRecording,
@@ -32,10 +36,6 @@ pub use tools::kb::{
     },
     sanitize_doc_slug, workspace_scope_key, CachedDocEntry, KnowledgeChunkHit,
     KnowledgeDocumentInput, KnowledgeIndex, KnowledgeSectionView,
-};
-pub use office_region::{
-    build_pdf_attachment_index, markdown_table_to_csv, OfficeRegionRef, PagedPdfOutline,
-    PAGED_PDF_THRESHOLD_PAGES,
 };
 pub use tools::{Tool, ToolExecutionOutput, ToolRegistry, WorkspacePath};
 pub use visual_verify::{

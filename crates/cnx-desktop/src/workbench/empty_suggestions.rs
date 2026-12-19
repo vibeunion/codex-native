@@ -270,7 +270,8 @@ impl PiDesktopApp {
                             .xsmall()
                             .selected(
                                 !is_scratchpad
-                                    && active_target == crate::ui_state::DraftExecutionTarget::Local,
+                                    && active_target
+                                        == crate::ui_state::DraftExecutionTarget::Local,
                             )
                             .child(if is_zh { "本地工作区" } else { "Local" })
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -295,7 +296,11 @@ impl PiDesktopApp {
                             } else {
                                 "Isolate changes in a dedicated Git Worktree branch"
                             })
-                            .child(if is_zh { "隔离树 (Worktree)" } else { "Worktree" })
+                            .child(if is_zh {
+                                "隔离树 (Worktree)"
+                            } else {
+                                "Worktree"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.select_draft_execution_target(
                                     crate::ui_state::DraftExecutionTarget::Worktree,
@@ -314,7 +319,11 @@ impl PiDesktopApp {
                             } else {
                                 "Experiment immediately in scratchpad with zero Git setup"
                             })
-                            .child(if is_zh { "零 Git 草稿箱" } else { "Scratchpad" })
+                            .child(if is_zh {
+                                "零 Git 草稿箱"
+                            } else {
+                                "Scratchpad"
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_zero_git_scratchpad_action(window, cx);
                             })),
@@ -325,7 +334,11 @@ impl PiDesktopApp {
                     Button::new("empty-promote-scratchpad-git")
                         .secondary()
                         .xsmall()
-                        .child(if is_zh { "升级为 Git 项目" } else { "Promote to Git" })
+                        .child(if is_zh {
+                            "升级为 Git 项目"
+                        } else {
+                            "Promote to Git"
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.promote_active_scratchpad_to_git_action(cx);
                         })),

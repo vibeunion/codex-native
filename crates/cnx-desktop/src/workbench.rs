@@ -3,9 +3,8 @@ use crate::ui_primitives::{
     CycleModelQuick, Dismiss, EditPromptExternal, EmergencyStop, FindInThread, FocusComposer,
     NewTask, OpenProjectPicker, PasteImage, Settings, SettingsSection, ToggleActivityView,
     ToggleBrowserPreview, ToggleConversationOnly, TogglePlanMode, TogglePromptHistorySearch,
-    ToggleWorkbenchMode,
-    ToggleQuickAsk, ToggleReview, ToggleSearch, ToggleShortcutsModal, ToggleSidebar, ToggleTerminal,
-    ZoomIn, ZoomOut, ZoomReset,
+    ToggleQuickAsk, ToggleReview, ToggleSearch, ToggleShortcutsModal, ToggleSidebar,
+    ToggleTerminal, ToggleWorkbenchMode, ZoomIn, ZoomOut, ZoomReset,
 };
 use gpui::StatefulInteractiveElement;
 use gpui_kit::assets::IconName as Glyph;
@@ -1186,6 +1185,7 @@ fn gradient_glyph_alphas(text: &str, progress: f32) -> Vec<f32> {
 
 pub(super) use ui_compact_token_count as compact_token_count;
 
+#[cfg(test)]
 pub(super) fn estimate_draft_tokens(text: &str) -> usize {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -1455,7 +1455,9 @@ impl Render for PiDesktopApp {
                 this.sidebar.sidebar_visible = !this.sidebar.sidebar_visible;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &ToggleConversationOnly, _, cx| this.toggle_conversation_only_mode(cx)))
+            .on_action(cx.listener(|this, _: &ToggleConversationOnly, _, cx| {
+                this.toggle_conversation_only_mode(cx)
+            }))
             .on_action(cx.listener(|this, _: &ToggleWorkbenchMode, _, cx| {
                 let next = match this.preferences.workbench_mode {
                     cnx_runtime::WorkbenchMode::Coding => {
@@ -1467,13 +1469,19 @@ impl Render for PiDesktopApp {
                 };
                 this.set_workbench_mode_action(next, cx);
             }))
-            .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| this.open_command_palette(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleSearch, window, cx| {
+                this.open_command_palette(window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Settings, _, cx| {
                 this.settings_ui.show_settings = !this.settings_ui.show_settings;
                 cx.notify();
             }))
-            .on_action(cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &FocusComposer, window, cx| this.focus_composer(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ToggleReview, window, cx| this.toggle_review(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleBrowserPreview, window, cx| {
                 this.toggle_browser_preview_shortcut(window, cx)
             }))
@@ -1705,11 +1713,13 @@ impl Render for PiDesktopApp {
                     this.handle_dropped_external_paths(&paths.0, window, cx);
                 },
             ))
-            .bg(rgb(if viewport_width >= px(560.) || !self.settings_ui.show_settings {
-                colors.sidebar_bg
-            } else {
-                colors.root_bg
-            }))
+            .bg(rgb(
+                if viewport_width >= px(560.) || !self.settings_ui.show_settings {
+                    colors.sidebar_bg
+                } else {
+                    colors.root_bg
+                },
+            ))
             .font_family(crate::theme::UI_FONT_FAMILY)
             .text_color(rgb(colors.text_primary))
             .text_size(self.type_scale().body)
@@ -1730,7 +1740,11 @@ impl Render for PiDesktopApp {
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .bg(rgb(if viewport_width >= px(560.) { colors.sidebar_bg } else { colors.root_bg }))
+                        .bg(rgb(if viewport_width >= px(560.) {
+                            colors.sidebar_bg
+                        } else {
+                            colors.root_bg
+                        }))
                         .when(!self.persistence.storage_error.is_empty(), |root| {
                             root.child(
                                 div()
@@ -1950,7 +1964,6 @@ impl Render for PiDesktopApp {
             )
     }
 }
-
 
 pub(crate) use presentation::compute_context_heavy_items;
 

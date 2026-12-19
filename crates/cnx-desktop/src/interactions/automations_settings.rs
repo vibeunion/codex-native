@@ -1070,10 +1070,8 @@ impl PiDesktopApp {
         self.auto_state.automation_form_model = job.as_ref().and_then(|j| j.model.clone());
         self.auto_state.automation_form_effort =
             job.as_ref().and_then(|j| j.reasoning_effort.clone());
-        self.overlay_ui.automation_form_sandbox_mode =
-            job.as_ref().and_then(|j| j.sandbox_mode);
-        self.overlay_ui.automation_form_allow_network =
-            job.as_ref().and_then(|j| j.allow_network);
+        self.overlay_ui.automation_form_sandbox_mode = job.as_ref().and_then(|j| j.sandbox_mode);
+        self.overlay_ui.automation_form_allow_network = job.as_ref().and_then(|j| j.allow_network);
         self.auto_state.automation_editing = id;
         self.auto_state.automation_form = true;
         self.auto_state.automation_error.clear();
@@ -2491,7 +2489,7 @@ impl PiDesktopApp {
                                     });
                                 }
                                 this.codex_eco.codex_plugins = Some(snap);
-                this.rebuild_manifest_extension_slots();
+                                this.rebuild_manifest_extension_slots();
                                 this.rebuild_skill_registry();
                                 this.persist_active_session();
                                 this.sync_remote.marketplace_notice =

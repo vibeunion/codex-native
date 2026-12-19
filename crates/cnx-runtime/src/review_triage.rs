@@ -46,8 +46,16 @@ pub fn classify_diff_hunk(hunk: &DiffHunkSummary) -> HunkCategory {
     if is_doc_file(&hunk.file_path) {
         return HunkCategory::DocsOrComments;
     }
-    let add_norm: String = hunk.added_lines.iter().map(|s| s.split_whitespace().collect::<String>()).collect();
-    let rem_norm: String = hunk.removed_lines.iter().map(|s| s.split_whitespace().collect::<String>()).collect();
+    let add_norm: String = hunk
+        .added_lines
+        .iter()
+        .map(|s| s.split_whitespace().collect::<String>())
+        .collect();
+    let rem_norm: String = hunk
+        .removed_lines
+        .iter()
+        .map(|s| s.split_whitespace().collect::<String>())
+        .collect();
     if !add_norm.is_empty() && add_norm == rem_norm {
         return HunkCategory::FormattingOnly;
     }
@@ -57,7 +65,11 @@ pub fn classify_diff_hunk(hunk: &DiffHunkSummary) -> HunkCategory {
         .chain(hunk.removed_lines.iter())
         .all(|l| {
             let t = l.trim();
-            t.is_empty() || t.starts_with("//") || t.starts_with('#') || t.starts_with("/*") || t.starts_with('*')
+            t.is_empty()
+                || t.starts_with("//")
+                || t.starts_with('#')
+                || t.starts_with("/*")
+                || t.starts_with('*')
         });
     if all_comments && (!hunk.added_lines.is_empty() || !hunk.removed_lines.is_empty()) {
         return HunkCategory::DocsOrComments;
@@ -66,8 +78,11 @@ pub fn classify_diff_hunk(hunk: &DiffHunkSummary) -> HunkCategory {
 }
 
 /// Returns only hunks belonging to test files.
-pub fn filter_test_only_hunks<'a>(hunks: &'a [DiffHunkSummary]) -> Vec<&'a DiffHunkSummary> {
-    hunks.iter().filter(|h| is_test_file_path(&h.file_path)).collect()
+pub fn filter_test_only_hunks(hunks: &[DiffHunkSummary]) -> Vec<&DiffHunkSummary> {
+    hunks
+        .iter()
+        .filter(|h| is_test_file_path(&h.file_path))
+        .collect()
 }
 
 /// Partitions hunks into `(auto_triaged_ids, manual_review_ids)` for the selected categories.

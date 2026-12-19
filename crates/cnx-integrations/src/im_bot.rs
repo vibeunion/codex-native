@@ -414,12 +414,14 @@ pub fn build_feishu_interactive_card(title: &str, status_tag: &str, markdown_bod
     })
 }
 
+pub type FeishuEventOutput = (Option<Value>, Option<(String, InboundBotAction)>);
+
 /// Parses an inbound Feishu v2.0 `im.message.receive_v1` event or URL verification challenge.
 /// Returns `Ok((Some(challenge_json), None))` on handshake challenges, or parsed `InboundBotAction`.
 pub fn verify_or_parse_feishu_event(
     cfg: &mut ImBotGatewayConfig,
     raw_json: &str,
-) -> Result<(Option<Value>, Option<(String, InboundBotAction)>)> {
+) -> Result<FeishuEventOutput> {
     let parsed: Value = serde_json::from_str(raw_json).context("Invalid Feishu event JSON")?;
     if let Some(challenge) = parsed.get("challenge").and_then(Value::as_str) {
         return Ok((Some(json!({ "challenge": challenge })), None));

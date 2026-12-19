@@ -253,8 +253,7 @@ impl EditablePlanBlueprint {
             match prev_by_id.get(step.id.as_str()) {
                 None => summary.added += 1,
                 Some(old) => {
-                    if old.title != step.title || old.note != step.note || old.index != step.index
-                    {
+                    if old.title != step.title || old.note != step.note || old.index != step.index {
                         summary.modified += 1;
                     }
                 }
@@ -300,7 +299,8 @@ mod tests {
 
         assert_eq!(edited.enabled_count(), 2);
         let compiled = edited.compile_execution_markdown();
-        assert!(compiled.contains("1. Wire strict runtime guard first (Constraint: Preserve 0-SCC boundary)"));
+        assert!(compiled
+            .contains("1. Wire strict runtime guard first (Constraint: Preserve 0-SCC boundary)"));
         assert!(compiled.contains("2. Add protocol enum"));
         assert!(compiled.contains("### Explicitly Excluded Steps"));
         assert!(compiled.contains("- Update legacy shim"));
@@ -312,7 +312,10 @@ mod tests {
 
     #[test]
     fn recommends_fresh_context_handoff_at_or_above_75_percent() {
-        assert_eq!(should_recommend_fresh_context_handoff(70_000, 100_000), None);
+        assert_eq!(
+            should_recommend_fresh_context_handoff(70_000, 100_000),
+            None
+        );
         assert_eq!(
             should_recommend_fresh_context_handoff(75_000, 100_000),
             Some(75)

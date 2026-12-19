@@ -80,7 +80,9 @@ pub fn resolve_stacked_pr_neighbors(prs: &[GhPrSummary], current_pr: u64) -> Sta
         .collect();
     let child_prs = prs
         .iter()
-        .filter(|p| p.number != current_pr && !cur.head_ref.is_empty() && p.base_ref == cur.head_ref)
+        .filter(|p| {
+            p.number != current_pr && !cur.head_ref.is_empty() && p.base_ref == cur.head_ref
+        })
         .map(|p| p.number)
         .collect();
     StackedPrNeighbors {

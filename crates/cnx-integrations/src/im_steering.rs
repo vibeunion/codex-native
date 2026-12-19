@@ -75,7 +75,10 @@ mod tests {
 
     #[test]
     fn parses_valid_steering_commands_and_rejects_empty_steer() {
-        assert_eq!(parse_steering_command("/approve"), Some(SteeringAction::Approve));
+        assert_eq!(
+            parse_steering_command("/approve"),
+            Some(SteeringAction::Approve)
+        );
         assert_eq!(parse_steering_command("/DENY"), Some(SteeringAction::Deny));
         assert_eq!(
             parse_steering_command("/steer focus on unit tests"),

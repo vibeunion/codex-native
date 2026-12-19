@@ -153,7 +153,10 @@ impl PiDesktopApp {
                 .iter()
                 .rev()
                 .take_while(|m| m.role != cnx_runtime::Role::User)
-                .any(|m| m.role == cnx_runtime::Role::Tool || m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty()))
+                .any(|m| {
+                    m.role == cnx_runtime::Role::Tool
+                        || m.tool_calls.as_ref().is_some_and(|tc| !tc.is_empty())
+                })
         });
         let mut touches_review_or_terminal = false;
         for event in events {
@@ -661,7 +664,8 @@ impl PiDesktopApp {
                     let now_ms = desktop_state::now().saturating_mul(1000);
                     let auto_resume_pref = self.preferences.auto_resume_on_quota_reset;
                     let st = self.task_states.entry(session_id.to_string()).or_default();
-                    if let Some(schedule) = cnx_runtime::build_quota_pause_schedule(&error, now_ms) {
+                    if let Some(schedule) = cnx_runtime::build_quota_pause_schedule(&error, now_ms)
+                    {
                         st.pause_for_quota_limit(&schedule, auto_resume_pref, now_ms);
                     }
                     st.error = Some(error.clone());
@@ -735,7 +739,9 @@ impl PiDesktopApp {
             existing_error.clone(),
         );
         if !unconsumed_steers.is_empty() {
-            let steer_anchor_id = self.session_ref(session_id).and_then(|s| s.messages.last().map(|m| m.id.clone()));
+            let steer_anchor_id = self
+                .session_ref(session_id)
+                .and_then(|s| s.messages.last().map(|m| m.id.clone()));
             let queue = self
                 .follow_up_queues
                 .entry(session_id.to_string())
@@ -891,7 +897,9 @@ impl PiDesktopApp {
                 let cont_text = format!(
                     "[Persistent Goal Mode] Active objective: {obj}\nVerify whether every part of the objective is genuinely complete and tested. If work remains, continue executing the next concrete step; if fully verified, summarize the result for user acceptance."
                 );
-                let persist_anchor_id = self.session_ref(session_id).and_then(|s| s.messages.last().map(|m| m.id.clone()));
+                let persist_anchor_id = self
+                    .session_ref(session_id)
+                    .and_then(|s| s.messages.last().map(|m| m.id.clone()));
                 self.follow_up_queues
                     .entry(session_id.to_string())
                     .or_default()
@@ -1245,12 +1253,10 @@ impl PiDesktopApp {
                 .and_then(|m| m.skills.clone())
                 .unwrap_or_default();
             let occ_pct = ((session_tokens as u128 * 100) / 128_000u128).min(100) as u8;
-            if let Some(last_asst) = self
-                .session
-                .messages
-                .iter_mut()
-                .rev()
-                .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())
+            if let Some(last_asst) =
+                self.session.messages.iter_mut().rev().find(|m| {
+                    m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty()
+                })
             {
                 let prov = cnx_protocol::TurnProvenance {
                     active_rules,

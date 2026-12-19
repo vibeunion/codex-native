@@ -35,9 +35,9 @@ pub(crate) use cnx_desktop_settings::{
     settings_select, settings_title, settings_uses_stacked_top_rail, shortcut_key_group,
     shortcut_keycap, shortcut_row_frame, theme_index, theme_labels, usage_strip, CommandKind,
     LocalUsage, ModelStatusFilter, ProviderNavSelection, SettingsChoices, SettingsCommand,
-    SettingsField, SettingsSearchEntry, SettingsSection as Section, SettingsSelect,
-    SettingsSwitch, Shortcut, ACCOUNT_OAUTH_LABEL, INTERFACE_FONT_FIELD_HEIGHT,
-    INTERFACE_FONT_FIELD_WIDTH, SETTINGS_SEARCH_CATALOG,
+    SettingsField, SettingsSearchEntry, SettingsSection as Section, SettingsSelect, SettingsSwitch,
+    Shortcut, ACCOUNT_OAUTH_LABEL, INTERFACE_FONT_FIELD_HEIGHT, INTERFACE_FONT_FIELD_WIDTH,
+    SETTINGS_SEARCH_CATALOG,
 };
 
 impl PiDesktopApp {

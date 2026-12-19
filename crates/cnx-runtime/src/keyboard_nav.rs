@@ -48,8 +48,7 @@ mod tests {
 
     #[test]
     fn completes_slash_command_arguments() {
-        let matches =
-            complete_slash_command_arg("/mcp lo", &["login", "logout", "list", "status"]);
+        let matches = complete_slash_command_arg("/mcp lo", &["login", "logout", "list", "status"]);
         assert_eq!(matches, vec!["/mcp login", "/mcp logout"]);
         assert!(complete_slash_command_arg("plain text", &["login"]).is_empty());
     }

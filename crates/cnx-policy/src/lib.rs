@@ -13,6 +13,10 @@ pub mod receipts;
 pub mod runtime;
 
 pub use audit_log::{default_audit_log_path, export_audit_csv, read_audit_entries, AuditLogEntry};
+pub use auto_reviewer::{
+    evaluate_auto_approval_review, ApprovalsReviewerMode, AutoReviewVerdict,
+    AUTO_REVIEW_RECEIPT_BADGE,
+};
 pub use codex_rules::{
     codex_rules_to_approval_rules, import_codex_approval_rules, load_codex_approval_rules,
     load_default_codex_approval_rules, merge_codex_approval_rules, parse_codex_rules_str,
@@ -50,8 +54,4 @@ pub use runtime::{
     assess_tool_approval_risk, evaluate_tool_policy, evaluate_tool_policy_with_rules,
     ApprovalRiskAssessment, ApprovalRiskLevel, ApprovalRule, ApprovalRuleAction, ApprovalRuleScope,
     ApprovalRuleSource, PolicyProfile, RuntimeCapabilities, ToolPolicyVerdict,
-};
-pub use auto_reviewer::{
-    evaluate_auto_approval_review, ApprovalsReviewerMode, AutoReviewVerdict,
-    AUTO_REVIEW_RECEIPT_BADGE,
 };

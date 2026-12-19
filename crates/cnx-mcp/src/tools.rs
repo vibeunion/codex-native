@@ -470,7 +470,6 @@ impl Tool for McpGetPromptTool {
     }
 }
 
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnifiedToolCatalogEntry {
     pub name: String,
@@ -506,6 +505,8 @@ fn tokenize_search_text(raw: &str) -> Vec<String> {
     out
 }
 
+type ToolCatalogDocTokens = (Vec<String>, Vec<String>, Vec<String>, Vec<String>);
+
 /// Ranks deferred MCP, plugin, and domain tools using BM25 (`k1=1.2, b=0.75`) combined
 /// with structural field weights (`name` 4.0x, `source_group` 3.0x, `params` 2.5x, `description` 1.0x).
 pub fn rank_tool_catalog_bm25<'a>(
@@ -523,7 +524,7 @@ pub fn rank_tool_catalog_bm25<'a>(
         return Vec::new();
     }
     let n_docs = catalog.len().max(1) as f64;
-    let docs_tokens: Vec<(Vec<String>, Vec<String>, Vec<String>, Vec<String>)> = catalog
+    let docs_tokens: Vec<ToolCatalogDocTokens> = catalog
         .iter()
         .map(|entry| {
             let name_t = tokenize_search_text(&entry.name);
@@ -551,7 +552,11 @@ pub fn rank_tool_catalog_bm25<'a>(
         let df = docs_tokens
             .iter()
             .filter(|(a, b, c, d)| {
-                a.iter().chain(b.iter()).chain(c.iter()).chain(d.iter()).any(|tok| tok.contains(term.as_str()))
+                a.iter()
+                    .chain(b.iter())
+                    .chain(c.iter())
+                    .chain(d.iter())
+                    .any(|tok| tok.contains(term.as_str()))
             })
             .count();
         df_map.insert(term.as_str(), df);
@@ -691,7 +696,10 @@ impl Tool for UnifiedToolSearchTool {
             Some(cat) => self
                 .catalog
                 .iter()
-                .filter(|e| e.category.eq_ignore_ascii_case(cat) || e.source_group.to_ascii_lowercase().contains(cat))
+                .filter(|e| {
+                    e.category.eq_ignore_ascii_case(cat)
+                        || e.source_group.to_ascii_lowercase().contains(cat)
+                })
                 .cloned()
                 .collect(),
             None => self.catalog.clone(),
@@ -789,9 +797,19 @@ mod unified_search_tests {
             },
         ];
         let active = Arc::new(std::sync::Mutex::new(HashSet::new()));
-        let tool = UnifiedToolSearchTool::new(catalog, Arc::clone(&active), "GitHub MCP, Postgres MCP, Builtin Domain Pack".into());
-        let out = tool.execute(json!({"query": "pull request head_branch", "limit": 2})).await.unwrap();
+        let tool = UnifiedToolSearchTool::new(
+            catalog,
+            Arc::clone(&active),
+            "GitHub MCP, Postgres MCP, Builtin Domain Pack".into(),
+        );
+        let out = tool
+            .execute(json!({"query": "pull request head_branch", "limit": 2}))
+            .await
+            .unwrap();
         assert!(out.contains("mcp__github__create_pull_request"));
-        assert!(active.lock().unwrap().contains("mcp__github__create_pull_request"));
+        assert!(active
+            .lock()
+            .unwrap()
+            .contains("mcp__github__create_pull_request"));
     }
 }

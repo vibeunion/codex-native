@@ -175,9 +175,7 @@ fn detect_off_grid_px_value(line: &str) -> Option<u32> {
     if !is_spacing_ctx {
         return None;
     }
-    let check_num = |n: u32| -> bool {
-        n > 4 && !matches!(n, 6 | 10 | 14) && !n.is_multiple_of(4)
-    };
+    let check_num = |n: u32| -> bool { n > 4 && !matches!(n, 6 | 10 | 14) && !n.is_multiple_of(4) };
     // Check CSS `<N>px`
     let bytes = lower.as_bytes();
     let mut i = 0usize;
@@ -284,15 +282,14 @@ pub fn audit_source_design_tokens(rel_path: &str, content: &str) -> Vec<DesignAu
                 line: line_no,
                 severity: DesignAuditSeverity::Warning,
                 category: DesignAuditCategory::OffGridSpacing,
-                message: format!(
-                    "Off-grid spacing `{px_val}px` breaks the 4pt/8pt spacing scale"
-                ),
+                message: format!("Off-grid spacing `{px_val}px` breaks the 4pt/8pt spacing scale"),
                 snippet: trimmed.chars().take(120).collect(),
             });
         }
 
         if is_style_or_markup {
-            if lower.contains("<img ") && !lower.contains("alt=") && !lower.contains("aria-hidden") {
+            if lower.contains("<img ") && !lower.contains("alt=") && !lower.contains("aria-hidden")
+            {
                 findings.push(DesignAuditFinding {
                     file: rel_path.to_string(),
                     line: line_no,
@@ -355,7 +352,10 @@ pub fn audit_computed_dom_styles(dom_nodes: &[ComputedDomNodeStyle]) -> Vec<Desi
             }
         }
         let tag_l = node.tag.to_ascii_lowercase();
-        let interactive = matches!(tag_l.as_str(), "button" | "a" | "input" | "select" | "textarea");
+        let interactive = matches!(
+            tag_l.as_str(),
+            "button" | "a" | "input" | "select" | "textarea"
+        );
         let has_aria = node
             .aria_label
             .as_deref()
@@ -463,13 +463,22 @@ export function Card() {
 }
 "#;
         let findings = audit_source_design_tokens("src/components/Card.tsx", sample_tsx);
-        assert!(findings.iter().any(|f| f.category == DesignAuditCategory::HardcodedColor));
-        assert!(findings.iter().any(|f| f.category == DesignAuditCategory::LowContrast));
-        assert!(findings.iter().any(|f| f.category == DesignAuditCategory::OffGridSpacing));
-        assert!(findings.iter().any(|f| f.category == DesignAuditCategory::MissingAccessibility));
+        assert!(findings
+            .iter()
+            .any(|f| f.category == DesignAuditCategory::HardcodedColor));
+        assert!(findings
+            .iter()
+            .any(|f| f.category == DesignAuditCategory::LowContrast));
+        assert!(findings
+            .iter()
+            .any(|f| f.category == DesignAuditCategory::OffGridSpacing));
+        assert!(findings
+            .iter()
+            .any(|f| f.category == DesignAuditCategory::MissingAccessibility));
 
         // Token definition files are exempt from raw hex warnings.
-        let token_findings = audit_source_design_tokens("src/styles/tokens.css", ":root { --brand: #2563eb; }");
+        let token_findings =
+            audit_source_design_tokens("src/styles/tokens.css", ":root { --brand: #2563eb; }");
         assert!(token_findings.is_empty());
     }
 }

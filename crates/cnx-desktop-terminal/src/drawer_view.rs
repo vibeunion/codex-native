@@ -130,9 +130,7 @@ impl Render for TerminalDrawerView {
                 pref_h,
             ))
         };
-        let el = self
-            .surface
-            .render_frame(&colors, fixed_height, window, cx);
+        let el = self.surface.render_frame(&colors, fixed_height, window, cx);
         let now = Instant::now();
         self.surface
             .record_render_sample(now.saturating_duration_since(t0), now, cx);

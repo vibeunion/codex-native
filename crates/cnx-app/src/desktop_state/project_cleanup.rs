@@ -135,8 +135,10 @@ pub fn cleanup_projects_data_in_root(
             if let Ok(worktrees) = cnx_runtime::worktree::list_worktree_entries(proj) {
                 for wt in worktrees.into_iter().filter(|w| !w.is_main) {
                     let branch_opt = (!wt.branch.is_empty()).then_some(wt.branch.as_str());
-                    if cnx_runtime::worktree::remove_thread_worktree(proj, &wt.path, branch_opt, true)
-                        .is_ok()
+                    if cnx_runtime::worktree::remove_thread_worktree(
+                        proj, &wt.path, branch_opt, true,
+                    )
+                    .is_ok()
                     {
                         report.removed_worktrees += 1;
                     }

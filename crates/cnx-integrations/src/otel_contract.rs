@@ -77,7 +77,10 @@ mod tests {
             end_time_unix_nano: 200,
             status_ok: true,
         };
-        assert!(build_otlp_payload_json(&OtelExportConfig::default(), &[span.clone()]).is_none());
+        assert!(
+            build_otlp_payload_json(&OtelExportConfig::default(), std::slice::from_ref(&span),)
+                .is_none()
+        );
 
         let cfg = OtelExportConfig {
             enabled: true,

@@ -61,16 +61,16 @@ mod workbench;
 mod workflow_pane;
 mod workflow_timeline;
 mod workflow_view;
+pub(crate) use cnx_app::{
+    agentconfig_links, agentconfig_sources, codex_import, desktop_state, file_browser, fts_index,
+    github, i18n, review, session_store, task_state, workspace_trust, workspace_watch,
+};
 pub(crate) use cnx_desktop_kernel::{
     extension_slots, frame_telemetry, inline_annotations, mermaid, syntax, theme, toast_stack,
     trajectory_model, transcript_scroll, ui_action, usage_stats_model, widget_state_model,
 };
 pub(crate) use cnx_desktop_terminal::{pty_terminal, terminal_split};
 pub(crate) use cnx_desktop_workspace_tools::cdp_canvas;
-pub(crate) use cnx_app::{
-    agentconfig_links, agentconfig_sources, codex_import, desktop_state, file_browser, fts_index,
-    github, i18n, review, session_store, task_state, workspace_trust, workspace_watch,
-};
 use i18n::{I18nText, Language};
 use theme::{ThemeColors, ThemePreference};
 pub(crate) use ui_state::{

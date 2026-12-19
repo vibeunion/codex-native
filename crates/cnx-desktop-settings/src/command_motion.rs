@@ -420,11 +420,7 @@ pub fn settings_group_label(label: &'static str, font_size: Pixels, c: &ThemeCol
         .child(label)
 }
 
-pub fn settings_caption(
-    label: impl Into<SharedString>,
-    font_size: Pixels,
-    c: &ThemeColors,
-) -> Div {
+pub fn settings_caption(label: impl Into<SharedString>, font_size: Pixels, c: &ThemeColors) -> Div {
     div()
         .text_size(font_size - px(2.))
         .text_color(rgba(c.foreground_subtle))
@@ -676,7 +672,12 @@ pub fn setting_row(
         .child(setting_control_frame(stacked).child(control))
 }
 
-pub fn settings_input<T: Styled>(control: T, height: Pixels, font_size: Pixels, c: &ThemeColors) -> T {
+pub fn settings_input<T: Styled>(
+    control: T,
+    height: Pixels,
+    font_size: Pixels,
+    c: &ThemeColors,
+) -> T {
     // Use Styled::h: Input's inherent h() only affects multiline editors.
     control
         .h(height)
@@ -1065,7 +1066,10 @@ mod tests {
                 Some(rgb(colors.accent_green).into())
             );
             let mut frame = settings_frame(px(14.), &colors);
-            assert_eq!(frame.style().background, Some(rgb(colors.sidebar_bg).into()));
+            assert_eq!(
+                frame.style().background,
+                Some(rgb(colors.sidebar_bg).into())
+            );
             let mut inp = settings_input(gpui_kit::div(), px(32.), px(14.), &colors);
             assert_eq!(inp.style().size.height, Some(px(32.).into()));
             let mut sel = settings_select(gpui_kit::div(), px(14.), &colors);

@@ -1865,7 +1865,11 @@ impl PiDesktopApp {
                         skills,
                         files,
                         images,
-                        enqueued_after_message_id: self.session.messages.last().map(|m| m.id.clone()),
+                        enqueued_after_message_id: self
+                            .session
+                            .messages
+                            .last()
+                            .map(|m| m.id.clone()),
                     },
                 );
                 self.status_message = self

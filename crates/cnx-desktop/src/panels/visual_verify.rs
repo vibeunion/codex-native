@@ -14,7 +14,10 @@ impl PiDesktopApp {
         let abs = self.active_workspace_dir().join(rel_path);
         let Ok(raw) = std::fs::read(&abs) else {
             self.status_message = self
-                .tr("无法读取预览图片进行圈选批注", "Unable to read preview image for annotation")
+                .tr(
+                    "无法读取预览图片进行圈选批注",
+                    "Unable to read preview image for annotation",
+                )
                 .into();
             cx.notify();
             return;
@@ -36,7 +39,11 @@ impl PiDesktopApp {
                     width: None,
                     height: None,
                 };
-                self.draft_state.draft_images.entry(self.session.id.clone()).or_default().push(attachment);
+                self.draft_state
+                    .draft_images
+                    .entry(self.session.id.clone())
+                    .or_default()
+                    .push(attachment);
                 let token = format!("@{rel_path} [annotated] ");
                 self.prefill_composer_draft(token, window, cx);
                 self.status_message = self
@@ -91,7 +98,10 @@ impl PiDesktopApp {
                         Button::new("img-ann-rect-btn")
                             .ghost()
                             .xsmall()
-                            .tooltip(self.tr("添加矩形框选并回传至当前对话", "Add rect callout and send to chat"))
+                            .tooltip(self.tr(
+                                "添加矩形框选并回传至当前对话",
+                                "Add rect callout and send to chat",
+                            ))
                             .child(self.tr("矩形", "Rect"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.send_annotated_preview_image_to_chat(
@@ -106,7 +116,10 @@ impl PiDesktopApp {
                         Button::new("img-ann-arrow-btn")
                             .ghost()
                             .xsmall()
-                            .tooltip(self.tr("添加箭头指示并回传至当前对话", "Add arrow callout and send to chat"))
+                            .tooltip(self.tr(
+                                "添加箭头指示并回传至当前对话",
+                                "Add arrow callout and send to chat",
+                            ))
                             .child(self.tr("箭头", "Arrow"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.send_annotated_preview_image_to_chat(
@@ -121,7 +134,10 @@ impl PiDesktopApp {
                         Button::new("img-ann-pin-btn")
                             .ghost()
                             .xsmall()
-                            .tooltip(self.tr("添加标记点并回传至当前对话", "Add pin callout and send to chat"))
+                            .tooltip(self.tr(
+                                "添加标记点并回传至当前对话",
+                                "Add pin callout and send to chat",
+                            ))
                             .child(self.tr("标记", "Pin"))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.send_annotated_preview_image_to_chat(

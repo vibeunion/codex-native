@@ -530,7 +530,7 @@ impl PiDesktopApp {
                 cache.as_ref().filter(|(sig, ..)| *sig == usage_sig)
             {
                 let _ = csig;
-                (u.clone(), *cost, d.clone(), m.clone(), p.clone())
+                (*u, *cost, d.clone(), m.clone(), p.clone())
             } else {
                 let usage = local_usage(
                     &self.session_history,
@@ -547,7 +547,7 @@ impl PiDesktopApp {
                     desktop_state::summarize_usage_by_project(&self.aux_ui.usage_ledger);
                 *cache = Some((
                     usage_sig,
-                    usage.clone(),
+                    usage,
                     total_cost,
                     by_day.clone(),
                     by_model.clone(),

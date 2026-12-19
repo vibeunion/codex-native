@@ -55,11 +55,7 @@ impl StateSlot for TerminalUiState {
 }
 
 impl TerminalUiState {
-    pub fn new<V: 'static>(
-        t: &'static I18nText,
-        window: &mut Window,
-        cx: &mut Context<V>,
-    ) -> Self {
+    pub fn new<V: 'static>(t: &'static I18nText, window: &mut Window, cx: &mut Context<V>) -> Self {
         Self {
             terminal_visible: false,
             terminal_detached: false,
@@ -77,11 +73,7 @@ impl TerminalUiState {
             terminal_pty_focus: cx.focus_handle(),
             pty_rename_input: new_terminal_input("Tab name...", window, cx),
             terminal_broadcast_open: false,
-            terminal_broadcast_input: new_terminal_input(
-                "向全部 PTY 标签广播命令...",
-                window,
-                cx,
-            ),
+            terminal_broadcast_input: new_terminal_input("向全部 PTY 标签广播命令...", window, cx),
             pty_snippets_open: false,
             pty_snippet_store: file_browser::TerminalSnippetStore::default(),
             pty_snippet_input: None,
@@ -200,15 +192,10 @@ pub fn dispatch_nonzero_exit_triage(
     host: &mut dyn TerminalHost,
 ) -> bool {
     let is_zh = host.shell().chinese;
-    let Some(prompt) = pty_manager
-        .tabs
-        .iter()
-        .find(|t| t.id == tab_id)
-        .map(|t| {
-            t.dismiss_failure_banner();
-            t.build_redacted_terminal_triage_prompt(max_lines, is_zh)
-        })
-    else {
+    let Some(prompt) = pty_manager.tabs.iter().find(|t| t.id == tab_id).map(|t| {
+        t.dismiss_failure_banner();
+        t.build_redacted_terminal_triage_prompt(max_lines, is_zh)
+    }) else {
         return false;
     };
     host.stage_terminal_triage_draft(prompt);
@@ -306,8 +293,11 @@ mod tests {
     fn sync_workspace_tabs_adopts_new_tabs_prunes_closed_splits_and_repairs_focus() {
         let dir = std::env::temp_dir();
         let mut mgr = PtyManager::default();
-        mgr.tabs
-            .push(PtyTab::new_virtual("pty-1".into(), "Shell 1".into(), dir.clone()));
+        mgr.tabs.push(PtyTab::new_virtual(
+            "pty-1".into(),
+            "Shell 1".into(),
+            dir.clone(),
+        ));
         mgr.tabs
             .push(PtyTab::new_virtual("pty-2".into(), "Shell 2".into(), dir));
         mgr.active_tab_id = Some("pty-2".into());
@@ -315,13 +305,21 @@ mod tests {
         let mut workspaces = Vec::new();
         let mut active_gid = None;
         let mut seq = 1usize;
-        sync_workspace_tabs(&mut workspaces, &mut active_gid, &mut seq, &mut mgr, &mut || None);
+        sync_workspace_tabs(
+            &mut workspaces,
+            &mut active_gid,
+            &mut seq,
+            &mut mgr,
+            &mut || None,
+        );
         assert_eq!(workspaces.len(), 2);
         assert_eq!(active_gid.as_deref(), Some("term-ws-2"));
 
         // Split workspace 1 to host an extra pane pointing to pty-2, then close pty-1
-        let extra_pane =
-            crate::terminal_split::TerminalPaneRuntime::new_headless("pane-extra".into(), "pty-2".into());
+        let extra_pane = crate::terminal_split::TerminalPaneRuntime::new_headless(
+            "pane-extra".into(),
+            "pty-2".into(),
+        );
         assert!(workspaces[0].root.split_pane(
             "term-pane-1",
             "split-1".into(),
@@ -329,7 +327,13 @@ mod tests {
             extra_pane,
         ));
         mgr.close_tab("pty-1");
-        sync_workspace_tabs(&mut workspaces, &mut active_gid, &mut seq, &mut mgr, &mut || None);
+        sync_workspace_tabs(
+            &mut workspaces,
+            &mut active_gid,
+            &mut seq,
+            &mut mgr,
+            &mut || None,
+        );
         assert_eq!(workspaces[0].root.pane_count(), 1);
         assert_eq!(workspaces[0].focused_pane().pty_tab_id, "pty-2");
     }

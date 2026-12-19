@@ -225,7 +225,8 @@ impl PureGpuiBrowserController {
 pub fn cdp_runtime_activation_messages(start_id: u64) -> Vec<String> {
     vec![
         serde_json::json!({ "id": start_id, "method": "Runtime.enable", "params": {} }).to_string(),
-        serde_json::json!({ "id": start_id + 1, "method": "Network.enable", "params": {} }).to_string(),
+        serde_json::json!({ "id": start_id + 1, "method": "Network.enable", "params": {} })
+            .to_string(),
         serde_json::json!({
             "id": start_id + 2,
             "method": "Runtime.addBinding",
@@ -398,13 +399,15 @@ pub fn resolve_dom_element_to_workspace_source(
             _ => (hint, 1usize),
         };
         let normalized = raw_file.replace('\\', "/");
-        let rel = if let Ok(stripped) =
-            std::path::Path::new(&normalized).strip_prefix(workspace_dir)
-        {
-            stripped.to_string_lossy().replace('\\', "/")
-        } else {
-            normalized.trim_start_matches("./").trim_start_matches('/').to_string()
-        };
+        let rel =
+            if let Ok(stripped) = std::path::Path::new(&normalized).strip_prefix(workspace_dir) {
+                stripped.to_string_lossy().replace('\\', "/")
+            } else {
+                normalized
+                    .trim_start_matches("./")
+                    .trim_start_matches('/')
+                    .to_string()
+            };
         if !rel.contains("..") && workspace_dir.join(&rel).is_file() {
             return Some((rel, line_no.max(1)));
         }
@@ -455,7 +458,10 @@ pub fn resolve_dom_element_to_workspace_source(
                 continue;
             };
             if name.starts_with('.')
-                || matches!(name, "node_modules" | "target" | "dist" | "build" | "vendor")
+                || matches!(
+                    name,
+                    "node_modules" | "target" | "dist" | "build" | "vendor"
+                )
             {
                 continue;
             }
@@ -499,7 +505,6 @@ pub fn resolve_dom_element_to_workspace_source(
         }
     }
     None
-
 }
 
 #[cfg(test)]
@@ -561,8 +566,13 @@ mod tests {
 
         let drained = ctrl.drain_events();
         assert_eq!(drained.len(), 3);
-        assert!(matches!(&drained[0], BrowserCanvasEvent::ConsoleError { message } if message.contains("App.tsx:22")));
-        assert!(matches!(&drained[1], BrowserCanvasEvent::NetworkError { status: 502, .. }));
+        assert!(
+            matches!(&drained[0], BrowserCanvasEvent::ConsoleError { message } if message.contains("App.tsx:22"))
+        );
+        assert!(matches!(
+            &drained[1],
+            BrowserCanvasEvent::NetworkError { status: 502, .. }
+        ));
 
         let ws = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(ws.path().join("src/components")).unwrap();

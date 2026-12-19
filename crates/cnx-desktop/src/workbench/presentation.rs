@@ -1968,7 +1968,11 @@ pub(super) fn composer_input_surface(colors: &ThemeColors) -> Div {
 /// palette as the application-owned GPUI surfaces. Without this projection,
 /// those controls silently retain gpui-kit defaults even when the surrounding
 /// page has switched theme.
-pub(super) fn sync_component_theme(colors: &ThemeColors, font_size: Pixels, cx: &mut Context<PiDesktopApp>) {
+pub(super) fn sync_component_theme(
+    colors: &ThemeColors,
+    font_size: Pixels,
+    cx: &mut Context<PiDesktopApp>,
+) {
     let mut palette = Theme::global(cx).colors;
     let dark = Theme::global(cx).is_dark();
     let primary = rgb(if dark { 0xffffff } else { 0x000000 });

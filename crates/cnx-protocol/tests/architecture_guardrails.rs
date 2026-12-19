@@ -1350,9 +1350,13 @@ fn architecture_guardrails() {
     if !proto_types_src.contains("pub enum ThemePreference") {
         failures.push("cnx-protocol/src/types.rs missing pub enum ThemePreference".into());
     }
-    let kernel_slots_src = fs::read_to_string(root.join("crates/cnx-desktop-kernel/src/slots.rs"))
-        .unwrap_or_default();
-    for sym in ["pub trait StateSlot", "pub struct SlotKey", "pub struct ExtensionStateSlots"] {
+    let kernel_slots_src =
+        fs::read_to_string(root.join("crates/cnx-desktop-kernel/src/slots.rs")).unwrap_or_default();
+    for sym in [
+        "pub trait StateSlot",
+        "pub struct SlotKey",
+        "pub struct ExtensionStateSlots",
+    ] {
         if !kernel_slots_src.contains(sym) {
             failures.push(format!("cnx-desktop-kernel/src/slots.rs missing `{sym}`"));
         }
@@ -1368,13 +1372,11 @@ fn architecture_guardrails() {
         "pub trait DesktopHost",
     ] {
         if !kernel_effects_src.contains(sym) {
-            failures.push(format!(
-                "cnx-desktop-kernel/src/effects.rs missing `{sym}`"
-            ));
+            failures.push(format!("cnx-desktop-kernel/src/effects.rs missing `{sym}`"));
         }
     }
-    let kernel_host_src = fs::read_to_string(root.join("crates/cnx-desktop/src/kernel_host.rs"))
-        .unwrap_or_default();
+    let kernel_host_src =
+        fs::read_to_string(root.join("crates/cnx-desktop/src/kernel_host.rs")).unwrap_or_default();
     for sym in [
         "struct KernelBridgeState",
         "struct SplitDesktopHost",
@@ -1421,9 +1423,8 @@ fn architecture_guardrails() {
             failures.push(format!("{rel} is missing"));
         }
     }
-    let term_state_src =
-        fs::read_to_string(root.join("crates/cnx-desktop-terminal/src/state.rs"))
-            .unwrap_or_default();
+    let term_state_src = fs::read_to_string(root.join("crates/cnx-desktop-terminal/src/state.rs"))
+        .unwrap_or_default();
     for sym in [
         "pub struct TerminalUiState",
         "impl StateSlot for TerminalUiState",
@@ -1432,15 +1433,16 @@ fn architecture_guardrails() {
         "pub fn dispatch_compiler_file_jump",
     ] {
         if !term_state_src.contains(sym) {
-            failures.push(format!(
-                "cnx-desktop-terminal/src/state.rs missing `{sym}`"
-            ));
+            failures.push(format!("cnx-desktop-terminal/src/state.rs missing `{sym}`"));
         }
     }
     let term_drawer_src =
         fs::read_to_string(root.join("crates/cnx-desktop-terminal/src/drawer_view.rs"))
             .unwrap_or_default();
-    for sym in ["pub trait TerminalDrawerHost", "pub struct TerminalDrawerView"] {
+    for sym in [
+        "pub trait TerminalDrawerHost",
+        "pub struct TerminalDrawerView",
+    ] {
         if !term_drawer_src.contains(sym) {
             failures.push(format!(
                 "cnx-desktop-terminal/src/drawer_view.rs missing `{sym}`"
@@ -1496,9 +1498,7 @@ fn architecture_guardrails() {
         "pub fn dispatch_reload_mcp_server",
     ] {
         if !settings_state_src.contains(sym) {
-            failures.push(format!(
-                "cnx-desktop-settings/src/state.rs missing `{sym}`"
-            ));
+            failures.push(format!("cnx-desktop-settings/src/state.rs missing `{sym}`"));
         }
     }
     let settings_pane_src =
@@ -1526,7 +1526,6 @@ fn architecture_guardrails() {
         }
     }
 
-
     // 24. Stage 4a desktop review sub-crate extraction: DOMAIN_REVIEW StateSlot structs,
     //     pure-leaf diff/PR helpers, ReviewPaneView, and ReviewHost decoupling
     for rel in [
@@ -1540,8 +1539,7 @@ fn architecture_guardrails() {
         }
     }
     let review_state_src =
-        fs::read_to_string(root.join("crates/cnx-desktop-review/src/state.rs"))
-            .unwrap_or_default();
+        fs::read_to_string(root.join("crates/cnx-desktop-review/src/state.rs")).unwrap_or_default();
     for sym in [
         "pub struct GitHubInputs",
         "pub struct GitHubState",
@@ -1556,9 +1554,7 @@ fn architecture_guardrails() {
         "pub fn dispatch_record_recent_pr",
     ] {
         if !review_state_src.contains(sym) {
-            failures.push(format!(
-                "cnx-desktop-review/src/state.rs missing `{sym}`"
-            ));
+            failures.push(format!("cnx-desktop-review/src/state.rs missing `{sym}`"));
         }
     }
     let review_pane_src =

@@ -1120,8 +1120,7 @@ pub(super) fn init_overlay_ui_state(
 ) -> ui_state::OverlayUiState {
     let palette_query = new_input(t.ph_palette_query, window, cx);
     let user_question_input = new_input(t.ph_user_question, window, cx);
-    let summary_draft_input =
-        new_input("记录待评审草稿 / Auto-saved review draft...", window, cx);
+    let summary_draft_input = new_input("记录待评审草稿 / Auto-saved review draft...", window, cx);
     if let Some(saved_draft) = preferences.summary_comment_drafts.get(session_id).cloned() {
         if !saved_draft.is_empty() {
             summary_draft_input.update(cx, |inp, cx| inp.set_value(saved_draft, window, cx));
@@ -1183,7 +1182,11 @@ pub(super) fn init_overlay_ui_state(
         automation_form_sandbox_mode: None,
         automation_form_allow_network: None,
         local_env_editor_open: false,
-        local_env_setup_input: new_input("setup 命令 (如 pnpm install / cargo fetch)...", window, cx),
+        local_env_setup_input: new_input(
+            "setup 命令 (如 pnpm install / cargo fetch)...",
+            window,
+            cx,
+        ),
         local_env_run_input: new_input("Run 动作命令 (如 cargo run / pnpm dev)...", window, cx),
         local_env_test_input: new_input("Test 动作命令 (如 cargo test / pnpm test)...", window, cx),
         handoff_preflight_notice: None,

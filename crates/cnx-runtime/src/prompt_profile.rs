@@ -91,7 +91,10 @@ mod tests {
             detect_model_prompt_family("deepseek-reasoner"),
             ModelPromptFamily::DeepSeek
         );
-        assert_eq!(detect_model_prompt_family("glm-5.4"), ModelPromptFamily::Glm);
+        assert_eq!(
+            detect_model_prompt_family("glm-5.4"),
+            ModelPromptFamily::Glm
+        );
         assert_eq!(
             detect_model_prompt_family("moonshot-v1-128k"),
             ModelPromptFamily::Kimi
@@ -121,11 +124,8 @@ mod tests {
             apply_prompt_profile(base, "deepseek-chat", PromptProfileConfig::default()),
             base
         );
-        let adapted = apply_prompt_profile(
-            base,
-            "deepseek-chat",
-            PromptProfileConfig { enabled: true },
-        );
+        let adapted =
+            apply_prompt_profile(base, "deepseek-chat", PromptProfileConfig { enabled: true });
         assert!(adapted.starts_with(base));
         assert!(adapted.contains("[Model Profile]:"));
         assert_eq!(

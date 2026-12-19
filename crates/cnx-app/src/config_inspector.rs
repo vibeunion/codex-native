@@ -68,7 +68,9 @@ impl ConfigLayerReport {
                         .join(" -> ")
                 ));
             }
-            out.push_str("| 配置项 | 当前生效值 | 胜出层级 | 被覆盖层级 |\n| :--- | :--- | :--- | :--- |\n");
+            out.push_str(
+                "| 配置项 | 当前生效值 | 胜出层级 | 被覆盖层级 |\n| :--- | :--- | :--- | :--- |\n",
+            );
             for item in &self.entries {
                 let over = if item.overridden_layers.is_empty() {
                     "—".to_string()
@@ -85,7 +87,10 @@ impl ConfigLayerReport {
             }
         } else {
             out.push_str("### Configuration Layer Precedence (`/debug-config`)\n\n");
-            out.push_str(&format!("- **Workspace Root**: `{}`\n", self.workspace_root));
+            out.push_str(&format!(
+                "- **Workspace Root**: `{}`\n",
+                self.workspace_root
+            ));
             if self.instruction_chain.is_empty() {
                 out.push_str("- **Instruction Chain**: (none discovered)\n\n");
             } else {

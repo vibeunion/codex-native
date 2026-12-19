@@ -382,7 +382,11 @@ mod tests {
 
         assert!(dispatch_close_file_tab(&mut tabs, "src/app.tsx", &mut host));
         assert!(tabs.is_empty());
-        assert!(!dispatch_close_file_tab(&mut tabs, "src/app.tsx", &mut host));
+        assert!(!dispatch_close_file_tab(
+            &mut tabs,
+            "src/app.tsx",
+            &mut host
+        ));
 
         dispatch_attach_dom_source("src/Button.tsx".into(), Some(9), &mut host);
         dispatch_record_preview_pin_location(
@@ -405,8 +409,6 @@ mod tests {
             KernelEffect::StageComposerDraft { text, focus_composer: true }
                 if text == "[Preview pin @ src/Header.tsx:15] Adjust spacing"
         )));
-        assert!(host
-            .effects
-            .contains(&KernelEffect::PersistActiveSession));
+        assert!(host.effects.contains(&KernelEffect::PersistActiveSession));
     }
 }

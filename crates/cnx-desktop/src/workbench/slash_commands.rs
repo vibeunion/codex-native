@@ -560,7 +560,10 @@ pub(crate) fn parse_slash_command(input: &str) -> Option<SlashCommand> {
         "detach" | "popout" => Some(SlashCommand::DetachWindow { target: opt_rest }),
         "skill-save" | "crystallize" => Some(SlashCommand::SaveSessionSkill { arg: opt_rest }),
         "design-check" | "ui-audit" => {
-            let auto_fix = matches!(rest.to_ascii_lowercase().as_str(), "fix" | "autofix" | "apply");
+            let auto_fix = matches!(
+                rest.to_ascii_lowercase().as_str(),
+                "fix" | "autofix" | "apply"
+            );
             Some(SlashCommand::RunDesignCheck { auto_fix })
         }
         "workbench" | "wb-mode" => Some(SlashCommand::SetWorkbenchMode { mode: opt_rest }),

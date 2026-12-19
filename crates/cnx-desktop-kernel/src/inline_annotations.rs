@@ -107,11 +107,7 @@ impl InlineAnnotationQueue {
         let raw_comment = raw_comment.into();
         let excerpt = compact_excerpt(&raw_excerpt, 180);
         let comment = raw_comment.trim().to_string();
-        if let Some(existing) = self
-            .items
-            .iter_mut()
-            .find(|it| it.anchor_key == anchor_key)
-        {
+        if let Some(existing) = self.items.iter_mut().find(|it| it.anchor_key == anchor_key) {
             existing.kind = kind;
             if !target_title.trim().is_empty() {
                 existing.target_title = target_title;

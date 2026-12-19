@@ -3,9 +3,7 @@
 
 use cnx_app::github::{self, CodeReviewHost, PrInboxSection};
 use cnx_app::review;
-use cnx_desktop_kernel::{
-    ReviewHost, StateSlot, DOMAIN_COMPOSER, DOMAIN_REVIEW,
-};
+use cnx_desktop_kernel::{ReviewHost, StateSlot, DOMAIN_COMPOSER, DOMAIN_REVIEW};
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::gpui::{Entity, FocusHandle, ScrollHandle};
 use std::collections::{HashMap, HashSet};

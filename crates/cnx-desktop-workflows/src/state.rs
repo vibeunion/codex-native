@@ -198,7 +198,10 @@ mod tests {
 
     #[test]
     fn slot_domain_masks_match_expected_boundaries() {
-        assert_eq!(AutomationState::DOMAIN_MASK, DOMAIN_SIDEBAR | DOMAIN_SETTINGS);
+        assert_eq!(
+            AutomationState::DOMAIN_MASK,
+            DOMAIN_SIDEBAR | DOMAIN_SETTINGS
+        );
         assert_eq!(
             SkillPromptState::DOMAIN_MASK,
             DOMAIN_COMPOSER | DOMAIN_TRANSCRIPT
@@ -213,7 +216,11 @@ mod tests {
         };
 
         let mut auto_tab = 0usize;
-        assert!(!dispatch_select_automations_tab(&mut auto_tab, 0, &mut host));
+        assert!(!dispatch_select_automations_tab(
+            &mut auto_tab,
+            0,
+            &mut host
+        ));
         assert!(dispatch_select_automations_tab(&mut auto_tab, 2, &mut host));
         assert_eq!(auto_tab, 2);
 
@@ -223,14 +230,30 @@ mod tests {
         assert_eq!(skills_tab, 1);
 
         let mut disabled = HashSet::new();
-        assert!(!dispatch_toggle_skill_disabled(&mut disabled, "   ", &mut host));
-        assert!(!dispatch_toggle_skill_disabled(&mut disabled, "git-audit", &mut host));
+        assert!(!dispatch_toggle_skill_disabled(
+            &mut disabled,
+            "   ",
+            &mut host
+        ));
+        assert!(!dispatch_toggle_skill_disabled(
+            &mut disabled,
+            "git-audit",
+            &mut host
+        ));
         assert!(disabled.contains("git-audit"));
-        assert!(dispatch_toggle_skill_disabled(&mut disabled, "git-audit", &mut host));
+        assert!(dispatch_toggle_skill_disabled(
+            &mut disabled,
+            "git-audit",
+            &mut host
+        ));
         assert!(!disabled.contains("git-audit"));
 
         let mut lib_open = true;
-        assert!(!dispatch_stage_prompt_template(&mut lib_open, "  ".into(), &mut host));
+        assert!(!dispatch_stage_prompt_template(
+            &mut lib_open,
+            "  ".into(),
+            &mut host
+        ));
         assert!(lib_open);
         assert!(dispatch_stage_prompt_template(
             &mut lib_open,

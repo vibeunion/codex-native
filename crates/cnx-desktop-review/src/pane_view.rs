@@ -31,12 +31,7 @@ pub trait ReviewPaneHost: 'static {
 }
 
 trait ErasedReviewSurface {
-    fn render_frame(
-        &self,
-        colors: &ThemeColors,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement;
+    fn render_frame(&self, colors: &ThemeColors, window: &mut Window, cx: &mut App) -> AnyElement;
     fn record_render_sample(&self, elapsed: Duration, now: Instant, cx: &App);
 }
 
@@ -45,12 +40,7 @@ struct TypedReviewSurface<H: ReviewPaneHost> {
 }
 
 impl<H: ReviewPaneHost> ErasedReviewSurface for TypedReviewSurface<H> {
-    fn render_frame(
-        &self,
-        colors: &ThemeColors,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> AnyElement {
+    fn render_frame(&self, colors: &ThemeColors, window: &mut Window, cx: &mut App) -> AnyElement {
         self.host.update(cx, |host, cx| {
             host.prepare_review_inputs(window, cx);
             host.render_review_pane_frame(colors, window, cx)

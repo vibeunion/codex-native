@@ -136,15 +136,15 @@ impl PiDesktopApp {
                                 ),
                                 GoalVerificationStatus::Running => (
                                     format!("{} `{cmd}`…", self.tr("验收中", "Verifying")),
-                                    rgb(c.workflow_active).into(),
+                                    rgb(c.workflow_active),
                                 ),
                                 GoalVerificationStatus::Passed => (
                                     format!("✓ `{cmd}`"),
-                                    rgb(c.accent_green).into(),
+                                    rgb(c.accent_green),
                                 ),
                                 GoalVerificationStatus::Failed => (
                                     format!("✗ `{cmd}`"),
-                                    rgb(c.workflow_error).into(),
+                                    rgb(c.workflow_error),
                                 ),
                             };
                             row.child(

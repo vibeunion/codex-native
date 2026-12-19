@@ -448,6 +448,9 @@ mod tests {
         let json = snap.to_json_value();
         assert_eq!(json["total_frames_recorded"], 301);
         assert_eq!(json["sub_views"]["review_pane"]["renders"], 0);
-        assert_eq!(json["sub_views"]["settings_pane"]["skipped_by_epoch_gate"], 1);
+        assert_eq!(
+            json["sub_views"]["settings_pane"]["skipped_by_epoch_gate"],
+            1
+        );
     }
 }

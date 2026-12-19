@@ -814,8 +814,10 @@ struct DesktopStateCache {
     virtual_cursor: Option<VirtualCursorState>,
 }
 
-fn session_desktop_state_registry() -> &'static Mutex<HashMap<String, Arc<Mutex<DesktopStateCache>>>> {
-    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Mutex<DesktopStateCache>>>>> = OnceLock::new();
+fn session_desktop_state_registry() -> &'static Mutex<HashMap<String, Arc<Mutex<DesktopStateCache>>>>
+{
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<Mutex<DesktopStateCache>>>>> =
+        OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

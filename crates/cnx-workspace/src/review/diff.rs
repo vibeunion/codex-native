@@ -199,8 +199,16 @@ pub async fn snapshot_with_options_and_context(
         .unwrap_or_default();
         let mut merged = Vec::new();
         for (s_idx, src) in [&tracked, &untracked].iter().enumerate() {
-            let cap = if s_idx == 1 { MAX_REVIEW_UNTRACKED_FILES } else { usize::MAX };
-            for raw in src.split(|byte| *byte == 0).filter(|n| !n.is_empty()).take(cap) {
+            let cap = if s_idx == 1 {
+                MAX_REVIEW_UNTRACKED_FILES
+            } else {
+                usize::MAX
+            };
+            for raw in src
+                .split(|byte| *byte == 0)
+                .filter(|n| !n.is_empty())
+                .take(cap)
+            {
                 let p = String::from_utf8_lossy(raw).into_owned();
                 if !merged.contains(&p) {
                     merged.push(p);
@@ -253,7 +261,11 @@ pub async fn snapshot_with_options_and_context(
             Err(_) if mode == ReviewMode::Branch => Vec::new(),
             Err(e) => return Err(e),
         };
-        let cap = if mode == ReviewMode::Untracked { MAX_REVIEW_UNTRACKED_FILES } else { usize::MAX };
+        let cap = if mode == ReviewMode::Untracked {
+            MAX_REVIEW_UNTRACKED_FILES
+        } else {
+            usize::MAX
+        };
         bytes
             .split(|byte| *byte == 0)
             .filter(|name| !name.is_empty())
@@ -1043,6 +1055,13 @@ pub fn is_test_file_path(path: &str) -> bool {
         || file_name.contains(".spec.")
 }
 
+/// Discards a single staged hunk from both the Git index (`--cached`) and the working tree.
+pub async fn discard_staged_hunk(workspace: &Path, patch: &str) -> Result<()> {
+    apply_hunk_patch(workspace, patch, false, true).await?;
+    apply_hunk_patch(workspace, patch, true, true).await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod diff_stats_tests {
     use super::{count_unified_diff_lines, is_test_file_path, parse_git_numstat_totals};
@@ -1073,12 +1092,4 @@ mod diff_stats_tests {
         ));
         assert!(!is_test_file_path("src/contest/latest.rs"));
     }
-}
-
-
-/// Discards a single staged hunk from both the Git index (`--cached`) and the working tree.
-pub async fn discard_staged_hunk(workspace: &Path, patch: &str) -> Result<()> {
-    apply_hunk_patch(workspace, patch, false, true).await?;
-    apply_hunk_patch(workspace, patch, true, true).await?;
-    Ok(())
 }

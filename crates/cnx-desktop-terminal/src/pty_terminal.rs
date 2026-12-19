@@ -1045,7 +1045,11 @@ impl PtyTab {
 
     pub fn active_detected_preview_url(&self) -> Option<String> {
         let cur = self.detected_preview_url.lock().ok()?.clone()?;
-        let dismissed = self.dismissed_preview_url.lock().ok().and_then(|g| g.clone());
+        let dismissed = self
+            .dismissed_preview_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         if dismissed.as_deref() == Some(cur.as_str()) {
             return None;
         }
@@ -1053,7 +1057,11 @@ impl PtyTab {
     }
 
     pub fn dismiss_detected_preview_url(&self) {
-        let cur = self.detected_preview_url.lock().ok().and_then(|g| g.clone());
+        let cur = self
+            .detected_preview_url
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         if let Ok(mut g) = self.dismissed_preview_url.lock() {
             *g = cur;
         }

@@ -962,12 +962,14 @@ fn message_from_codex_value(value: &Value) -> Option<Message> {
     }
 }
 
-
 /// Strips trailing ` (Fork)`, ` (Fork #N)`, or localized fork suffixes from a session title.
 pub fn strip_fork_title_suffix(title: &str) -> &str {
     let mut cur = title.trim_end();
     loop {
-        if let Some(base) = cur.strip_suffix(" (Fork)").or_else(|| cur.strip_suffix(" (分支)")) {
+        if let Some(base) = cur
+            .strip_suffix(" (Fork)")
+            .or_else(|| cur.strip_suffix(" (分支)"))
+        {
             cur = base.trim_end();
             continue;
         }

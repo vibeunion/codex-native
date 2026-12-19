@@ -3528,7 +3528,8 @@ impl PiDesktopApp {
         let due_ids: Vec<String> = self
             .task_states
             .iter()
-            .filter_map(|(sid, st)| st.should_auto_resume_quota_pause(now_ms).then(|| sid.clone()))
+            .filter(|(_, st)| st.should_auto_resume_quota_pause(now_ms))
+            .map(|(sid, _)| sid.clone())
             .collect();
         for sid in due_ids {
             self.resume_quota_paused_session_now_action(&sid, cx);
@@ -3603,16 +3604,14 @@ impl PiDesktopApp {
             }
             .to_string();
             let (w, h) = cnx_runtime::tools::desktop::parse_png_dimensions(&bytes);
-            self.draft_state
-                .draft_images
-                .entry(sid)
-                .or_default()
-                .push(cnx_runtime::ImageAttachment {
+            self.draft_state.draft_images.entry(sid).or_default().push(
+                cnx_runtime::ImageAttachment {
                     mime_type: mime,
                     data_base64: BASE64.encode(&bytes),
                     width: w,
                     height: h,
-                });
+                },
+            );
             self.persist_active_session();
             self.status_message = if self.language == Language::Chinese {
                 format!("已将图片附加到当前会话：{}", p.display())
@@ -3682,5 +3681,4 @@ impl PiDesktopApp {
         cx.notify();
         Ok(report)
     }
-
 }

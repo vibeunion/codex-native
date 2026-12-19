@@ -548,7 +548,6 @@ impl Default for AutomationInboxItem {
     }
 }
 
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AutomationSandboxPreflight {
     pub warning_zh: String,
@@ -746,7 +745,10 @@ mod tests {
         let diag = job
             .diagnose_automation_sandbox_preflight(cnx_runtime::SandboxMode::ReadOnly, false)
             .expect("should warn");
-        assert_eq!(diag.recommended_mode, cnx_runtime::SandboxMode::WorkspaceWrite);
+        assert_eq!(
+            diag.recommended_mode,
+            cnx_runtime::SandboxMode::WorkspaceWrite
+        );
         assert!(diag.recommended_allow_network);
 
         job.sandbox_mode = Some(diag.recommended_mode);

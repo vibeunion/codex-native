@@ -1516,7 +1516,6 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pattern[pi..].bytes().all(|b| b == b'*')
 }
 
-
 const KNOWN_BUILTIN_SUBAGENT_TOOLS: &[&str] = &[
     "read",
     "read_file",
@@ -1552,10 +1551,7 @@ const KNOWN_BUILTIN_SUBAGENT_TOOLS: &[&str] = &[
 ];
 
 /// Validates a custom sub-agent profile name and tool allowlist inline before persistence or delegation.
-pub fn validate_subagent_profile_inline(
-    raw_name: &str,
-    allowed_tools: &[String],
-) -> Vec<String> {
+pub fn validate_subagent_profile_inline(raw_name: &str, allowed_tools: &[String]) -> Vec<String> {
     let mut errors = Vec::new();
     let trimmed = raw_name.trim();
     if trimmed.is_empty() {
@@ -1586,7 +1582,9 @@ pub fn validate_subagent_profile_inline(
             continue;
         }
         if !KNOWN_BUILTIN_SUBAGENT_TOOLS.contains(&t.as_str()) {
-            errors.push(format!("Unknown built-in tool '{raw_tool}' in profile allowlist"));
+            errors.push(format!(
+                "Unknown built-in tool '{raw_tool}' in profile allowlist"
+            ));
         }
     }
     errors

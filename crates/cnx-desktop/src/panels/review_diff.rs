@@ -1,5 +1,10 @@
 use super::*;
 
+type SplitDiffPair = (
+    Option<(usize, review::DiffLine)>,
+    Option<(usize, review::DiffLine)>,
+);
+
 impl PiDesktopApp {
     pub(super) fn review_status_surface(
         &self,
@@ -397,10 +402,7 @@ impl PiDesktopApp {
                 .into_iter()
                 .map(|hunk| {
                     let rows = if split_view {
-                        let mut indexed_pairs: Vec<(
-                            Option<(usize, review::DiffLine)>,
-                            Option<(usize, review::DiffLine)>,
-                        )> = Vec::new();
+                        let mut indexed_pairs: Vec<SplitDiffPair> = Vec::new();
                         let mut l_cursor = 0usize;
                         let hlines = &hunk.lines;
                         while l_cursor < hlines.len() {
@@ -757,7 +759,9 @@ impl PiDesktopApp {
                             .split('+')
                             .nth(1)
                             .and_then(|s| {
-                                s.split([',', ' ']).next().and_then(|n| n.parse::<usize>().ok())
+                                s.split([',', ' '])
+                                    .next()
+                                    .and_then(|n| n.parse::<usize>().ok())
                             })
                             .unwrap_or(1)
                             .max(1);
@@ -928,20 +932,22 @@ impl PiDesktopApp {
                                                         }),
                                                 )
                                                 .child(
-                                                    Button::new(format!("hunk-discard-staged-{hidx}"))
-                                                        .ghost()
-                                                        .small()
-                                                        .h(px(20.))
-                                                        .px(px(6.))
-                                                        .disabled(busy)
-                                                        .child(ds_lbl)
-                                                        .on_click(move |_, _, cx| {
-                                                            app_ds.update(cx, |this, cx| {
-                                                                this.discard_staged_review_hunk(
-                                                                    hidx, cx,
-                                                                );
-                                                            });
-                                                        }),
+                                                    Button::new(format!(
+                                                        "hunk-discard-staged-{hidx}"
+                                                    ))
+                                                    .ghost()
+                                                    .small()
+                                                    .h(px(20.))
+                                                    .px(px(6.))
+                                                    .disabled(busy)
+                                                    .child(ds_lbl)
+                                                    .on_click(move |_, _, cx| {
+                                                        app_ds.update(cx, |this, cx| {
+                                                            this.discard_staged_review_hunk(
+                                                                hidx, cx,
+                                                            );
+                                                        });
+                                                    }),
                                                 )
                                             }),
                                     ),

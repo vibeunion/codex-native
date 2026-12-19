@@ -62,7 +62,7 @@ pub fn group_activity_feed(
         .filter(|it| !hide_scheduled || !it.is_scheduled)
         .cloned()
         .collect();
-    filtered.sort_by(|a, b| b.updated_at_secs.cmp(&a.updated_at_secs));
+    filtered.sort_by_key(|a| std::cmp::Reverse(a.updated_at_secs));
 
     let order = [
         ActivityTimeBucket::LastHour,

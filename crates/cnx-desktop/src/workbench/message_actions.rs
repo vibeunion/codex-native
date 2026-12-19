@@ -213,23 +213,18 @@ impl PiDesktopApp {
                             .child(".csv ↗")
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(csv_text) =
-                                    cnx_runtime::office_region::markdown_table_to_csv(&export_csv_src)
-                                        .or_else(|| {
-                                            extract_first_markdown_table_delimited(
-                                                &export_csv_src,
-                                                ',',
-                                            )
-                                        })
+                                    cnx_runtime::office_region::markdown_table_to_csv(
+                                        &export_csv_src,
+                                    )
+                                    .or_else(|| {
+                                        extract_first_markdown_table_delimited(&export_csv_src, ',')
+                                    })
                                 {
-                                    let out_dir = this
-                                        .active_workspace_dir()
-                                        .join(".codex")
-                                        .join("exports");
+                                    let out_dir =
+                                        this.active_workspace_dir().join(".codex").join("exports");
                                     let _ = std::fs::create_dir_all(&out_dir);
-                                    let short_id: String =
-                                        export_msg_id.chars().take(8).collect();
-                                    let out_path =
-                                        out_dir.join(format!("table-{short_id}.csv"));
+                                    let short_id: String = export_msg_id.chars().take(8).collect();
+                                    let out_path = out_dir.join(format!("table-{short_id}.csv"));
                                     if std::fs::write(&out_path, csv_text).is_ok() {
                                         this.status_message = format!(
                                             "{}: {}",

@@ -7,8 +7,6 @@ use cnx_runtime::provider_registry::{
 use cnx_runtime::{format_token_count_badge, ModelProbeErrorKind};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 
-
-
 fn wire_api_short_badge(wire_api: WireApi) -> &'static str {
     match wire_api {
         WireApi::ChatCompletions => "Chat",

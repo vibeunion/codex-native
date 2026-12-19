@@ -120,8 +120,14 @@ mod tests {
         assert_eq!(rows[0].depth, 0);
         assert_eq!(rows[1].depth, 1);
         assert_eq!(rows[2].depth, 2);
-        assert_eq!(step_subagent_selection(&rows, "child-a", 1), Some("grandchild"));
-        assert_eq!(step_subagent_selection(&rows, "root", -1), Some("grandchild"));
+        assert_eq!(
+            step_subagent_selection(&rows, "child-a", 1),
+            Some("grandchild")
+        );
+        assert_eq!(
+            step_subagent_selection(&rows, "root", -1),
+            Some("grandchild")
+        );
     }
 
     #[test]

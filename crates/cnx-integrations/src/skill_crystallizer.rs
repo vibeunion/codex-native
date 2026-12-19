@@ -191,7 +191,9 @@ pub fn crystallize_session_to_skill(
     md.push_str("\n## Workflow Steps\n");
     if tool_chain.is_empty() {
         md.push_str("1. Inspect relevant project files and constraints before making edits.\n");
-        md.push_str("2. Apply minimal, targeted changes matching existing architecture boundaries.\n");
+        md.push_str(
+            "2. Apply minimal, targeted changes matching existing architecture boundaries.\n",
+        );
     } else {
         md.push_str(&format!(
             "1. Follow the verified tool sequence: `{}`.\n",
@@ -205,11 +207,15 @@ pub fn crystallize_session_to_skill(
         }
     }
     let summary_preview: String = final_summary.chars().take(600).collect();
-    md.push_str(&format!("\n## Reference Resolution Notes\n{summary_preview}\n"));
+    md.push_str(&format!(
+        "\n## Reference Resolution Notes\n{summary_preview}\n"
+    ));
 
     md.push_str("\n## Verification Gate\n");
     if verification_commands.is_empty() {
-        md.push_str("- Run the project's standard build, lint, and test commands before finishing.\n");
+        md.push_str(
+            "- Run the project's standard build, lint, and test commands before finishing.\n",
+        );
     } else {
         for cmd in &verification_commands {
             md.push_str(&format!("- `{cmd}`\n"));
@@ -314,10 +320,7 @@ mod tests {
         let global_saved =
             save_crystallized_skill(&artifact, SkillSaveScope::PersonalGlobal, &ws, &global)
                 .unwrap();
-        assert_eq!(
-            global_saved,
-            global.join("fix-database-pool-leak/SKILL.md")
-        );
+        assert_eq!(global_saved, global.join("fix-database-pool-leak/SKILL.md"));
         assert!(global_saved.is_file());
     }
 }

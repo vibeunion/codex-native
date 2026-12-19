@@ -99,10 +99,7 @@ impl ExtensionStateSlots {
 
     /// Temporarily extracts `S` from the slot map so `f` receives disjoint `&mut S` and
     /// `&mut ExtensionStateSlots` references, restoring `S` once `f` returns.
-    pub fn lease<S: StateSlot, R>(
-        &mut self,
-        f: impl FnOnce(&mut S, &mut Self) -> R,
-    ) -> Option<R> {
+    pub fn lease<S: StateSlot, R>(&mut self, f: impl FnOnce(&mut S, &mut Self) -> R) -> Option<R> {
         let mut boxed = self.slots.remove(&TypeId::of::<S>())?;
         let state = boxed
             .downcast_mut::<S>()
@@ -171,7 +168,10 @@ mod tests {
             .expect("review slot leased");
 
         assert_eq!(summary, (Some(108), 3));
-        assert_eq!(store.get::<DummyReviewSlot>().unwrap().selected_pr, Some(108));
+        assert_eq!(
+            store.get::<DummyReviewSlot>().unwrap().selected_pr,
+            Some(108)
+        );
         assert_eq!(store.get::<DummyTerminalSlot>().unwrap().active_tabs, 3);
 
         let removed = store.remove::<DummyReviewSlot>();

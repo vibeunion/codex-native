@@ -2108,8 +2108,6 @@ impl PiDesktopApp {
             .into_any_element()
     }
 
-
-
     pub(super) fn codex_import_card(&self, c: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
         let font_size = self.ui_text(14.);
         let small_text = self.ui_text(12.);
@@ -3281,5 +3279,4 @@ impl PiDesktopApp {
             )
             .into_any_element()
     }
-
 }

@@ -165,7 +165,7 @@ mod tests {
             line_content: "let y = 2;".into(),
             body: "skip".into(),
         };
-        let s1 = compute_flat_review_rows_sig(7, "src/a.rs", &[c1.clone()], None);
+        let s1 = compute_flat_review_rows_sig(7, "src/a.rs", std::slice::from_ref(&c1), None);
         let s2 = compute_flat_review_rows_sig(7, "src/a.rs", &[c1, c2], None);
         assert_eq!(s1, s2);
     }

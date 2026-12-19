@@ -34,9 +34,21 @@ mod tests {
 
     #[test]
     fn clamps_horizontal_attachment_scroll_offset() {
-        assert_eq!(compute_attachment_scroll_offset(0.0, -50.0, 200.0, 500.0), 0.0);
-        assert_eq!(compute_attachment_scroll_offset(0.0, 120.0, 200.0, 500.0), 120.0);
-        assert_eq!(compute_attachment_scroll_offset(250.0, 100.0, 200.0, 500.0), 300.0);
-        assert_eq!(compute_attachment_scroll_offset(10.0, 20.0, 400.0, 200.0), 0.0);
+        assert_eq!(
+            compute_attachment_scroll_offset(0.0, -50.0, 200.0, 500.0),
+            0.0
+        );
+        assert_eq!(
+            compute_attachment_scroll_offset(0.0, 120.0, 200.0, 500.0),
+            120.0
+        );
+        assert_eq!(
+            compute_attachment_scroll_offset(250.0, 100.0, 200.0, 500.0),
+            300.0
+        );
+        assert_eq!(
+            compute_attachment_scroll_offset(10.0, 20.0, 400.0, 200.0),
+            0.0
+        );
     }
 }

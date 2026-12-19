@@ -466,7 +466,8 @@ impl AgentConfigState {
     ) -> Self {
         Self {
             agentconfig_password_input: cx.new(|cx| InputState::new(window, cx).masked(true)),
-            agentconfig_backup_password_input: cx.new(|cx| InputState::new(window, cx).masked(true)),
+            agentconfig_backup_password_input: cx
+                .new(|cx| InputState::new(window, cx).masked(true)),
             agentconfig_url_input: new_input("https://example.com/team.acfg", window, cx),
             agentconfig_model_select: cx
                 .new(|cx| SelectState::new(Vec::<SharedString>::new(), None, window, cx)),
@@ -1173,13 +1174,13 @@ impl CodexEcosystemState {
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Self {
-        let (codex_shell_env_policy, codex_shell_env_from_managed) =
-            match preferences.managed_shell_env_policy.as_ref() {
-                Some(managed_policy) if !managed_policy.is_default() => {
-                    (managed_policy.clone(), true)
-                }
-                _ => (cnx_runtime::CodexShellEnvPolicy::default(), false),
-            };
+        let (codex_shell_env_policy, codex_shell_env_from_managed) = match preferences
+            .managed_shell_env_policy
+            .as_ref()
+        {
+            Some(managed_policy) if !managed_policy.is_default() => (managed_policy.clone(), true),
+            _ => (cnx_runtime::CodexShellEnvPolicy::default(), false),
+        };
         let (codex_model_catalog, codex_model_catalog_from_managed) =
             if !preferences.managed_model_catalog.is_empty() {
                 (preferences.managed_model_catalog.clone(), true)

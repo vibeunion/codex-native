@@ -160,7 +160,12 @@ impl WorkflowControls {
     }
 
     /// Sets or updates a model override for an unstarted downstream stage while preserving completed stages.
-    pub fn amend_stage_model(&self, id: &str, stage: u32, model_or_tier: impl Into<String>) -> bool {
+    pub fn amend_stage_model(
+        &self,
+        id: &str,
+        stage: u32,
+        model_or_tier: impl Into<String>,
+    ) -> bool {
         let Some(mut cur) = self.amendment(id) else {
             return false;
         };
@@ -338,7 +343,9 @@ pub fn compute_workflow_node_reuse(
     let mut plan = WorkflowNodeReusePlan::default();
     let mut invalidated = false;
     for (node_id, next_hash) in next_hashes {
-        if !invalidated && completed_hashes.get(node_id).map(String::as_str) == Some(next_hash.as_str()) {
+        if !invalidated
+            && completed_hashes.get(node_id).map(String::as_str) == Some(next_hash.as_str())
+        {
             plan.reused_nodes.push(node_id.clone());
         } else {
             invalidated = true;

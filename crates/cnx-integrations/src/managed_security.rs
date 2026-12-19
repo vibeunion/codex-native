@@ -28,7 +28,11 @@ impl DaemonUpdatePolicy {
 pub fn compute_archive_sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Verifies a plugin archive against an expected lowercase SHA-256 digest in constant time.
@@ -65,7 +69,10 @@ mod tests {
         let payload = b"plugin-archive-bytes";
         let digest = compute_archive_sha256_hex(payload);
         assert!(verify_plugin_archive_digest(payload, &digest));
-        assert!(verify_plugin_archive_digest(payload, &digest.to_ascii_uppercase()));
+        assert!(verify_plugin_archive_digest(
+            payload,
+            &digest.to_ascii_uppercase()
+        ));
         assert!(!verify_plugin_archive_digest(b"tampered", &digest));
     }
 }

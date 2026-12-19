@@ -225,7 +225,10 @@ fn wave11_p3_p6_p7_monorepo_worktree_preflight_skill_crystallize_and_triage_clos
     save_local_environment_config(mono.path(), &env_cfg).unwrap();
     let loaded_env = load_local_environment_config(mono.path());
     assert_eq!(loaded_env.setup, "pnpm install --frozen-lockfile");
-    assert_eq!(loaded_env.actions[0].command, "pnpm --filter @acme/portal test");
+    assert_eq!(
+        loaded_env.actions[0].command,
+        "pnpm --filter @acme/portal test"
+    );
 
     let wt_root = tempdir().unwrap();
     let wt_info =
@@ -275,7 +278,9 @@ fn wave11_p3_p6_p7_monorepo_worktree_preflight_skill_crystallize_and_triage_clos
     assert!(!crystallized
         .markdown
         .contains("sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456"));
-    assert!(crystallized.verification_commands.contains(&"pnpm test".to_string()));
+    assert!(crystallized
+        .verification_commands
+        .contains(&"pnpm test".to_string()));
 
     let global_skills = tempdir().unwrap();
     let skill_path = save_crystallized_skill(
@@ -327,11 +332,14 @@ fn wave11_p3_p6_p7_monorepo_worktree_preflight_skill_crystallize_and_triage_clos
 
     let store_b = Store::for_workspace_in_root(state_root.path(), ws_b.path());
     let mut saved_b = SavedDesktop::default();
-    saved_b
-        .sessions
-        .insert("s-err".into(), Session::new("s-err", "Deploy billing migration"));
-    let mut failed_ts = TaskState::default();
-    failed_ts.error = Some("migration checksum mismatch".into());
+    saved_b.sessions.insert(
+        "s-err".into(),
+        Session::new("s-err", "Deploy billing migration"),
+    );
+    let failed_ts = TaskState {
+        error: Some("migration checksum mismatch".into()),
+        ..Default::default()
+    };
     saved_b.task_states.insert("s-err".into(), failed_ts);
     store_b.save(&saved_b).unwrap();
 

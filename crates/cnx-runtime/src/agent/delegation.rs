@@ -109,7 +109,6 @@ struct TaskSpec {
     workspace_root: Option<String>,
 }
 
-
 fn policy_profile_strictness_rank(profile: crate::runtime::PolicyProfile) -> u8 {
     match profile {
         crate::runtime::PolicyProfile::PiUnrestricted => 0,
@@ -129,11 +128,7 @@ fn sandbox_mode_permissiveness_rank(mode: crate::sandbox::SandboxMode) -> u8 {
 /// Enforces a hard capability ceiling on delegated sub-agents so a child worker never
 /// exceeds the parent session's effective sandbox mode, network gate, desktop control,
 /// dangerous-command guard, or policy profile strictness.
-fn clamp_child_capabilities_to_parent(
-    parent: &PiAgent,
-    child: &mut PiAgent,
-    mode: DelegationMode,
-) {
+fn clamp_child_capabilities_to_parent(parent: &PiAgent, child: &mut PiAgent, mode: DelegationMode) {
     child.plan_mode |= parent.plan_mode;
     if parent.plan_mode || mode == DelegationMode::ReadOnly {
         child.sandbox_config.mode = crate::sandbox::SandboxMode::ReadOnly;
@@ -209,7 +204,8 @@ fn build_live_stage_artifact(
     report_text: &str,
 ) -> cnx_protocol::workflow::WorkflowArtifact {
     let trimmed = report_text.trim();
-    let is_json = trimmed.contains("```json") || (trimmed.starts_with('{') && trimmed.ends_with('}'));
+    let is_json =
+        trimmed.contains("```json") || (trimmed.starts_with('{') && trimmed.ends_with('}'));
     let kind = if is_json {
         cnx_protocol::workflow::WorkflowArtifactKind::Metrics
     } else {
@@ -1694,7 +1690,10 @@ pub async fn execute(
             let upstream_block = if upstream_sections.is_empty() {
                 String::new()
             } else {
-                format!("\n\n## Upstream Stage Findings\n{}", upstream_sections.join("\n\n"))
+                format!(
+                    "\n\n## Upstream Stage Findings\n{}",
+                    upstream_sections.join("\n\n")
+                )
             };
             let stage_specs: Vec<(usize, TaskSpec, String)> = task_data
                 .iter()
@@ -2566,7 +2565,9 @@ pub async fn precheck_swarm_worktree_merge_matrix(
         per_worker_files.push((node_id.clone(), files));
 
         let mut diff_cmd = Command::new("git");
-        diff_cmd.args(["diff", "--binary", "HEAD"]).current_dir(wt_path);
+        diff_cmd
+            .args(["diff", "--binary", "HEAD"])
+            .current_dir(wt_path);
         if let Ok((st, out, _, false)) = run_tokio_command_bounded(
             &mut diff_cmd,
             "git diff --binary",
@@ -3064,16 +3065,24 @@ mod tests {
         child.policy_profile = crate::runtime::PolicyProfile::PiUnrestricted;
 
         clamp_child_capabilities_to_parent(&parent, &mut child, DelegationMode::WorktreeWrite);
-        assert_eq!(child.sandbox_config.mode, crate::sandbox::SandboxMode::WorkspaceWrite);
+        assert_eq!(
+            child.sandbox_config.mode,
+            crate::sandbox::SandboxMode::WorkspaceWrite
+        );
         assert!(!child.sandbox_config.allow_network);
         assert!(!child.desktop_control_enabled);
         assert!(child.enforce_dangerous_command_guard);
-        assert_eq!(child.policy_profile, crate::runtime::PolicyProfile::CodexStrict);
+        assert_eq!(
+            child.policy_profile,
+            crate::runtime::PolicyProfile::CodexStrict
+        );
 
         clamp_child_capabilities_to_parent(&parent, &mut child, DelegationMode::ReadOnly);
-        assert_eq!(child.sandbox_config.mode, crate::sandbox::SandboxMode::ReadOnly);
+        assert_eq!(
+            child.sandbox_config.mode,
+            crate::sandbox::SandboxMode::ReadOnly
+        );
     }
-
 
     #[tokio::test]
     async fn plan_mode_and_readonly_sandbox_block_worktree_write_delegation() {
@@ -3268,8 +3277,12 @@ mod tests {
             assert!(status.success());
         }
         let target = main_dir.path().join("lib.rs");
-        std::fs::write(&target, "pub fn value() -> i32 { 1 }
-").unwrap();
+        std::fs::write(
+            &target,
+            "pub fn value() -> i32 { 1 }
+",
+        )
+        .unwrap();
         assert!(std::process::Command::new("git")
             .args(["add", "."])
             .current_dir(main_dir.path())
@@ -3283,9 +3296,14 @@ mod tests {
             .unwrap()
             .success());
 
-        let wt = crate::worktree::create_thread_worktree(main_dir.path(), "undo-roundtrip").unwrap();
-        std::fs::write(wt.path.join("lib.rs"), "pub fn value() -> i32 { 42 }
-").unwrap();
+        let wt =
+            crate::worktree::create_thread_worktree(main_dir.path(), "undo-roundtrip").unwrap();
+        std::fs::write(
+            wt.path.join("lib.rs"),
+            "pub fn value() -> i32 { 42 }
+",
+        )
+        .unwrap();
 
         apply_swarm_worktree_patch(main_dir.path(), &wt.path)
             .await

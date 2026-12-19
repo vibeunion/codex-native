@@ -2197,10 +2197,7 @@ fn dispatch_foreground_rpc(
                         app.draft_state.drafts.remove(&app.session.id);
                     }
                     other => {
-                        return Err((
-                            -32602,
-                            format!("Invalid ui/onboarding action '{other}'"),
-                        ));
+                        return Err((-32602, format!("Invalid ui/onboarding action '{other}'")));
                     }
                 }
             }
@@ -2225,15 +2222,16 @@ fn dispatch_foreground_rpc(
                         .get("kind")
                         .and_then(Value::as_str)
                         .unwrap_or("paragraph");
-                    let kind = parse_annotation_kind_slug(kind_raw).ok_or_else(|| {
-                        (-32602, format!("Invalid annotation kind '{kind_raw}'"))
-                    })?;
+                    let kind = parse_annotation_kind_slug(kind_raw)
+                        .ok_or_else(|| (-32602, format!("Invalid annotation kind '{kind_raw}'")))?;
                     let anchor_key = params
                         .get("anchor_key")
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| (-32602, "ui/annotation queue requires 'anchor_key'".into()))?
+                        .ok_or_else(|| {
+                            (-32602, "ui/annotation queue requires 'anchor_key'".into())
+                        })?
                         .to_string();
                     let target_title = params
                         .get("target_title")
@@ -2251,7 +2249,12 @@ fn dispatch_foreground_rpc(
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
-                        .ok_or_else(|| (-32602, "ui/annotation queue requires non-empty 'comment'".into()))?
+                        .ok_or_else(|| {
+                            (
+                                -32602,
+                                "ui/annotation queue requires non-empty 'comment'".into(),
+                            )
+                        })?
                         .to_string();
                     app.open_inline_annotation_editor(
                         kind,
@@ -2323,7 +2326,10 @@ fn dispatch_foreground_rpc(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .ok_or_else(|| {
-                            (-32602, "ui/scratchpad switch_workspace requires 'path'".into())
+                            (
+                                -32602,
+                                "ui/scratchpad switch_workspace requires 'path'".into(),
+                            )
                         })?;
                     app.select_project(Some(PathBuf::from(raw_path)), window, cx);
                     Ok(json!({
@@ -2440,7 +2446,10 @@ fn dispatch_foreground_rpc(
                     app.toggle_active_goal_milestone(idx, cx);
                 }
                 "record_verify" => {
-                    let passed = params.get("passed").and_then(Value::as_bool).unwrap_or(true);
+                    let passed = params
+                        .get("passed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
                     let output = params
                         .get("output")
                         .and_then(Value::as_str)
@@ -2457,7 +2466,9 @@ fn dispatch_foreground_rpc(
                     cx.notify();
                 }
                 "status" => {}
-                other => return Err((-32602, format!("Invalid ui/goal_contract action '{other}'"))),
+                other => {
+                    return Err((-32602, format!("Invalid ui/goal_contract action '{other}'")))
+                }
             }
             let goal_opt = app
                 .task_states
@@ -2476,13 +2487,14 @@ fn dispatch_foreground_rpc(
         }
         "ui/thread_sandbox" => {
             if let Some(mode_raw) = params.get("sandbox_mode").and_then(Value::as_str) {
-                let parsed = if mode_raw.trim().is_empty() || mode_raw.eq_ignore_ascii_case("inherit") {
-                    None
-                } else {
-                    crate::execution::parse_session_sandbox_mode_override(Some(mode_raw))
-                        .ok_or_else(|| (-32602, format!("Invalid sandbox_mode '{mode_raw}'")))
-                        .map(Some)?
-                };
+                let parsed =
+                    if mode_raw.trim().is_empty() || mode_raw.eq_ignore_ascii_case("inherit") {
+                        None
+                    } else {
+                        crate::execution::parse_session_sandbox_mode_override(Some(mode_raw))
+                            .ok_or_else(|| (-32602, format!("Invalid sandbox_mode '{mode_raw}'")))
+                            .map(Some)?
+                    };
                 app.set_thread_sandbox_mode_override(parsed, cx);
             }
             let eff = app.effective_sandbox_config();
@@ -2495,17 +2507,14 @@ fn dispatch_foreground_rpc(
                     prompt: probe_prompt.to_string(),
                     ..Default::default()
                 };
-                job.diagnose_automation_sandbox_preflight(
-                    cnx_runtime::SandboxMode::ReadOnly,
-                    false,
-                )
-                .map(|d| {
-                    json!({
-                        "warning_en": d.warning_en,
-                        "recommended_mode": format!("{:?}", d.recommended_mode),
-                        "recommended_allow_network": d.recommended_allow_network,
+                job.diagnose_automation_sandbox_preflight(cnx_runtime::SandboxMode::ReadOnly, false)
+                    .map(|d| {
+                        json!({
+                            "warning_en": d.warning_en,
+                            "recommended_mode": format!("{:?}", d.recommended_mode),
+                            "recommended_allow_network": d.recommended_allow_network,
+                        })
                     })
-                })
             } else {
                 None
             };
@@ -2537,7 +2546,10 @@ fn dispatch_foreground_rpc(
         }
         "ui/cdp_inject" => {
             if let Some(frame_str) = params.get("raw_frame").and_then(Value::as_str) {
-                let ingested = app.native_ui.browser_canvas.ingest_cdp_json_frame(frame_str);
+                let ingested = app
+                    .native_ui
+                    .browser_canvas
+                    .ingest_cdp_json_frame(frame_str);
                 let ws = app.active_workspace_dir();
                 let resolved = params
                     .get("selector")
@@ -2632,13 +2644,21 @@ fn dispatch_foreground_rpc(
                         .and_then(Value::as_u64)
                         .unwrap_or_else(|| cnx_app::desktop_state::now().saturating_mul(1000));
                     let schedule = cnx_runtime::build_quota_pause_schedule(err_msg, now_ms)
-                        .ok_or_else(|| (-32602, "Error string did not match a quota/rate-limit window".to_string()))?;
+                        .ok_or_else(|| {
+                            (
+                                -32602,
+                                "Error string did not match a quota/rate-limit window".to_string(),
+                            )
+                        })?;
                     let auto_pref = app.preferences.auto_resume_on_quota_reset;
                     let st = app.task_states.entry(sid.clone()).or_default();
                     st.pause_for_quota_limit(&schedule, auto_pref, now_ms);
                     app.notify_composer(cx);
                     cx.notify();
-                    let qp = app.task_states.get(&sid).and_then(|s| s.quota_pause.clone());
+                    let qp = app
+                        .task_states
+                        .get(&sid)
+                        .and_then(|s| s.quota_pause.clone());
                     Ok(json!({
                         "paused": qp.is_some(),
                         "quota_pause": qp,
@@ -2647,7 +2667,10 @@ fn dispatch_foreground_rpc(
                 }
                 "toggle_auto_resume" => {
                     app.toggle_quota_auto_resume_action(&sid, cx);
-                    let qp = app.task_states.get(&sid).and_then(|s| s.quota_pause.clone());
+                    let qp = app
+                        .task_states
+                        .get(&sid)
+                        .and_then(|s| s.quota_pause.clone());
                     Ok(json!({
                         "auto_resume_on_quota_reset": app.preferences.auto_resume_on_quota_reset,
                         "quota_pause": qp,
@@ -2680,7 +2703,10 @@ fn dispatch_foreground_rpc(
                     Ok(json!({ "paused": false }))
                 }
                 _ => {
-                    let qp = app.task_states.get(&sid).and_then(|s| s.quota_pause.clone());
+                    let qp = app
+                        .task_states
+                        .get(&sid)
+                        .and_then(|s| s.quota_pause.clone());
                     Ok(json!({
                         "paused": qp.is_some(),
                         "quota_pause": qp,
@@ -2719,11 +2745,7 @@ fn dispatch_foreground_rpc(
                         .map(|g| g.protected_paths.clone())
                         .unwrap_or_default();
                     let verdict = cnx_runtime::evaluate_auto_approval_review(
-                        tool,
-                        &args,
-                        &ws,
-                        &protected,
-                        None,
+                        tool, &args, &ws, &protected, None,
                     );
                     let auto_approved = matches!(
                         verdict,
@@ -2903,10 +2925,9 @@ fn dispatch_foreground_rpc(
             );
 
             // R5: PTY localhost port sniffer
-            let sniffed_url =
-                cnx_desktop_terminal::pty_terminal::extract_listening_localhost_url(
-                    "Server listening on http://127.0.0.1:4173/app\n",
-                );
+            let sniffed_url = cnx_desktop_terminal::pty_terminal::extract_listening_localhost_url(
+                "Server listening on http://127.0.0.1:4173/app\n",
+            );
 
             // R6: Office region token + >10-page PDF paged index + Markdown table CSV export
             let region_tok = cnx_runtime::office_region::OfficeRegionRef::SpreadsheetRange {
@@ -2915,7 +2936,8 @@ fn dispatch_foreground_rpc(
                 cell_range: Some("A1:E20".into()),
             }
             .format_composer_token();
-            let pdf_pages: Vec<String> = (1..=12).map(|p| format!("Page {p} Title\nBody")).collect();
+            let pdf_pages: Vec<String> =
+                (1..=12).map(|p| format!("Page {p} Title\nBody")).collect();
             let paged_pdf =
                 cnx_runtime::office_region::build_pdf_attachment_index("handbook.pdf", &pdf_pages);
             let csv_out = cnx_runtime::office_region::markdown_table_to_csv(
@@ -2938,8 +2960,7 @@ fn dispatch_foreground_rpc(
             pr_viewed.mark_viewed(12, "src/main.rs", "sha-1");
             let viewed_same = pr_viewed.is_viewed_at(12, "src/main.rs", "sha-1");
             let viewed_new_sha = pr_viewed.is_viewed_at(12, "src/main.rs", "sha-2");
-            let mut ci_loop =
-                cnx_app::github::CiAutofixLoopState::start(88, 3, "error: E0308");
+            let mut ci_loop = cnx_app::github::CiAutofixLoopState::start(88, 3, "error: E0308");
             ci_loop.mark_pushed_waiting_checks();
             ci_loop.advance_on_check_result(false, "error: E0308");
 

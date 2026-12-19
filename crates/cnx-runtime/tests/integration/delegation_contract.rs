@@ -435,11 +435,14 @@ async fn child_cannot_execute_writer_or_recursive_delegation_tools() {
                 .unwrap()
                 .iter()
                 .any(|message| {
-                    message["role"] == "tool"
-                        && message["content"]
-                            .as_str()
-                            .unwrap()
-                            .contains(&format!("Unknown tool: {name}"))
+                    if message["role"] != "tool" {
+                        return false;
+                    }
+                    let content = message["content"].as_str().unwrap_or_default();
+                    content.contains(&format!("Unknown tool: {name}"))
+                        || (name == "write_file"
+                            && content
+                                .contains("Read-only sandbox forbids mutating tool 'write_file'"))
                 })));
         }
         assert_eq!(

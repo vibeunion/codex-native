@@ -20,7 +20,9 @@ pub struct MonorepoPackage {
 
 fn read_contained_file(root_canon: &Path, candidate: &Path) -> Option<String> {
     let meta = std::fs::symlink_metadata(candidate).ok()?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.len() > MAX_MANIFEST_BYTES
+    if meta.file_type().is_symlink()
+        || !meta.file_type().is_file()
+        || meta.len() > MAX_MANIFEST_BYTES
     {
         return None;
     }
@@ -165,9 +167,7 @@ pub fn discover_monorepo_packages(workspace_root: &Path) -> Vec<MonorepoPackage>
                                     .and_then(|n| n.as_str())
                                     .map(str::to_string)
                             })
-                            .unwrap_or_else(|| {
-                                rel.rsplit('/').next().unwrap_or(&rel).to_string()
-                            });
+                            .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(&rel).to_string());
                         by_rel.entry(rel.clone()).or_insert(MonorepoPackage {
                             name: pkg_name,
                             rel_path: rel,
@@ -189,21 +189,13 @@ pub fn discover_monorepo_packages(workspace_root: &Path) -> Vec<MonorepoPackage>
     if let Some(pkg_raw) = read_contained_file(&root_canon, &root_canon.join("package.json")) {
         if let Ok(val) = serde_json::from_str::<serde_json::Value>(&pkg_raw) {
             if let Some(arr) = val.get("workspaces").and_then(|w| w.as_array()) {
-                node_patterns.extend(
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(str::to_string),
-                );
+                node_patterns.extend(arr.iter().filter_map(|v| v.as_str()).map(str::to_string));
             } else if let Some(arr) = val
                 .get("workspaces")
                 .and_then(|w| w.get("packages"))
                 .and_then(|p| p.as_array())
             {
-                node_patterns.extend(
-                    arr.iter()
-                        .filter_map(|v| v.as_str())
-                        .map(str::to_string),
-                );
+                node_patterns.extend(arr.iter().filter_map(|v| v.as_str()).map(str::to_string));
             }
         }
     }
@@ -263,9 +255,7 @@ pub fn discover_monorepo_packages(workspace_root: &Path) -> Vec<MonorepoPackage>
                                     .and_then(|n| n.as_str())
                                     .map(str::to_string)
                             })
-                            .unwrap_or_else(|| {
-                                rel.rsplit('/').next().unwrap_or(&rel).to_string()
-                            });
+                            .unwrap_or_else(|| rel.rsplit('/').next().unwrap_or(&rel).to_string());
                         by_rel.entry(rel.clone()).or_insert(MonorepoPackage {
                             name: pkg_name,
                             rel_path: rel,
@@ -291,17 +281,13 @@ pub fn is_path_in_package_scope(candidate_rel: &str, package_scope: Option<&str>
     };
     let clean = candidate_rel.trim().replace('\\', "/");
     let clean = clean.trim_start_matches("./");
-    clean == scope
-        || (clean.starts_with(scope) && clean.as_bytes().get(scope.len()) == Some(&b'/'))
+    clean == scope || (clean.starts_with(scope) && clean.as_bytes().get(scope.len()) == Some(&b'/'))
 }
 
 /// Reorders relative file paths in-place so files inside `package_scope` appear first while
 /// preserving relative order within in-scope and out-of-scope groups.
-pub fn prioritize_paths_for_package_scope(paths: &mut Vec<String>, package_scope: Option<&str>) {
-    let Some(scope) = package_scope
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
+pub fn prioritize_paths_for_package_scope(paths: &mut [String], package_scope: Option<&str>) {
+    let Some(scope) = package_scope.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
     paths.sort_by_key(|p| !is_path_in_package_scope(p, Some(scope)));

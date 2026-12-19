@@ -94,11 +94,8 @@ mod tests {
 
     #[test]
     fn opens_circuit_after_threshold_and_recovers_after_cooldown() {
-        let mut chain = ModelFallbackChain::new(
-            vec!["primary-model".into(), "backup-model".into()],
-            2,
-            60,
-        );
+        let mut chain =
+            ModelFallbackChain::new(vec!["primary-model".into(), "backup-model".into()], 2, 60);
         assert_eq!(chain.next_available_model(100), Some("primary-model"));
         chain.record_failure("primary-model", 100);
         assert_eq!(chain.next_available_model(100), Some("primary-model"));

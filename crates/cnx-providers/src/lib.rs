@@ -49,7 +49,7 @@ pub use provider_registry::{
 };
 pub use proxy::ProxyConfig;
 pub use quota_otel::{
-    build_otlp_json_payload, build_otlp_traces_endpoint, classify_provider_quota_error,
-    build_quota_pause_schedule, export_otlp_turn_telemetry, parse_quota_reset_delay_secs,
+    build_otlp_json_payload, build_otlp_traces_endpoint, build_quota_pause_schedule,
+    classify_provider_quota_error, export_otlp_turn_telemetry, parse_quota_reset_delay_secs,
     OtlpTurnSpan, ProviderQuotaDiagnosis, ProviderQuotaLimitKind, QuotaPauseSchedule,
 };

@@ -10,9 +10,9 @@ impl PiDesktopApp {
     ) {
         let run_workspace = self.session_workspace_dir(&session_id);
         let plan_mode = self.plan_mode_sessions.contains(&session_id);
-        let sess_profile_override = self
-            .session_ref(&session_id)
-            .and_then(|s| parse_session_policy_profile_override(s.policy_profile_override.as_deref()));
+        let sess_profile_override = self.session_ref(&session_id).and_then(|s| {
+            parse_session_policy_profile_override(s.policy_profile_override.as_deref())
+        });
         let sess_sandbox_override = self
             .session_ref(&session_id)
             .and_then(|s| parse_session_sandbox_mode_override(s.sandbox_mode_override.as_deref()));

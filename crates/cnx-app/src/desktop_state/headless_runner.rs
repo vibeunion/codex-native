@@ -77,7 +77,7 @@ pub async fn run_due_scheduled_automations_for_store_at_hour(
             .filter(|p| p.exists())
             .unwrap_or_else(|| default_ws.clone());
 
-        let session_id = format!("bg-auto-{}-{}", &job.id, started_at);
+        let session_id = format!("bg-auto-{}-{}", job.id, started_at);
         let mut wt_info = None;
         let exec_cwd =
             if !dry_run && job.use_worktree && cnx_runtime::worktree::is_git_repo(&base_ws) {

@@ -323,7 +323,9 @@ impl ImBotRuntimeBridge {
         let Some((_chat_id, action)) = parsed else {
             return Ok((None, None));
         };
-        let outcome = self.apply_and_dispatch(action, tg_api_base_override).await?;
+        let outcome = self
+            .apply_and_dispatch(action, tg_api_base_override)
+            .await?;
         let current = self.store.load()?;
         if current.preferences.im_bots.enabled && current.preferences.im_bots.feishu.enabled {
             let _ = send_feishu_webhook_card(
@@ -357,10 +359,7 @@ impl ImBotRuntimeBridge {
         } else {
             self.base_model_config.model.clone()
         };
-        let mut session_model = state
-            .sessions
-            .get(&active_id)
-            .and_then(|s| s.model.clone());
+        let mut session_model = state.sessions.get(&active_id).and_then(|s| s.model.clone());
         let mut effort = state.preferences.reasoning_effort;
         let run_count = usize::from(self.active_turn_running);
 
@@ -531,7 +530,9 @@ impl ImBotRuntimeBridge {
                     let summary = messages
                         .iter()
                         .rev()
-                        .find(|m| m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty())
+                        .find(|m| {
+                            m.role == cnx_runtime::Role::Assistant && !m.content.trim().is_empty()
+                        })
                         .map(|m| m.content.trim().to_string())
                         .unwrap_or_else(|| "Turn completed.".into());
 
@@ -621,8 +622,7 @@ impl ImBotRuntimeBridge {
             }
         }
         if cfg.feishu.enabled && !cfg.feishu.webhook_url.trim().is_empty() {
-            let _ =
-                send_feishu_webhook_card(&cfg.feishu, title, status_tag, body, proxy).await;
+            let _ = send_feishu_webhook_card(&cfg.feishu, title, status_tag, body, proxy).await;
         }
     }
 }

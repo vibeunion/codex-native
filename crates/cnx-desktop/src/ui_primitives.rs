@@ -317,7 +317,10 @@ pub(crate) fn detect_shortcut_conflict(
     let defaults: [(&str, &str); 16] = [
         ("new_task", primary_key!("n")),
         ("toggle_sidebar", primary_key!("b")),
-        ("toggle_workbench_mode", default_toggle_workbench_mode_combo()),
+        (
+            "toggle_workbench_mode",
+            default_toggle_workbench_mode_combo(),
+        ),
         ("toggle_search", primary_key!("k")),
         ("settings", primary_key!(",")),
         ("focus_composer", primary_key!("l")),
@@ -636,8 +639,7 @@ mod keymap_and_layout_persistence_tests {
     use super::{
         default_detach_review_combo, default_detach_terminal_combo,
         default_focus_next_island_combo, default_focus_prev_island_combo,
-        default_toggle_workbench_mode_combo, detect_shortcut_conflict,
-        shortcut_action_choices,
+        default_toggle_workbench_mode_combo, detect_shortcut_conflict, shortcut_action_choices,
     };
     use crate::ui_state::{
         right_panel_tab_from_key, right_panel_tab_to_key, PinnedInspectorTab, PinnedInspectorTarget,
@@ -684,7 +686,11 @@ mod keymap_and_layout_persistence_tests {
             Some("focus_prev_island".to_string())
         );
         assert_eq!(
-            detect_shortcut_conflict("new_task", default_toggle_workbench_mode_combo(), &overrides),
+            detect_shortcut_conflict(
+                "new_task",
+                default_toggle_workbench_mode_combo(),
+                &overrides
+            ),
             Some("toggle_workbench_mode".to_string())
         );
         assert_eq!(

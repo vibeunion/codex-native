@@ -42,7 +42,11 @@ impl OfficeRegionRef {
                 cell_range,
             } => {
                 let sheet = sheet_name.trim();
-                match cell_range.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                match cell_range
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     Some(range) => format!("@{rel_path}#{sheet}!{range}"),
                     None => format!("@{rel_path}#{sheet}"),
                 }

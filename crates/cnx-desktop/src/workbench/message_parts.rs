@@ -1484,15 +1484,10 @@ impl PiDesktopApp {
         let mut count = 0usize;
         let mut distinct_targets: HashSet<String> = HashSet::new();
         let mut cur = idx;
-        loop {
-            match is_ro_msg(&msgs[cur]) {
-                Some(maybe_target) => {
-                    count += 1;
-                    if let Some(t) = maybe_target.filter(|s| !s.trim().is_empty()) {
-                        distinct_targets.insert(t);
-                    }
-                }
-                None => break,
+        while let Some(maybe_target) = is_ro_msg(&msgs[cur]) {
+            count += 1;
+            if let Some(t) = maybe_target.filter(|s| !s.trim().is_empty()) {
+                distinct_targets.insert(t);
             }
             if cur == 0 {
                 break;

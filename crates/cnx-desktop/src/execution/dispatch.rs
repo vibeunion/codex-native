@@ -1562,13 +1562,12 @@ impl PiDesktopApp {
                     return;
                 }
                 crate::workbench::SlashCommand::OpenSideChat { quote } => {
-                    self.overlay_ui.active_side_chat = Some(
-                        cnx_app::companion_routing::build_ephemeral_side_chat(
+                    self.overlay_ui.active_side_chat =
+                        Some(cnx_app::companion_routing::build_ephemeral_side_chat(
                             &self.session,
                             quote.as_deref(),
                             20,
-                        ),
-                    );
+                        ));
                     crate::popout_window::open_quick_ask_window(
                         cx.entity().downgrade(),
                         self.language,
@@ -1668,14 +1667,12 @@ impl PiDesktopApp {
                     let mem_path = cnx_runtime::local_memory::default_memory_store_path();
                     self.sync_remote.local_memories =
                         cnx_runtime::local_memory::load_memories(&mem_path);
-                    self.skill_registry =
-                        cnx_runtime::SkillRegistry::with_workspace_skills(&ws);
+                    self.skill_registry = cnx_runtime::SkillRegistry::with_workspace_skills(&ws);
                     let mcp_cnt = self.preferences.mcp_servers.len();
                     let summary = cnx_app::config_inspector::reload_workspace_context_snapshot(
                         &ws, &mem_path, mcp_cnt,
                     );
-                    self.status_message =
-                        summary.format_notice(self.language == Language::Chinese);
+                    self.status_message = summary.format_notice(self.language == Language::Chinese);
                     self.notify_composer(cx);
                     cx.notify();
                     return;
@@ -1874,7 +1871,10 @@ impl PiDesktopApp {
                             self.session.memory_write_enabled = Some(false);
                             self.persist_active_session();
                             self.status_message = self
-                                .tr("已在本会话停用跨会话记忆读写", "Disabled memory read & write for this session")
+                                .tr(
+                                    "已在本会话停用跨会话记忆读写",
+                                    "Disabled memory read & write for this session",
+                                )
                                 .into();
                             cx.notify();
                         }
@@ -1883,7 +1883,10 @@ impl PiDesktopApp {
                             self.session.memory_write_enabled = Some(true);
                             self.persist_active_session();
                             self.status_message = self
-                                .tr("已在本会话启用跨会话记忆读写", "Enabled memory read & write for this session")
+                                .tr(
+                                    "已在本会话启用跨会话记忆读写",
+                                    "Enabled memory read & write for this session",
+                                )
                                 .into();
                             cx.notify();
                         }
@@ -2278,11 +2281,8 @@ impl PiDesktopApp {
                     goal.record_verification_result(passed, output);
                 }
                 this.status_message = if passed {
-                    this.tr(
-                        "目标验收门禁已通过",
-                        "Goal verification gate passed",
-                    )
-                    .into()
+                    this.tr("目标验收门禁已通过", "Goal verification gate passed")
+                        .into()
                 } else {
                     this.tr(
                         "目标验收门禁未通过，可点击「一键回喂修复」交给智能体闭环",

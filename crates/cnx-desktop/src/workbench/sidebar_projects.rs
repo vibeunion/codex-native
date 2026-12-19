@@ -11,9 +11,9 @@ impl PiDesktopApp {
     ) {
         match cnx_runtime::scratchpad::ensure_default_scratchpad_workspace() {
             Ok(dir) => {
-                self.preferences.trusted_workspaces.insert(
-                    cnx_app::workspace_trust::canonical_workspace_key(&dir),
-                );
+                self.preferences
+                    .trusted_workspaces
+                    .insert(cnx_app::workspace_trust::canonical_workspace_key(&dir));
                 self.persist_active_session();
                 self.select_project(Some(dir), window, cx);
             }

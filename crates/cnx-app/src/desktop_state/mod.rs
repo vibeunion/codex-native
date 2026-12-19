@@ -17,8 +17,8 @@ use crate::ThemePreference;
 use automations::next_cron_match_after;
 pub use automations::{
     export_automations_json, merge_imported_automations, ArenaCandidate, ArenaRun, Automation,
-    AutomationInboxItem, AutomationRunRecord, AutomationSandboxPreflight, AutomationScheduleKind, AutomationTriggerKind,
-    QueuedPromptItem, QueuedPromptMode,
+    AutomationInboxItem, AutomationRunRecord, AutomationSandboxPreflight, AutomationScheduleKind,
+    AutomationTriggerKind, QueuedPromptItem, QueuedPromptMode,
 };
 #[cfg(test)]
 use cnx_runtime::Session;
@@ -36,6 +36,9 @@ pub use preferences::{
     RecentReviewedPr, SavedTerminalAction, SideChatThread, SidebarSortMode,
     WindowCaptureDestination,
 };
+pub use project_cleanup::{
+    cleanup_projects_data_in_root, BulkProjectCleanupOptions, BulkProjectCleanupReport,
+};
 #[cfg(test)]
 use std::collections::{HashMap, HashSet};
 #[cfg(test)]
@@ -50,9 +53,6 @@ use storage::{resolve_state_root, StateRevision};
 pub use usage::{
     record_usage_entry, summarize_usage_by_day, summarize_usage_by_model,
     summarize_usage_by_project, today_utc_date, UsageBucketSummary, UsageLedgerEntry,
-};
-pub use project_cleanup::{
-    cleanup_projects_data_in_root, BulkProjectCleanupOptions, BulkProjectCleanupReport,
 };
 pub use worker::SaveWorker;
 

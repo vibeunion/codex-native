@@ -333,8 +333,12 @@ pub(crate) struct DraftState {
     pub(crate) attachment_notice_seq: u64,
     pub(crate) inline_annotations:
         HashMap<String, crate::inline_annotations::InlineAnnotationQueue>,
-    pub(crate) active_annotation_target:
-        Option<(crate::inline_annotations::AnnotationTargetKind, String, String, String)>,
+    pub(crate) active_annotation_target: Option<(
+        crate::inline_annotations::AnnotationTargetKind,
+        String,
+        String,
+        String,
+    )>,
 }
 
 pub(crate) struct ActivityState {
@@ -637,8 +641,7 @@ pub(crate) struct OverlayUiState {
     pub(crate) side_pane_float_answer_dismissed_id: Option<String>,
     pub(crate) expanded_plugin_config_id: Option<String>,
     pub(crate) annotation_comment_input: Entity<InputState>,
-    pub(crate) pending_inline_clarifications:
-        HashMap<String, Vec<cnx_runtime::UserQuestionItem>>,
+    pub(crate) pending_inline_clarifications: HashMap<String, Vec<cnx_runtime::UserQuestionItem>>,
     pub(crate) dismissed_worktree_bootstrap: HashSet<PathBuf>,
     pub(crate) share_selected_turns: HashSet<usize>,
     pub(crate) share_last_notice: String,

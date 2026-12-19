@@ -1091,8 +1091,8 @@ pub fn apply_worktree_with_conflict_detection(
             summary: format!("Cleanly applied {} file(s)", res.applied_files),
         }),
         Err(first_err) => {
-            let patch = run_git_raw(worktree_dir, &["diff", "--binary", base_branch])
-                .unwrap_or_default();
+            let patch =
+                run_git_raw(worktree_dir, &["diff", "--binary", base_branch]).unwrap_or_default();
             if !patch.is_empty() {
                 let mut cmd3 = Command::new("git");
                 cmd3.args(["apply", "--3way", "--whitespace=nowarn", "-"])
@@ -1107,8 +1107,8 @@ pub fn apply_worktree_with_conflict_detection(
                     128 * 1024,
                 );
             }
-            let status_out = run_git(base_dir, &["diff", "--name-only", "--diff-filter=U"])
-                .unwrap_or_default();
+            let status_out =
+                run_git(base_dir, &["diff", "--name-only", "--diff-filter=U"]).unwrap_or_default();
             let mut conflicted_files: Vec<String> = status_out
                 .lines()
                 .map(str::trim)
@@ -1869,8 +1869,7 @@ pub fn save_local_environment_config(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    std::fs::write(&path, raw)
-        .with_context(|| format!("Failed to write {}", path.display()))?;
+    std::fs::write(&path, raw).with_context(|| format!("Failed to write {}", path.display()))?;
     Ok(path)
 }
 
@@ -2165,7 +2164,14 @@ pub fn preview_worktree_handoff(
 
     let ignored_raw = run_git_raw(
         source_dir,
-        &["ls-files", "--others", "-i", "--exclude-standard", "--directory", "-z"],
+        &[
+            "ls-files",
+            "--others",
+            "-i",
+            "--exclude-standard",
+            "--directory",
+            "-z",
+        ],
     )
     .unwrap_or_default();
     let ignored_untransferred_files: Vec<String> = ignored_raw
@@ -3094,24 +3100,27 @@ setup_windows = "pnpm.cmd install --frozen-lockfile"
         assert_eq!(loaded_cfg.actions[0].label, "Verify");
 
         let wt_root = tempdir().unwrap();
-        let info =
-            create_detached_thread_worktree_in(repo.path(), "wt-preflight", wt_root.path())
-                .unwrap();
+        let info = create_detached_thread_worktree_in(repo.path(), "wt-preflight", wt_root.path())
+            .unwrap();
         fs::write(info.path.join(".gitignore"), "*.log\n").unwrap();
         fs::write(info.path.join("README.md"), "updated in worktree\n").unwrap();
         fs::write(info.path.join("added.txt"), "untracked payload\n").unwrap();
         fs::write(info.path.join("debug.log"), "ignored log\n").unwrap();
 
         let preflight = preview_worktree_handoff(&info.path, repo.path()).unwrap();
-        assert!(preflight.modified_tracked_files.contains(&"README.md".to_string()));
+        assert!(preflight
+            .modified_tracked_files
+            .contains(&"README.md".to_string()));
         assert!(preflight.untracked_files.contains(&"added.txt".to_string()));
         assert!(!preflight.untracked_files.contains(&"debug.log".to_string()));
-        assert!(preflight.ignored_untransferred_files.contains(&"debug.log".to_string()));
+        assert!(preflight
+            .ignored_untransferred_files
+            .contains(&"debug.log".to_string()));
         assert!(preflight.clean_apply_possible);
 
         let snaps_dir = tempdir().unwrap();
-        let snap = archive_worktree_before_eviction(repo.path(), &info.path, snaps_dir.path())
-            .unwrap();
+        let snap =
+            archive_worktree_before_eviction(repo.path(), &info.path, snaps_dir.path()).unwrap();
         assert!(snap.has_changes);
         remove_thread_worktree(repo.path(), &info.path, None, true).unwrap();
         assert!(!info.path.exists());

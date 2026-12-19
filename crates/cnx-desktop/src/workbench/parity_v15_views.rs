@@ -56,7 +56,11 @@ impl PiDesktopApp {
                     .flex_shrink_0()
                     .selected(hide_scheduled)
                     .child(if hide_scheduled {
-                        if is_zh { "已隐藏定时任务" } else { "Scheduled hidden" }
+                        if is_zh {
+                            "已隐藏定时任务"
+                        } else {
+                            "Scheduled hidden"
+                        }
                     } else if is_zh {
                         "隐藏定时任务"
                     } else {
@@ -88,7 +92,11 @@ impl PiDesktopApp {
                 manual_ids.len()
             )
         } else {
-            format!("Batch-safe {} · Manual {}", auto_ids.len(), manual_ids.len())
+            format!(
+                "Batch-safe {} · Manual {}",
+                auto_ids.len(),
+                manual_ids.len()
+            )
         };
 
         div()
@@ -222,7 +230,11 @@ impl PiDesktopApp {
         let is_zh = self.language == Language::Chinese;
         let policy_label = match policy {
             cnx_runtime::managed_security::DaemonUpdatePolicy::AllowAutoUpdate => {
-                if is_zh { "允许自动更新" } else { "Auto-update on" }
+                if is_zh {
+                    "允许自动更新"
+                } else {
+                    "Auto-update on"
+                }
             }
             cnx_runtime::managed_security::DaemonUpdatePolicy::PinnedVersion { version } => {
                 if is_zh {
@@ -237,7 +249,11 @@ impl PiDesktopApp {
                         .text_color(rgba(c.foreground_subtle))
                         .child(format!(
                             "版本锁定 {version} · {}",
-                            if archive_verified { "摘要已验" } else { "未验签" }
+                            if archive_verified {
+                                "摘要已验"
+                            } else {
+                                "未验签"
+                            }
                         ))
                         .into_any_element();
                 } else {
@@ -252,17 +268,29 @@ impl PiDesktopApp {
                         .text_color(rgba(c.foreground_subtle))
                         .child(format!(
                             "Pinned {version} · {}",
-                            if archive_verified { "Digest OK" } else { "Unverified" }
+                            if archive_verified {
+                                "Digest OK"
+                            } else {
+                                "Unverified"
+                            }
                         ))
                         .into_any_element();
                 }
             }
             cnx_runtime::managed_security::DaemonUpdatePolicy::AdminDisabled => {
-                if is_zh { "更新已锁定" } else { "Updates locked" }
+                if is_zh {
+                    "更新已锁定"
+                } else {
+                    "Updates locked"
+                }
             }
         };
         let sig_label = if archive_verified {
-            if is_zh { "摘要已验" } else { "Digest OK" }
+            if is_zh {
+                "摘要已验"
+            } else {
+                "Digest OK"
+            }
         } else if is_zh {
             "未验签"
         } else {
@@ -289,7 +317,11 @@ impl PiDesktopApp {
     ) -> AnyElement {
         let is_zh = self.language == Language::Chinese;
         let label = if config.enabled {
-            if is_zh { "OTLP 导出已启用" } else { "OTLP export on" }
+            if is_zh {
+                "OTLP 导出已启用"
+            } else {
+                "OTLP export on"
+            }
         } else if is_zh {
             "OTLP 导出已关闭"
         } else {
@@ -315,7 +347,11 @@ impl PiDesktopApp {
     ) -> AnyElement {
         let is_zh = self.language == Language::Chinese;
         let label = if behavior.auto_close_on_switch {
-            if is_zh { "切换后自动收起" } else { "Auto-close on switch" }
+            if is_zh {
+                "切换后自动收起"
+            } else {
+                "Auto-close on switch"
+            }
         } else if is_zh {
             "切换后保持打开"
         } else {
