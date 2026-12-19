@@ -1106,8 +1106,8 @@ jobs:
             $env:APPDATA = $fakeAppData
             $env:APP_BRAND_NAME = "CodexNativeCiSmoke"
 
-            & $pkgExe --install
-            if ($LASTEXITCODE -ne 0) { throw "Native self-install (--install) failed ($LASTEXITCODE)" }
+            $installProc = Start-Process -FilePath $pkgExe.Path -ArgumentList "--install" -Wait -PassThru -NoNewWindow
+            if ($installProc.ExitCode -ne 0) { throw "Native self-install (--install) failed ($($installProc.ExitCode))" }
 
             $installedDir = Join-Path $fakeLocalAppData "Programs\CodexNativeCiSmoke"
             $installedExe = Join-Path $installedDir "$exeName.exe"
@@ -1145,8 +1145,8 @@ jobs:
               throw "Low-Integrity read_only sandbox failed to deny workspace write"
             }
 
-            & $installedExe --uninstall
-            if ($LASTEXITCODE -ne 0) { throw "Native --uninstall failed ($LASTEXITCODE)" }
+            $uninstallProc = Start-Process -FilePath $installedExe -ArgumentList "--uninstall" -Wait -PassThru -NoNewWindow
+            if ($uninstallProc.ExitCode -ne 0) { throw "Native --uninstall failed ($($uninstallProc.ExitCode))" }
             if ((Test-Path -LiteralPath $desktopLnk) -or (Test-Path -LiteralPath $startLnk)) {
               throw "Shortcuts were not removed by --uninstall"
             }
