@@ -15,7 +15,6 @@ use cnx_integrations::im_bot::{
 use cnx_providers::proxy::ProxyConfig;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -605,6 +604,7 @@ fn cross_platform_bg_scheduler_descriptors_and_due_automations_subprocess_closed
     assert_eq!(resolve_automation_runner_executable_from(&gui_bin), gui_bin);
 
     let sibling_cli = bin_dir.join("cnx-cli");
+    #[cfg(unix)]
     let marker_file = temp.path().join("due-automations-ran.txt");
 
     #[cfg(unix)]
@@ -684,7 +684,7 @@ fn cross_platform_bg_scheduler_descriptors_and_due_automations_subprocess_closed
             .find_map(|l| l.strip_prefix("ExecStart="))
             .expect("ExecStart line in systemd unit");
         let (quoted_bin, flag) = exec_line.rsplit_once(' ').expect("quoted binary and flag");
-        let unquoted_bin = PathBuf::from(quoted_bin.trim_matches('"'));
+        let unquoted_bin = std::path::PathBuf::from(quoted_bin.trim_matches('"'));
         assert_eq!(unquoted_bin, resolved_runner);
         assert_eq!(flag, "--run-due-automations");
         let status = std::process::Command::new(&unquoted_bin)
